@@ -735,6 +735,16 @@ BACKEND_CATALOG = {
             },
         },
     },
+    "diffusion_fp32_numerics": {
+        "var": None,
+        "summary": "SGLang diffusion FP32 算术原语，仅在可见设备均为 gfx936 时启用",
+        "backends": {
+            "triton": {
+                "status": "candidate",
+                "note": "gfx936 上实测乘法与精确除法逐位对拍，倒平方根最大误差 1 ULP。",
+            },
+        },
+    },
     "flash_attention": {
         "var": "HCU_FA_IMPL",
         "summary": "fa3 backend 注意力面（kvcache 分页/统一窗 + varlen prefill；dense 保留官方 FA2 回退）",

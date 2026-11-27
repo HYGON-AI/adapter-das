@@ -94,6 +94,27 @@ def test_graph_replay_reads_changed_inputs_and_weights():
 
 
 @torch.inference_mode()
+def test_native_ties_to_even():
+    g, m, k, n = 3, 2, 64, 17
+    x = torch.zeros((m, g, k), device="cuda", dtype=torch.bfloat16)
+    values = torch.tensor([127., .5, 1.5, 2.5, -.5, -1.5, -2.5],
+                          device="cuda", dtype=torch.bfloat16)
+    x[:, :, :len(values)] = values
+    w = torch.randint(-128, 128, (g*n, k), device="cuda", dtype=torch.int8).T
+    ws = torch.ones((g*n, 1), device="cuda")
+    expected, rq, rs = reference(x, w, ws, g, n)
+    q, sx = torch.empty_like(rq), torch.empty_like(rs)
+    _quantize_grouped_wo_a[(g, m)](
+        x, q, sx, m, g, k, x.stride(0), k,
+        num_warps=4, enable_fp_fusion=False,
+    )
+    assert torch.equal(q, rq) and torch.equal(sx, rs)
+    assert q[0, 0, :7].tolist() == [127, 0, 2, 2, 0, -2, -2]
+    torch.testing.assert_close(grouped_int8_wo_a(x, w, ws, g, n), expected,
+                               rtol=0, atol=0)
+
+
+@torch.inference_mode()
 def test_empty_and_layout_rejection():
     w = torch.zeros((2*33, 96), device="cuda", dtype=torch.int8).T
     ws = torch.ones((66, 1), device="cuda")

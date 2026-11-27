@@ -93,10 +93,22 @@ def _apply(x, weight, weight_scale, groups, rank, *, config=None):
             x, codes, scales, rows, groups, width, x.stride(0),
             triton.next_power_of_2(width), num_warps=4, enable_fp_fusion=False,
         )
-        # Shape ranges, rather than exact token-count specializations. The
-        # wider K tile avoids overhead for small M; larger M reuses weights.
+        # Reuse weights across enough rows as M grows, while keeping the
+        # reduction tile within the gfx938 shared-memory budget. These ranges
+        # cover tails and graph-padding sizes; they do not select exact batches.
         if config is None:
-            config = (16, 64, 256, 4) if rows <= 16 else (32, 64, 128, 4)
+            if rows <= 16:
+                config = (16, 64, 256, 4)
+            elif rows <= 32:
+                config = (32, 64, 256, 4)
+            elif rows <= 64:
+                config = (64, 64, 256, 4)
+            elif rows <= 128:
+                config = (128, 128, 256, 8)
+            elif rows <= 384:
+                config = (128, 128, 128, 8)
+            else:
+                config = (256, 256, 128, 16)
         bm, bn, bk, warps = config
         _grouped_int8_wo_a_mm[(groups, triton.cdiv(rows, bm), triton.cdiv(rank, bn))](
             codes, scales, weight, weight_scale, output, rows, groups, rank, width,

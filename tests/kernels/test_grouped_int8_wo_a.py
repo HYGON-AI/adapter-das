@@ -5,6 +5,7 @@ import torch
 import triton
 
 from hcu_adapter.kernels.grouped_int8_wo_a_triton import (
+    _apply,
     _quantize_grouped_wo_a,
     grouped_int8_wo_a,
     supported,
@@ -14,6 +15,29 @@ pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is None,
     reason="requires an HCU GPU",
 )
+
+
+@pytest.mark.parametrize("m,g,k,n", [
+    (31, 8, 4096, 1024), (33, 8, 4096, 1024), (63, 8, 4096, 1024),
+    (65, 8, 4096, 1024), (127, 8, 4096, 1024), (129, 8, 4096, 1024),
+    (255, 8, 4096, 1024), (257, 8, 4096, 1024), (383, 8, 4096, 1024),
+    (385, 8, 4096, 1024), (511, 8, 4096, 1024), (513, 8, 4096, 1024),
+    (1024, 8, 4096, 1024), (385, 3, 513, 129),
+])
+@torch.inference_mode()
+def test_tile_ranges_preserve_integer_projection(m, g, k, n):
+    """Retiling must preserve the validated INT32 reduction and BF16 scale order."""
+    torch.manual_seed(194)
+    storage = torch.randn((m, g * 2, k), device="cuda", dtype=torch.bfloat16)
+    storage[:, g:] = float("nan")
+    x = storage[:, :g]
+    w = torch.randint(-128, 128, (g * n, k), device="cuda", dtype=torch.int8).T
+    ws = torch.rand((g * n, 1), device="cuda") * .001
+    old_config = (16, 64, 256, 4) if m <= 16 else (32, 64, 128, 4)
+    expected = _apply(x, w, ws, g, n, config=old_config)
+    torch.testing.assert_close(
+        grouped_int8_wo_a(x, w, ws, g, n), expected, rtol=0, atol=0,
+    )
 
 
 def reference(x, weight, scales, groups, rank):

@@ -4,7 +4,7 @@ import pytest
 import torch
 import triton
 
-from hcu_adapter.kernels.grouped_int8_wo_a import (
+from hcu_adapter.kernels.grouped_int8_wo_a_triton import (
     _quantize_grouped_wo_a,
     grouped_int8_wo_a,
     supported,

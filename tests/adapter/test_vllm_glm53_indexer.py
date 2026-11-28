@@ -104,6 +104,32 @@ def test_rope_free_mla_builder_reuses_stock_build_without_aiter_metadata(monkeyp
         Glm53SparseMLAMetadataBuilder(None, ["layer"], cfg, torch.device("cpu"))
 
 
+def test_glm53_draft_metadata_updates_existing_buffer():
+    import torch
+    from hcu_adapter.bridges.vllm_glm53_mla import Glm53SparseMLAMetadataBuilder
+
+    builder = object.__new__(Glm53SparseMLAMetadataBuilder)
+    seq_lens = torch.tensor([11], dtype=torch.int32)
+    indptr = torch.tensor([0, -1], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        num_actual_tokens=1, num_reqs=1, num_prefills=0, num_decode_tokens=1,
+        max_query_len=1, seq_lens=seq_lens, paged_kv_indptr=indptr,
+        topk_tokens=12, remapped_buf=object(), remapped_epoch=2,
+    )
+    for length, expected in [(11, 11), (12, 12), (13, 12), (0, 0)]:
+        seq_lens.fill_(length)
+        metadata.remapped_epoch = 2
+        builder.update_draft_decode_metadata(metadata)
+        assert indptr.tolist() == [0, expected]
+        assert metadata.paged_kv_indptr is indptr
+        assert metadata.remapped_epoch == -1
+        assert metadata.remapped_buf is None
+
+    metadata.num_reqs = 2
+    with pytest.raises(ValueError, match="one decode token"):
+        builder.update_draft_decode_metadata(metadata)
+
+
 def test_fused_mqa_only_rebinds_glm_prefill(monkeypatch):
     from functools import wraps
     import sys

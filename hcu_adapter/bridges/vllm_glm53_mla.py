@@ -3,6 +3,8 @@
 
 import torch
 
+from hcu_adapter.hcu_env import resolve
+
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonMetadataBuilder,
 )
@@ -35,6 +37,15 @@ class Glm53SparseMLAMetadataBuilder(ROCMAiterMLASparseMetadataBuilder):
         self._mla_kv_dtype = torch.bfloat16
         self._use_persistent_metadata = False
         self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
+        if resolve("HCU_GLM53_FUSED_DRAFT_GRAPH")[0] == "1":
+            parallel = vllm_config.parallel_config
+            speculative = vllm_config.speculative_config
+            if (parallel.data_parallel_size != 8 or parallel.tensor_parallel_size != 1
+                    or self.use_pcp or self.dcp_world_size != 1
+                    or vllm_config.scheduler_config.max_num_seqs != 1
+                    or speculative is None or speculative.method != "mtp"):
+                raise ValueError("GLM-5.3 fused draft graph requires DP8, TP1 and one request per rank")
+            self.supports_draft_decode_metadata_update = True
 
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self.req_id_per_token_buffer = torch.zeros(max_tokens, dtype=torch.int32, device=device)
@@ -46,6 +57,24 @@ class Glm53SparseMLAMetadataBuilder(ROCMAiterMLASparseMetadataBuilder):
         self.paged_kv_indptr = torch.zeros(max_tokens + 1, dtype=torch.int32, device=device)
         self._prev_req_extent = 0
         self._prev_indices_extent = 0
+
+
+    def update_draft_decode_metadata(self, metadata):
+        if metadata.num_actual_tokens == 0:
+            return
+        seq_lens = metadata.seq_lens
+        indptr = metadata.paged_kv_indptr
+        if (metadata.num_reqs != 1 or metadata.num_decode_tokens != 1
+                or metadata.num_prefills or metadata.max_query_len != 1
+                or seq_lens is None or seq_lens.shape != (1,)
+                or indptr is None or indptr.shape != (2,)):
+            raise ValueError("GLM-5.3 fused draft graph requires one decode token")
+        # The request ID and row start stay at zero. Only the row length changes
+        # as the speculator advances positions and writes the draft KV.
+        torch.clamp(seq_lens, max=metadata.topk_tokens, out=indptr[1:])
+        # Each draft step can publish a different logical top-k list.
+        metadata.remapped_buf = None
+        metadata.remapped_epoch = -1
 
 
 _prefill_impl = ROCMAiterMLASparseImpl

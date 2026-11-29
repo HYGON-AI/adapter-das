@@ -66,6 +66,7 @@ MiniMax prefill 优化使用正式配置 `ops.vllm_minimax_prefill`：准入模�
 | `HCU_VLLM_MHC_DELAYED_FUSION` | 0 | vLLM 0.33 AITER delayed Pre，hc4/hidden5120/1–64 行 | `1` 在准入时融合 gate 与 collapse。启动期解析，变更须重启。 |
 | `HCU_VLLM_MHC_MEGA` | 1 | AITER 模式、gfx938，且通过 vLLM 与 DeepGEMM 版本及 ABI 准入 | 启用 shifted Mega mHC。`0` 在启动期关闭，保留已有 AITER 路径。 |
 | `HCU_DSV41_W4A8_MOE_EXPECTED_M` | 1 | 通过 V4.1 W4A8 masked expert 准入 | 使用小批量 `expected_m` 调度提示。`0` 在启动期关闭提示。 |
+| `HCU_GLM53_FUSED_DRAFT_GRAPH` | 0 | vLLM 0.33、gfx938、GLM-5.3 BF16 sparse MLA、TP1/DP8、每 rank 一个请求 | `1` 启用 MTP 草稿图的原地 metadata 更新。默认保留原有 metadata 刷新。须显式启用 GLM-5.3 sparse attention 能力，变更后需重新启动服务。 |
 | `HCU_TRITON_FUSED_SELECTORS` | 1 | vLLM MLA sparse Decode，受融合预算限制 | 在准入形状上融合过滤、升序排序和 padded ids/counts 写回。超预算走三步 Triton。`0` 使用原 selector。 |
 | `HCU_TRITON_FAST_LAUNCH` | 0 | 已启用的 MLA Triton selector 路径 | `1` 允许可选的 CompiledKernel launch replay。默认使用 Triton 通用 JIT 派发。 |
 | `HCU_LIGHTOP_PER_TOKEN_INT8` | 1 | vLLM 对称动态 INT8，连续对齐的二维 BF16 激活 | 使用 LightOp 逐 token 量化。`0` 保留原实现，`HCU_LIGHTOP_PER_TOKEN_INT8_GRAPH=0` 只关闭图捕获时的 LightOp 路径。 |

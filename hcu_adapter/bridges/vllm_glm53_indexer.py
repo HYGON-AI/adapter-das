@@ -79,7 +79,8 @@ def _make_fused_prefill_logits(torch, fused_prefill_mqa_logits):
                 or scales.numel() != k.shape[0] or weights.dtype != torch.float32
                 or weights.shape != q.shape[:2] or starts.dtype != torch.int32
                 or ends.dtype != torch.int32 or starts.shape != (q.shape[0],)
-                or ends.shape != starts.shape):
+                or ends.shape != starts.shape
+                or any(t.device != q.device for t in (k, scales, weights, starts, ends))):
             raise ValueError("GLM-5.3 fused prefill MQA requires FP8 H32/D128 and per-key FP32 scales")
         if q.shape[0] == 0 or k.shape[0] == 0:
             return q.new_empty((q.shape[0], k.shape[0]), dtype=torch.float32)

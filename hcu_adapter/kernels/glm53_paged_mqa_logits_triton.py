@@ -55,12 +55,19 @@ def _paged_mqa_ps16(
 
 
 def paged_mqa_ps16(q, cache, weights, lengths, table, columns):
+    if q.ndim != 4 or cache.ndim != 4 or table.ndim != 2 or columns < 0:
+        raise ValueError("GLM PS16 paged MQA received incompatible decode dimensions")
     batch, next_n, heads, dim = q.shape
     pages, page, kv_heads, cache_dim = cache.shape
+    block_stride = cache.stride(0)
     if (q.dtype != torch.float8_e4m3fn or (heads, dim) != (32, 128)
             or cache.dtype != torch.uint8 or (kv_heads, cache_dim) != (1, dim + 4)
-            or page % 16 or cache.stride(-1) != 1 or cache.stride(1) != cache_dim
-            or cache.stride(0) % 4 or weights.dtype != torch.float32
+            or page == 0 or page % 16
+            or cache.stride(-1) != 1 or cache.stride(1) != cache_dim
+            or cache.storage_offset() % 4 or block_stride % 4
+            or (pages > 1 and block_stride < page * cache_dim)
+            or any(t.device != q.device for t in (cache, weights, lengths, table))
+            or weights.dtype != torch.float32
             or lengths.dtype != torch.int32 or table.dtype != torch.int32
             or weights.shape != (batch * next_n, heads) or table.shape[0] != batch
             or lengths.numel() not in (batch, batch * next_n)):

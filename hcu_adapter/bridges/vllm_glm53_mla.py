@@ -3,7 +3,7 @@
 
 import torch
 
-from hcu_adapter.hcu_env import resolve
+from hcu_adapter.infra.hcu_env import resolve
 
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonMetadataBuilder,
@@ -57,7 +57,6 @@ class Glm53SparseMLAMetadataBuilder(ROCMAiterMLASparseMetadataBuilder):
         self.paged_kv_indptr = torch.zeros(max_tokens + 1, dtype=torch.int32, device=device)
         self._prev_req_extent = 0
         self._prev_indices_extent = 0
-
 
     def update_draft_decode_metadata(self, metadata):
         if metadata.num_actual_tokens == 0:

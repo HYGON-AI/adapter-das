@@ -175,3 +175,115 @@ def test_fused_mqa_only_rebinds_glm_prefill(monkeypatch):
     assert plain() == "native"
     assert official_pool(decode=True) == "paged"
     assert module.rocm_fp8_paged_mqa_logits is paged
+
+
+def test_fused_prefill_rejects_device_mismatch_before_dispatch():
+    import torch
+
+    from hcu_adapter.bridges.vllm_glm53_indexer import _make_fused_prefill_logits
+
+    fused = Mock()
+    logits = _make_fused_prefill_logits(torch, fused)
+    q = torch.empty((1, 32, 128), dtype=torch.float8_e4m3fn)
+    k = torch.empty((1, 128), dtype=q.dtype, device="meta")
+    weights = torch.ones(1, 32)
+    starts = torch.zeros(1, dtype=torch.int32)
+    with pytest.raises(ValueError, match="fused prefill"):
+        logits(q, (k, torch.ones(1)), weights, starts, starts + 1)
+    fused.assert_not_called()
+
+
+@pytest.mark.parametrize("layout", ["zero_page", "overlapping_pages", "misaligned", "wrong_device"])
+def test_paged_mqa_rejects_invalid_storage(layout):
+    import torch
+
+    from hcu_adapter.kernels.glm53_paged_mqa_logits_triton import paged_mqa_ps16
+
+    shape = (2, 16, 1, 132)
+    if layout == "zero_page":
+        cache = torch.empty((2, 0, 1, 132), dtype=torch.uint8)
+    elif layout == "overlapping_pages":
+        cache = torch.empty(shape, dtype=torch.uint8).as_strided(shape, (4, 132, 132, 1))
+    elif layout == "misaligned":
+        cache = torch.empty(2 * 16 * 132 + 1, dtype=torch.uint8)[1:].view(shape)
+    else:
+        cache = torch.empty(shape, dtype=torch.uint8, device="meta")
+    q = torch.empty((1, 1, 32, 128), dtype=torch.float8_e4m3fn)
+    table = torch.zeros((1, 1), dtype=torch.int32)
+    with pytest.raises(ValueError, match="incompatible FP8 cache"):
+        paged_mqa_ps16(q, cache, torch.ones(1, 32), table[0], table, 16)
+
+
+def _require_gfx938():
+    import torch
+
+    if not torch.cuda.is_available() or not getattr(
+        torch.cuda.get_device_properties(0), "gcnArchName", ""
+    ).startswith("gfx938"):
+        pytest.skip("requires AMD HCU gfx938")
+
+
+def test_prefill_mqa_matches_native_ragged_reference():
+    import torch
+
+    from hcu_adapter.kernels.glm53_mqa_logits_triton import fused_prefill_mqa_logits
+    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import fp8_mqa_logits_torch
+
+    _require_gfx938()
+    device = "cuda"
+    generator = torch.Generator(device=device).manual_seed(53)
+    q = torch.randn((17, 32, 128), device=device, generator=generator).to(torch.float8_e4m3fn)
+    k = torch.randn((35, 128), device=device, generator=generator).to(q.dtype)
+    scales = torch.rand(35, device=device, generator=generator)
+    weights = torch.rand((17, 32), device=device, generator=generator)
+    starts = torch.arange(17, device=device, dtype=torch.int32)
+    ends = 35 - starts
+    ends[0] = starts[0]
+    args = (q, (k, scales), weights, starts, ends)
+    torch.testing.assert_close(fused_prefill_mqa_logits(*args), fp8_mqa_logits_torch(*args))
+
+
+@pytest.mark.parametrize("page", [16, 32])
+def test_paged_mqa_captured_replay_uses_live_lengths_and_remapped_pages(page):
+    import torch
+
+    from hcu_adapter.kernels.glm53_paged_mqa_logits_triton import paged_mqa_ps16
+
+    _require_gfx938()
+    device = "cuda"
+    generator = torch.Generator(device=device).manual_seed(page)
+    pages, heads, dim, next_n = 2, 32, 128, 2
+    columns = 2 * page - 3
+    values = torch.randn((pages, page, dim), device=device, generator=generator).to(torch.float8_e4m3fn)
+    scales = torch.rand((pages, page), device=device, generator=generator)
+    # PS16 stores all values before the scales, with K tiled in 16x16 groups.
+    payload = torch.cat((
+        values.view(torch.uint8).reshape(pages, page // 16, 16, dim // 16, 16)
+        .transpose(2, 3).reshape(pages, -1),
+        scales.view(torch.uint8),
+    ), dim=1)
+    storage = torch.empty((pages, page * (dim + 4) + 64), dtype=torch.uint8, device=device)
+    storage[:, :payload.shape[1]].copy_(payload)
+    cache = storage[:, :payload.shape[1]].view(pages, page, 1, dim + 4)
+    q = torch.randn((1, next_n, heads, dim), device=device, generator=generator).to(values.dtype)
+    weights = torch.rand((next_n, heads), device=device, generator=generator)
+    lengths = torch.tensor([0], dtype=torch.int32, device=device)
+    table = torch.tensor([[0, 1]], dtype=torch.int32, device=device)
+    args = (q, cache, weights, lengths, table, columns)
+    paged_mqa_ps16(*args)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = paged_mqa_ps16(*args)
+    offsets = torch.arange(columns, device=device)
+    for limit, mapping in [(columns, [1, 0]), (page + 2, [0, -1]), (0, [0, 1])]:
+        lengths.fill_(limit)
+        table.copy_(torch.tensor([mapping], dtype=torch.int32))
+        graph.replay()
+        mapped = table[0, offsets // page].long()
+        keys = values.view(torch.uint8)[mapped.clamp_min(0), offsets % page].view(values.dtype)
+        dots = (keys.float() @ q[0].float().transpose(1, 2)).clamp_min_(0)
+        ref = (dots * weights[:, None, :]).sum(-1) * scales[mapped.clamp_min(0), offsets % page]
+        lens = lengths - torch.arange(next_n - 1, -1, -1, device=device)
+        ref.masked_fill_((offsets >= lens[:, None]) | (mapped < 0), float("-inf"))
+        torch.testing.assert_close(result, ref, rtol=1e-4, atol=1e-4)

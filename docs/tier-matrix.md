@@ -1,6 +1,6 @@
 # 算子档位矩阵（自动生成，勿手改）
 
-> 生成：`python tools/gen_tier_matrix.py`（最近 2026-11-25）；事实源 = `BACKEND_CATALOG`（hcu_adapter/infra/hcu_config.py）。
+> 生成：`python tools/gen_tier_matrix.py`（最近 2026-11-30）；事实源 = `BACKEND_CATALOG`（hcu_adapter/infra/hcu_config.py）。
 > L0 `impl-naming` 做新鲜度校验改表须随 catalog 同 commit（governance §3b）。
 > 文件命名导航规则见 governance §3b；缺档 = 该行空白——那是实现排期的直接输入。
 
@@ -246,6 +246,17 @@ vLLM/plugin non-MX FP8 paged MQA with FP32 page-tail scales
 | aiter | candidate Default HCU AITER Opus page64 provid |
 
 路由变量：（auto）
+
+## vllm_glm53_sparse_attention
+
+vLLM 0.33 GLM-5.3 FP8 H32/D128 MQA and rope-free sparse MLA
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Explicit GLM capability on gfx938; v |
+| lightop | candidate Optional LightOp FP8 H32/D128 provid |
+
+路由变量：`HCU_GLM53_MQA_IMPL`
 
 ## vllm_sparse_indexer
 

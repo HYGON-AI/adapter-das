@@ -9,8 +9,13 @@ from types import FunctionType, SimpleNamespace
 from packaging.version import Version
 
 from hcu_adapter.extensions import ExtensionCommitError, ExtensionSpec
+from hcu_adapter.infra import registry as adapter_registry
+from hcu_adapter.infra.hcu_env import resolve
+from hcu_adapter.infra.kill_switch import op_disabled
 
 CAPABILITY = "glm53-gfx938-sparse-attention"
+_OP = "vllm_glm53_sparse_attention"
+_BINDING = "vllm.models.glm5next.amd.sparse_indexer.SparseAttnIndexerKpool"
 _MLA_PATH = "hcu_adapter.bridges.vllm_glm53_mla.Glm53SparseMLABackend"
 _lock = RLock()
 _owner = None
@@ -137,11 +142,45 @@ def _adapt_indexer(original, pool_indexer, plain_indexer, encode_layer_name, ten
     return HcuGlm53Indexer
 
 
+def _select_mqa_provider(mode):
+    if mode == "triton":
+        from hcu_adapter.kernels.glm53_mqa_logits_triton import fused_prefill_mqa_logits
+        from hcu_adapter.kernels.glm53_paged_mqa_logits_triton import paged_mqa_ps16
+
+        return fused_prefill_mqa_logits, paged_mqa_ps16
+    if mode != "lightop":
+        raise ValueError("HCU_GLM53_MQA_IMPL must be triton or lightop")
+
+    from lightop import op
+    from lightop.attention import mqa_logits, paged_mqa_logits
+
+    if not all(callable(getattr(op, name, None)) for name in (
+        "fp8_mqa_logits_bf16_scores", "fp8_paged_mqa_logits_ps16",
+    )):
+        raise RuntimeError("GLM-5.3 LightOp MQA requires the BF16-score and PS16 native APIs")
+
+    def prefill(q, kv, weights, starts, ends):
+        keys, scales = kv
+        return mqa_logits(q, keys, weights, starts, ends, scales.reshape(-1),
+                          clean_logit=True, round_scores_bf16=True)
+
+    def paged(q, cache, weights, lengths, table, columns):
+        return paged_mqa_logits(q, cache, weights, lengths, table, None, columns,
+                                cache_layout="ps16")
+
+    return prefill, paged
+
+
 def check_health():
     with _lock:
         if _failed or _owner is None or _owner[0] != os.getpid():
             raise ExtensionCommitError("GLM-5.3 indexer has no healthy local owner")
-        _, registry, original, replacement, mla_backend = _owner
+        _, registry, original, replacement, mla_backend, provider = _owner
+        if op_disabled(_OP) or resolve("HCU_GLM53_MQA_IMPL")[0] != provider:
+            raise ExtensionCommitError("GLM-5.3 MQA policy changed; restart the process")
+        record = adapter_registry.get(_OP)
+        if record is None or record.get("implementation") != provider:
+            raise ExtensionCommitError("GLM-5.3 MQA dispatch record changed")
         if registry.get(original.__name__) is not replacement:
             raise ExtensionCommitError("GLM-5.3 indexer OOT registry owner changed")
         if mla_backend.get_path() != _MLA_PATH:
@@ -152,6 +191,8 @@ def activate(context):
     global _owner, _failed
     if CAPABILITY not in context.requested_capabilities:
         raise RuntimeError("GLM-5.3 gfx938 indexer requires explicit capability selection")
+    if op_disabled(_OP):
+        raise RuntimeError("GLM-5.3 sparse attention disabled via HCU_DISABLE_OPS")
     version = Version(context.vllm_version or "0")
     if version.epoch or version.release[:2] != (0, 33):
         raise RuntimeError("GLM-5.3 gfx938 indexer requires vLLM 0.33")
@@ -164,8 +205,6 @@ def activate(context):
         raise RuntimeError("GLM-5.3 indexer requires real ROCm gfx938")
 
     import torch
-    from hcu_adapter.kernels.glm53_mqa_logits_triton import fused_prefill_mqa_logits
-    from hcu_adapter.kernels.glm53_paged_mqa_logits_triton import paged_mqa_ps16
     from vllm.compilation.breakable_cudagraph import eager_break_during_capture
     from vllm.model_executor.custom_op import op_registry_oot
     from vllm.models.glm5next.amd.sparse_indexer import (
@@ -197,18 +236,23 @@ def activate(context):
             raise RuntimeError("GLM-5.3 indexer registry already has a foreign owner")
         if mla_backend.is_overridden():
             raise RuntimeError("GLM-5.3 sparse MLA registry already has a foreign owner")
+        provider = resolve("HCU_GLM53_MQA_IMPL")[0]
+        prefill, paged = _select_mqa_provider(provider)
         pool, plain = _bind_indexer_logits(
             sparse_attn_indexer_kpool, rocm_aiter_sparse_attn_indexer, eager_break_during_capture,
-            _make_fused_prefill_logits(torch, fused_prefill_mqa_logits),
-            _make_pooled_paged_logits(rocm_fp8_paged_mqa_logits, paged_mqa_ps16),
+            _make_fused_prefill_logits(torch, prefill),
+            _make_pooled_paged_logits(rocm_fp8_paged_mqa_logits, paged),
         )
         replacement = _adapt_indexer(original, pool, plain, _encode_layer_name, torch.Tensor)
         try:
-            original.register_oot()(replacement)
-            replacement.name = original.name
-            register_backend(mla_backend, _MLA_PATH)
-            _owner = (os.getpid(), op_registry_oot, original, replacement, mla_backend)
-            check_health()
+            with adapter_registry.registration_transaction():
+                adapter_registry.register(_OP, provider, _BINDING, adapter_registry.MECH_SEAM,
+                                          source=__name__)
+                original.register_oot()(replacement)
+                replacement.name = original.name
+                register_backend(mla_backend, _MLA_PATH)
+                _owner = (os.getpid(), op_registry_oot, original, replacement, mla_backend, provider)
+                check_health()
         except BaseException as error:
             _failed = True
             raise ExtensionCommitError("GLM-5.3 indexer registry publication failed") from error

@@ -287,3 +287,39 @@ def test_paged_mqa_captured_replay_uses_live_lengths_and_remapped_pages(page):
         lens = lengths - torch.arange(next_n - 1, -1, -1, device=device)
         ref.masked_fill_((offsets >= lens[:, None]) | (mapped < 0), float("-inf"))
         torch.testing.assert_close(result, ref, rtol=1e-4, atol=1e-4)
+
+
+def test_lightop_provider_requires_both_native_entrypoints(monkeypatch):
+    import sys
+
+    from hcu_adapter.bridges.vllm_glm53_indexer import _select_mqa_provider
+
+    prefill, paged = Mock(), Mock()
+    op = SimpleNamespace(fp8_mqa_logits_bf16_scores=Mock())
+    monkeypatch.setitem(sys.modules, "lightop", SimpleNamespace(op=op))
+    monkeypatch.setitem(sys.modules, "lightop.attention",
+                        SimpleNamespace(mqa_logits=prefill, paged_mqa_logits=paged))
+    with pytest.raises(RuntimeError, match="BF16-score and PS16"):
+        _select_mqa_provider("lightop")
+    op.fp8_paged_mqa_logits_ps16 = Mock()
+
+    score_prefill, score_paged = _select_mqa_provider("lightop")
+    scales = Mock()
+    score_prefill("q", ("keys", scales), "weights", "starts", "ends")
+    scales.reshape.assert_called_once_with(-1)
+    prefill.assert_called_once_with(
+        "q", "keys", "weights", "starts", "ends", scales.reshape.return_value,
+        clean_logit=True, round_scores_bf16=True,
+    )
+    score_paged("q", "cache", "weights", "lengths", "table", 128)
+    paged.assert_called_once_with(
+        "q", "cache", "weights", "lengths", "table", None, 128, cache_layout="ps16",
+    )
+
+
+def test_required_glm53_extension_respects_startup_kill_switch(monkeypatch):
+    from hcu_adapter.bridges import vllm_glm53_indexer as glue
+
+    monkeypatch.setattr(glue, "op_disabled", lambda name: name == "vllm_glm53_sparse_attention")
+    with pytest.raises(RuntimeError, match="disabled via HCU_DISABLE_OPS"):
+        glue.activate(SimpleNamespace(requested_capabilities={glue.CAPABILITY}))

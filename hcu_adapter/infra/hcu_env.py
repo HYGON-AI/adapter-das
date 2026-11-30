@@ -549,6 +549,11 @@ REGISTRY = {
                  "到达序，runner 按行独立不感知）。大形状（prefill）仍走"
                  "四件套。=0 关闭（回归对照），=数字改阈值",
     },
+    "HCU_GLM53_MQA_IMPL": {
+        "env": "HCU_GLM53_MQA_IMPL", "default": "triton",
+        "about": "GLM-5.3 MQA provider after explicit sparse-attention capability selection: "
+                 "triton or lightop. An explicitly selected provider must be available.",
+    },
     "HCU_GLM53_FUSED_DRAFT_GRAPH": {
         "env": "HCU_GLM53_FUSED_DRAFT_GRAPH", "default": "0",
         "about": "GLM-5.3 BF16 sparse MLA in-place metadata refresh for single-request "

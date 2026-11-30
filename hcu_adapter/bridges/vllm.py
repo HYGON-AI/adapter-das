@@ -616,7 +616,8 @@ def hcu_runtime_plugin() -> None:
     # Per-owner health may require activation. The canonical host guard must
     # still run before any owner starts, including in a forked child.
     _RUNTIME_ACTIONS.require_runtime_healthy()
-    if not detect_hcu().detected:
+    detection = detect_hcu()
+    if not detection.detected:
         return None
 
     def initialize() -> None:
@@ -625,6 +626,13 @@ def hcu_runtime_plugin() -> None:
         required_extensions = _required_names(_REQUIRED_EXTENSIONS)
         required_capabilities = _required_names(_REQUIRED_CAPABILITIES)
         vllm_version = _ensure_vllm_compatible()
+        from .vllm_glm53_startup import infer_capabilities
+
+        inferred = infer_capabilities(detection.architecture, vllm_version, required_capabilities)
+        if inferred:
+            LOG.info("HCU Adapter selected GLM-5.3 SlimQuant IPC defaults: %s",
+                     ", ".join(sorted(inferred)))
+        required_capabilities |= inferred
         _ensure_hcu_platform_selected()
         configure_vllm_hip_runtime_path()
         _require_vllm_hip_runtime_abi()

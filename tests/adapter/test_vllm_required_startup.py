@@ -322,3 +322,26 @@ def test_real_vllm_bootstrap_common_logs_once_then_actual_runtime_preserves_poli
     assert checks == ([] if mode == "malformed" else ["version"])
     assert len(contexts) == (0 if mode == "malformed" else 1)
     _record_startup_evidence("host-vllm", mode, caplog)
+
+
+@pytest.mark.parametrize("include_sparse", [True, False])
+def test_inferred_glm53_defaults_use_normal_required_startup(startup, monkeypatch, include_sparse):
+    from hcu_adapter.bridges import vllm_glm53_startup
+
+    points, _ = startup
+    contexts = []
+    points.append(Point("hipc", vllm_glm53_startup.HIPC_EXPERTS, contexts))
+    if include_sparse:
+        points.append(Point("sparse", vllm_glm53_startup.SPARSE_ATTENTION, contexts))
+    expected = {vllm_glm53_startup.HIPC_EXPERTS, vllm_glm53_startup.SPARSE_ATTENTION}
+    monkeypatch.setattr(vllm_glm53_startup, "infer_capabilities",
+                        lambda arch, version, caps: expected)
+    if include_sparse:
+        bridge.hcu_runtime_plugin()
+        assert len(contexts) == 2
+        assert all(context.requested_capabilities == expected for context in contexts)
+    else:
+        with pytest.raises(bridge.LatchedVllmRuntimeError, match="glm53-gfx938-sparse-attention"):
+            bridge.hcu_runtime_plugin()
+        with pytest.raises(bridge.LatchedVllmRuntimeError):
+            bridge.hcu_runtime_plugin()

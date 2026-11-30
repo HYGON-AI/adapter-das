@@ -23,9 +23,15 @@ resolver. Under normal `HCU_ADAPTER_HOST=vllm` (or auto-selected vLLM),
 summary once before the host bridge; explicit values carry `(explicit)`.
 Empty required defaults are omitted from the per-value summary. Other registry
 entries may still be logged; the existing all-defaults line applies only when
-the summary has no effective entries. The empty default requests nothing. There is no hardware/provider
-auto rule: a requirement asserts what must already activate successfully and
-does not itself enable or select an implementation.
+the summary has no effective entries. The empty environment default requests nothing. These variables are
+explicit assertions, independent of defaults inferred by the Adapter. For native
+`vllm serve` on gfx938, the Adapter checks the GLM-5.3 SlimQuant W4A8 checkpoint
+metadata when serving with EP and `--load-format ipc_cache`. For the supported
+BF16 layout it requires `glm53-hipc-experts` and
+`glm53-gfx938-sparse-attention` in the application process and its workers.
+An explicit `glm53-int8-reference` request overrides the default HIPC expert
+provider. The sparse attention kill switch is still enforced. Optional PCP
+and FlashMLA extensions retain their own switches.
 
 `HCU_ADAPTER_HOST=none` disables that automatic bootstrap/common chain. Calling
 the official general-plugin loader directly still resolves and enforces these

@@ -725,6 +725,16 @@ BACKEND_CATALOG = {
                              "note": "__nv_* -> __ocml_*；hip 缺的名响亮 stub"},
         },
     },
+    "diffusion_sol_attn": {
+        "var": None,
+        "summary": "SGLang Diffusion Sol-Attn DAS 后端",
+        "backends": {
+            "triton": {
+                "status": "candidate",
+                "note": "gfx936 BF16、head dim 128。显式 sol_attn 选择 DAS Triton，dense 步和层使用 DTK FA2。",
+            },
+        },
+    },
     "diffusion_fa2": {
         "summary": "SGLang Diffusion FA / FA2 后端",
         "backends": {

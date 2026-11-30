@@ -72,12 +72,12 @@ class _HcuFa2Unavailable(ValueError):
     pass
 
 
-def _select_hcu_fa2(head_size, dtype, *, explicit_fa2):
+def _load_hcu_fa2(head_size, dtype, *, explicit_fa2):
     from importlib.machinery import PathFinder
 
     import torch
 
-    from hcu_adapter.infra import kill_switch, registry
+    from hcu_adapter.infra import kill_switch
 
     if kill_switch.op_disabled('vendor_fa'):
         raise _HcuFa2Unavailable('HCU diffusion FA2 is disabled by vendor_fa')
@@ -98,6 +98,13 @@ def _select_hcu_fa2(head_size, dtype, *, explicit_fa2):
     if head_size not in backend.get_supported_head_sizes():
         raise _HcuFa2Unavailable(f'HCU diffusion FA2 does not support head size {head_size}')
 
+    return backend
+
+
+def _select_hcu_fa2(head_size, dtype, *, explicit_fa2):
+    from hcu_adapter.infra import registry
+
+    backend = _load_hcu_fa2(head_size, dtype, explicit_fa2=explicit_fa2)
     registry.register(
         'diffusion_fa2',
         backend,
@@ -106,6 +113,34 @@ def _select_hcu_fa2(head_size, dtype, *, explicit_fa2):
         detail='DTK FA2 packed varlen with requested backend identity',
     )
     return f'{backend.__module__}.{backend.__qualname__}'
+
+
+def _select_hcu_sol_attn(head_size, dtype):
+    import torch
+
+    from hcu_adapter.infra import registry
+
+    if dtype != torch.bfloat16:
+        raise ValueError('HCU Sol-Attn DAS requires BF16')
+    from hcu_adapter.bridges.sglang_diffusion_sol_attn import (
+        HcuSolAttnBackend,
+        _load_sol_attn_das,
+    )
+
+    if head_size not in HcuSolAttnBackend.get_supported_head_sizes():
+        raise ValueError(f'HCU Sol-Attn DAS does not support head size {head_size}')
+
+    _load_sol_attn_das()
+    # Sol-Attn uses dense attention on its configured steps and layers.
+    _load_hcu_fa2(head_size, dtype, explicit_fa2=True)
+    registry.register(
+        'diffusion_sol_attn',
+        HcuSolAttnBackend,
+        target='sglang.multimodal_gen.runtime.platforms.current_platform.get_attn_backend_cls_str[SOL_ATTN]',
+        mechanism=registry.MECH_SEAM,
+        detail='Sol-Attn DAS sparse attention and DTK FA2 dense attention',
+    )
+    return f'{HcuSolAttnBackend.__module__}.{HcuSolAttnBackend.__qualname__}'
 
 
 def get_platform_class():
@@ -154,6 +189,8 @@ def get_platform_class():
 
         @classmethod
         def get_attn_backend_cls_str(cls, selected_backend, head_size, dtype):
+            if getattr(selected_backend, 'name', None) == 'SOL_ATTN':
+                return _select_hcu_sol_attn(head_size, dtype)
             if selected_backend in (AttentionBackendEnum.FA, AttentionBackendEnum.FA2):
                 try:
                     return _select_hcu_fa2(

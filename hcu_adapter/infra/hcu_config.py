@@ -817,6 +817,16 @@ BACKEND_CATALOG = {
             },
         },
     },
+    "diffusion_sol_attn": {
+        "var": None,
+        "summary": "SGLang Diffusion Sol-Attn DAS 后端",
+        "backends": {
+            "triton": {
+                "status": "candidate",
+                "note": "gfx936 BF16、head dim 128。显式 sol_attn 选择 DAS Triton，dense 步和层使用 DTK FA2。",
+            },
+        },
+    },
     "flash_attention": {
         "var": "HCU_FA_IMPL",
         "summary": "fa3 backend 注意力面（kvcache 分页/统一窗 + varlen prefill）",

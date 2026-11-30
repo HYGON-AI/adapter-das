@@ -1,6 +1,6 @@
 # 算子档位矩阵（自动生成，勿手改）
 
-> 生成：`python tools/gen_tier_matrix.py`（最近 2026-11-28）；事实源 = `BACKEND_CATALOG`（hcu_adapter/infra/hcu_config.py）。
+> 生成：`python tools/gen_tier_matrix.py`（最近 2026-12-01）；事实源 = `BACKEND_CATALOG`（hcu_adapter/infra/hcu_config.py）。
 > L0 `impl-naming` 做新鲜度校验改表须随 catalog 同 commit（governance §3b）。
 > 文件命名导航规则见 governance §3b；缺档 = 该行空白——那是实现排期的直接输入。
 
@@ -634,6 +634,16 @@ SGLang Diffusion FA / FA2 后端
 | 档位 | 状态 / 备注 |
 |---|---|
 | vendor | candidate FA 保留官方后端标识，packed varlen 走 DTK FA2； |
+
+路由变量：（auto）
+
+## diffusion_sol_attn
+
+SGLang Diffusion Sol-Attn DAS 后端
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate gfx936 BF16、head dim 128。显式 sol_attn |
 
 路由变量：（auto）
 

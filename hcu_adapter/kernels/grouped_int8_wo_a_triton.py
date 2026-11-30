@@ -68,6 +68,7 @@ def supported(x, weight, weight_scale, groups, rank):
         and x.stride(2) == 1 and x.stride(1) == x.shape[2]
         and x.stride(0) >= groups * width
         and x.shape[0] * x.stride(0) < 2**31
+        and x.shape[0] * groups * rank < 2**31
         and weight.device == x.device and weight.dtype == torch.int8
         and weight.shape == (width, groups * rank)
         and weight.numel() < 2**31

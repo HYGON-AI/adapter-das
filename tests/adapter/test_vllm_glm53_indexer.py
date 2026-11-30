@@ -323,3 +323,59 @@ def test_required_glm53_extension_respects_startup_kill_switch(monkeypatch):
     monkeypatch.setattr(glue, "op_disabled", lambda name: name == "vllm_glm53_sparse_attention")
     with pytest.raises(RuntimeError, match="disabled via HCU_DISABLE_OPS"):
         glue.activate(SimpleNamespace(requested_capabilities={glue.CAPABILITY}))
+
+
+@pytest.mark.parametrize("failure_point", ["backend", "health"])
+def test_publication_failure_restores_vllm_and_adapter_registries(monkeypatch, failure_point):
+    from hcu_adapter.bridges import vllm, vllm_glm53_indexer as glue
+    from hcu_adapter.extensions import ExtensionCommitError
+    from vllm.model_executor.custom_op import op_registry_oot
+    from vllm.models.glm5next.amd.sparse_indexer import SparseAttnIndexerKpool
+    from vllm.platforms import current_platform
+    from vllm.v1.attention.backends import registry
+
+    backend = registry.AttentionBackendEnum.ROCM_AITER_MLA_SPARSE
+    key = SparseAttnIndexerKpool.__name__
+    default_path = backend.get_path()
+    assert key not in op_registry_oot
+    assert not backend.is_overridden()
+    before = glue.adapter_registry.records()
+    monkeypatch.setattr(glue, "_failed", False)
+    monkeypatch.setattr(glue, "_owner", None)
+    monkeypatch.setattr(vllm, "detect_hcu",
+                        lambda: SimpleNamespace(detected=True, architecture="gfx938"))
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(glue, "op_disabled", lambda name: False)
+    monkeypatch.setattr(glue, "resolve", lambda name: ("triton", "default"))
+
+    def fail_after_publication(*args):
+        assert key in op_registry_oot
+        assert backend.get_path() == glue._MLA_PATH
+        raise ValueError("failure after publication")
+
+    if failure_point == "backend":
+        register = registry.register_backend
+
+        def fail_after_backend_write(*args):
+            register(*args)
+            fail_after_publication()
+
+        monkeypatch.setattr(registry, "register_backend", fail_after_backend_write)
+    else:
+        monkeypatch.setattr(glue, "check_health", fail_after_publication)
+
+    context = SimpleNamespace(vllm_version="0.33.0", requested_capabilities={glue.CAPABILITY})
+    try:
+        with pytest.raises(ExtensionCommitError, match="publication failed") as failure:
+            glue.activate(context)
+        assert isinstance(failure.value.__cause__, ValueError)
+        assert key not in op_registry_oot
+        assert not backend.is_overridden()
+        assert backend.get_path() == default_path
+        assert glue.adapter_registry.records() == before
+        assert glue._owner is None
+        with pytest.raises(ExtensionCommitError, match="previously failed"):
+            glue.activate(context)
+    finally:
+        op_registry_oot.pop(key, None)
+        backend.clear_override()

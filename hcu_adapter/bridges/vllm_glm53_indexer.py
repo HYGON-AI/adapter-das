@@ -255,6 +255,20 @@ def activate(context):
                 check_health()
         except BaseException as error:
             _failed = True
+            _owner = None
+            # The Adapter transaction restores its own records. Also undo
+            # any vLLM entries we published, including a write before a raise.
+            try:
+                try:
+                    if mla_backend.is_overridden() and mla_backend.get_path() == _MLA_PATH:
+                        mla_backend.clear_override()
+                finally:
+                    if op_registry_oot.get(key) is replacement:
+                        del op_registry_oot[key]
+            except BaseException as rollback_error:
+                raise ExtensionCommitError(
+                    "GLM-5.3 indexer registry rollback failed"
+                ) from rollback_error
             raise ExtensionCommitError("GLM-5.3 indexer registry publication failed") from error
 
 

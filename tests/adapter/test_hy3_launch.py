@@ -152,7 +152,6 @@ def test_all_module_entries_resolve_before_device_and_bridge_setup(tmp_path, mon
                         if module == "sglang-cli" else [sys.executable, "-u", "-m", module, *args])
     monkeypatch.setattr(bootstrap, "_installed_pid", None)
     monkeypatch.setattr(bootstrap, "_is_hip", lambda: True)
-    monkeypatch.setattr(bootstrap, "_available_hosts", lambda: {"sglang"})
     monkeypatch.delenv("_HCU_ADAPTER_ACTIVE_HOST", raising=False)
     events = []
     monkeypatch.setattr(sglang_launch, "apply_official_defaults", lambda *a: events.append("environment"))

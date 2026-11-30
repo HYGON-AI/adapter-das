@@ -112,6 +112,11 @@ export PYTHONUNBUFFERED=1
 JPROG="/tmp/hcu_jit_progress.$$.log"; export HCU_JIT_PROGRESS_LOG="$JPROG"
 : > "$JPROG"
 export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+# The gate is a pytest and tools caller: nothing in those command lines names
+# a host, and the bootstrap no longer infers one from what is installed. Name
+# it once for every segment and child; a segment that must run unadapted says
+# so itself (env HCU_ADAPTER_HOST=none below).
+export HCU_ADAPTER_HOST=sglang
 # some gates exercise upstream classes (rotary etc.) -- mount the sglang
 # source the container actually serves from, when present. Both known
 # locations: nmz26 serves from /sglang-v0521; box16 clones under
@@ -158,7 +163,9 @@ run_seg() {  # name timeout_base cmd...
 }
 
 # ---------------------------------------------------------------- segments
-run_seg l0      60   python3 ci/l0_gate.py
+# l0 is structural: same host-less contract as the CPU workflow, and no
+# bridge install in the gate's own interpreter or in its subprocesses.
+run_seg l0      60   env HCU_ADAPTER_HOST=none python3 ci/l0_gate.py
 run_seg cpu     300  python3 -m pytest tests/test_ops_cpu.py -q --no-header
 run_seg kernels 900  python3 -m pytest tests/kernels tests/adapter -q --no-header
 

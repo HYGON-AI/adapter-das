@@ -262,6 +262,14 @@ BACKEND_CATALOG = {
             "triton": {"status": "candidate", "note": "Opt-in existing official vLLM Triton page64/D128 H32/H64 launcher; zero-masked independent FP32 output. Explicit ops config; Torch fallback for CPU/unsupported strides or heads. HCU model and changing-input Graph gates required."},
         },
     },
+    "vllm_glm53_sparse_attention": {
+        "var": "HCU_GLM53_MQA_IMPL",
+        "summary": "vLLM 0.33 GLM-5.3 FP8 H32/D128 MQA and rope-free sparse MLA",
+        "backends": {
+            "triton": {"status": "candidate", "note": "Explicit GLM capability on gfx938; vLLM-compatible ragged FP8 Prefill and PS16 Decode. PS1 preserves stock."},
+            "lightop": {"status": "candidate", "note": "Optional LightOp FP8 H32/D128 provider with BF16 Prefill score rounding and PS16 Decode; explicit selection."},
+        },
+    },
     "vllm_sparse_indexer": {
         "var": "HCU_VLLM_SPARSE_INDEXER_IMPL",
         "summary": "vLLM 0.33 C4 sparse indexer through public OOT and official helpers",

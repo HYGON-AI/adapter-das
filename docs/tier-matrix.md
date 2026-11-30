@@ -253,8 +253,8 @@ vLLM 0.33 GLM-5.3 FP8 H32/D128 MQA and rope-free sparse MLA
 
 | 档位 | 状态 / 备注 |
 |---|---|
-| triton | candidate Explicit GLM capability on gfx938; v |
-| lightop | candidate Optional LightOp FP8 H32/D128 provid |
+| triton | candidate vLLM-compatible ragged FP8 Prefill a |
+| lightop | candidate Preferred in auto mode when both Lig |
 
 路由变量：`HCU_GLM53_MQA_IMPL`
 

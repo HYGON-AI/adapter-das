@@ -550,9 +550,9 @@ REGISTRY = {
                  "四件套。=0 关闭（回归对照），=数字改阈值",
     },
     "HCU_GLM53_MQA_IMPL": {
-        "env": "HCU_GLM53_MQA_IMPL", "default": "triton",
-        "about": "GLM-5.3 MQA provider after explicit sparse-attention capability selection: "
-                 "triton or lightop. An explicitly selected provider must be available.",
+        "env": "HCU_GLM53_MQA_IMPL", "default": "auto",
+        "about": "GLM-5.3 MQA provider after sparse-attention activation: "
+                 "auto prefers LightOp with both native APIs; triton and lightop override it.",
     },
     "HCU_GLM53_FUSED_DRAFT_GRAPH": {
         "env": "HCU_GLM53_FUSED_DRAFT_GRAPH", "default": "0",

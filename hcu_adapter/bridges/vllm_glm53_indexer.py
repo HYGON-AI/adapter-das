@@ -2,6 +2,7 @@
 """Restore the vLLM 0.33 GLM-5.3 ROCm indexer entry point on gfx938."""
 
 from dis import get_instructions
+import logging
 import os
 from threading import RLock
 from types import FunctionType, SimpleNamespace
@@ -13,6 +14,7 @@ from hcu_adapter.infra import registry as adapter_registry
 from hcu_adapter.infra.hcu_env import resolve
 from hcu_adapter.infra.kill_switch import op_disabled
 
+LOG = logging.getLogger(__name__)
 CAPABILITY = "glm53-gfx938-sparse-attention"
 _OP = "vllm_glm53_sparse_attention"
 _BINDING = "vllm.models.glm5next.amd.sparse_indexer.SparseAttnIndexerKpool"
@@ -142,6 +144,35 @@ def _adapt_indexer(original, pool_indexer, plain_indexer, encode_layer_name, ten
     return HcuGlm53Indexer
 
 
+class _LightOpMQAUnavailable(RuntimeError):
+    pass
+
+
+def _lightop_mqa():
+    from lightop import op
+    from lightop.attention import mqa_logits, paged_mqa_logits
+
+    if not all(callable(getattr(op, name, None)) for name in (
+        "fp8_mqa_logits_bf16_scores", "fp8_paged_mqa_logits_ps16",
+    )) or not all(callable(fn) for fn in (mqa_logits, paged_mqa_logits)):
+        raise _LightOpMQAUnavailable(
+            "GLM-5.3 LightOp MQA requires the BF16-score and PS16 native APIs"
+        )
+    return mqa_logits, paged_mqa_logits
+
+
+def _mqa_provider_for_policy(mode):
+    if mode in ("triton", "lightop"):
+        return mode
+    if mode != "auto":
+        raise ValueError("HCU_GLM53_MQA_IMPL must be auto, triton or lightop")
+    try:
+        _lightop_mqa()
+    except (ImportError, OSError, _LightOpMQAUnavailable):
+        return "triton"
+    return "lightop"
+
+
 def _select_mqa_provider(mode):
     if mode == "triton":
         from hcu_adapter.kernels.glm53_mqa_logits_triton import fused_prefill_mqa_logits
@@ -149,15 +180,9 @@ def _select_mqa_provider(mode):
 
         return fused_prefill_mqa_logits, paged_mqa_ps16
     if mode != "lightop":
-        raise ValueError("HCU_GLM53_MQA_IMPL must be triton or lightop")
+        raise ValueError("invalid GLM-5.3 MQA provider")
 
-    from lightop import op
-    from lightop.attention import mqa_logits, paged_mqa_logits
-
-    if not all(callable(getattr(op, name, None)) for name in (
-        "fp8_mqa_logits_bf16_scores", "fp8_paged_mqa_logits_ps16",
-    )):
-        raise RuntimeError("GLM-5.3 LightOp MQA requires the BF16-score and PS16 native APIs")
+    mqa_logits, paged_mqa_logits = _lightop_mqa()
 
     def prefill(q, kv, weights, starts, ends):
         keys, scales = kv
@@ -175,8 +200,8 @@ def check_health():
     with _lock:
         if _failed or _owner is None or _owner[0] != os.getpid():
             raise ExtensionCommitError("GLM-5.3 indexer has no healthy local owner")
-        _, registry, original, replacement, mla_backend, provider = _owner
-        if op_disabled(_OP) or resolve("HCU_GLM53_MQA_IMPL")[0] != provider:
+        _, registry, original, replacement, mla_backend, policy, provider = _owner
+        if op_disabled(_OP) or resolve("HCU_GLM53_MQA_IMPL")[0] != policy:
             raise ExtensionCommitError("GLM-5.3 MQA policy changed; restart the process")
         record = adapter_registry.get(_OP)
         if record is None or record.get("implementation") != provider:
@@ -190,7 +215,7 @@ def check_health():
 def activate(context):
     global _owner, _failed
     if CAPABILITY not in context.requested_capabilities:
-        raise RuntimeError("GLM-5.3 gfx938 indexer requires explicit capability selection")
+        raise RuntimeError("GLM-5.3 gfx938 indexer requires the GLM-5.3 sparse attention capability")
     if op_disabled(_OP):
         raise RuntimeError("GLM-5.3 sparse attention disabled via HCU_DISABLE_OPS")
     version = Version(context.vllm_version or "0")
@@ -236,7 +261,8 @@ def activate(context):
             raise RuntimeError("GLM-5.3 indexer registry already has a foreign owner")
         if mla_backend.is_overridden():
             raise RuntimeError("GLM-5.3 sparse MLA registry already has a foreign owner")
-        provider = resolve("HCU_GLM53_MQA_IMPL")[0]
+        policy = resolve("HCU_GLM53_MQA_IMPL")[0]
+        provider = _mqa_provider_for_policy(policy)
         prefill, paged = _select_mqa_provider(provider)
         pool, plain = _bind_indexer_logits(
             sparse_attn_indexer_kpool, rocm_aiter_sparse_attn_indexer, eager_break_during_capture,
@@ -251,7 +277,8 @@ def activate(context):
                 original.register_oot()(replacement)
                 replacement.name = original.name
                 register_backend(mla_backend, _MLA_PATH)
-                _owner = (os.getpid(), op_registry_oot, original, replacement, mla_backend, provider)
+                _owner = (os.getpid(), op_registry_oot, original, replacement,
+                          mla_backend, policy, provider)
                 check_health()
         except BaseException as error:
             _failed = True
@@ -270,6 +297,7 @@ def activate(context):
                     "GLM-5.3 indexer registry rollback failed"
                 ) from rollback_error
             raise ExtensionCommitError("GLM-5.3 indexer registry publication failed") from error
+        LOG.info("GLM-5.3 MQA provider=%s (policy=%s)", provider, policy)
 
 
 def extension_spec():

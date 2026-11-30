@@ -292,16 +292,22 @@ def test_paged_mqa_captured_replay_uses_live_lengths_and_remapped_pages(page):
 def test_lightop_provider_requires_both_native_entrypoints(monkeypatch):
     import sys
 
-    from hcu_adapter.bridges.vllm_glm53_indexer import _select_mqa_provider
+    from hcu_adapter.bridges.vllm_glm53_indexer import (
+        _mqa_provider_for_policy,
+        _select_mqa_provider,
+    )
 
     prefill, paged = Mock(), Mock()
     op = SimpleNamespace(fp8_mqa_logits_bf16_scores=Mock())
     monkeypatch.setitem(sys.modules, "lightop", SimpleNamespace(op=op))
     monkeypatch.setitem(sys.modules, "lightop.attention",
                         SimpleNamespace(mqa_logits=prefill, paged_mqa_logits=paged))
+    assert _mqa_provider_for_policy("auto") == "triton"
     with pytest.raises(RuntimeError, match="BF16-score and PS16"):
         _select_mqa_provider("lightop")
     op.fp8_paged_mqa_logits_ps16 = Mock()
+    assert _mqa_provider_for_policy("auto") == "lightop"
+    assert _mqa_provider_for_policy("triton") == "triton"
 
     score_prefill, score_paged = _select_mqa_provider("lightop")
     scales = Mock()

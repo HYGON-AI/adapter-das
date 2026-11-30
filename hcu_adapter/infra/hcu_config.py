@@ -266,8 +266,8 @@ BACKEND_CATALOG = {
         "var": "HCU_GLM53_MQA_IMPL",
         "summary": "vLLM 0.33 GLM-5.3 FP8 H32/D128 MQA and rope-free sparse MLA",
         "backends": {
-            "triton": {"status": "candidate", "note": "Explicit GLM capability on gfx938; vLLM-compatible ragged FP8 Prefill and PS16 Decode. PS1 preserves stock."},
-            "lightop": {"status": "candidate", "note": "Optional LightOp FP8 H32/D128 provider with BF16 Prefill score rounding and PS16 Decode; explicit selection."},
+            "triton": {"status": "candidate", "note": "vLLM-compatible ragged FP8 Prefill and PS16 Decode; selected when the LightOp APIs are unavailable in auto mode."},
+            "lightop": {"status": "candidate", "note": "Preferred in auto mode when both LightOp FP8 H32/D128 APIs are installed: BF16 score rounding and PS16 Decode."},
         },
     },
     "vllm_sparse_indexer": {

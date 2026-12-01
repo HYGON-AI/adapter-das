@@ -145,8 +145,8 @@ _ACTIVATION_CLAMP_IMPORT = """from sglang.kernels.ops.activation.silu_and_mul_cl
     silu_and_mul_clamp,
 )"""
 
-_ANCHOR = """                if swiglu_limit_for_silu_and_mul_clamp is not None:
-{clamp_import}
+_CLAMP_ANCHOR = """                if swiglu_limit_for_silu_and_mul_clamp is not None:
+{anchor_clamp_import}
 
                     silu_and_mul_clamp(
                         intermediate_cache1.view(-1, N),
@@ -155,7 +155,7 @@ _ANCHOR = """                if swiglu_limit_for_silu_and_mul_clamp is not None:
                     )
 """
 
-_REPLACEMENT = """                if swiglu_limit_for_silu_and_mul_clamp is not None:
+_CLAMP_REPLACEMENT = """                if swiglu_limit_for_silu_and_mul_clamp is not None:
                     _hcu_fq = _hcu_silu_fused_quant(
                         intermediate_cache1.view(-1, N),
                         swiglu_limit_for_silu_and_mul_clamp,
@@ -166,7 +166,7 @@ _REPLACEMENT = """                if swiglu_limit_for_silu_and_mul_clamp is not 
                     if _hcu_fq is not None:
                         intermediate_cache2, a2_scale = _hcu_fq
                     else:
-{clamp_import}
+{fallback_clamp_import}
 
                         silu_and_mul_clamp(
                             intermediate_cache1.view(-1, N),
@@ -300,9 +300,11 @@ def install() -> None:
     k2 = text.find("\nclass ", i + 1)
     k = k if k >= 0 and (k2 < 0 or k < k2) else (k2 if k2 >= 0 else len(text))
     src = text[i:k]
-    legacy_anchor = _ANCHOR.format(clamp_import=indent(_LEGACY_CLAMP_IMPORT, " " * 20))
-    activation_anchor = _ANCHOR.format(
-        clamp_import=indent(_ACTIVATION_CLAMP_IMPORT, " " * 20)
+    legacy_anchor = _CLAMP_ANCHOR.format(
+        anchor_clamp_import=indent(_LEGACY_CLAMP_IMPORT, " " * 20)
+    )
+    activation_anchor = _CLAMP_ANCHOR.format(
+        anchor_clamp_import=indent(_ACTIVATION_CLAMP_IMPORT, " " * 20)
     )
     if (
         src.count(legacy_anchor) + src.count(activation_anchor) != 1
@@ -316,7 +318,9 @@ def install() -> None:
         anchor, clamp_import = activation_anchor, _ACTIVATION_CLAMP_IMPORT
     else:
         anchor, clamp_import = legacy_anchor, _LEGACY_CLAMP_IMPORT
-    replacement = _REPLACEMENT.format(clamp_import=indent(clamp_import, " " * 24))
+    replacement = _CLAMP_REPLACEMENT.format(
+        fallback_clamp_import=indent(clamp_import, " " * 24)
+    )
     src = src.replace(_ASSERT_OLD, _ASSERT_NEW, 1)
     src = src.replace(anchor, replacement, 1)
     src = src.replace(_ANCHOR2, _REPLACEMENT2, 1)

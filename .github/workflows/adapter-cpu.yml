@@ -23,7 +23,7 @@ jobs:
       github.event.action != 'labeled' ||
       contains(fromJSON('["sglang", "vllm", "ci-sglang", "ci-vllm", "ci-hcu", "ci-all"]'), github.event.label.name)
     runs-on: ubuntu-latest
-    # 151 个文件各起一个解释器、4 路并行：开发机实测 344s，托管 runner 留出两倍余量
+    # 150 个文件各起一个解释器、4 路并行：托管 runner 实测 2.5 分钟，留出十倍余量
     timeout-minutes: 30
     env:
       HCU_ADAPTER_HOST: none
@@ -41,9 +41,14 @@ jobs:
       - name: Structural checks
         run: python ci/l0_gate.py
       - name: Install CPU test dependencies
+        # safetensors / transformers / compressed-tensors: pure-python reference packages three
+        # cpu-listed files import (test_slimquant_shim, test_l15_checkpoint_reference,
+        # test_ct_w4a8_int8_moe); without them those files error at import (Adapter CPU run
+        # 46624476223). The installed CPU torch already satisfies their torch requirement.
         run: |
           python -m pip install pytest numpy pyyaml packaging setuptools wheel
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install safetensors transformers compressed-tensors
       - name: Validate manifests
         run: |
           python -m tools.l15_manifest validate tests/manifests/l15_v0522.json

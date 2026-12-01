@@ -286,7 +286,7 @@ L1.6 的固定入口是 `ci/l16_model_readiness_gate.sh`，机器可读清单是
 `tools/cpu_contracts.py files` 输出清单；`check` 由 `ci/l0_gate.py` 调用，未分类 / 磁盘上不存在 /
 重复分类 / `gpu` 无原因都判红——新测试文件必须随同一个 MR 进 manifest。起因：2026-12-01 nightly
 五红里四条是 CPU 就能跑的文件（`test_ar_norm_install`、`test_hisparse_host_model` 等），却只在
-GPU 车道执行。初版清单 151 cpu / 118 gpu，依据是开发机无卡探针
+GPU 车道执行。初版清单 150 cpu / 119 gpu，依据是开发机无卡探针
 （`python -m tools.cpu_contracts probe --all`）；探针是分类的证据不是分类本身，以 PR 自己的
 CPU 作业结果为准。
 

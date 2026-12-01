@@ -5,7 +5,7 @@ name: Nightly Image
 
 # 每天北京时间 00:00（UTC 16:00）构建 sglang / vLLM 两张运行镜像并推送到内网
 # 仓库。两张镜像互不依赖、并发构建；手动触发时可用 image 输入只构建其中一张。
-# 镜像里的 adapter 版本由所构建分支的 Dockerfile 决定：main 钉 0.0.0（主线），
+# 镜像里的 adapter 版本由所构建分支的 Dockerfile 决定：main 钉 0.0.1（主线），
 # 发版分支的 Dockerfile 钉各自线路的具体版本。workflow_dispatch 从触发分支构建
 # （gh workflow run --ref <branch> / Web UI 选分支），不提供额外的 ref 输入；
 # 发版分支自带本 workflow 副本即可从该分支触发（矩阵只留本线路镜像）。

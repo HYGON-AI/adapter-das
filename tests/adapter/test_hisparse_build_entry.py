@@ -94,10 +94,17 @@ else:
     assert len(setup_calls) == 1
     setup = setup_calls[0]
     expected = (['sgl_kernel.hisparse_ops'] if mode == 'isolated' else
-                ['sgl_kernel.cpu_metadata', 'sgl_kernel.native_ops', 'sgl_kernel.hisparse_ops'])
+                ['sgl_kernel.cpu_metadata', 'sgl_kernel.native_ops',
+                 'sgl_kernel.hisparse_ops', 'sgl_kernel.dsv41_int8_ops'])
     assert [v['name'] for v in setup['ext_modules']] == expected
     assert [v['name'] for v in calls] == expected
-    hisparse = setup['ext_modules'][-1]
+    extensions = {v['name']: v for v in setup['ext_modules']}
+    if mode == 'allops':
+        dsv41 = extensions['sgl_kernel.dsv41_int8_ops']
+        assert dsv41['sources'] == ['csrc/gemm/dsv41_int8_hip.cu']
+        assert 'hipblaslt' in dsv41['libraries']
+        assert 'hipblaslt' not in extensions['sgl_kernel.native_ops']['libraries']
+    hisparse = extensions['sgl_kernel.hisparse_ops']
     assert hisparse['sources'] == [str(root / 'csrc/hisparse/hisparse_cpp.cu')]
     assert hisparse['libraries'] == ['hiprtc', 'amdhip64', 'c10', 'torch', 'torch_python']
     assert hisparse['extra_link_args'] == ['-Wl,-rpath,$ORIGIN/../../torch/lib',

@@ -71,6 +71,12 @@
   - `hcu_adapter/aiter_moe.py`——按 fork `fused_experts_impl_aiter` 配方
     重实现的桥接层（非逐字拷贝）。
 
+### SGLang-DAS DSV4.1 unpacked INT8 projection（Apache-2.0）
+
+- 来源：[HYGON-AI/sglang-das@10bfb0c23f](https://github.com/HYGON-AI/sglang-das/blob/10bfb0c23fc30a77ea083233947d1d428a82bb3b/python/sglang/kernels/aot/csrc/gemm/int8_gemm_kernel.cu)，文件最后修改提交 `806b89bf85b9dd5ca37e4515f0415fbac9351e3d`。
+- 本地文件 `csrc/gemm/dsv41_int8_hip.cu` 保留原 SGLang Team 版权与 Apache-2.0 声明。
+- 提取 unpacked HIP 的 quantize、INT8→INT32 GEMM、scale 闭包和原 schema。注册域改为 `hcu_dsv41_int8`，由 `setup_hip.py` 编入常规 HIP wheel。量化保留 `1e-10` absmax 下界及 `roundf` 半整数向远离零舍入，对 vLLM 原生量化存在已知差异。
+
 ### lmslim（HYGON 内部量化算子库，DTK wheel 分发，非公开开源项目）
 
 - 来源：内部 wheel `lmslim 0.4.0+das.opt1.dtk2604.torch290` 系列

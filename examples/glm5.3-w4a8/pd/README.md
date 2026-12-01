@@ -107,3 +107,18 @@ export AITER_JIT_DIR="$AITER_CAR_COV5_OUTPUT/jit"
 通过 `HCU_FUSED_ADD_RMS_IMPL=lightop` 单独选择 residual RMSNorm。
 plain 路径的实际输入、输出 buffer 和 Graph 验证范围见
 [组件记录](https://github.com/HYGON-AI/adapter-das/blob/659d004853bf2489b155355576247e25256df30c/docs/glm5.3-w4a8-plain-rms-alignment.json)；整模型精度仍须独立复测。
+
+## Mooncake PD 分离下的 Decode DCP
+
+两端均需安装包含 GLM PD DCP 移植的 Plugin。Prefill 仍用 DCP1。Decode
+各节点设置 `DCP_SIZE=2`、`4` 或 `8` 后执行本目录的 `decode.sh`。
+例如 TP16 配 DCP2 时，脚本选择 attention DP8、draft VP1、AG/RS、
+两项 `flashmla_kv` 后端和 FP8 KV，并关闭 fused DSA top-k。已有的
+`DP_SIZE` 环境变量须与 `TP_SIZE / DCP_SIZE` 一致。默认 `DCP_SIZE=1`。
+
+CT W4A8 使用脚本默认的两份 YAML。Channel FP8 使用对应 checkpoint，
+Prefill 设置 `HCU_CONFIG=builtin:glm53-fp8-prefill-cp8.yaml`，Decode 设置
+`HCU_CONFIG=builtin:glm53-fp8-decode.yaml`。两个角色均使用 `compressed-tensors`。
+脚本的 CP8 Prefill 启用 DSA cache layer split。关闭 layer split 且 Prefill
+CP 大于 1 时，两端须设置 `SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER=1`。
+该组合的实机 Mooncake 传输、换输入 Graph 重放和真实请求精度待验证。

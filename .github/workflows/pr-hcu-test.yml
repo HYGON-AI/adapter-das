@@ -420,10 +420,12 @@ jobs:
       # (46594291936, 46628739189). The nightly installs node the same way before its gate.
       - name: Install node (ui export round-trip tests)
         timeout-minutes: 5
+        # A symlink, not $GITHUB_PATH: this self-hosted container runner does not apply the
+        # PATH file (46640406283: wget and tar succeeded, node was still not found).
         run: |
           wget -q https://nodejs.org/dist/v24.18.0/node-v24.18.0-linux-x64.tar.xz
           tar -xf node-v24.18.0-linux-x64.tar.xz -C /opt
-          echo "/opt/node-v24.18.0-linux-x64/bin" >> "$GITHUB_PATH"
+          ln -sfn /opt/node-v24.18.0-linux-x64/bin/node /usr/local/bin/node
           node --version
 
       # W4-3: the kernels segment spreads over 4 pytest workers when pytest-xdist is importable.

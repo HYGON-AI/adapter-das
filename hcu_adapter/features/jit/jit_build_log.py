@@ -17,8 +17,7 @@ layout in the v0.5.21 and v0.5.22 trees -- and emits one line per attempt:
 
 Sinks:
 
-    1. stderr (flushed) -- visible for manual debugging; pytest fd-capture
-       swallows it under the gate, which is why 2 exists.
+    1. stderr (flushed) -- failure reports and level-2 adapter diagnostics.
     2. the progress journal ``$HCU_JIT_PROGRESS_LOG`` (default
        ``/tmp/hcu_jit_progress.log``; set empty ``=""`` to disable), written
        with O_APPEND + os.write => immune to pytest capture and block
@@ -45,12 +44,15 @@ def journal_path():
     return os.environ.get("HCU_JIT_PROGRESS_LOG", "/tmp/hcu_jit_progress.log")
 
 
-def emit(line):
-    try:
-        sys.stderr.write(line + "\n")
-        sys.stderr.flush()
-    except Exception:  # stderr closed under some harnesses; never fatal
-        pass
+def emit(line, *, failed=False):
+    from hcu_adapter.infra.hcu_env import adapter_log_mode
+
+    if failed or adapter_log_mode() == 2:
+        try:
+            sys.stderr.write(line + "\n")
+            sys.stderr.flush()
+        except Exception:  # stderr closed under some harnesses; never fatal
+            pass
     path = journal_path()
     if not path:
         return
@@ -81,7 +83,8 @@ def wrap(mod):
             dt = time.monotonic() - t0
             emit(
                 f"HCU JIT: FAILED {name} in {dt:.0f}s "
-                f"(ninja detail in RuntimeError above; build_dir kept: {build_dir})"
+                f"(ninja detail in RuntimeError above; build_dir kept: {build_dir})",
+                failed=True,
             )
             raise
         dt = time.monotonic() - t0

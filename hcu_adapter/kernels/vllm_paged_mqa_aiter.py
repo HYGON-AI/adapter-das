@@ -8,7 +8,7 @@ import logging
 
 @lru_cache(maxsize=32)
 def _report_provider(provider, page_stride):
-    logging.getLogger("vllm." + __name__).info(
+    logging.getLogger("hcu.adapter").debug(
         "HCU paged MQA provider=%s cache_page_stride=%s", provider, page_stride,
     )
 

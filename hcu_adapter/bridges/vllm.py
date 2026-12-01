@@ -599,8 +599,8 @@ def _log_post_install_bindings() -> None:
 
     bound = registry.records()
     for op in ("vllm_flashmla_prefill", "vllm_flashmla_decode"):
-        LOG.warning("HCU adapter install-done: %s <- %s", op,
-                    bound[op]["impl"] if op in bound else "NOT-BOUND")
+        LOG.info("HCU adapter install-done: %s <- %s", op,
+                 bound[op]["impl"] if op in bound else "NOT-BOUND")
     dump_path, _ = hcu_env.resolve("HCU_ADAPTER_DUMP")
     if dump_path and dump_path != "1":
         try:

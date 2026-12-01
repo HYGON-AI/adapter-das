@@ -62,16 +62,16 @@ RUN pip install --no-cache-dir amdsmi==1.0.0+630c16a6.dirty && \
     echo "export LD_LIBRARY_PATH=$(python3 -c 'import os, amdsmi; print(os.path.dirname(amdsmi.__file__))'):\$LD_LIBRARY_PATH" >> ~/.bashrc
 
 # ---- adapter 栈：按 extra 分 RUN，控制单层体积 ----
-# ADAPTER_VERSION 留空 = 取 main 主线（0.0.0）最新；要复现某次构建就传完整
-# 版本号（0.0.0+dtk<DTK>.torch<TORCH>.<时间>.g<commit>）。
+# ADAPTER_VERSION 留空 = 取 main 主线（0.0.1）最新；要复现某次构建就传完整
+# 版本号（0.0.1+dtk<DTK>.torch<TORCH>.<时间>.g<commit>）。
 ARG ADAPTER_VERSION=
 
 # 1) 先装最小的 aux 组（torchvision/torchaudio）：torch/triton 大件与同戳
 #    sgl-kernel 随 adapter 基础依赖一起落在这一层。首个 adapter 安装按线路
-#    版本钉死（PEP 440 的 ==0.0.0 会匹配 0.0.0+dtk... 构建并取最新）；后续层
+#    版本钉死（PEP 440 的 ==0.0.1 会匹配 0.0.1+dtk... 构建并取最新）；后续层
 #    不带版本号，pip 不会升级已安装的 adapter，只会补齐 extra 依赖。
 RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
-        "hcu-adapter[hcu-runtime-aux]==${ADAPTER_VERSION:-0.0.0}"
+        "hcu-adapter[hcu-runtime-aux]==${ADAPTER_VERSION:-0.0.1}"
 
 # 2) 内核组（aiter/flash_attn/deepgemm 等）
 RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \

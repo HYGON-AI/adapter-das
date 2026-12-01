@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import importlib
-import importlib.util
 import logging
 import os
 import re
@@ -20,28 +19,37 @@ ACTIVE_HOST_ENV = "_HCU_ADAPTER_ACTIVE_HOST"
 _HOSTS = frozenset({"sglang", "vllm", "deepinfer"})
 _PUBLIC_CHOICES = _HOSTS | {"auto", "none"}
 _PROPAGATED_CHOICES = _HOSTS | {"none"}
+# Launchers that start a host without naming it: the sglang plugin's module
+# (``python -m hcu_sglang``) and its console script run sglang's server, and
+# the router (``sglang_router``, ``sglang-router``) starts sglang servers
+# from a process that imports sglang itself.
+_LAUNCHER_HOSTS = {
+    "hcu_sglang": "sglang",
+    "hcu-sglang-serve": "sglang",
+    "sglang_router": "sglang",
+    "sglang-router": "sglang",
+}
+# Interpreter options whose value is a separate token: that value is not the
+# script path that ends the interpreter's own options.
+_INTERPRETER_OPTS_WITH_VALUE = frozenset({"-W", "-Q", "-X", "--check-hash-based-pycs"})
 _installed_pid: int | None = None
 _spawned_child = False
 
 LOG = logging.getLogger("hcu.adapter")
 
-# extra=SERVICE_STATE marks a WARNING that reports service-level state (an effective
-# route, a gate, an environment fact): the top-level process prints it once, spawn
-# children do not repeat it. Failures and refusals stay unmarked: every process reports its own.
+# Mark routine service state separately from warnings about failures and refusals.
 SERVICE_STATE = {"once_per_service": True}
 
 
-class _ServiceStateOnce(logging.Filter):
-    """Drop service-level state lines in a spawn child: its parent already printed them."""
+class _ServiceStateFilter(logging.Filter):
+    """Hide routine service-state warnings at log level 0."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         if record.levelno != logging.WARNING or not getattr(record, "once_per_service", False):
             return True
-        if not _spawned_child:
-            return True
         from hcu_adapter.infra import hcu_env
 
-        return hcu_env.summary_forced()
+        return hcu_env.summary_due()
 
 
 class _UntilHostLogging(logging.Filter):
@@ -64,24 +72,17 @@ def _boot_handler() -> logging.StreamHandler:
 def _apply_adapter_log_level() -> None:
     """Default-quiet adapter chatter, and a timestamp on what remains.
 
-    Install-path INFO lines (225+ call sites) only appear with an explicit
-    HCU_ADAPTER_LOG=info|debug; WARNING and above always propagate. Until the
-    host configures its own logging (sglang does that long after
-    sitecustomize) the adapter's lines go straight to stderr in the host's
-    ``[time] message`` shape, not through logging's bare last-resort handler;
-    afterwards the host handler owns formatting and output.
+    INFO describes startup and DEBUG describes runtime diagnostics. Until
+    the host configures logging, visible records go straight to stderr in
+    the host's ``[time] message`` shape.
     """
     from . import hcu_env
 
-    level, _ = hcu_env.resolve("HCU_ADAPTER_LOG")
-    level = (level or "").strip().lower()
-    LOG.setLevel(
-        {"debug": logging.DEBUG, "info": logging.INFO}.get(level, logging.WARNING)
-    )
+    LOG.setLevel((logging.WARNING, logging.INFO, logging.DEBUG)[hcu_env.adapter_log_mode()])
     if not LOG.handlers:
         LOG.addHandler(_boot_handler())
-    if not any(isinstance(item, _ServiceStateOnce) for item in LOG.filters):
-        LOG.addFilter(_ServiceStateOnce())
+    if not any(isinstance(item, _ServiceStateFilter) for item in LOG.filters):
+        LOG.addFilter(_ServiceStateFilter())
 
 
 _apply_adapter_log_level()
@@ -104,25 +105,64 @@ def _choice(raw: object, *, variable: str, allowed: frozenset[str]) -> str:
     return value
 
 
-def _host_from_argv(argv: Sequence[str]) -> str | None:
-    if not argv:
-        return None
+def _host_from_module(module_name: object) -> str | None:
+    module_root = str(module_name).strip().lower().split(".", 1)[0]
+    if module_root in _HOSTS:
+        return module_root
+    return _LAUNCHER_HOSTS.get(module_root)
 
-    launcher = str(argv[0]).strip().lower()
+
+def _host_from_module_launch(command: Sequence[str]) -> str | None:
+    """Host started as ``python <options> -m <module>``, else None.
+
+    ``command`` is the interpreter's own command line (``sys.orig_argv``).
+    With ``-m`` the module name never reaches ``sys.argv``: at startup its
+    first element is the bare flag ``-m``, and only ``sys.orig_argv`` names
+    the module. Everything after the script path, ``-c`` or ``-`` belongs to
+    the program, so a later ``-m`` is no launch.
+    """
+    tokens = [str(raw).strip() for raw in command]
+    skip_value = False
+    for index in range(1, len(tokens)):
+        token = tokens[index]
+        if skip_value:
+            skip_value = False
+        elif token == "-m":
+            if index + 1 < len(tokens):
+                return _host_from_module(tokens[index + 1])
+            return None
+        elif token in _INTERPRETER_OPTS_WITH_VALUE:
+            skip_value = True
+        elif token in {"-c", "-"}:
+            return None
+        elif token.startswith("-") and len(token) > 1:
+            continue
+        else:
+            return None
+    return None
+
+
+def _host_from_argv(argv: Sequence[str], orig_argv: Sequence[str] = ()) -> str | None:
+    """Host named by the launch command: ``-m <module>``, a console script
+    or a bare module path. None when the command names no host.
+
+    ``argv`` is ``sys.argv`` at startup: under ``-m`` its first element is
+    the bare flag (runpy replaces it with the module file only afterwards),
+    so the module comes from ``orig_argv``."""
+    intended = _host_from_module_launch(orig_argv)
+    if intended is not None or not argv:
+        return intended
+
+    launcher = str(argv[0]).strip().lower().replace("\\", "/")
     basename = PurePath(launcher).name
+    if basename.endswith(".exe"):
+        basename = basename[: -len(".exe")]
     if basename in _HOSTS:
         return basename
+    if basename in _LAUNCHER_HOSTS:
+        return _LAUNCHER_HOSTS[basename]
     if "/" not in launcher:
-        module_root = launcher.split(".", 1)[0]
-        if module_root in _HOSTS:
-            return module_root
-
-    for index, raw in enumerate(argv[:-1]):
-        token = str(raw).strip().lower()
-        if token == "-m":
-            module_root = str(argv[index + 1]).split(".", 1)[0].lower()
-            if module_root in _HOSTS:
-                return module_root
+        return _host_from_module(launcher)
     return None
 
 
@@ -139,8 +179,8 @@ def _host_from_loaded(loaded_modules: Iterable[str]) -> str | None:
 def _detect_host(
     argv: Sequence[str],
     loaded_modules: Iterable[str],
-    available: Iterable[str],
     environment: Mapping[str, str],
+    orig_argv: Sequence[str] = (),
 ) -> tuple[str | None, str]:
     public = _choice(
         environment.get(HOST_ENV, "auto"),
@@ -159,7 +199,7 @@ def _detect_host(
         )
         return (None if inherited == "none" else inherited), "inherited"
 
-    intended = _host_from_argv(argv)
+    intended = _host_from_argv(argv, orig_argv)
     if intended is not None:
         return intended, "argv"
 
@@ -167,22 +207,21 @@ def _detect_host(
     if loaded is not None:
         return loaded, "loaded-module"
 
-    present = set(available) & _HOSTS
-    if len(present) == 1:
-        return next(iter(present)), "availability"
-    if {"sglang", "vllm"}.issubset(present):
-        return "sglang", "legacy-default"
-    return None, "unavailable"
+    # What is installed says nothing about what this process was started for:
+    # a bare ``python``, ``pip`` or ``pytest`` sees the same packages as a
+    # server. Only a launch (or the operator, or the parent) names the host.
+    return None, "no-launch-clue"
 
 
 def detect_host(
     argv: Sequence[str],
     loaded_modules: Iterable[str],
-    available: Iterable[str],
     environment: Mapping[str, str],
+    *,
+    orig_argv: Sequence[str] = (),
 ) -> str | None:
-    """Select exactly one framework without importing either framework."""
-    host, _ = _detect_host(argv, loaded_modules, available, environment)
+    """Select at most one framework without importing any framework."""
+    host, _ = _detect_host(argv, loaded_modules, environment, orig_argv)
     return host
 
 
@@ -203,17 +242,6 @@ def _is_hip() -> bool:
         return getattr(torch.version, "hip", None) is not None
     except Exception:
         return False
-
-
-def _available_hosts() -> set[str]:
-    available = set()
-    for host in _HOSTS:
-        try:
-            if importlib.util.find_spec(host) is not None:
-                available.add(host)
-        except (ImportError, AttributeError, ValueError):
-            continue
-    return available
 
 
 def _loaded_module_names() -> tuple[str, ...]:
@@ -244,7 +272,13 @@ def _restore_import_env(snapshot: dict) -> None:
 
 
 def install() -> None:
-    """Install common guards and one host bridge at most once per process."""
+    """Install common guards and one host bridge at most once per process.
+
+    Only a process that was launched as a host gets a bridge (or one told so
+    by ``HCU_ADAPTER_HOST`` or by its parent). Any other process -- a bare
+    interpreter, ``pip``, ``pytest``, an unrelated script -- is left exactly
+    as it would be without the adapter: no bridge, no log line, no torch.
+    """
     global _installed_pid, _spawned_child
 
     pid = os.getpid()
@@ -262,23 +296,27 @@ def install() -> None:
         ):
             _installed_pid = pid
             return
-    if not _is_hip():
-        _installed_pid = pid
-        return
 
     try:
         host, source = _detect_host(
             argv=sys.argv,
             loaded_modules=_loaded_module_names(),
-            available=_available_hosts(),
             environment=os.environ,
+            orig_argv=original_argv,
         )
     except ValueError as exc:
         _installed_pid = pid
-        LOG.warning("HCU adapter bootstrap disabled: %s", exc)
+        if _is_hip():
+            LOG.warning("HCU adapter bootstrap disabled: %s", exc)
         return
 
     if host is None:
+        _installed_pid = pid
+        return
+
+    # The HIP probe imports torch: it comes after the selection so that a
+    # process with no host never pays for it.
+    if not _is_hip():
         _installed_pid = pid
         return
 
@@ -290,7 +328,12 @@ def install() -> None:
     _installed_pid = pid
     _spawned_child = ACTIVE_HOST_ENV in os.environ
     propagate_host(host, os.environ)
-    LOG.warning("HCU adapter bootstrap: host=%s source=%s", host, source)
+    from . import hcu_env
+
+    if hcu_env.summary_due():
+        LOG.info("HCU adapter bootstrap: host=%s source=%s", host, source)
+    elif not _spawned_child:
+        LOG.warning("HCU adapter active")
 
     env_snapshot = {k: os.environ.get(k) for k in _IMPORT_LEAKED_ENV}
     try:

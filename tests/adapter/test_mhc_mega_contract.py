@@ -64,7 +64,7 @@ def test_versionless_inference_weights_are_not_cached(monkeypatch):
 
 def test_versionless_warning_and_warmup_summary_are_logged_once(monkeypatch, caplog):
     runtime, calls = _runtime(monkeypatch)
-    caplog.set_level('INFO', logger='hcu.adapter')
+    caplog.set_level('DEBUG', logger='hcu.adapter')
     with torch.inference_mode():
         fn = torch.zeros(24, 16)
         for _ in range(130):

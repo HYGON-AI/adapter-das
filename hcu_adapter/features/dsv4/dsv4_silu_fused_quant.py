@@ -262,7 +262,7 @@ def _hcu_silu_fused_quant(x, limit, use_fp8_w8a8, block_shape, hooks):
         out = silu_and_mul_clamp_quant(x, lim, 128)
         if not _route_state["hit_logged"]:
             _route_state["hit_logged"] = True
-            LOG.info(
+            LOG.debug(
                 "HCU silu fused-quant ENGAGED (limit=%r shape=%s)",
                 limit, tuple(x.shape),
             )

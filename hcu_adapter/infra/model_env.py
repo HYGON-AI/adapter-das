@@ -51,7 +51,7 @@ import logging
 import os
 import sys
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("hcu.adapter")
 
 _TARGET_MODULE = "sglang.srt.model_executor.model_runner"
 _APPLIED = False

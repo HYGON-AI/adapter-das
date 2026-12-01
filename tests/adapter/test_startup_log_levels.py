@@ -1,8 +1,7 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Startup log levels: one summary per service, a default-quiet install chain,
-a guard on new WARNING sites (governance §3b-8).
+"""Startup and runtime log levels, with a guard on new WARNING sites.
 
 Run: python3 -m pytest -q tests/adapter/test_startup_log_levels.py
 """
@@ -17,7 +16,7 @@ from pathlib import Path
 import pytest
 
 import hcu_adapter.infra.bootstrap as bootstrap
-from hcu_adapter.infra import hcu_env, registry
+from hcu_adapter.infra import hcu_env, registry, tier_policy
 from hcu_adapter.infra.bootstrap import ACTIVE_HOST_ENV
 
 ADAPTER = "hcu.adapter"
@@ -28,8 +27,7 @@ VENDORED = {"fla_hcu"}  # third-party FLA sources keep their own logging
 # "<file> <function> <first 40 characters of the message>".
 #
 # SERVICE_STATE: service-level state (an effective route, a gate, an environment
-# fact). Each carries extra=SERVICE_STATE, so the top-level process prints it
-# once and a spawn child does not repeat it.
+# fact). Each carries extra=SERVICE_STATE and is visible at levels 1 and 2.
 SERVICE_STATE = {
     "attn_backend_gate.py install HCU adapter: CUDA-only attention backend",
     "bmm_fp8_bridge.py install HCU adapter: fp8_utils.bmm_fp8 bridged t",
@@ -52,7 +50,6 @@ SERVICE_STATE = {
     "features/gdn/gdn_aiter.py install HCU adapter: HCU_LINEAR_ATTN_GDN=triton ",
     "features/gdn/mamba_state_scatter.py install HCU adapter: Mamba state scatter kept up",
     "features/jit/small_copy_jit.py install HCU adapter: small_copy uses standard Tr",
-    "infra/kill_switch.py log_state HCU adapter: HCU_DISABLE_OPS has unknown",
     "infra/kill_switch.py log_state HCU adapter: kill switches ACTIVE: %s",
     "infra/nccl_topo_guard.py install HCU adapter: NCCL_TOPO_FILE cleared (%s ",
     "infra/platform_seam.py install HCU adapter: platform semantics=%r (lega",
@@ -63,11 +60,8 @@ SERVICE_STATE = {
     "prefill_cp.py validate_prefill_cp_platform_hcu HCU prefill-CP bridge: platform gate ope",
 }
 
-# PER_PROCESS: every process reports its own: the bootstrap line and the
-# once-per-service summary lines, refusals, fallbacks, failures, "not installed",
-# a cold cache that stayed cold, a per-process selection, an opt-in debug probe.
-# Never marked, and never an "installed" confirmation (those are INFO and need
-# HCU_ADAPTER_LOG=info).
+# PER_PROCESS: activation notice, summaries gated at their call site, failures,
+# refusals, fallbacks and explicit debug probes. Never marked as routine state.
 PER_PROCESS = {
     "_base.py __mro_entries__ HCU adapter: '%s' missing from %s -- sub",
     "bridges/sglang_aiter_ar.py install HCU adapter: aiter custom all-reduce ref",
@@ -78,18 +72,11 @@ PER_PROCESS = {
     "bridges/sglang_fa_vendor.py install FA-BRIDGE kvcache: nonNone=%s causal=%s",
     "bridges/sglang_layer_audit.py install HCU adapter: layer audit installed -> %s",
     "bridges/sglang_native_ops_gate.py install %s",
-    "bridges/sglang_spawn_device.py select_inherited_device HCU adapter: selected scheduler GPU %s b",
-    "bridges/vllm.py _log_post_install_bindings HCU adapter install-done: %s <- %s",
-    "bridges/vllm_input_quant_int8_lightop.py _flush HCU LightOp per-token INT8 counters: %s",
     "bridges/vllm_input_quant_int8_lightop.py install HCU LightOp per-token INT8: skipped (sca",
-    "bridges/vllm_input_quant_int8_lightop.py install HCU adapter: LightOp per-token INT8 quan",
-    "bridges/vllm_input_quant_lightop.py _flush HCU LightOp per-token FP8 amax diag: cal",
-    "bridges/vllm_input_quant_lightop.py _flush HCU LightOp per-token FP8 counters: %s",
     "bridges/vllm_input_quant_lightop.py install HCU LightOp per-token FP8: skipped (%s m",
     "bridges/vllm_input_quant_lightop.py install HCU LightOp per-token FP8: skipped (%s.Q",
     "bridges/vllm_input_quant_lightop.py install HCU LightOp per-token FP8: skipped (Grou",
     "bridges/vllm_input_quant_lightop.py install HCU LightOp per-token FP8: skipped (forw",
-    "bridges/vllm_input_quant_lightop.py install HCU adapter: LightOp per-token FP8 quant",
     "features/aiter/aiter_moe.py _dbg HCU aiter moe debug: %s",
     "features/aiter/aiter_moe.py try_aiter_fused_moe HCU aiter moe: no validated ASM/moe_c co",
     "features/aiter/ar_norm_aiter.py _install_dispatch [HCU ar+norm] fused kernel declined; usi",
@@ -104,11 +91,12 @@ PER_PROCESS = {
     "hook_aliases.py install HCU hook alias optimization: native help",
     "hook_aliases.py install HCU hook alias optimization: source chan",
     "hook_aliases.py install HCU hook alias optimization: unsupported",
-    "infra/bootstrap.py install HCU adapter bootstrap: host=%s source=%s",
+    "infra/bootstrap.py install HCU adapter active",
     "infra/hcu_env.py log_summary 'HCU adapter env: ' + ' '.join(parts)",
     "infra/hcu_env.py log_summary HCU adapter dump: %s",
     "infra/hcu_env.py log_summary HCU adapter env: all defaults (no explic",
     "infra/hcu_env.py log_summary cfg_line",
+    "infra/kill_switch.py log_state HCU adapter: HCU_DISABLE_OPS has unknown",
     "infra/mapped_host_dtk.py _device_ptr_for_host_tensor PLE hipHostGetDevicePointer failed rc=%s",
     "infra/platform_seam.py install HCU adapter: CUDA face unavailable at in",
     "infra/registry.py log_summary HCU adapter runtime: %-18s <- %-40s [%s/",
@@ -139,11 +127,19 @@ def _level_for(monkeypatch, raw):
     return log
 
 
-def test_switch_is_registered_with_an_empty_default(monkeypatch):
+@pytest.fixture(autouse=True)
+def _restore_logger_level():
+    log = logging.getLogger(ADAPTER)
+    level = log.level
+    yield
+    log.setLevel(level)
+
+
+def test_switch_is_registered_with_a_zero_default(monkeypatch):
     monkeypatch.delenv("HCU_ADAPTER_LOG", raising=False)
     assert hcu_env.REGISTRY["HCU_ADAPTER_LOG"]["env"] == "HCU_ADAPTER_LOG"
-    assert hcu_env.REGISTRY["HCU_ADAPTER_LOG"]["default"] == ""
-    assert hcu_env.resolve("HCU_ADAPTER_LOG", evaluate_auto=False) == ("", "default")
+    assert hcu_env.REGISTRY["HCU_ADAPTER_LOG"]["default"] == "0"
+    assert hcu_env.resolve("HCU_ADAPTER_LOG", evaluate_auto=False) == ("0", "default")
 
 
 @pytest.mark.parametrize(
@@ -151,12 +147,15 @@ def test_switch_is_registered_with_an_empty_default(monkeypatch):
     [
         (None, logging.WARNING),
         ("", logging.WARNING),
+        ("0", logging.WARNING),
+        ("1", logging.INFO),
+        ("2", logging.DEBUG),
         ("INFO", logging.INFO),
         ("debug", logging.DEBUG),
         ("verbose", logging.WARNING),
     ],
 )
-def test_adapter_logger_defaults_to_warning(monkeypatch, raw, level):
+def test_adapter_logger_levels(monkeypatch, raw, level):
     assert _level_for(monkeypatch, raw).level == level
 
 
@@ -190,30 +189,15 @@ def test_boot_lines_go_to_stderr_with_a_timestamp_until_the_host_logs(monkeypatc
         log.removeHandler(handler)
 
 
-def test_service_state_is_dropped_in_a_spawn_child_unless_forced(monkeypatch, caplog):
-    log = _level_for(monkeypatch, None)
-    monkeypatch.delenv("HCU_ADAPTER_LOG", raising=False)
-    monkeypatch.setattr(bootstrap, "_spawned_child", False)
-    with caplog.at_level(logging.WARNING, logger=ADAPTER):
-        log.warning("[HCU state] effective route", extra=bootstrap.SERVICE_STATE)
-        assert "[HCU state] effective route" in caplog.text
-        caplog.clear()
-
-        monkeypatch.setattr(bootstrap, "_spawned_child", True)
-        log.warning("[HCU state] effective route", extra=bootstrap.SERVICE_STATE)
-        log.warning("HCU adapter: sample bridge not installed", exc_info=ValueError("x"))
-        log.error("[HCU state] still an error", extra=bootstrap.SERVICE_STATE)
-        assert "[HCU state] effective route" not in caplog.text
-        assert "sample bridge not installed" in caplog.text
-        assert "[HCU state] still an error" in caplog.text
-        caplog.clear()
-
-        monkeypatch.setenv("HCU_ADAPTER_LOG", "info")
-        with caplog.at_level(logging.INFO, logger=ADAPTER):
-            log.warning("[HCU state] effective route", extra=bootstrap.SERVICE_STATE)
-            log.info("HCU adapter: installed (sample)")
-        assert "[HCU state] effective route" in caplog.text
-        assert "installed (sample)" in caplog.text
+@pytest.mark.parametrize("raw,detail_visible", [("0", False), ("1", True), ("2", True)])
+def test_filter_only_gates_routine_state(monkeypatch, caplog, raw, detail_visible):
+    log = _level_for(monkeypatch, raw)
+    log.warning("[HCU state] effective route", extra=bootstrap.SERVICE_STATE)
+    log.warning("HCU adapter: sample bridge not installed")
+    log.error("[HCU state] still an error", extra=bootstrap.SERVICE_STATE)
+    assert ("[HCU state] effective route" in caplog.text) is detail_visible
+    assert "sample bridge not installed" in caplog.text
+    assert "[HCU state] still an error" in caplog.text
 
 
 def _arm_install(monkeypatch, *, child, raw):
@@ -228,6 +212,7 @@ def _arm_install(monkeypatch, *, child, raw):
             if self.name == "common":
                 hcu_env.log_summary()
             elif self.name == "sglang":
+                bootstrap.LOG.info("startup detail")
                 # what the real bridge does at the end of install()
                 if hcu_env.summary_due():
                     registry.log_summary()
@@ -237,16 +222,14 @@ def _arm_install(monkeypatch, *, child, raw):
         "hcu_adapter.bridges.sglang": Bridge("sglang"),
     }
     monkeypatch.setattr(bootstrap, "_is_hip", lambda: True)
-    monkeypatch.setattr(bootstrap, "_available_hosts", lambda: {"sglang"})
+    monkeypatch.setattr(bootstrap.sys, "orig_argv", ["python3", "-m", "sglang.launch_server"])
     monkeypatch.setattr(bootstrap, "_loaded_module_names", lambda: ())
     monkeypatch.setattr(bootstrap.importlib, "import_module", lambda name: modules[name])
     monkeypatch.setattr(bootstrap, "_installed_pid", None)
     monkeypatch.setattr(bootstrap, "_spawned_child", False)
     monkeypatch.delenv("HCU_ADAPTER_DUMP", raising=False)
     monkeypatch.setenv("HCU_ADAPTER_HOST", "auto")
-    monkeypatch.delenv("HCU_ADAPTER_LOG", raising=False)
-    if raw is not None:
-        monkeypatch.setenv("HCU_ADAPTER_LOG", raw)
+    _level_for(monkeypatch, raw)
     if child:
         monkeypatch.setenv(ACTIVE_HOST_ENV, "sglang")
     else:
@@ -255,25 +238,29 @@ def _arm_install(monkeypatch, *, child, raw):
 
 
 @pytest.mark.parametrize(
-    "child,raw,printed",
-    [
-        (False, None, True),  # top-level process: the service summary
-        (True, None, False),  # spawn child repeats the install, not the summary
-        (True, "info", True),  # per-process troubleshooting
-    ],
+    "raw,details,runtime", [(None, False, False), ("0", False, False),
+                            ("1", True, False), ("2", True, True)],
 )
-def test_summary_is_printed_once_per_service(monkeypatch, caplog, child, raw, printed):
+@pytest.mark.parametrize("child", [False, True])
+def test_serving_log_output(monkeypatch, caplog, child, raw, details, runtime):
     seen = _arm_install(monkeypatch, child=child, raw=raw)
+    monkeypatch.setattr(tier_policy, "_LOGGED", set())
 
-    with caplog.at_level(logging.WARNING, logger=ADAPTER):
-        bootstrap.install()
+    bootstrap.install()
+    bootstrap.install()
+    target = object()
+    assert tier_policy.pick("test-runtime-op", {"triton": lambda: target}) == ("triton", target)
 
     assert seen == ["common", "sglang"]
     assert bootstrap.is_spawned_child() is child
-    # the per-process bootstrap line stays in every process
-    assert f"host=sglang source={'inherited' if child else 'availability'}" in caplog.text
-    assert ("HCU adapter env:" in caplog.text) is printed
-    assert ("HCU adapter runtime:" in caplog.text) is printed
+    if not details:
+        messages = [r.getMessage() for r in caplog.records if r.name == ADAPTER]
+        assert messages == ([] if child else ["HCU adapter active"])
+    assert (f"host=sglang source={'inherited' if child else 'argv'}" in caplog.text) is details
+    assert ("HCU adapter env:" in caplog.text) is details
+    assert ("HCU adapter runtime:" in caplog.text) is details
+    assert ("startup detail" in caplog.text) is details
+    assert ("[HCU tier] test-runtime-op -> triton" in caplog.text) is runtime
 
 
 def test_dump_is_not_gated_by_the_spawn_check(monkeypatch, caplog):
@@ -400,7 +387,7 @@ def test_warning_outside_except_handlers_is_classified():
     unexpected = set(sites) - SERVICE_STATE - PER_PROCESS
     assert not unexpected, (
         "new WARNING outside an except handler (governance §4: an install confirmation is "
-        "INFO, silent unless HCU_ADAPTER_LOG=info):\n  " + "\n  ".join(sorted(unexpected))
+        "INFO, silent at HCU_ADAPTER_LOG=0):\n  " + "\n  ".join(sorted(unexpected))
         + "\nDemote it to .info(...) if it only confirms an install; service-level state goes to "
         "SERVICE_STATE with extra=SERVICE_STATE; anything else a process must report by itself "
         "goes to PER_PROCESS."

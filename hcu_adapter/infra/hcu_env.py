@@ -248,12 +248,16 @@ REGISTRY = {
     "HCU_LIGHTOP_OPS": {"env": "HCU_LIGHTOP_OPS", "default": "0", "about": "DeepInfer LightOp paths; 0 or 1", "hosts": ("deepinfer",)},
     "HCU_NATIVE_FLASHMLA": {"env": "HCU_NATIVE_FLASHMLA", "default": "0", "about": "DeepInfer native FlashMLA path; 0 or 1", "hosts": ("deepinfer",)},
 
-    # bootstrap host selection: auto needs no operator configuration; the
-    # dispatcher propagates its result to spawn children through a private key.
+    # bootstrap host selection: auto reads the launch itself (parent's
+    # selection, the command line, loaded modules) -- never what is installed;
+    # the dispatcher propagates its result to spawn children through a private key.
     "HCU_ADAPTER_HOST": {
         "env": "HCU_ADAPTER_HOST", "default": "auto",
-        "about": "宿主分发：auto 自动识别；sglang/vllm/deepinfer 显式固定；none 禁用。"
-                 "自动结果由 adapter 私有键传给 spawn 子进程，部署无需手设。",
+        "about": "宿主分发：auto 按启动线索识别（父进程传下的选择、python -m 模块名或"
+                 "console 名、已加载模块），装了哪些包不算线索；sglang/vllm/deepinfer "
+                 "显式固定；none 禁用。没有启动线索的进程（裸 python、pip、pytest、自写"
+                 "脚本）不装桥、不打日志、不加载 torch。自动结果由 adapter 私有键传给 "
+                 "spawn 子进程，部署无需手设。",
     },
     # Explicit startup assertions, never inferred from installed providers.
     "HCU_ADAPTER_VLLM_REQUIRED_EXTENSIONS": {
@@ -279,9 +283,9 @@ REGISTRY = {
         "about": "启动时落 runtime dump JSON（每算子活跃实现+安装方式；1=打进日志）",
     },
     "HCU_ADAPTER_LOG": {
-        "env": "HCU_ADAPTER_LOG", "default": "",
-        "about": "hcu.adapter logger 级别：默认 WARNING（安装链 INFO 静默）；"
-                 "=info/=debug 显式放开（排查；spawn 子进程也打启动摘要）；WARNING+ 始终传播",
+        "env": "HCU_ADAPTER_LOG", "default": "0",
+        "about": "adapter 日志：0 仅启动提示，1 启动详情，2 另加运行诊断；"
+                 "兼容 info/debug，保留失败告警",
     },
     # R-12 strict bridges (bridges/sglang.py, governance 3b-8)
     "HCU_STRICT_BRIDGES": {
@@ -901,22 +905,15 @@ def enabled(name):
     return v not in ("", "0", "None", "refused")
 
 
-def summary_forced():
-    """True when the operator asked for the full startup log (HCU_ADAPTER_LOG=info|debug)."""
-    level, _ = resolve("HCU_ADAPTER_LOG", evaluate_auto=False)
-    return (level or "").strip().lower() in ("info", "debug")
+def adapter_log_mode():
+    """Resolve the adapter's startup and runtime logging mode."""
+    value, _ = resolve("HCU_ADAPTER_LOG", evaluate_auto=False)
+    return {"1": 1, "info": 1, "2": 2, "debug": 2}.get(value.strip().lower(), 0)
 
 
 def summary_due():
-    """The startup summary prints once per service: in the top-level process only.
-
-    A spawn child inherits the host selection and repeats nothing, unless the
-    operator forces it with HCU_ADAPTER_LOG=info|debug. The per-op table itself
-    is printed by the sglang bridge (bridges/sglang.py), after the ops are bound.
-    """
-    from . import bootstrap as _boot
-
-    return not _boot.is_spawned_child() or summary_forced()
+    """Emit detailed startup summaries at levels 1 and 2."""
+    return adapter_log_mode() >= 1
 
 
 def log_summary():

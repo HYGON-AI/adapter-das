@@ -420,7 +420,7 @@ def _bind_target_verify_aiter(function, vendor, torch, *, policy="aiter"):
         if not forwarded["b"].is_contiguous():
             forwarded["b"] = forwarded["b"].contiguous()
         if not announced:
-            LOG.info("HCU adapter: GDN target_verify executing AITER "
+            LOG.debug("HCU adapter: GDN target_verify executing AITER "
                         "(%s; policy=%s, arch=%s)", vendor.__module__, policy,
                         device_arches.get(p["q"].device.index, "explicit"))
             announced = True

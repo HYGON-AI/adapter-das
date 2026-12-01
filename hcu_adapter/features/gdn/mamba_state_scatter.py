@@ -71,7 +71,7 @@ class _GridDispatcher:
                 self.stock_calls += 1
                 return stock(*args, **kwargs)
             if self.fast_calls == 0:
-                LOG.info("HCU adapter: Mamba state scatter executing flattened "
+                LOG.debug("HCU adapter: Mamba state scatter executing flattened "
                             "grid on %s: %s -> %s; source-row mapping retained",
                             self.device_arches[args[0].device],
                             tuple(grid), (grid[0] * grid[2], grid[1], 1))

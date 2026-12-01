@@ -283,7 +283,7 @@ if [ "${L1_KERNELS_HISPARSE:-0}" != "1" ] && [ -d "$ROOT/tests/kernels/hisparse"
     KERNELS_IGNORE=(--ignore=tests/kernels/hisparse)
     echo "L1: WARN kernels leaves tests/kernels/hisparse to its own lane (needs the HiSparse native library; L1_KERNELS_HISPARSE=1 collects it here)"
 fi
-# L1_AFFECTED_FILE: the PR lane's selection (tools/l1_affected.py select --out), one test path
+# L1_AFFECTED_FILE: the PR lane's selection (python -m tools.l1_affected select --out), one test path
 # per line, in place of the whole tests/kernels + tests/adapter inventory. Unset, missing or
 # empty: the full inventory, exactly as the nightly runs it. ${VAR:-} for the same reason as
 # above: the ownership test executes this block on its own under set -u.

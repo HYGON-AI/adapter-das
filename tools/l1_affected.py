@@ -5,7 +5,7 @@ The PR GPU lane (``.github/workflows/pr-hcu-test.yml``) used to run the whole ke
 every labelled MR: ~14 of its ~20-30 minutes, most of it on files the MR never touched. This tool
 narrows that segment to the test files a change can reach. The nightly keeps the full inventory.
 
-    python -m tools.l1_affected.py select --base origin/main [--head HEAD] [--out FILE] [--explain]
+    python -m tools.l1_affected select --base origin/main [--head HEAD] [--out FILE] [--explain]
 
 ``select`` prints one verdict line. ``L1 affected: FULL -- <why>`` leaves ``--out`` alone, so
 ``ci/l1_gpu_gate.sh`` runs its default inventory. ``L1 affected: N test files -- <why>`` writes one

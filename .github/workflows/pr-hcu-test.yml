@@ -443,7 +443,7 @@ jobs:
             echo "::warning::no ref $base -- the kernels segment runs its full inventory"
             exit 0
           fi
-          python3 -m tools.l1_affected.py select --base "$base" --explain --out "$RUNNER_TEMP/l1_affected.txt"
+          python3 -m tools.l1_affected select --base "$base" --explain --out "$RUNNER_TEMP/l1_affected.txt"
 
       - name: L1 GPU gate (ci/l1_gpu_gate.sh)
         # 脚本内各段超时之和（×2）约 3.7h（含 l15_upstream 60min + l15_mech 40min

@@ -129,7 +129,7 @@ def test_relative_and_lazy_imports_resolve(tree):
 def test_the_pr_lane_passes_its_selection_to_the_gate():
     workflow = (l1_affected.ROOT / ".github" / "workflows" / "pr-hcu-test.yml").read_text(encoding="utf-8")
     gate = (l1_affected.ROOT / "ci" / "l1_gpu_gate.sh").read_text(encoding="utf-8")
-    assert "tools.l1_affected.py select" in workflow
+    assert "python3 -m tools.l1_affected select" in workflow
     assert "L1_AFFECTED_FILE: ${{ runner.temp }}/l1_affected.txt" in workflow
     assert 'KERNELS_TARGETS=(tests/kernels tests/adapter)' in gate
     assert '"${L1_AFFECTED_FILE:-}"' in gate

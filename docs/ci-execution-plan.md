@@ -274,12 +274,21 @@ L1.6 的固定入口是 `ci/l16_model_readiness_gate.sh`，机器可读清单是
 
 
 
-## CPU workflow 接线进度（2026-11-11）
+## CPU workflow 接线进度（2026-11-11；2026-12-01 清单改由 manifest 驱动）
 
-`.github/workflows/adapter-cpu.yml` 将 L0、四份 manifest 校验、Shell 语法和显式 CPU
+`.github/workflows/adapter-cpu.yml` 将 L0、四份 manifest 校验、Shell 语法和 CPU
 回归接到 PR、main push 和手动触发。runner 为托管 Ubuntu，安装 CPU Torch，
 隐藏全部设备并禁用 pytest 第三方插件自动发现。测试报告以 JUnit artifact 保存。
 这条 workflow 不涉及 HCU 分配；既有外部 Quality Gate 保留。
+
+**2026-12-01 起测试清单不再手写在 workflow 里。** `tests/manifests/cpu_contracts.json` 把每个
+`tests/**/test_*.py` 恰好分类一次：`cpu`（PR CPU 作业跑它）或 `gpu`（只有 GPU 车道跑，带原因）。
+`tools/cpu_contracts.py files` 输出清单；`check` 由 `ci/l0_gate.py` 调用，未分类 / 磁盘上不存在 /
+重复分类 / `gpu` 无原因都判红——新测试文件必须随同一个 MR 进 manifest。起因：2026-12-01 nightly
+五红里四条是 CPU 就能跑的文件（`test_ar_norm_install`、`test_hisparse_host_model` 等），却只在
+GPU 车道执行。初版清单 151 cpu / 118 gpu，依据是开发机无卡探针
+（`python -m tools.cpu_contracts probe --all`）；探针是分类的证据不是分类本身，以 PR 自己的
+CPU 作业结果为准。
 
 该显式测试清单在远端隔离快照、隐藏全部 GPU、禁用第三方插件自动发现的环境中
 **407 passed、34 skipped**（包含双 wheel 构建/互锁、FP8 factory 别名与私有编译输入合同；GPU 探针不在

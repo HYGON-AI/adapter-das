@@ -23,7 +23,8 @@ jobs:
       github.event.action != 'labeled' ||
       contains(fromJSON('["sglang", "vllm", "ci-sglang", "ci-vllm", "ci-hcu", "ci-all"]'), github.event.label.name)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # 151 个文件各起一个解释器、4 路并行：开发机实测 344s，托管 runner 留出两倍余量
+    timeout-minutes: 30
     env:
       HCU_ADAPTER_HOST: none
       HIP_VISIBLE_DEVICES: ""
@@ -51,30 +52,13 @@ jobs:
           python -m tools.l16_model_readiness validate
           bash -n ci/l1_gpu_gate.sh ci/l15_readiness_gate.sh ci/l16_model_readiness_gate.sh
       - name: CPU and orchestration contracts
-        run: |
-          python -m pytest -q --junitxml=cpu-results.xml \
-            tests/test_ops_cpu.py \
-            tests/adapter/test_common_bridge.py \
-            tests/adapter/test_bootstrap.py \
-            tests/adapter/test_small_copy_jit.py \
-            tests/adapter/test_sglang_leaf_publication.py \
-            tests/adapter/test_sampling_bridge.py \
-            tests/adapter/test_runtime_lifecycle.py \
-            tests/adapter/test_fa_vendor_kwargs.py \
-            tests/adapter/test_l1_gate_ownership.py \
-            tests/adapter/test_model_suite_g3.py \
-            tests/adapter/test_hook_aliases_layout.py \
-            tests/adapter/test_hcu_ci_preflight.py \
-            tests/adapter/test_cuda_clean_scope.py \
-            tests/adapter/test_jit_fp8_ffi.py \
-            tests/adapter/test_jit_sources.py \
-            tests/adapter/test_packaging.py \
-            tests/adapter/test_l15_manifest.py \
-            tests/adapter/test_l15_ci_plan.py \
-            tests/adapter/test_l15_family_matrix.py \
-            tests/adapter/test_l15_model_smoke.py \
-            tests/adapter/test_l15_upgrade_check.py \
-            tests/adapter/test_l16_model_readiness.py
+        # The list is tests/manifests/cpu_contracts.json (tools/cpu_contracts.py), not this file:
+        # every test file is classified 'cpu' or 'gpu' there and l0_gate fails on an unclassified
+        # one, so a CPU-runnable test cannot land GPU-only unnoticed (nightly 2026-12-01: four
+        # of five reds were such files). A new test file goes into the manifest in the same MR.
+        # One interpreter per file: in a shared session the files leak sys.meta_path finders and
+        # patched modules into each other.
+        run: python -m tools.cpu_contracts run --junit cpu-results.xml
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4

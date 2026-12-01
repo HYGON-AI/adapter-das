@@ -501,7 +501,10 @@ gfx936/20261016 镜像 + dtk26.04.1 的 HSA 栈上无法完整跑完（楔死非
   CI 类全量。
 - **并行**：PR L1 与 nightly L1.5 作业都在门前尽力安装 pytest-xdist（钉住镜像的 pytest
   版本，装不上只损失速度，门自己降级）；W4-3 的 4 worker 铺开由此真正生效。镜像里没有它
-  时门打 `L1: WARN pytest-xdist absent` 并串行跑。
+  时门打 `L1: WARN pytest-xdist absent` 并串行跑。实测（同一车、同一卡型，全量 kernels）：
+  串行 689s（run 46594291936）→ 4 worker 474.6s（run 46628739189）。
+- **node**：PR 车道门前也装 node（与 nightly 同款），否则
+  `test_paged_mqa_aiter_dispatch.py::test_ui_export_load_provider_round_trip` 三条恒红。
 - **全量在哪**：nightly 每晚全量；PR 需要全量用 `workflow_dispatch` 勾 `full-kernels`。
 
 ### FP8 Linear graph 捕获超时（2026-11-12）

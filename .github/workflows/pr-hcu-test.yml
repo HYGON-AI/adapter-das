@@ -415,6 +415,17 @@ jobs:
             echo "TVM_FFI_DISABLE_TORCH_C_DLPACK=1" >> "$GITHUB_ENV"
           fi
 
+      # tests/adapter/test_paged_mqa_aiter_dispatch.py::test_ui_export_load_provider_round_trip needs a
+      # JS runtime and the image has none: without this the PR lane is red on those three cases
+      # (46594291936, 46628739189). The nightly installs node the same way before its gate.
+      - name: Install node (ui export round-trip tests)
+        timeout-minutes: 5
+        run: |
+          wget -q https://nodejs.org/dist/v24.18.0/node-v24.18.0-linux-x64.tar.xz
+          tar -xf node-v24.18.0-linux-x64.tar.xz -C /opt
+          echo "/opt/node-v24.18.0-linux-x64/bin" >> "$GITHUB_PATH"
+          node --version
+
       # W4-3: the kernels segment spreads over 4 pytest workers when pytest-xdist is importable.
       # The CI image ships without it and the gate then runs that tail serially (~250s slower,
       # "L1: WARN pytest-xdist absent"). Best effort: the image's pytest stays pinned, and a

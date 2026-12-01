@@ -131,7 +131,7 @@ class MhcMegaRuntime:
         calls = self.repack_count + self.reuse_count
         if calls >= 128 and not self._reported_cache:
             self._reported_cache = True
-            LOG.info(
+            LOG.debug(
                 'mHC mega Fn cache after warmup: repack=%d reuse=%d '
                 'versionless=%d calls=%d; counts exclude CUDA Graph replays',
                 self.repack_count, self.reuse_count,

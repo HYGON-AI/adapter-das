@@ -58,7 +58,9 @@ def _stub_builder(ok=True, result="stub.so"):
     return build, calls
 
 
-def test_success_emits_compiling_and_built(journal, capsys):
+@pytest.mark.parametrize("level,console", [("0", False), ("1", False), ("2", True)])
+def test_success_emits_compiling_and_built(journal, capsys, monkeypatch, level, console):
+    monkeypatch.setenv("HCU_ADAPTER_LOG", level)
     mod = types.SimpleNamespace(build=_stub_builder()[0])
     jit_build_log.wrap(mod)
 
@@ -72,11 +74,11 @@ def test_success_emits_compiling_and_built(journal, capsys):
     assert lines[-1].startswith("HCU JIT: built sgl_kernel_jit_metadata in ")
     assert "-> /tmp/b/stub.so" in lines[-1]
     assert " in 0s " in lines[-1] or " in 1s " in lines[-1]  # elapsed present
-    # stderr mirror also fired (dual sink)
-    assert "HCU JIT: compiling" in capsys.readouterr().err
+    assert ("HCU JIT: compiling" in capsys.readouterr().err) is console
 
 
-def test_failure_emits_failed_line_and_reraises(journal):
+def test_failure_emits_failed_line_and_reraises(journal, monkeypatch, capsys):
+    monkeypatch.setenv("HCU_ADAPTER_LOG", "0")
     real, calls = _stub_builder(ok=False)
     mod = types.SimpleNamespace(build=real)
     jit_build_log.wrap(mod)
@@ -89,6 +91,7 @@ def test_failure_emits_failed_line_and_reraises(journal):
     lines = _read_journal(journal)
     assert lines[0].startswith("HCU JIT: compiling sgl_kernel_jit_dpsk_v4_topk")
     assert lines[-1].startswith("HCU JIT: FAILED sgl_kernel_jit_dpsk_v4_topk in ")
+    assert "HCU JIT: FAILED" in capsys.readouterr().err
     # retry-by-caller re-enters a fresh pair of lines (the retry-storm killer)
     with pytest.raises(RuntimeError):
         mod.build(spec=_Spec("sgl_kernel_jit_dpsk_v4_topk"),

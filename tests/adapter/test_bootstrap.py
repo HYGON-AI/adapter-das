@@ -164,6 +164,7 @@ def _arm_install(monkeypatch, *, hip=True, available=("sglang",), common_failure
     monkeypatch.setattr(bootstrap, "_installed_pid", None)
     monkeypatch.delenv(ACTIVE_HOST_ENV, raising=False)
     monkeypatch.setenv("HCU_ADAPTER_HOST", "auto")
+    monkeypatch.setenv("HCU_ADAPTER_LOG", "0")
     return events
 
 
@@ -174,7 +175,7 @@ def test_install_runs_common_before_the_selected_host(monkeypatch, caplog, host)
     bootstrap.install()
 
     assert events == ["common", host]
-    assert f"host={host} source=availability" in caplog.text
+    assert caplog.messages == ["HCU adapter active"]
 
 
 def test_deepinfer_installs_without_the_early_common_bridge(monkeypatch, caplog):
@@ -183,7 +184,7 @@ def test_deepinfer_installs_without_the_early_common_bridge(monkeypatch, caplog)
     bootstrap.install()
 
     assert events == ["deepinfer"]
-    assert "host=deepinfer source=availability" in caplog.text
+    assert caplog.messages == ["HCU adapter active"]
 
 
 def test_install_is_process_idempotent(monkeypatch):

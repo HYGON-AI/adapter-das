@@ -44,7 +44,7 @@ def select_inherited_device():
     import torch
 
     torch.cuda.set_device(device)
-    LOG.warning("HCU adapter: selected scheduler GPU %s before bootstrap", device)
+    LOG.info("HCU adapter: selected scheduler GPU %s before bootstrap", device)
 
 
 @contextmanager

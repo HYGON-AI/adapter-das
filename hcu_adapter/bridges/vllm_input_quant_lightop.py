@@ -126,14 +126,14 @@ def _diag_rows(x: torch.Tensor, scale_floor: float, amax_floor: float) -> None:
 
 
 def _flush() -> None:
-    LOG.warning("HCU LightOp per-token FP8 counters: %s", _counts_line())
+    LOG.debug("HCU LightOp per-token FP8 counters: %s", _counts_line())
     with _LOCK:
         calls, rows, tiny, scale_floor, amax_floor = (
             _DIAG["calls"], _DIAG["rows"], _DIAG["tiny"], _DIAG["floor"], _DIAG["amax_floor"],
         )
     if calls:
         share = (100.0 * tiny / rows) if rows else 0.0
-        LOG.warning(
+        LOG.debug(
             "HCU LightOp per-token FP8 amax diag: calls=%d rows=%d "
             "rows_below_floor=%d (%.4f%%) scale_floor=%.6e amax_floor=%.6e",
             calls, rows, tiny, share, scale_floor, amax_floor,
@@ -225,10 +225,10 @@ def _wrap(module, original):
             return original(self, x, scale, scale_ub, use_triton)
 
         if capturing:
-            _log_once("capture-hit", logging.INFO, "HCU LightOp per-token FP8 captured")
+            _log_once("capture-hit", logging.DEBUG, "HCU LightOp per-token FP8 captured")
         _bump("hit")
         _log_once(
-            "hit", logging.INFO,
+            "hit", logging.DEBUG,
             "HCU LightOp per-token FP8 first hit: %s", _counts_line(),
         )
         return quantized, scales.reshape(x.shape[0], 1)
@@ -293,7 +293,7 @@ def install(module=None) -> bool:
     setattr(owner, "forward_cuda", _wrap(module, original))
     setattr(owner, _MARKER, True)
     _arm_atexit()
-    LOG.warning(
+    LOG.info(
         "HCU adapter: LightOp per-token FP8 quantization installed on %s "
         "(dynamic per-token only; every other contract uses upstream)",
         _TARGET_SYMBOL,

@@ -279,9 +279,9 @@ REGISTRY = {
         "about": "启动时落 runtime dump JSON（每算子活跃实现+安装方式；1=打进日志）",
     },
     "HCU_ADAPTER_LOG": {
-        "env": "HCU_ADAPTER_LOG", "default": "",
-        "about": "hcu.adapter logger 级别：默认 WARNING（安装链 INFO 静默）；"
-                 "=info/=debug 显式放开（排查；spawn 子进程也打启动摘要）；WARNING+ 始终传播",
+        "env": "HCU_ADAPTER_LOG", "default": "0",
+        "about": "adapter 日志：0 仅启动提示，1 启动详情，2 另加运行诊断；"
+                 "兼容 info/debug，保留失败告警",
     },
     # R-12 strict bridges (bridges/sglang.py, governance 3b-8)
     "HCU_STRICT_BRIDGES": {
@@ -901,22 +901,15 @@ def enabled(name):
     return v not in ("", "0", "None", "refused")
 
 
-def summary_forced():
-    """True when the operator asked for the full startup log (HCU_ADAPTER_LOG=info|debug)."""
-    level, _ = resolve("HCU_ADAPTER_LOG", evaluate_auto=False)
-    return (level or "").strip().lower() in ("info", "debug")
+def adapter_log_mode():
+    """Resolve the adapter's startup and runtime logging mode."""
+    value, _ = resolve("HCU_ADAPTER_LOG", evaluate_auto=False)
+    return {"1": 1, "info": 1, "2": 2, "debug": 2}.get(value.strip().lower(), 0)
 
 
 def summary_due():
-    """The startup summary prints once per service: in the top-level process only.
-
-    A spawn child inherits the host selection and repeats nothing, unless the
-    operator forces it with HCU_ADAPTER_LOG=info|debug. The per-op table itself
-    is printed by the sglang bridge (bridges/sglang.py), after the ops are bound.
-    """
-    from . import bootstrap as _boot
-
-    return not _boot.is_spawned_child() or summary_forced()
+    """Emit detailed startup summaries at levels 1 and 2."""
+    return adapter_log_mode() >= 1
 
 
 def log_summary():

@@ -156,7 +156,7 @@ def _log_once(key: str, level: int, message: str, *args, **kwargs) -> None:
 
 
 def _flush() -> None:
-    LOG.warning("HCU LightOp per-token INT8 counters: %s", _counts_line())
+    LOG.debug("HCU LightOp per-token INT8 counters: %s", _counts_line())
 
 
 def _arm_atexit() -> None:
@@ -217,7 +217,7 @@ def _smooth_scale(hidden: int, device: torch.device) -> torch.Tensor:
         _SMOOTH.setdefault(key, cached)
         cached = _SMOOTH[key]
     _log_once(
-        f"smooth:{device},{stream},{hidden}", logging.INFO,
+        f"smooth:{device},{stream},{hidden}", logging.DEBUG,
         "HCU LightOp per-token INT8 smooth cache created: hidden=%d "
         "device=%s stream=%d", hidden, device, stream,
     )
@@ -380,9 +380,9 @@ def _wrap(original):
             return original(input, scale, azp, symmetric)
 
         if capturing:
-            _log_once("capture-hit", logging.INFO, "HCU LightOp per-token INT8 captured")
+            _log_once("capture-hit", logging.DEBUG, "HCU LightOp per-token INT8 captured")
         if _bump("hit") == 1:
-            LOG.info("HCU LightOp per-token INT8 first hit: %s", _counts_line())
+            LOG.debug("HCU LightOp per-token INT8 first hit: %s", _counts_line())
         return quantized, scales, None
 
     return scaled_int8_quant
@@ -442,7 +442,7 @@ def install(module=None) -> bool:
     setattr(module, "scaled_int8_quant", wrapper)
     setattr(module, _MARKER, True)
     _arm_atexit()
-    LOG.warning(
+    LOG.info(
         "HCU adapter: LightOp per-token INT8 quantization installed on %s "
         "(dynamic per-token symmetric only; every other contract uses upstream)",
         _TARGET_SYMBOL,

@@ -320,7 +320,7 @@ def try_moec_w4a16(
         out = out * float(rs)
     if len(_engaged_log) < 3 or (E, N1, H, K) not in _engaged_log:
         _engaged_log.add((E, N1, H, K))
-        LOG.info(
+        LOG.debug(
             "HCU moe_c w4a16: ENGAGED E=%d N1=%d H=%d K=%d topk=%d IP=%d "
             "M=%d limit=%r modes=(%d,%d) bam=%d",
             E, N1, H, K, topk, IP, M, limit, m1, m2, bam)

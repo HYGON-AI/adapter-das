@@ -432,8 +432,9 @@ gfx936/20261016 镜像 + dtk26.04.1 的 HSA 栈上无法完整跑完（楔死非
 
 1. **JIT 逐颗进度行**：`hcu_adapter/jit_build_log.py` 包上游
    `ninja.build`（.21/.22 两树同位），每颗**真实**编译（缓存命中不进）
-   向 stderr+journal 各出一行：`HCU JIT: compiling|built|FAILED <模块>
-   ...`——FAILED 后调用侧 retry 会再记一对，retry 旋死 >2 对/模块即
+   向 journal 写入 `HCU JIT: compiling|built|FAILED <模块> ...`。
+   stderr 在各档显示失败，`HCU_ADAPTER_LOG=2` 还显示编译进度。
+   FAILED 后调用侧 retry 会再记一对，retry 旋死 >2 对/模块即
    可数；`HCU_JIT_PROGRESS_LOG` 期刊默认 `/tmp/hcu_jit_progress.log`，
    O_APPEND 直写免疫 pytest fd-capture 与块缓冲（env-vars.md 登记）。
 2. **gate 段心跳**：`run_seg`/l15_mech 每段挂后台心跳，60s 一行

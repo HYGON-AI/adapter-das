@@ -222,7 +222,7 @@ def _arm_install(monkeypatch, *, child, raw):
         "hcu_adapter.bridges.sglang": Bridge("sglang"),
     }
     monkeypatch.setattr(bootstrap, "_is_hip", lambda: True)
-    monkeypatch.setattr(bootstrap, "_available_hosts", lambda: {"sglang"})
+    monkeypatch.setattr(bootstrap.sys, "orig_argv", ["python3", "-m", "sglang.launch_server"])
     monkeypatch.setattr(bootstrap, "_loaded_module_names", lambda: ())
     monkeypatch.setattr(bootstrap.importlib, "import_module", lambda name: modules[name])
     monkeypatch.setattr(bootstrap, "_installed_pid", None)
@@ -256,7 +256,7 @@ def test_serving_log_output(monkeypatch, caplog, child, raw, details, runtime):
     if not details:
         messages = [r.getMessage() for r in caplog.records if r.name == ADAPTER]
         assert messages == ([] if child else ["HCU adapter active"])
-    assert (f"host=sglang source={'inherited' if child else 'availability'}" in caplog.text) is details
+    assert (f"host=sglang source={'inherited' if child else 'argv'}" in caplog.text) is details
     assert ("HCU adapter env:" in caplog.text) is details
     assert ("HCU adapter runtime:" in caplog.text) is details
     assert ("startup detail" in caplog.text) is details

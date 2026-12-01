@@ -107,7 +107,7 @@ else:
         'nvcc': ['-O2', '-std=c++17', '-DUSE_ROCM=1']}
     assert hisparse['py_limited_api'] is False
     assert setup['name'] == 'sgl-kernel'
-    assert setup['version'] == '0.0.0+dtk2610.torch2130'
+    assert setup['version'] == '0.0.1+dtk2610.torch2130'
     assert setup['cmdclass'] == {'build_ext': 'recorded-build-extension'}
     assert '--hisparse-only' not in sys.argv
     assert os.environ['PYTORCH_ROCM_ARCH'] == 'gfx938'

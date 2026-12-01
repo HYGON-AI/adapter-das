@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -378,6 +379,12 @@ def test_timeout_stops_own_descendants(tmp_path, nested):
     assert result["timed_out"] and result["returncode"] == 124
     child = int(pid_log.read_text().strip())
     stat = Path(f"/proc/{child}/stat")
+    # The kill is sent before run_job returns; a loaded runner (the CPU job runs four files at
+    # once) may still be tearing the descendant down when we look. Give it a bounded wait
+    # instead of reading /proc once -- a descendant that survives is still a failure.
+    deadline = time.monotonic() + 10
+    while stat.exists() and stat.read_text().split()[2] != "Z" and time.monotonic() < deadline:
+        time.sleep(0.05)
     if stat.exists():
         assert stat.read_text().split()[2] == "Z", "timed-out child still executing"
 

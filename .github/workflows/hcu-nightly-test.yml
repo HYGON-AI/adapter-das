@@ -232,6 +232,18 @@ jobs:
             || { echo "::error::$up 下没有 test/registered/attention/unittests"; exit 1; }
           echo "HCU_UP_TREE=$up" >> "$GITHUB_ENV"
 
+      # W4-3: kernels 段在能 import pytest-xdist 时铺到 4 个 worker；镜像里没有它，门就串行跑
+      # 那一段（慢约 250s，"L1: WARN pytest-xdist absent"）。尽力而为：钉住镜像的 pytest，
+      # 装不上只损失速度——门自己会降级，不算失败。
+      - name: Install pytest-xdist (kernels parallelism)
+        timeout-minutes: 3
+        continue-on-error: true
+        run: |
+          pin="$(mktemp)"
+          python3 -c 'import pytest; print("pytest==" + pytest.__version__)' > "$pin"
+          python3 -m pip install -q -c "$pin" pytest-xdist
+          python3 -c 'import importlib.metadata as im, pytest; print("pytest", pytest.__version__, "+ pytest-xdist", im.version("pytest-xdist"))'
+
       - name: Seed cache
         run: |
           if [ -f "$HCU_CACHE_SEED" ]; then

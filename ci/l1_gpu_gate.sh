@@ -13,6 +13,7 @@
 #   l0        structural gate (no GPU) -- fast fail before touching the card
 #   cpu       tests/test_ops_cpu.py            pure-torch contract paths
 #   kernels   tests/kernels (not hisparse) + tests/adapter   triton numerics vs torch refs
+#             (L1_AFFECTED_FILE=<list> narrows it to the PR lane's affected selection)
 #   l15_up    upstream registered/attention/unittests (dsa+kda+dense+mla)
 #             via pinned PYTHONPATH; tilelang variants excluded (DTK bug)
 #   l15_manifest  L1.5 v2 manifest collect/verify shadow (non-blocking by
@@ -282,7 +283,19 @@ if [ "${L1_KERNELS_HISPARSE:-0}" != "1" ] && [ -d "$ROOT/tests/kernels/hisparse"
     KERNELS_IGNORE=(--ignore=tests/kernels/hisparse)
     echo "L1: WARN kernels leaves tests/kernels/hisparse to its own lane (needs the HiSparse native library; L1_KERNELS_HISPARSE=1 collects it here)"
 fi
-run_seg kernels 900  python3 -m pytest tests/kernels tests/adapter -vv --no-header -m "not emu_parity and not fresh_process" "${XDIST_FLAGS[@]}" \
+# L1_AFFECTED_FILE: the PR lane's selection (tools/l1_affected.py select --out), one test path
+# per line, in place of the whole tests/kernels + tests/adapter inventory. Unset, missing or
+# empty: the full inventory, exactly as the nightly runs it. ${VAR:-} for the same reason as
+# above: the ownership test executes this block on its own under set -u.
+KERNELS_TARGETS=(tests/kernels tests/adapter)
+if [ -n "${L1_AFFECTED_FILE:-}" ] && [ -s "$L1_AFFECTED_FILE" ]; then
+    mapfile -t KERNELS_TARGETS < <(sed 's/[[:space:]]*$//' "$L1_AFFECTED_FILE" | grep -v '^$')
+    if [ "${#KERNELS_TARGETS[@]}" -eq 0 ]; then
+        echo "L1: FAIL -- L1_AFFECTED_FILE=$L1_AFFECTED_FILE lists no test path"; exit 2
+    fi
+    echo "L1: kernels runs the affected selection: ${#KERNELS_TARGETS[@]} test file(s) from $L1_AFFECTED_FILE"
+fi
+run_seg kernels 900  python3 -m pytest "${KERNELS_TARGETS[@]}" -vv --no-header -m "not emu_parity and not fresh_process" "${XDIST_FLAGS[@]}" \
     --tb=short -o faulthandler_timeout=120 --durations=60 \
     "${FAMILY_DESELECT[@]}" "${KERNELS_IGNORE[@]}"
 

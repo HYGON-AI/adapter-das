@@ -51,7 +51,30 @@ def test_invalid_family_stops_before_broad_test_execution():
     assert "CAPTURE" not in result.stdout
 
 
-def _run_block(mode, tree, families):
+def test_affected_list_replaces_the_kernels_inventory(tmp_path):
+    # The PR lane writes its selection (tools/l1_affected.py select --out) and points
+    # L1_AFFECTED_FILE at it; the gate then passes exactly those paths to pytest, in place of
+    # the two directories. Blank lines and trailing blanks in the list are not paths.
+    listing = tmp_path / "l1_affected.txt"
+    listing.write_text("tests/kernels/test_a.py\n\ntests/adapter/test_b.py  \n", encoding="utf-8")
+    result = _run_block("off", "", "dense", extra_env={"L1_AFFECTED_FILE": str(listing)})
+    assert result.returncode == 0, result.stderr
+    args = result.stdout.split("CAPTURE\n", 1)[1].splitlines()
+    assert args[:7] == ["kernels", "900", "python3", "-m", "pytest",
+                        "tests/kernels/test_a.py", "tests/adapter/test_b.py"]
+    assert "tests/kernels" not in args and "tests/adapter" not in args
+
+
+def test_empty_affected_list_stops_before_broad_test_execution(tmp_path):
+    # A list that names nothing must not shrink the segment to an empty, green pytest run.
+    listing = tmp_path / "l1_affected.txt"
+    listing.write_text("\n  \n", encoding="utf-8")
+    result = _run_block("off", "", "dense", extra_env={"L1_AFFECTED_FILE": str(listing)})
+    assert result.returncode == 2
+    assert "CAPTURE" not in result.stdout
+
+
+def _run_block(mode, tree, families, extra_env=None):
     source = (ROOT / "ci/l1_gpu_gate.sh").read_text()
     start = source.index("# Family-representative cases are owned")
     end = source.index("# L1.5: upstream attention", start)
@@ -62,5 +85,7 @@ def _run_block(mode, tree, families):
     env = dict(os.environ, ROOT=str(ROOT), UP_TREE=tree,
                L15_FAMILY_MATRIX_MODE=mode, L15_FAMILY_MATRIX_FAMILIES=families,
                HCU_ADAPTER_HOST="none", PYTHONPATH=str(ROOT))
+    env.pop("L1_AFFECTED_FILE", None)  # a developer's own selection must not leak into the capture
+    env.update(extra_env or {})
     return subprocess.run(["bash", "-c", script], cwd=ROOT, env=env,
                           capture_output=True, text=True, timeout=30)

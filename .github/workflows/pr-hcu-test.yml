@@ -26,6 +26,11 @@ on:
             type: choice
             options: [sglang, vllm, all]
             default: sglang
+        full-kernels:
+            description: 'kernels 段跑全量（不按 tools/l1_affected.py 的受影响选集）'
+            type: boolean
+            required: false
+            default: false
 permissions:
   contents: read
 
@@ -410,10 +415,43 @@ jobs:
             echo "TVM_FFI_DISABLE_TORCH_C_DLPACK=1" >> "$GITHUB_ENV"
           fi
 
+      # W4-3: the kernels segment spreads over 4 pytest workers when pytest-xdist is importable.
+      # The CI image ships without it and the gate then runs that tail serially (~250s slower,
+      # "L1: WARN pytest-xdist absent"). Best effort: the image's pytest stays pinned, and a
+      # failed install only costs the speed -- the gate degrades on its own.
+      - name: Install pytest-xdist (kernels parallelism)
+        timeout-minutes: 3
+        continue-on-error: true
+        run: |
+          pin="$(mktemp)"
+          python3 -c 'import pytest; print("pytest==" + pytest.__version__)' > "$pin"
+          python3 -m pip install -q -c "$pin" pytest-xdist
+          python3 -c 'import importlib.metadata as im, pytest; print("pytest", pytest.__version__, "+ pytest-xdist", im.version("pytest-xdist"))'
+
+      # The PR lane runs the test files the change can reach (tools/l1_affected.py); the nightly
+      # keeps the whole inventory. A FULL verdict removes the file, so the gate runs its default.
+      # HEAD here is the PR merged into its base: origin/<base> is the merge base.
+      - name: Select affected tests (tools/l1_affected.py)
+        if: ${{ inputs.full-kernels != true }}
+        timeout-minutes: 5
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref || github.ref_name }}
+        run: |
+          rm -f "$RUNNER_TEMP/l1_affected.txt"
+          base="origin/$BASE_REF"
+          if ! git rev-parse --verify -q "$base" >/dev/null; then
+            echo "::warning::no ref $base -- the kernels segment runs its full inventory"
+            exit 0
+          fi
+          python3 -m tools.l1_affected.py select --base "$base" --explain --out "$RUNNER_TEMP/l1_affected.txt"
+
       - name: L1 GPU gate (ci/l1_gpu_gate.sh)
         # 脚本内各段超时之和（×2）约 3.7h（含 l15_upstream 60min + l15_mech 40min
         # + manifest collect 30min）；暖缓存时全车 ~20-30 分钟，上限只裁剪冷容器
         timeout-minutes: 300
+        env:
+          # 上一步的选集；文件不存在时 kernels 段跑全量（与 nightly 相同）
+          L1_AFFECTED_FILE: ${{ runner.temp }}/l1_affected.txt
         # 容器里只有分到的那张卡，编号固定为 0；直接传 0，跳过 rocm-smi 的空闲卡探测。
         # --up-tree 钉死上游树：l15_* 段从 SKIP 变为真实执行，且 SHA 已由 fetch 步骤校验
         run: bash ci/l1_gpu_gate.sh 0 --up-tree "$HCU_UP_TREE"

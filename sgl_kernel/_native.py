@@ -37,6 +37,8 @@ _PROBE_OPS = (
     "copy_to_gpu_no_ce",
     "sgl_per_token_group_quant_8bit",
     "sgl_per_token_group_quant_8bit_v2",
+    "transfer_kv_per_layer_mla",
+    "transfer_kv_all_layer_mla",
 )
 
 _STATE = None  # None = unprobed, then True/False

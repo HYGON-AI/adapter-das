@@ -67,7 +67,21 @@ def install():
         for _ in range(sinkhorn_iters - 1):
             comb = comb / (comb.sum(-1, keepdim=True) + hc_eps)
             comb = comb / (comb.sum(-2, keepdim=True) + hc_eps)
-        hidden = (pre.unsqueeze(-1) * residual.float()).sum(dim=1).to(x.dtype)
+        raw_hidden = (pre.unsqueeze(-1) * residual.float()).sum(dim=1)
+        hidden = raw_hidden.to(x.dtype)
+        if (
+            out_norm_weight is not None
+            and out_norm_eps is not None
+            and out_norm_weight.device == x.device
+            and out_norm_weight.shape == (hidden.shape[-1],)
+        ):
+            inv_rms = torch.rsqrt(
+                raw_hidden.square().mean(dim=-1, keepdim=True) + out_norm_eps
+            )
+            hidden = (
+                hidden.float() * inv_rms * out_norm_weight.float()
+            ).to(x.dtype)
+            return hidden, comb.flatten(1), post, True
         return hidden, comb.flatten(1), post, False
 
     hc_pre._hcu_invariant_stats = True

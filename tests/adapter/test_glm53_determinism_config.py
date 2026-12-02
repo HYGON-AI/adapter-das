@@ -80,6 +80,7 @@ class DeterminismOptInTests(unittest.TestCase):
                 self.assertEqual(hcu_env.resolve(switch), ("0", "explicit"))
             self.assertEqual(hcu_env.resolve(switch), ("1", "config"))
         self.assertEqual(hcu_env.resolve("HCU_FUSED_MOE_IMPL"), ("triton", "config"))
+        self.assertEqual(hcu_config.lookup("SGLANG_OPT_USE_JIT_KERNEL_GROUPED_TOPK"), "1")
 
     def test_bridge_calls_only_selected_installers(self):
         routes = {

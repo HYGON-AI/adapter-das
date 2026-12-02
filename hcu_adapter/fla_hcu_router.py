@@ -69,7 +69,8 @@ def _install_kda_prefill(impl: str) -> None:
             kwargs.setdefault("beta", beta)
         beta = kwargs["beta"]
         if kwargs.get("beta_is_raw", False):
-            beta = beta.float().sigmoid().to(beta.dtype)
+            # Keep raw beta in FP32 after sigmoid to match upstream chunk_kda.
+            beta = beta.float().sigmoid()
         return chunk_kda(
             q=kwargs["q"],
             k=kwargs["k"],

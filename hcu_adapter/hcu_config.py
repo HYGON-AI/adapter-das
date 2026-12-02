@@ -248,6 +248,7 @@ BACKEND_CATALOG = {
             "HCU_GLM53_FIXED_MHC_STATS": "1",
             "HCU_GLM53_FIXED_EAGLE_PROJECTIONS": "1",
             "HCU_GLM53_FIXED_DSA_MATMUL": "1",
+            "SGLANG_OPT_USE_JIT_KERNEL_GROUPED_TOPK": "1",
         }},
         "summary": "GLM-5.3-Flash blockwise FP8 TP8 deterministic inference",
         "backends": {

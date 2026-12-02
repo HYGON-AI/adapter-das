@@ -90,7 +90,7 @@ kv cache io 的 triton·torch 实现，API 逐字对齐官方 sgl-kernel）见
 | 组件 | 作用 |
 |---|---|
 | `sitecustomize.py` | PYTHONPATH 自动加载的三行入口；只调用 `hcu_adapter.bootstrap.install()`，不承载探测、桥实现或数值逻辑 |
-| `hcu_adapter/bootstrap.py` | 宿主分发器：按 `HCU_ADAPTER_HOST`、启动参数、已加载模块和可用包确定 `sglang` / `vllm` / `none`，先装 common，再只装所选宿主桥 |
+| `hcu_adapter/bootstrap.py` | 宿主分发器：按 `HCU_ADAPTER_HOST`、父进程继承、启动命令（`-m` 模块名、console 名）和已加载模块确定 `sglang` / `vllm` / `none`，先装 common，再只装所选宿主桥；没有启动线索的进程（裸 `python`、`pip`、`pytest`、自写脚本）不装桥、不打日志、不加载 torch |
 | `hcu_adapter/bridges/` | 宿主专属 glue：`sglang.py` 保持既有桥顺序，`vllm.py` 集中 vLLM `_custom_ops` ABI 绑定，`common.py` 只放跨框架启动守卫；官方已有的行为不在这里重复实现 |
 | `sgl_kernel/` | 同名影子包 = `sglang.kernels` 的 AOT 默认内核路径：elementwise / layernorm / rope / moe / kv cache io / fp8·int8 GEMM / flash_mla emu，API 逐字对齐官方 sgl-kernel |
 | `hcu_adapter/` | 元路径影子库：`aiter` 真包（DTK vendor wheel）优先 + 缺口填空（`fused_clamp_act_mul` 等）、`flashinfer` / `flash_attn` 桩——import 成功、未实现调用响亮报错；另含 `hcu_env` 环境注册表、`kill_switch` 快关、slimquant / paged-MQA logits（emu/triton 双档）/ dsa_topk / quant·ar-norm 等 vendor 桥模型级补丁 |
@@ -100,8 +100,10 @@ kv cache io 的 triton·torch 实现，API 逐字对齐官方 sgl-kernel）见
 
 **推荐形态 = 零环境变量起服**（"正确部署零环境变量"是本项目的回归治理
 原则）：平台语义、JIT 预热关闭、模型感知默认（DSA 融合逃生门等）均由
-adapter 自动落位，启动日志前 20 行可见每个生效值及来源
-（`HCU adapter env:` 摘要行）。手敲 env 只用于调试/隔离。
+adapter 自动落位，启动日志开头可见每个生效值及来源（顶层进程的
+`HCU adapter env:` 摘要行，以及安装链末尾的 `HCU adapter runtime:` 每算子表；
+两者每服务只打一次，spawn 子进程不重复）。"已安装/已路由"类确认行默认静默，
+`HCU_ADAPTER_LOG=info` 才显示。手敲 env 只用于调试/隔离。
 
 ```bash
 export PYTHONPATH=/path/to/hcu-sglang-adapter:/path/to/sglang/python

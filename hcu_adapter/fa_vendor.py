@@ -185,7 +185,7 @@ def _log_emu_sig(face, p, reasons=None):
     )
     if sig not in _EMU_SIGS:
         _EMU_SIGS.add(sig)
-        LOG.warning("HCU adapter: FA emu sig %r", (sig,))
+        LOG.info("HCU adapter: FA emu sig %r", (sig,))
 
 # param list the emu (sgl_kernel.flash_attn.flash_attn_varlen_func) accepts,
 # in positional order — the reroute gate reads out of this map.
@@ -197,7 +197,7 @@ _VARLEN_NAMES = (
 ).split(",")
 
 
-def _preserve_dense_varlen(ragged):
+def _preserve_dense_varlen(ragged, *, token_major_lse=False):
     """Keep upstream's FA2 dense fallback before the ragged shape adapter.
 
     The host bridge forces FA3 capability for paged attention, so calling
@@ -228,7 +228,13 @@ def _preserve_dense_varlen(ragged):
                 softcap=p.get("softcap", 0.0),
                 return_attn_probs=p.get("return_softmax_lse", False),
             )
-        return ragged(*args, **kwargs)
+        result = ragged(*args, **kwargs)
+        if token_major_lse and p.get("return_softmax_lse", False):
+            # sgl_kernel emulation uses [T,H] internally; the public FA3
+            # contract (including diffusion's Ring merge) is [H,T].
+            output, lse, *rest = result
+            return (output, lse.transpose(-2, -1).contiguous(), *rest)
+        return result
 
     return routed
 
@@ -372,7 +378,7 @@ def _install_triton_decode(_sk_fa, registry):
             global _DECODE_HITS
             _DECODE_HITS += 1
             if _DECODE_HITS == 1 or _DECODE_HITS % 20000 == 0:
-                LOG.warning(
+                LOG.info(
                     "HCU adapter: triton decode face hit #%d (B=%d)",
                     _DECODE_HITS, q.shape[0],
                 )
@@ -399,7 +405,7 @@ def _install_triton_decode(_sk_fa, registry):
             global _WIDE_HITS
             _WIDE_HITS += 1
             if _WIDE_HITS == 1 or _WIDE_HITS % 20000 == 0:
-                LOG.warning(
+                LOG.info(
                     "HCU adapter: triton wide-window face hit #%d "
                     "(B=%d L=%d)",
                     _WIDE_HITS, q.shape[0], q.shape[1],
@@ -513,7 +519,7 @@ def _install_triton_decode(_sk_fa, registry):
         if _varlen_triton_ok(p):
             _VARLEN_HITS += 1
             if _VARLEN_HITS == 1 or _VARLEN_HITS % 20000 == 0:
-                LOG.warning(
+                LOG.info(
                     "HCU adapter: triton varlen prefill face hit #%d "
                     "(M=%d B=%d)",
                     _VARLEN_HITS, p["q"].shape[0],
@@ -628,7 +634,7 @@ def _install_triton_decode(_sk_fa, registry):
             "(upstream layout changed); facade stays at sgl_kernel level",
             exc_info=True,
         )
-    LOG.warning(
+    LOG.info(
         "HCU adapter: fa3 triton faces -- paged decode/wide windows + "
         "ragged varlen prefill routed to the triton kernels; contract-exceed "
         "faces keep the emu (HCU_FA_IMPL=triton)"
@@ -686,6 +692,36 @@ def _install_e5m2_backend_guard():
         setattr(consumer, name, hcu_fa3_fp8_fallback)
 
 
+def _enable_diffusion_head_dim_80():
+    from hcu_adapter import hcu_env, registry
+
+    if (
+        os.environ.get("SGLANG_DIFFUSION_PLATFORM_OVERRIDE", "").strip().lower() != "cuda"
+        or hcu_env.arch_name() != "gfx936"
+    ):
+        return
+
+    from sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn import (
+        FlashAttentionBackend,
+    )
+
+    original = FlashAttentionBackend.get_supported_head_sizes
+    if 80 in original():
+        return
+
+    @wraps(original)
+    def get_supported_head_sizes():
+        return sorted([*original(), 80])
+
+    registry.register(
+        "flash_attention", get_supported_head_sizes,
+        target="sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn:FlashAttentionBackend.get_supported_head_sizes",
+        mechanism=registry.MECH_REBIND,
+        detail="gfx936 diffusion FA supports head dimension 80",
+    )
+    FlashAttentionBackend.get_supported_head_sizes = staticmethod(get_supported_head_sizes)
+
+
 def install():
     try:
         import flash_attn as _probe  # noqa: F401
@@ -715,7 +751,10 @@ def install():
         from sglang.kernels.ops.attention import flash_attention_v3 as _fa3v
         from sglang.kernels.ops.attention import flash_attention as _fapub
 
-        dense_safe = _preserve_dense_varlen(_fa3v.flash_attn_varlen_func)
+        dense_safe = _preserve_dense_varlen(
+            _fa3v.flash_attn_varlen_func,
+            token_major_lse=hcu_env.enabled("HCU_FA3_EMU"),
+        )
         _fa3v.flash_attn_varlen_func = dense_safe
         _fapub.fa3_flash_attn_varlen_func = dense_safe
         for target in (
@@ -727,6 +766,7 @@ def install():
                 mechanism=registry.MECH_REBIND,
                 detail="upstream FA2 dense fallback; ragged keeps emulation",
             )
+        _enable_diffusion_head_dim_80()
         if mode == "auto":
             # gfx936 vendor-wheel paged kernel produces token-soup on the
             # real decode path (uniform-window A/B passes, live decode
@@ -736,7 +776,7 @@ def install():
             pass
         LOG.warning(
             "HCU adapter: HCU_FA_IMPL=%s -- fa3 attention stays on the "
-            "torch emulation (triton decode route available via =triton)", mode
+            "torch emulation (triton decode route available via =triton)", mode, extra={"once_per_service": True}
         )
         return
 
@@ -1013,7 +1053,7 @@ def install():
             "changed); bridge stays at sgl_kernel level",
             exc_info=True,
         )
-    LOG.warning(
+    LOG.info(
         "HCU adapter: fa3 attention routed to DTK flash_attn vendor wheel "
         "(kvcache uniform-window + varlen; rest stays emu)"
     )

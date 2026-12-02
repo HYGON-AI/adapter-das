@@ -1,6 +1,6 @@
 # 算子档位矩阵（自动生成，勿手改）
 
-> 生成：`python tools/gen_tier_matrix.py`（最近 2026-11-26）；事实源 = `BACKEND_CATALOG`（hcu_adapter/hcu_config.py）。
+> 生成：`python tools/gen_tier_matrix.py`（最近 2026-12-03）；事实源 = `BACKEND_CATALOG`（hcu_adapter/hcu_config.py）。
 > L0 `impl-naming` 做新鲜度校验改表须随 catalog 同 commit（governance §3b）。
 > 文件命名导航规则见 governance §3b；缺档 = 该行空白——那是实现排期的直接输入。
 
@@ -10,8 +10,8 @@ SGLang from-import alias propagation
 
 | 档位 | 状态 / 备注 |
 |---|---|
-| fast | candidate Known source fingerprint; CPython CP |
-| stock | production Official full namespace scan |
+| fast | production CPython CPU identity scan behind the |
+| stock | validated Official full namespace scan; rollba |
 
 路由变量：`1`/`0`
 
@@ -288,6 +288,46 @@ Diffusion norm + scale/shift; HCU CUDA-dispatch kernel
 
 路由变量：（auto）
 
+## diffusion_residual_gate_add
+
+Upstream diffusion residual-gate update through HIP C++ JIT
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| cpp | candidate Contiguous BF16/FP16; FP16 -ffp-cont |
+
+路由变量：（auto）
+
+## diffusion_modulate_scale_shift
+
+Upstream diffusion modulation on HCU; storage-rounding preserved
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate gfx936/gfx938 BF16/FP16 contiguous B |
+
+路由变量：（auto）
+
+## rmsnorm_cast_before_weight_bitexact
+
+Ordered diffusion RMSNorm with activation rounding before weight
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| cpp | candidate HCU BF16, ordered ATen reduction |
+
+路由变量：（auto）
+
+## rmsnorm_cast_before_weight_scale_bitexact
+
+Ordered diffusion RMSNorm with scale and optional residual
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| cpp | candidate HCU BF16, ordered ATen reduction and |
+
+路由变量：（auto）
+
 ## diffusion_layernorm_modulate
 
 Diffusion BF16 LayerNorm modulation; HCU CUDA dispatch
@@ -456,6 +496,16 @@ sglang 平台判定语义（§0.5 is_cuda 路线的落地点）
 
 路由变量：`HCU_MODEL_ENV`
 
+## ming_image_02_registration
+
+Ming-Image 0.2 Design model registration
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| upstream | candidate Reuses the native SGLang MingImagePi |
+
+路由变量：（auto）
+
 ## kv_pool_strides
 
 KV 池 stride 张量构造（行为还原：torch2.11 不能从 numpy 标量推 dtype）
@@ -538,7 +588,7 @@ SGLang GDN MTP target verification
 |---|---|
 | triton | production explicit upstream rollback; also aut |
 | aiter | validated vendor verify bridge in gdn_aiter.py |
-| aiter_hip | candidate Opt-in gfx938 packed TP1 H16/HV48 GD |
+| aiter_hip | candidate Opt-in gfx936/gfx938 GDN VERIFY, pac |
 | auto | production default policy: qualified DTK2610 st |
 
 路由变量：`HCU_LINEAR_ATTN_GDN_VERIFY`

@@ -17,6 +17,9 @@
 | **第一次接触本仓** | 本文 → README → docs/architecture.md（§1-§3 机制图）→ docs/governance.md |
 | 提 MR / 改代码 | docs/governance.md（§1 分工授权 / §5.0 squash 合入 / §7 协作红线与共建边界）→ docs/ci.md |
 | CUDA 语义下缺算子或 CUDA-only 实现不支持 HIP | [算子兼容流程](../skills/hcu-adapter-dev/references/cuda-semantics-operators.md) → shadow-matrix / test-suite；归属依据 governance §0 |
+| SGLang residual_gate_add 的 HCU C++ JIT 与 FP16 舍入 | [接入与验证](sglang-diffusion-residual-gate.md) |
+| SGLang LTX-2 bitexact modulation 适配 | [modulation 接入与验证](sglang-diffusion-modulate.md) |
+| SGLang LTX-2 Ada values 原生 Triton 的 bitexact 核对 | [计算、布局与算子验证](sglang-ltx2-ada-values.md) |
 | 加/改一个算子 | skills/…/SKILL.md → references/shadow-matrix.md → references/test-suite.md（命名与档位归档见 governance §3b，改完跑 gen_tier_matrix） |
 | 加一座桥 / 新功能选位 | docs/governance.md（§0 双仓判别 → §3 裁决链 → §4 登记/dump → §7 接入时序/共建） |
 | 向算子组/供应商提需求 | docs/operator-requests.md（锚定 sglang 契约面，机器数据先行） |

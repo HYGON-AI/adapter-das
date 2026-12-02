@@ -71,13 +71,13 @@ BACKEND_CATALOG = {
         },
         "summary": "SGLang from-import alias propagation",
         "backends": {
-            "stock": {
-                "status": "production",
-                "note": "Official full namespace scan"
-            },
             "fast": {
-                "status": "candidate",
-                "note": "Known source fingerprint; CPython CPU identity scan; semantic fallback"
+                "status": "production",
+                "note": "CPython CPU identity scan behind the known source fingerprint; falls back to stock when unsupported"
+            },
+            "stock": {
+                "status": "validated",
+                "note": "Official full namespace scan; rollback path"
             }
         }
     },
@@ -447,6 +447,34 @@ BACKEND_CATALOG = {
                     "note": "Torch layer/RMS norm and general broadcast fallback"},
         },
     },
+    "diffusion_residual_gate_add": {
+        "var": None,
+        "summary": "Upstream diffusion residual-gate update through HIP C++ JIT",
+        "backends": {
+            "cpp": {"status": "candidate", "note": "Contiguous BF16/FP16; FP16 -ffp-contract=off; gate broadcasts and Graph replay"},
+        },
+    },
+    "diffusion_modulate_scale_shift": {
+        "var": None,
+        "summary": "Upstream diffusion modulation on HCU; storage-rounding preserved",
+        "backends": {
+            "triton": {"status": "candidate", "note": "gfx936/gfx938 BF16/FP16 contiguous BTD/BD; exact gate retained; compile fallback"},
+        },
+    },
+    "rmsnorm_cast_before_weight_bitexact": {
+        "var": None,
+        "summary": "Ordered diffusion RMSNorm with activation rounding before weight",
+        "backends": {
+            "cpp": {"status": "candidate", "note": "HCU BF16, ordered ATen reduction"},
+        },
+    },
+    "rmsnorm_cast_before_weight_scale_bitexact": {
+        "var": None,
+        "summary": "Ordered diffusion RMSNorm with scale and optional residual",
+        "backends": {
+            "cpp": {"status": "candidate", "note": "HCU BF16, ordered ATen reduction and broadcast scale"},
+        },
+    },
     "diffusion_layernorm_modulate": {
         "var": None,
         "summary": "Diffusion BF16 LayerNorm modulation; HCU CUDA dispatch",
@@ -634,6 +662,16 @@ BACKEND_CATALOG = {
                     "note": "退回手敲 env（triage）"},
         },
     },
+    "ming_image_02_registration": {
+        "var": None,
+        "summary": "Ming-Image 0.2 Design model registration",
+        "backends": {
+            "upstream": {
+                "status": "candidate",
+                "note": "Reuses the native SGLang MingImagePipeline and sampling configuration.",
+            },
+        },
+    },
     "kv_pool_strides": {
         "var": None,
         "summary": "KV 池 stride 张量构造（行为还原：torch2.11 不能从 "
@@ -769,8 +807,8 @@ BACKEND_CATALOG = {
                               "contiguous state/snapshots; gfx936 eager/Graph reference "
                               "and Qwen3.6 TP2 MATH500/serving passed 2026-11-14"},
             "aiter_hip": {"status": "candidate",
-                          "note": "Opt-in gfx938 packed TP1 H16/HV48 GDN VERIFY, BF16 K=V=128, "
-                                  "FP32 state/snapshots, draft4, no fixed batch ceiling. Uses "
+                          "note": "Opt-in gfx936/gfx938 GDN VERIFY, packed H8/HV24 or H16/HV48, "
+                                  "BF16 K=V=128, FP32 state/snapshots, draft4, no fixed batch ceiling. Uses "
                                   "aiter.sglang_fused_sigmoid_gating_delta_rule_update. "
                                   "Unsupported contracts use upstream Triton."},
         },

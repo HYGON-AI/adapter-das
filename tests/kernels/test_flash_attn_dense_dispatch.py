@@ -5,6 +5,9 @@
 Run in a fresh SGLang-host process for each HCU_FA_IMPL=auto/triton/vendor.
 CPU FP64 math is independent of the vendor and adapter implementations.
 """
+import os
+from pkgutil import resolve_name
+
 import pytest
 import torch
 
@@ -84,3 +87,50 @@ def test_ragged_public_dispatch():
         _reference(q[3:][None], k[5:][None], v[5:][None])[0][0],
     ])
     _check(result, expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_diffusion_head_dim_80(dtype):
+    from hcu_adapter import hcu_env
+
+    if (
+        os.environ.get("SGLANG_DIFFUSION_PLATFORM_OVERRIDE", "").strip().lower() != "cuda"
+        or hcu_env.arch_name() != "gfx936"
+        or hcu_env.resolve("HCU_FA_IMPL")[0] not in ("auto", "emu")
+    ):
+        pytest.skip("requires the gfx936 CUDA-semantics diffusion FA path")
+
+    from sglang.multimodal_gen.runtime.platforms import (
+        AttentionBackendEnum,
+        current_platform,
+    )
+
+    backend = resolve_name(current_platform.get_attn_backend_cls_str(None, 80, dtype))
+    assert backend.get_enum() is AttentionBackendEnum.FA
+    assert backend.supports_packed_varlen()
+
+    torch.manual_seed(1729)
+    q, k, v = (torch.randn(33, 16, 80, device="cuda", dtype=dtype) for _ in range(3))
+    bounds = torch.tensor([0, 13, 33], device="cuda", dtype=torch.int32)
+    actual = _call(q, k, v, bounds, bounds, max_seqlen_q=20, max_seqlen_k=20)
+    expected = torch.cat([
+        _reference(q[None, :13], k[None, :13], v[None, :13])[0][0],
+        _reference(q[None, 13:], k[None, 13:], v[None, 13:])[0][0],
+    ])
+    _check(actual, expected)
+
+
+@pytest.mark.parametrize("tokens,heads", [(7, 4), (4, 4)])
+def test_ragged_public_lse_layout(tokens, heads):
+    q = torch.randn(tokens, heads, 64, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(9, 2, 64, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    cu_q = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
+    cu_k = torch.tensor([0, 9], device="cuda", dtype=torch.int32)
+    output, lse, *_ = _call(
+        q, k, v, cu_q, cu_k, max_seqlen_q=tokens, max_seqlen_k=9,
+        return_softmax_lse=True,
+    )
+    expected, expected_lse = _reference(q[None], k[None], v[None])
+    _check(output, expected[0])
+    _check(lse, expected_lse[0])

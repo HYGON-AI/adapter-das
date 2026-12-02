@@ -216,7 +216,20 @@ sglang 符号面，shim 妥协不进契约。
   发布须包含完整输入/输出哈希和变换实现，失败不得发布半成品；
   不复制社区 Python 包、不修改模块来源，也不改写 DTK include。
 - **人读**：启动日志 `HCU adapter runtime:` 每算子一行
-  （`op <- impl [role/mechanism] via target`），接在 `HCU adapter env:` 之后。
+  （`op <- impl [role/mechanism] via target`），即"谁在跑"的 tier 解析表。
+  sglang 桥在其 install() 末尾打印；链头时机尚无绑定，不在那里打。
+- **启动日志口径（2026-11-28 定）**：摘要**每服务一次**——环境行
+  `HCU adapter env:` 与每算子表只在顶层进程打印；spawn 子进程继承父进程的
+  选择、重放同一条安装链，默认只保留每进程一行 `HCU adapter bootstrap: host=…
+  source=…`。安装链的"已安装/已路由/已启用"确认行一律 INFO、默认静默，
+  `HCU_ADAPTER_LOG=info|debug` 显式放开（逐进程排查，子进程也补打摘要与状态行）。
+  WARNING+ 只留给拒绝、回退、失败、未安装、冷缓存构建，以及不在表里的
+  操作员可见状态；服务级状态行带 `extra=SERVICE_STATE`，同样只在顶层
+  进程打印——spawn 子进程默认只剩自己的 bootstrap 行和失败/拒绝报告。
+  新增 except 之外的 WARNING 须进
+  `tests/adapter/test_startup_log_levels.py` 的分类名单。宿主配置日志之前，
+  adapter 行自带 `[时间]` 前缀直写 stderr。性能问题的第一排查步仍是对比
+  tier 解析表——静默的是确认行，不是状态行。
 - **机读**：`HCU_ADAPTER_DUMP=路径` 启动时写 JSON（算子→活跃实现+机制+来源、
   未绑定的 catalog 算子清单、全部 env 生效值+来源）；`=1` 打进日志。
   CI 归因脚本与配置级二分（一次翻一个 catalog 条目重跑 e2e）消费它。
@@ -416,9 +429,13 @@ Adapter 不保存 Plugin backend 路径，正式 registry 发布与健康检查�
   [vLLM commit-fatal ABI](vllm-commit-fatal.md)。这是既有扩展宿主的启动故障
   处理，不新增算子、后端或执行能力；未显式请求 required 项且无 plugin wheel 时
   仍保持官方基线路径；
-- **宿主仲裁待改**：argv 无信号且双框架并存时 bootstrap 现静默取 sglang
-  （legacy-default）——应改为 loud fail 要求显式 `HCU_ADAPTER_HOST`，
-  在此之前两框架混装的节点必须显式设该变量。
+- **宿主仲裁只认启动线索（2026-11-30 定案，销"宿主仲裁待改"）**：bootstrap 按
+  显式 `HCU_ADAPTER_HOST` → 父进程经私有键传下的选择 → 启动命令（`python -m`
+  的模块名、console 名）→ 已加载模块 选至多一个宿主；**装了哪个包不再是线索**
+  （原"双框架并存且 argv 无信号时静默取 sglang"的 legacy-default 已移除）。
+  没有线索的进程——裸 `python`、`pip`、`pytest`、自写脚本、工具——不装桥、
+  不打日志、不加载 torch，与未装 adapter 相同；这类进程需要桥时显式设置
+  `HCU_ADAPTER_HOST`（CI/工具入口已显式化）。混装节点不再要求手设该变量。
 
 ### 7.3 维护闭环（官方单测 = 行为契约；统计 = 清理输入）
 
@@ -439,8 +456,10 @@ Adapter 不保存 Plugin backend 路径，正式 registry 发布与健康检查�
 
 ### 7.4 版本与门（宿主 / 影子包）
 
-- 影子包 `sgl-kernel` 的版本号必须携带上游基线（目标形态 `0.5.22+hcu.N`）；
-  现值 `0.1.0` 待改——不带基线信息时 pip 层与官方 wheel 可互替、静默换内核；
+- 双包版本号第二位表示线路：`0` = main 主线（`0.0.0+hcu.dev0`），奇数
+  （`0.1.x`、`0.3.x`…）= sglang 发版线，偶数（`0.2.x`、`0.4.x`…）= vllm 发版线；
+  上游基线不再编入版本号；镜像 Dockerfile 随分支走：main 钉 `0.0.0`（主线），
+  本发版线在 `docker/Dockerfile.sglang` 里钉 `0.1.0`；同批内核仍按 `==` 精确互锁；
 - vLLM 支持门现钉 v0.32.0 release line（`bridges/vllm.py`）；抽 common 时
   sglang 线同享"不支持在选择前 fail"；
 - **已知悬案**：vLLM platform plugin 在本栈 import order 下挂死（nmz26

@@ -62,6 +62,27 @@ HIP 融合的 Q/K 路径使用 BF16、head dim 128、每个 head 连续的布局
 `v_src=None` 表示保留目标 V 区域，只写前缀。其它受支持的布局和精度
 使用独立 Torch 表达式。
 
+## Ming-Image 的 ordered RMSNorm
+
+公共实现使用上游名称 `rmsnorm_cast_before_weight_bitexact` 和
+`rmsnorm_cast_before_weight_scale_bitexact`。两个入口在 HCU BF16 上
+复用同一归约和权重舍入实现，并保留 128 和 3840 维的编译期特化。
+128 维还与 Qwen-Image 2.1 的 Q/K + RoPE 共用设备函数。
+
+单 kernel 路径要求连续输入、至少 16 行、元素数小于 `2**29`。
+64–127 维复现 HIP ATen 的标量归约，128–8128 维且能被 4 整除时
+复现其 vec4 归约。普通版本对于单 kernel 范围外且元素数小于 `2**29`
+的形状，依次执行 HIP FP32 平方、ATen mean 和 HIP 归一化及乘权重。
+其余合法尺寸通过 Torch 执行相同的 BF16 舍入顺序。
+scale 入口要求输入为 `[B, T, D]`，scale 为 `[B, 1, D]` 且末维连续，
+可选的 residual 与输入同形且连续。
+
+实现假定 HCU 各架构采用相同的 FP32 归约顺序，已在 gfx936 上实测。
+0.5.22 的 Ming 接线在每个签名首次于 Graph capture 外运行时，和当前 HIP
+PyTorch 的原生计算比较。通过后复用验证结果，比较失败则回退到原生实现。可用
+`HCU_DISABLE_OPS=rmsnorm_cast_before_weight_bitexact,rmsnorm_cast_before_weight_scale_bitexact`
+关闭两条接线。
+
 ## 残差算子的契约与精度边界
 
 返回 `(modulated, residual_out)`，两者均为新张量，不修改 residual/x/gate。

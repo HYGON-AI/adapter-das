@@ -5,7 +5,7 @@ set -euo pipefail
 : "${ADAPTER_DIR:?Set adapter source root}"
 : "${PLUGIN_DIR:?Set plugin source root}"
 : "${SGLANG_DIR:?Set official SGLang 0.5.22 source root}"
-: "${MODEL_PATH:?Set CT W4A8 model root}"
+: "${MODEL_PATH:?Set the compressed-tensors GLM-5.3 checkpoint path}"
 export PYTHONPATH="$ADAPTER_DIR:$SGLANG_DIR/python:$PLUGIN_DIR${PYTHONPATH:+:$PYTHONPATH}"
 export HCU_PLATFORM_SEMANTICS=cuda
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1

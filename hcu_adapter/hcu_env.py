@@ -147,9 +147,9 @@ def _auto_mqa_emu():
 REGISTRY = {
     "HCU_HOOK_ALIAS_FAST": {
         "env": "HCU_HOOK_ALIAS_FAST",
-        "default": "0",
+        "default": "1",
         "hosts": ("sglang",),
-        "about": "Opt-in CPU-native SGLang Hook alias scan; 0 retains stock",
+        "about": "CPU-native SGLang Hook alias scan (default on); 0 restores the official full scan",
     },
     "HCU_VLLM_SPARSE_INDEXER_IMPL": {
         "env": "HCU_VLLM_SPARSE_INDEXER_IMPL", "default": "stock",
@@ -165,12 +165,16 @@ REGISTRY = {
     "HCU_LIGHTOP_OPS": {"env": "HCU_LIGHTOP_OPS", "default": "0", "about": "DeepInfer LightOp paths; 0 or 1", "hosts": ("deepinfer",)},
     "HCU_NATIVE_FLASHMLA": {"env": "HCU_NATIVE_FLASHMLA", "default": "0", "about": "DeepInfer native FlashMLA path; 0 or 1", "hosts": ("deepinfer",)},
 
-    # bootstrap host selection: auto needs no operator configuration; the
-    # dispatcher propagates its result to spawn children through a private key.
+    # bootstrap host selection: auto reads the launch itself (parent's
+    # selection, the command line, loaded modules) -- never what is installed;
+    # the dispatcher propagates its result to spawn children through a private key.
     "HCU_ADAPTER_HOST": {
         "env": "HCU_ADAPTER_HOST", "default": "auto",
-        "about": "宿主分发：auto 自动识别；sglang/vllm/deepinfer 显式固定；none 禁用。"
-                 "自动结果由 adapter 私有键传给 spawn 子进程，部署无需手设。",
+        "about": "宿主分发：auto 按启动线索识别（父进程传下的选择、python -m 模块名或"
+                 "console 名、已加载模块），装了哪些包不算线索；sglang/vllm/deepinfer "
+                 "显式固定；none 禁用。没有启动线索的进程（裸 python、pip、pytest、自写"
+                 "脚本）不装桥、不打日志、不加载 torch。自动结果由 adapter 私有键传给 "
+                 "spawn 子进程，部署无需手设。",
     },
     # Explicit startup assertions, never inferred from installed providers.
     "HCU_ADAPTER_VLLM_REQUIRED_EXTENSIONS": {
@@ -194,6 +198,11 @@ REGISTRY = {
     "HCU_ADAPTER_DUMP": {
         "env": "HCU_ADAPTER_DUMP", "default": "",
         "about": "启动时落 runtime dump JSON（每算子活跃实现+安装方式；1=打进日志）",
+    },
+    "HCU_ADAPTER_LOG": {
+        "env": "HCU_ADAPTER_LOG", "default": "",
+        "about": "hcu.adapter logger 级别：默认 WARNING（安装链 INFO 静默）；"
+                 "=info/=debug 显式放开（排查；spawn 子进程也打启动摘要）；WARNING+ 始终传播",
     },
     # platform semantics — governance §0.5 is_cuda 路线（platform_seam.py）
     "HCU_PLATFORM_SEMANTICS": {
@@ -419,8 +428,8 @@ REGISTRY = {
                  "gfx936/gfx938 DTK2610 stack with packed BF16 H8/HV24 draft4 "
                  "and FP32 state/snapshots. triton selects upstream rollback. "
                  "aiter selects the manual AITER Triton provider. "
-                 "aiter_hip opts into native AITER HIP for gfx938 packed TP1 "
-                 "H16/HV48 draft4. This is a startup/capture policy for VERIFY.",
+                 "aiter_hip opts into native AITER HIP on gfx936/gfx938 for packed "
+                 "H8/HV24 or H16/HV48 draft4. This is a startup/capture policy for VERIFY.",
     },
     "HCU_DSA_PRESHUFFLE": {
         "env": "HCU_DSA_PRESHUFFLE", "default": "1",
@@ -688,26 +697,47 @@ def enabled(name):
     return v not in ("", "0", "None", "refused")
 
 
-def log_summary():
-    """Report configuration without executing device-dependent auto rules."""
-    from . import hcu_config as _cfg
+def summary_forced():
+    """HCU_ADAPTER_LOG=info|debug asks for every process to print the service-level lines."""
+    level, _ = resolve("HCU_ADAPTER_LOG", evaluate_auto=False)
+    return (level or "").strip().lower() in ("info", "debug")
 
-    cfg_line = _cfg.summary_line()
-    if cfg_line:
-        LOG.warning(cfg_line)
-    parts = []
-    for name in REGISTRY:
-        v, src = resolve(name, evaluate_auto=False)
-        if v in ("", "0"):
-            continue  # keep the line short: only non-default-effective vars
-        parts.append(f"{name}={v}({src})")
-    if parts:
-        LOG.warning("HCU adapter env: " + " ".join(parts))
-    else:
-        LOG.warning("HCU adapter env: all defaults (no explicit HCU_* vars)")
+
+def summary_due():
+    """False in a spawn child: the top-level process already printed this service's summary.
+
+    A child inherits the parent's selection and repeats the same install, so the
+    environment line and the per-op table are printed once per service.
+    HCU_ADAPTER_LOG=info|debug prints them in every process (per-process troubleshooting).
+    """
+    from . import bootstrap as _boot
+
+    return not _boot.is_spawned_child() or summary_forced()
+
+
+def log_summary():
+    """Report configuration without executing device-dependent auto rules (once per service).
+
+    The per-op table is not printed here: at this point of the chain nothing is
+    installed yet. The sglang bridge prints it at the end of its install().
+    """
+    from . import hcu_config as _cfg
     from . import registry as _reg
 
-    _reg.log_summary(LOG)
+    if summary_due():
+        cfg_line = _cfg.summary_line()
+        if cfg_line:
+            LOG.warning(cfg_line)
+        parts = []
+        for name in REGISTRY:
+            v, src = resolve(name, evaluate_auto=False)
+            if v in ("", "0"):
+                continue  # keep the line short: only non-default-effective vars
+            parts.append(f"{name}={v}({src})")
+        if parts:
+            LOG.warning("HCU adapter env: " + " ".join(parts))
+        else:
+            LOG.warning("HCU adapter env: all defaults (no explicit HCU_* vars)")
     out = os.environ.get("HCU_ADAPTER_DUMP", "")
     if out:
         d = _reg.dump(out if out != "1" else None)

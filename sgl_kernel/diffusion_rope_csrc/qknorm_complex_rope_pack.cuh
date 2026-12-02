@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cstdint>
 
+#include "ordered_rmsnorm.cuh"
+
 namespace sglang_hygon {
 
 namespace host = sglang::host;
@@ -41,13 +43,9 @@ __device__ __forceinline__ void norm_rope(
   for (int j = 0; j < 4; ++j) value[j] = float(src[lane * 4 + j]);
   float sum = __fmul_rn(value[0], value[0]);
   for (int j = 1; j < 4; ++j) sum = __fadd_rn(sum, __fmul_rn(value[j], value[j]));
-  for (int off = 1; off < 32; off <<= 1) sum = __fadd_rn(sum, __shfl_down(sum, off, 32));
-  sum = __shfl(sum, 0, 32);
-  const float added = __fadd_rn(__fmul_rn(sum, 1.f / 128), eps);
-  const float inv = static_cast<float>(::rsqrt(static_cast<double>(added)));
+  const float inv = ordered_rmsnorm_rstd<32>(sum, 1.f / 128, eps);
   for (int j = 0; j < 4; ++j) {
-    float n = float(BF16(__fmul_rn(value[j], inv)));
-    normalized[j] = float(BF16(__fmul_rn(n, float(weight[lane * 4 + j]))));
+    normalized[j] = float(rmsnorm_cast_before_weight(value[j], inv, weight[lane * 4 + j]));
   }
   for (int j = 0; j < 2; ++j) {
     const int col = lane * 4 + j * 2;

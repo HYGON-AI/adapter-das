@@ -49,8 +49,36 @@ DIST_INIT_ADDR="${DIST_INIT_ADDR:-${DIST_INIT_HOST}:${DIST_PORT}}"
 NNODES="${NNODES:-2}"
 NODE_RANK="${NODE_RANK:?Set node rank within this role}"
 TP_SIZE="${TP_SIZE:-16}"
-DP_SIZE="${DP_SIZE:-16}"
 EP_SIZE="${EP_SIZE:-16}"
+DCP_SIZE="${DCP_SIZE:-1}"
+
+case "${DCP_SIZE}" in
+    1)
+        attention_args=(--dp-size "${DP_SIZE:-16}" --enable-dp-attention)
+        draft_vp_size=8
+        dsa_prefill_backend=flashmla_auto
+        ;;
+    2|4|8)
+        if [[ ! "${TP_SIZE}" =~ ^[1-9][0-9]*$ ]] || (( TP_SIZE <= DCP_SIZE || TP_SIZE % DCP_SIZE != 0 )); then
+            echo "EAGLE requires TP_SIZE divisible by DCP_SIZE and at least two attention DP groups" >&2
+            exit 1
+        fi
+        attn_dp_size=$(( TP_SIZE / DCP_SIZE ))
+        if [[ "${DP_SIZE:-${attn_dp_size}}" != "${attn_dp_size}" ]]; then
+            echo "For this EAGLE topology use DP_SIZE=${attn_dp_size} with TP_SIZE=${TP_SIZE} and DCP_SIZE=${DCP_SIZE}" >&2
+            exit 1
+        fi
+        attention_args=(--attn-dp-size "${attn_dp_size}" --dcp-size "${DCP_SIZE}" --dcp-comm-backend ag_rs)
+        draft_vp_size=1
+        dsa_prefill_backend=flashmla_kv
+        export SGLANG_DSA_FUSE_TOPK=0
+        export SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER=1
+        ;;
+    *)
+        echo "DCP_SIZE must be 1, 2, 4, or 8" >&2
+        exit 1
+        ;;
+esac
 
 exec python3 -m sglang.launch_server \
     --model-path "${MODEL_PATH}" \
@@ -62,16 +90,15 @@ exec python3 -m sglang.launch_server \
     --node-rank "${NODE_RANK}" \
     --tp-size "${TP_SIZE}" \
     --moe-dense-tp-size 1 \
-    --dp-size "${DP_SIZE}" \
+    "${attention_args[@]}" \
     --ep-size "${EP_SIZE}" \
-    --enable-dp-attention \
     --moe-a2a-backend deepep \
     --enable-dp-lm-head \
     --deepep-mode low_latency \
     --context-length 1048576 \
-    --speculative-draft-lm-head-vp-size 8 \
+    --speculative-draft-lm-head-vp-size "${draft_vp_size}" \
     --page-size 64 \
-    --dsa-prefill-backend flashmla_auto \
+    --dsa-prefill-backend "${dsa_prefill_backend}" \
     --dsa-decode-backend flashmla_kv \
     --quantization compressed-tensors \
     --moe-runner-backend deep_gemm \

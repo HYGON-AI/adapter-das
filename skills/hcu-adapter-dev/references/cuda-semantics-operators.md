@@ -34,3 +34,14 @@ CuTeDSL 融合 norm 的替代需单独审计 residual、gate、weight/bias、sca
 之后回到固定模型请求：保存完整日志、输入和 job 最终状态，确认未 native fallback。一个算子通过仅代表越过该点，后续融合算子失败单独记录；生成质量与性能需要各自证据。清理本次服务并更新项目记录、算子 catalog 与测试范围。
 
 具体包构建、版本、硬件、请求、耗时和源码快照放模型项目记录，避免把单机经验写成 skill 的通用支持承诺。
+
+
+## FP16 残差乘加的编译收缩
+
+上游要求先将乘积落到 FP16 再加 residual 时，C++ 显式 cast 本身不足以证明
+HIP 编译后的中间舍入仍存在。residual_gate_add 的实际反汇编曾出现
+`v_pk_fma_f16`；应同时对拍随机值、特殊存储位型和变输入 Graph，并检查 ISA。
+需要禁止收缩时在该算子的 FP16 factory 私有编译入口追加 `-ffp-contract=off`，
+保留其他编译参数与 dtype；不要全局关闭其他算子的融合。
+保留 cache_once 对象/已有别名，处理安装前已有 FP16 缓存，确认新 flag 进入缓存键。
+具体接入及验收见仓内 `docs/sglang-diffusion-residual-gate.md`。

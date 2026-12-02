@@ -734,6 +734,21 @@ def check_dual_dist_packaging(r):
                "(adapter dist version single source)")
 
 
+def check_cpu_contracts(r):
+    """Every tests/**/test_*.py is classified once in tests/manifests/cpu_contracts.json:
+    'cpu' is what the PR CPU job runs, 'gpu' waits for the GPU lane with a reason.
+    An unclassified new test fails here, so a CPU-runnable file cannot land GPU-only
+    unnoticed (four of the five nightly reds of 2026-12-01 did exactly that)."""
+    try:
+        from tools import cpu_contracts
+        problems = cpu_contracts.findings()
+    except (Exception, SystemExit) as exc:  # a broken manifest is not "no findings"
+        r.fail("cpu-contracts", f"{type(exc).__name__}: {exc}")
+        return
+    for problem in problems:
+        r.fail("cpu-contracts", problem)
+
+
 # ---------------------------------------------------------------------------
 
 
@@ -763,6 +778,7 @@ def main():
     check_impl_naming(r)
     check_layout_ownership(r)
     check_dual_dist_packaging(r)
+    check_cpu_contracts(r)
 
     print(f"l0 gate: scanned {n_py} py / {n_sh} sh / {n_sec} text files")
     for w in r.warns:

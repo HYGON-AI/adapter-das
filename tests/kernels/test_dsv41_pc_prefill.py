@@ -14,7 +14,9 @@ def test_prefill_top512_preserves_multiblock_order(candidate_mask):
     from hcu_adapter.kernels.indexer_prefill_candidates_triton import select_masked_prefill_topk
     from hcu_adapter.kernels.indexer_prefill_wide_topk_triton import select_wide_prefill_topk
     from hcu_adapter.kernels.indexer_topk_post_triton import finish_topk
-    from vllm.model_executor.kernels.attention.dsa.candidate_blocks import apply_candidate_mask
+    # The upstream Triton mask does not compile on the CI image's Triton; the
+    # oracle is its torch transcription (checked against a loop reading).
+    from dsv41_candidate_mask_oracle import apply_candidate_mask
 
     device = 'cuda'
     generator = torch.Generator(device=device).manual_seed(314)
@@ -38,7 +40,7 @@ def test_prefill_top512_preserves_multiblock_order(candidate_mask):
         candidates = torch.randint(-1, width // 8 + 4, (rows, 2048), device=device,
                                    dtype=torch.int32, generator=generator)
         candidates[:, -1] = candidates[:, 0]
-        apply_candidate_mask(expected_scores, starts, ends, candidates, 8)
+        expected_scores = apply_candidate_mask(expected_scores, starts, ends, candidates, 8)
         assert select_masked_prefill_topk(scores, ends, candidates, out, 8)
     else:
         assert select_wide_prefill_topk(scores, starts, ends, out)

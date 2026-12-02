@@ -20,6 +20,11 @@ def _host_model_namespace(source):
     # changes and do not replace the native span/alias/device checks with mocks.
     start = namespace.index('void check_host_query(')
     end = namespace.index('__device__ __forceinline__ int32_t hash_slot')
+    namespace = namespace[:start] + namespace[end:]
+    # The launch planner validates its arguments and asks the device for its
+    # shared-memory limit; it configures launches and is not a device body.
+    start = namespace.index('struct ResidencyLaunchConfig {')
+    end = namespace.index('constexpr int kHashLoadInverse')
     return namespace[:start] + namespace[end:]
 
 
@@ -27,13 +32,15 @@ def test_host_model_extraction_keeps_pure_helpers_without_host_runtime():
     source = (ROOT / 'csrc/hisparse/hisparse_cpp.cu').read_text(encoding='utf-8')
     namespace = _host_model_namespace(source)
     assert 'bool attention_range_fits(' in namespace
+    assert 'constexpr int kHashLoadInverse' in namespace
     for function in ('hash_slot', 'copy_row_warp', 'zero_row_warp',
                      'hisparse_resolve_residency_kernel',
                      'hisparse_gather_plan_kernel', 'hisparse_gather_compact_kernel',
                      'hisparse_invalidate_written_slots_kernel'):
         assert function + '(' in namespace
     for host_only in ('at::Tensor', 'TORCH_CHECK', 'hipError_t',
-                      'mapped_host_pointer(', 'void check_host_query('):
+                      'mapped_host_pointer(', 'void check_host_query(',
+                      'hipDeviceGetAttribute', 'ResidencyLaunchConfig residency_launch_config('):
         assert host_only not in namespace
 
 
@@ -67,6 +74,9 @@ template<class T,class U> T atomicAdd(T* p,U v) {T old=*p;*p+=v;return old;}
 inline int atomicCAS(int* p,int old,int value) {int before=*p;if(before==old)*p=value;return before;}
 inline int atomicMin(int* p,int value) {int old=*p;*p=std::min(old,value);return old;}
 alignas(16) char smem_raw[300000];
+// Per-row global hash tables for the large-union path; nullptr keeps the
+// tables in shared memory.
+int32_t* hash_workspace = nullptr;
 '''
     harness += namespace
     harness += r'''
@@ -84,7 +94,7 @@ void resolve(int rows,int topk,int* indices,int* dgi,int16_t* lru,int* out,
         resolved,valid,swaps_h,swaps_d,counts,out,att,mm,dgi,lru,stats,state,
         state?1:0,1,12,1,64,2,2,topk,4,5,4,5,
         2,source?1:0,source?2:0,source?2:0,
-        2,resident?1:0,resident?2:0,resident?2:0,0,topk,topk,1);
+        2,resident?1:0,resident?2:0,resident?2:0,0,topk,topk,1,hash_workspace);
   }
 }
 int main() {
@@ -96,6 +106,10 @@ int main() {
   assert(!attention_range_fits(12, 2, 1));
   assert(!attention_range_fits(12, 0, 5));
 
+  // hash_size is 5 in resolve(): two int32 tables per row, at most two rows.
+  for(int pass=0;pass<2;++pass) {
+  int32_t workspace[2*2*5]={};
+  hash_workspace = pass ? workspace : nullptr;
   { // hits, unique misses, duplicate references, holes, physical/attention pitch.
     int indices[]={12,20,20,-1},dgi[]={10,11,12,13};int16_t lru[]={0,1,2,3};
     int out[4],mm[4],att[4],res[4],valid[1],sh[4],sd[4],counts[1];
@@ -154,6 +168,8 @@ int main() {
     assert(out[0]==-1 && out[1]==-1 && valid[0]==0 && counts[0]==0);
     assert(mm[0]==0 && mm[1]==0);
   }
+  }
+  hash_workspace = nullptr;
   { // Actual byte-copy kernels, including gaps, out-of-host zero-fill, and masks.
     char host[8*16],hot[6*40];
     for(int i=0;i<128;++i)host[i]=char(i);
@@ -199,6 +215,10 @@ int main() {
   }
 
   for (int physical_block : {64, 256}) {
+   // hash_size is 65 here: one row, two int32 tables.
+   for(int pass=0;pass<2;++pass) {
+    int32_t workspace[2*65]={};
+    hash_workspace = pass ? workspace : nullptr;
     int table[]={1},indices[]={63,-1,64,64,65},request[]={0},source[]={1,2},state[]={0};
     int dgi[64];int16_t lru[64];
     for(int i=0;i<64;++i){dgi[i]=256+i;lru[i]=i;}
@@ -210,7 +230,7 @@ int main() {
     hisparse_resolve_residency_kernel(table,indices,request,source,nullptr,
         resolved,valid,sh,sd,counts,out,attention,mask,dgi,lru,stats,state,
         1,1,4*physical_block,1,1024,1,physical_block,5,64,65,64,256,
-        2,1,2,256,0,0,0,0,0,5,5,1);
+        2,1,2,256,0,0,0,0,0,5,5,1,hash_workspace);
     int want_out[]={physical_block+63,-1,physical_block,physical_block,physical_block+1};
     int want_attention[]={319,256,256,257,-1},want_resolved[]={319,-1,320,320,321};
     assert(std::equal(out,out+5,want_out));
@@ -219,7 +239,9 @@ int main() {
     assert(valid[0]==4 && counts[0]==2 && sh[0]==320 && sh[1]==321);
     assert(sd[0]==physical_block && sd[1]==physical_block+1);
     assert(dgi[0]==320 && dgi[1]==321 && stats[0]==2 && stats[1]==2);
+   }
   }
+  hash_workspace = nullptr;
   for(int block : {64,128,256}) {
     constexpr int width=16;const int pitch=block*width+24,offset=3;
     std::vector<char> host(8*width),actual(offset+4*pitch+17,0x55);

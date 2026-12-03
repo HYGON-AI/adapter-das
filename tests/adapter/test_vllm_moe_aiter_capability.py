@@ -38,7 +38,7 @@ def arguments(**changes):
     return values
 
 
-@pytest.mark.parametrize("architecture", ("gfx928", "gfx92a", "gfx936", "gfx938"))
+@pytest.mark.parametrize("architecture", ("gfx928", "gfx92a", "gfx936", "gfx938", "gfx946"))
 @pytest.mark.parametrize("dtype,activation", (("bf16", "silu"), ("fp16", "gelu")))
 def test_query_carries_real_identity_and_canonical_raw_problem(
     monkeypatch, architecture, dtype, activation

@@ -31,6 +31,9 @@ def _package_source(package, relative):
         return ""
 
 
+SUPPORTED_HCU_ARCHES = frozenset({"gfx928", "gfx92a", "gfx936", "gfx938", "gfx946"})
+
+
 def arch_name():
     """gcnArchName of device 0 ('gfx938:sramecc+:xnack-' -> 'gfx938')."""
     try:
@@ -48,7 +51,7 @@ def arch_name():
 
 
 def has_fp8(arch=None):
-    """gfx938+ BW-class HCUs carry the fp8 matrix unit; gfx936 does not."""
+    """gfx938/gfx946+ HCUs carry the fp8 matrix unit; gfx936 does not."""
     a = arch or arch_name()
     try:
         major = int(a[3:]) if a.startswith("gfx") else 0

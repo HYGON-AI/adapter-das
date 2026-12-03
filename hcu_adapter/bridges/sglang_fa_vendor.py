@@ -678,7 +678,7 @@ def _install_e5m2_backend_guard():
     if not torch.version.hip or hcu_env.resolve("HCU_FA_IMPL")[0] != "vendor":
         return
     arch = hcu_env.arch_name()
-    if arch not in ("gfx928", "gfx936", "gfx938"):
+    if arch not in hcu_env.SUPPORTED_HCU_ARCHES:
         return
     from sglang.srt.arg_groups import overrides
 

@@ -120,7 +120,7 @@ def _fake_torch(*, hip="6.2", available=True, architecture="gfx938"):
     ), accelerator
 
 
-@pytest.mark.parametrize("architecture", ("gfx928", "gfx92a", "gfx936", "gfx938"))
+@pytest.mark.parametrize("architecture", ("gfx928", "gfx92a", "gfx936", "gfx938", "gfx946"))
 @pytest.mark.parametrize("suffix", ("", ":sramecc+:xnack-"))
 def test_hcu_detection_accepts_supported_architectures(architecture, suffix):
     torch_module, _ = _fake_torch(architecture=architecture + suffix)
@@ -130,6 +130,16 @@ def test_hcu_detection_accepts_supported_architectures(architecture, suffix):
     assert result.detected is True
     assert result.architecture == architecture
     assert result.reason == ""
+
+
+def test_hcu_env_fp8_capability_admits_gfx946():
+    from hcu_adapter.infra import hcu_env
+
+    assert "gfx946" in hcu_env.SUPPORTED_HCU_ARCHES
+    assert hcu_env.has_fp8("gfx946") is True
+    assert hcu_env.has_fp8("gfx938") is True
+    assert hcu_env.has_fp8("gfx936") is False
+    assert hcu_env.has_fp8("gfx92a") is False
 
 
 def test_hcu_detection_rejects_non_hip_without_querying_a_device():

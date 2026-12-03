@@ -37,6 +37,18 @@ def _check(status, operation):
         raise RuntimeError(f'{operation} failed with HIP error {status}')
 
 
+@lru_cache(maxsize=1)
+def runtime_identity():
+    """Return the mapped HIP library's real basename and runtime API version."""
+    runtime = _runtime()
+    query = runtime.hipRuntimeGetVersion
+    query.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    query.restype = ctypes.c_int
+    version = ctypes.c_int()
+    _check(query(ctypes.byref(version)), "hipRuntimeGetVersion")
+    return Path(runtime._name).resolve().name, version.value
+
+
 def device_attribute(attribute, device=None):
     runtime = _runtime()
     if device is None:

@@ -428,3 +428,20 @@ cannot see this guard and will enter the CUDA driver path on HCU.
 
 本次离线检查：bootstrap、multimem、上游AITER MoE bridge和JIT sources共79项通过、16项跳过；显式指定官方SGLang树运行multimem消费者契约，未执行GPU编译或真实collective。L0为GREEN（31条提示，未宣称strict通过），源码/空白检查通过。完整日志在外部实验目录pd-disag/codex-work/upstream-pr-20261116/logs，服务和模型验证仍pending。
 
+## JIT Ninja Child Isolation (2026-11-17)
+
+The official JIT builder invokes `ninja` through a subprocess. When the
+installed Ninja launcher is Python, inheriting the adapter bootstrap can
+load the full GPU runtime inside a compiler helper. V4.1 HiSparse cold-build
+testing reproduced a successful link followed by `rtnl_tc_unregister` at
+helper exit, making the parent reject the build.
+
+`hcu_adapter/features/jit/jit_build_log.py` now gives only the official Ninja module a
+private subprocess facade. Ninja commands reuse the existing TVM-FFI clean
+build environment: no `PYTHONPATH`, and both host selectors set to `none`.
+Parent environment, global `subprocess`, non-Ninja commands, timeout,
+compiler flags, device visibility, failures, and existing builder aliases
+are preserved. No official source file is changed. Regression coverage is
+in `tests/adapter/test_jit_build_log.py`. This does not claim to fix native
+library cleanup in the full model process itself.
+

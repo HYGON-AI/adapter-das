@@ -52,6 +52,15 @@ SGLang 的随机 EAGLE 验收在 CUDA 语义分支导入
 
 ## 三档实现策略
 
+SGLang v0.5.23 的评测基线 `297e54fd10` 将 SwiGLU clamp 移到
+`sglang.kernels.ops.activation.silu_and_mul_clamp`。SwiGLU 桥接同时保留旧
+`moe.dsv4` 入口，并同步已经绑定到官方激活函数的 DeepGEMM 引用。融合补丁
+分别校验两种导入形式，融合条件不满足时沿用对应版本的 clamp 调用。
+
+DSV4 的 RoPE 桥接优先选择新版 `dsv4.norm_rope`，该模块缺失时使用旧版
+`dsv4.elementwise`。Q/K 的 JIT 与 AOT 路由继续由各版本的原生实现选择。
+CPU 回归覆盖两种路径、SwiGLU 融合命中和回退。HCU 数值和 Graph 验收待复跑。
+
 SGLang 的 `deep_gemm.tf32_hc_prenorm_gemm` 缺失出口由独立的
 `hcu_adapter/kernels/sglang_mhc_prenorm_emu.py` 承接，保持上游 split-K
 部分和及平方和布局。等长 split 批量计算，不在 Graph 内展开逐 split

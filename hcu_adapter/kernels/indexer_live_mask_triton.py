@@ -7,10 +7,10 @@ import triton.language as tl
 from .indexer_topk_post_triton import _supported_device
 
 
-@triton.jit
-def _live_flags(Candidates, Ends, Flags, WIDTH: tl.constexpr,
-                 NBLOCKS: tl.constexpr, BLOCK_SIZE: tl.constexpr,
-                 CROW: tl.constexpr, CCOL: tl.constexpr, K: tl.constexpr,
+@triton.jit(do_not_specialize=['WIDTH', 'NBLOCKS', 'CROW', 'CCOL'])
+def _live_flags(Candidates, Ends, Flags, WIDTH, NBLOCKS,
+                 BLOCK_SIZE: tl.constexpr, CROW, CCOL, K: tl.constexpr,
+                 BANK_TILE: tl.constexpr,
                  TILE: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     blocks = tl.cdiv(tl.minimum(tl.load(Ends + row), WIDTH), BLOCK_SIZE)
@@ -19,7 +19,7 @@ def _live_flags(Candidates, Ends, Flags, WIDTH: tl.constexpr,
         col = tile * TILE + lane
         tl.store(Flags + row * (NBLOCKS + 1) + col, 0, col < blocks)
     tl.store(Flags + row * (NBLOCKS + 1) + NBLOCKS, 0)
-    ids = tl.arange(0, triton.next_power_of_2(K))
+    ids = tl.arange(0, BANK_TILE)
     block = tl.load(Candidates + row * CROW + ids * CCOL, ids < K, other=-1)
     block = tl.minimum(block, NBLOCKS)
     tl.debug_barrier()
@@ -27,9 +27,9 @@ def _live_flags(Candidates, Ends, Flags, WIDTH: tl.constexpr,
              (ids < K) & (block >= 0) & ((block < blocks) | (block == NBLOCKS)))
 
 
-@triton.jit
-def _live_mask(X, Ends, Flags, WIDTH: tl.constexpr, XROW: tl.constexpr,
-                NBLOCKS: tl.constexpr, BLOCK_SIZE: tl.constexpr, TILE: tl.constexpr):
+@triton.jit(do_not_specialize=['WIDTH', 'XROW', 'NBLOCKS'])
+def _live_mask(X, Ends, Flags, WIDTH, XROW, NBLOCKS,
+               BLOCK_SIZE: tl.constexpr, TILE: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     end = tl.minimum(tl.load(Ends + row), WIDTH)
     edge = tl.load(Flags + row * (NBLOCKS + 1) + NBLOCKS)
@@ -53,7 +53,8 @@ def mask_decode_candidates(logits, ends, candidates, block_size):
     blocks = triton.cdiv(width, block_size)
     flags = torch.empty((rows, blocks + 1), dtype=torch.uint8, device=logits.device)
     _live_flags[(rows,)](candidates, ends, flags, width, blocks, block_size,
-                         *candidates.stride(), candidates.shape[1], 1024, num_warps=4)
+                         *candidates.stride(), candidates.shape[1],
+                         triton.next_power_of_2(candidates.shape[1]), 1024, num_warps=4)
     sms = torch.cuda.get_device_properties(logits.device).multi_processor_count
     _live_mask[(rows, min(triton.cdiv(width, 1024), triton.cdiv(sms, rows)))](
         logits, ends, flags, width, logits.stride(0), blocks, block_size, 1024, num_warps=4)

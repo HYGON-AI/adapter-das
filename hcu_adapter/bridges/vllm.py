@@ -485,6 +485,11 @@ def _hcu_platform_class() -> type:
 
             validate_config_switches(vllm_config)
             configure_cache_dtype(vllm_config)
+            version = _installed_vllm_version()
+            if version is not None and Version(version).release[:2] == (0, 33):
+                from hcu_adapter.features.dsa.glm_flashmla import configure as configure_glm_flashmla
+
+                configure_glm_flashmla(vllm_config, detect_hcu().architecture)
             _configure_indexer_kv_dtype(vllm_config)
             # Core validates the effective config and chooses its default worker.
             from hcu_adapter.bridges.vllm_moe_aiter import configure_padding_policy
@@ -655,7 +660,11 @@ def hcu_runtime_plugin() -> None:
         install_sparse_indexer()
         from hcu_adapter.bridges.vllm_sparse_flashmla import install as install_sparse_flashmla
 
-        install_sparse_flashmla()
+        if install_sparse_flashmla():
+            from hcu_adapter.features.dsa.glm_flashmla import SUPPORTED_ARCHES, register_model
+
+            if detect_hcu().architecture in SUPPORTED_ARCHES:
+                register_model()
         from hcu_adapter.bridges.vllm_flashmla import install as install_flashmla_prefill
 
         install_flashmla_prefill()

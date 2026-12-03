@@ -15,10 +15,10 @@ import triton.language as tl
 from .indexer_topk_post_triton import _supported_device
 
 
-@triton.jit
+# Eager prefill widths follow live KV and must share compiled kernels.
+@triton.jit(do_not_specialize=['WIDTH', 'PITCH', 'XROW'])
 def _topk_native_scores(X, Scores, Lengths, Offsets,
-                        WIDTH: tl.constexpr, PITCH: tl.constexpr,
-                        XROW: tl.constexpr, BLOCK: tl.constexpr):
+                        WIDTH, PITCH, XROW, BLOCK: tl.constexpr):
     row, block = tl.program_id(0).to(tl.int64), tl.program_id(1)
     col = block * BLOCK + tl.arange(0, BLOCK)
     value = tl.load(X + row * XROW + col, col < WIDTH, other=-float('inf'))
@@ -37,10 +37,9 @@ def _topk_native_scores(X, Scores, Lengths, Offsets,
         tl.store(Offsets + row, 0)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['WIDTH', 'PITCH', 'XROW'])
 def _topk_live_scores(X, Ends, Scores, Offsets,
-                      WIDTH: tl.constexpr, PITCH: tl.constexpr,
-                      XROW: tl.constexpr, BLOCK: tl.constexpr):
+                      WIDTH, PITCH, XROW, BLOCK: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     length = tl.minimum(tl.load(Ends + row), WIDTH)
     if tl.program_id(1) == 0:
@@ -65,10 +64,9 @@ def _radix_key(value):
     return tl.where((bits & 0x7fffffff) > 0x7f800000, 0xffffffff, key).to(tl.uint32)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['WIDTH', 'XROW'])
 def _topk_native_output(X, Indices, Starts, Ends, Out,
-                        WIDTH: tl.constexpr, XROW: tl.constexpr,
-                        K: tl.constexpr):
+                        WIDTH, XROW, K: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     lane = tl.arange(0, K)
     idx = tl.load(Indices + row * K + lane)
@@ -133,7 +131,7 @@ def select_topk_candidates(logits, starts, ends, k, *, valid_lengths=None):
     except ImportError:
         return None
     rows, width = logits.shape
-    pitch = triton.cdiv(width, 4) * 4
+    pitch = max(k, triton.cdiv(width, 4) * 4)
     scores = torch.empty((rows, pitch), dtype=torch.float32, device=logits.device)
     lengths = (torch.empty((rows,), dtype=torch.int32, device=logits.device)
                if valid_lengths is None else valid_lengths)

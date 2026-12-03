@@ -39,9 +39,16 @@ def _native_provider():
     vendor = import_module('flash_mla.flash_mla_interface')
     parameters = inspect.signature(vendor.flash_mla_sparse_fwd).parameters
     names = ('q', 'kv', 'indices', 'sm_scale', 'd_v', 'attn_sink', 'topk_length')
-    if (tuple(parameters) != names or parameters['d_v'].default != 512
-            or parameters['attn_sink'].default is not None
-            or parameters['topk_length'].default is not None):
+    prefix = tuple(parameters.values())[:len(names)]
+    tail = tuple(parameters.values())[len(names):]
+    defaults = {'d_v': 512, 'attn_sink': None, 'topk_length': None}
+    if (tuple(p.name for p in prefix) != names
+            or any(p.kind != inspect.Parameter.POSITIONAL_OR_KEYWORD
+                   or p.default != defaults.get(p.name, inspect.Parameter.empty)
+                   for p in prefix)
+            or any(p.kind not in (inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                  inspect.Parameter.KEYWORD_ONLY)
+                   or p.default is inspect.Parameter.empty for p in tail)):
         raise ValueError('DTK sparse FlashMLA prefill ABI is unsupported')
     decode = inspect.signature(vendor.flash_mla_with_kvcache).parameters
     if not {'q', 'k_cache', 'block_table', 'cache_seqlens', 'head_dim_v',
@@ -113,8 +120,15 @@ def configure_cache_dtype(vllm_config):
     backend = getattr(attention, 'backend', None)
     cache = getattr(vllm_config, 'cache_config', None)
     dtype = getattr(cache, 'cache_dtype', None)
-    if (getattr(backend, 'name', backend) != 'FLASHMLA_SPARSE'
-            or dtype not in ('fp8', 'fp8_e4m3')):
+    if getattr(backend, 'name', backend) != 'FLASHMLA_SPARSE':
+        return
+    if dtype == 'fp8_e5m2':
+        # Core would otherwise canonicalize E5M2 to the packed DS-MLA layout.
+        # The vendor sparse reader interprets its NoPE bytes as E4M3.
+        raise ValueError(
+            'HCU FLASHMLA_SPARSE does not support fp8_e5m2 KV cache; '
+            'fp8_ds_mla uses a different encoding')
+    if dtype not in ('fp8', 'fp8_e4m3'):
         return
     require_available()
     from vllm.model_executor.layers.attention.mla_attention import (

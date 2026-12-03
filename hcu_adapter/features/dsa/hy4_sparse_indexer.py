@@ -243,6 +243,13 @@ class DecodeLayout:
 
 
 def make_paged(provider, layout=None):
+    parameters = inspect.signature(provider).parameters
+    # Older Core kernels have a fixed NORMAL layout and no layout keyword.
+    layout_options = ({'cache_layout': 'NORMAL'}
+        if 'cache_layout' in parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+        else {})
+
     def paged(q, kv_cache, weights, context_lens, block_tables,
               schedule_metadata, max_model_len, indices=None):
         if q[1] is not None or indices is not None:
@@ -252,7 +259,7 @@ def make_paged(provider, layout=None):
         if weights.shape[0] != q[0].shape[0] * q[0].shape[1]:
             raise ValueError('HY4 paged indexer Q and weights have different padded row counts')
         return provider(q[0], kv_cache, weights, context_lens, block_tables,
-                        max_model_len, cache_layout='NORMAL')
+                        max_model_len, **layout_options)
     return paged
 
 

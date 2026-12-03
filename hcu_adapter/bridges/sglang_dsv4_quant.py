@@ -9,6 +9,7 @@ comments (glue-numerics strips comments only).
 from __future__ import annotations
 
 import logging
+from importlib import import_module
 
 
 def install(_he=None) -> None:
@@ -56,27 +57,26 @@ def install(_he=None) -> None:
             exc_info=True,
         )
 
-    # DSV4/GLM-5.2-DSA fused q/k norm+rope: upstream elementwise module
-    # routes on module-level `_is_hip`/`_is_xpu` constants frozen at import.
-    # Under the is_cuda seam both read False -> the CUDA JIT arm
-    # (main_norm_rope.cuh) compiles for gfx938 and fails (__shfl_xor_sync,
-    # __syncwarp, HIP vector decompose). The HIP arms are exactly what HCU
-    # wants: plain rope falls to the upstream triton kernel; q/k norm_rope
-    # call torch.ops.sgl_kernel.dsv4_* which the DTK AOT wheel ships as real
-    # kernels. Flip the constants on the module (import-time rebind; the
-    # loader may not even have imported it yet, so also pre-import to be
-    # sure). The FP4-indexer arm keeps its loud CUDA-only raise (we don't
-    # enable enable_deepseek_v4_fp4_indexer).
+    # DSV4/GLM-5.2-DSA RoPE dispatch uses module-level platform flags.
+    # The current norm_rope module owns those flags after the split from
+    # elementwise. Its HIP-specific branches are selected under the CUDA seam,
+    # while Q/K JIT and AOT selection remains defined by each host version.
     try:
         # 替代档: sgl_kernel dsv4_*（DTK AOT；本处仅 rebind 模块常量）
-        import sglang.kernels.ops.attention.dsv4.elementwise as _dsew
+        norm_rope_path = "sglang.kernels.ops.attention.dsv4.norm_rope"
+        try:
+            norm_rope = import_module(norm_rope_path)
+        except ModuleNotFoundError as exc:
+            if exc.name != norm_rope_path:
+                raise
+            norm_rope = import_module("sglang.kernels.ops.attention.dsv4.elementwise")
         from sglang.srt.utils import common as _seam_common  # noqa: F401
 
-        _dsew._is_hip = True
-        _dsew._is_xpu = False
+        norm_rope._is_hip = True
+        norm_rope._is_xpu = False
         logging.getLogger("hcu.adapter").info(
-            "HCU adapter: DSV4 norm_rope elementwise routed to HIP arms"
-            " (triton rope + dsv4_* AOT kernels)"
+            "HCU adapter: DSV4 norm_rope HIP routing enabled in %s",
+            norm_rope.__name__,
         )
     except Exception:
         logging.getLogger("hcu.adapter").warning(

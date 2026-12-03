@@ -19,6 +19,7 @@ from sgl_kernel.elementwise import (
     gelu_and_mul,
     gelu_quick,
     gelu_tanh_and_mul,
+    rope_fp4_fake_quant,
     silu_and_mul,
     silu_and_mul_clamp,
 )
@@ -137,6 +138,7 @@ __all__ = [
     "concat_mla_k",
     "concat_mla_absorb_q",
     "copy_to_gpu_no_ce",
+    "rope_fp4_fake_quant",
     # layernorm
     "rmsnorm",
     "fused_add_rmsnorm",

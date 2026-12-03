@@ -51,7 +51,9 @@
   hip 头包含，逐字，出处见文件头注释；完整 utils.h 的 FP8 段 gfx942
   门控不兼容 gfx936，不引入）。
   同模式的历史逐字引入一并补登记：`csrc/attention/merge_attn_states.cu`、
-  `include/pytorch_extension_utils_rocm.h`。
+  `include/pytorch_extension_utils_rocm.h`；以及 `csrc/kvcacheio/transfer.cu`
+  （上游 `python/sglang/kernels/aot/csrc/kvcacheio/transfer.cu` 逐字引入，
+  仅指向最小 `WARP_SIZE` 节选 `include/kvcacheio_utils.h`）。
 - HYGON 修改：仅文件头加出处注释；构建经 `setup_hip.py -DUSE_ROCM=1`。
 
 ### sglang-das fork（Apache-2.0，sglang 衍生）
@@ -70,6 +72,12 @@
     geometry 与源一致，接口扩展（见该文件 docstring 与文件头 Modified by）。
   - `hcu_adapter/aiter_moe.py`——按 fork `fused_experts_impl_aiter` 配方
     重实现的桥接层（非逐字拷贝）。
+
+### SGLang-DAS DSV4.1 unpacked INT8 projection（Apache-2.0）
+
+- 来源：[HYGON-AI/sglang-das@10bfb0c23f](https://github.com/HYGON-AI/sglang-das/blob/10bfb0c23fc30a77ea083233947d1d428a82bb3b/python/sglang/kernels/aot/csrc/gemm/int8_gemm_kernel.cu)，文件最后修改提交 `806b89bf85b9dd5ca37e4515f0415fbac9351e3d`。
+- 本地文件 `csrc/gemm/dsv41_int8_hip.cu` 保留原 SGLang Team 版权与 Apache-2.0 声明。
+- 提取 unpacked HIP 的 quantize、INT8→INT32 GEMM、scale 闭包和原 schema。注册域改为 `hcu_dsv41_int8`，由 `setup_hip.py` 编入常规 HIP wheel。量化保留 `1e-10` absmax 下界及 `roundf` 半整数向远离零舍入，对 vLLM 原生量化存在已知差异。
 
 ### lmslim（HYGON 内部量化算子库，DTK wheel 分发，非公开开源项目）
 

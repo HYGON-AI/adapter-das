@@ -59,7 +59,10 @@ def test_repeated_install_preserves_dispatch_and_candidate_arm(monkeypatch, lega
     if legacy:
         for mod in (add_norm, lb_exit, lb_fusion):
             mod.apply_flashinfer_allreduce_fusion = lambda batch_size: False
-    monkeypatch.setattr(ar_norm_aiter.hcu_env, "resolve", lambda name: ("aiter", None))
+    # The service-state log filter resolves HCU_ADAPTER_LOG from inside
+    # LOG.warning, with keyword-only arguments; the stub must accept them.
+    monkeypatch.setattr(ar_norm_aiter.hcu_env, "resolve",
+                        lambda name, **kwargs: ("aiter", None))
     registrations = []
     monkeypatch.setattr(ar_norm_aiter, "register", lambda *args, **kwargs: registrations.append((args, kwargs)))
 
@@ -130,7 +133,7 @@ def test_deferred_admission_preserves_host_lifecycle(monkeypatch, case):
     monkeypatch.setitem(sys.modules, distributed.__name__, distributed)
     monkeypatch.setattr(ar_norm_aiter, "_installed", False)
     monkeypatch.setattr(ar_norm_aiter.hcu_env, "resolve",
-                        lambda name: ("stock" if case == "stock" else "aiter", None))
+                        lambda name, **kwargs: ("stock" if case == "stock" else "aiter", None))
 
     def register(*args, **kwargs):
         if case == "register-failure":

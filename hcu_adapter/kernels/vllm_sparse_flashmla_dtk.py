@@ -80,6 +80,21 @@ def _pcp_query_rows(cfg):
     return local_profile_tokens(cfg) if matches(cfg) else None
 
 
+def _glm_current_stream_topk(logical_topk, metadata, *, block_stride_rows, return_valid_counts):
+    from vllm.v1.attention.backends.mla.sparse_utils import (
+        triton_convert_req_index_to_global_index,
+    )
+    return triton_convert_req_index_to_global_index(
+        metadata.req_id_per_token[:logical_topk.shape[0]],
+        metadata.block_table,
+        logical_topk,
+        BLOCK_SIZE=metadata.block_size,
+        BLOCK_STRIDE_ROWS=block_stride_rows,
+        NUM_TOPK_TOKENS=logical_topk.shape[1],
+        return_valid_counts=return_valid_counts,
+    )
+
+
 def build_backend(vendor):
     from vllm.model_executor.layers.attention.sparse_mla_attention import SparseMLACommonImpl
     from vllm.models.hy_v4.nvidia.flashmla_sparse import (
@@ -100,6 +115,37 @@ def build_backend(vendor):
             FlashMLASparseImpl.__init__, _pcp_query_rows)
 
     class HcuSparseFlashMLAImpl(NativeImpl, HcuQueryCapacityImpl, HcuIndexCapacityImpl):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            from vllm.config import get_current_vllm_config
+            cfg = get_current_vllm_config()
+            parallel = cfg.parallel_config
+            self._glm_current_stream = (
+                cfg.model_config is not None
+                and cfg.model_config.hf_text_config.model_type == "glm_moe_dsa"
+                and cfg.cache_config.cache_dtype == "fp8_ds_mla"
+                and cfg.attention_config.hisparse_config is None
+                and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
+            )
+            if self._glm_current_stream:
+                # Use Core's per-layer synchronous conversion for the same
+                # logical top-k. No cross-stream Event enters Dynamo's graph.
+                self.group_conversion_decode_only = True
+                self.index_group = None
+
+        def _convert_logical_to_physical_topk(
+            self, logical_topk_indices, attn_metadata, *, block_stride_rows, return_valid_counts
+        ):
+            if not self._glm_current_stream:
+                return super()._convert_logical_to_physical_topk(
+                    logical_topk_indices, attn_metadata,
+                    block_stride_rows=block_stride_rows, return_valid_counts=return_valid_counts,
+                )
+            return _glm_current_stream_topk(
+                logical_topk_indices, attn_metadata,
+                block_stride_rows=block_stride_rows, return_valid_counts=return_valid_counts,
+            )
+
         # DTK reports the key-only LSE with sinks. Do not advertise the native
         # CUDA DCP merge until its single-sink normalization is restored.
         supports_dcp = False

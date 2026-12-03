@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
+from importlib import import_module
 
 
 def install(_he=None) -> None:
@@ -33,7 +35,17 @@ def install(_he=None) -> None:
             # 替代档: sgl_kernel.elementwise.silu_and_mul_clamp（本处 replug）
             import sglang.kernels.ops.moe.dsv4 as _dsv4
 
-            _dsv4.silu_and_mul_clamp = _ew.silu_and_mul_clamp
+            activation_path = "sglang.kernels.ops.activation.silu_and_mul_clamp"
+            try:
+                activation = import_module(activation_path)
+            except ModuleNotFoundError as exc:
+                if not exc.name or not (
+                    exc.name == activation_path or activation_path.startswith(exc.name + ".")
+                ):
+                    raise
+                activation = None
+            else:
+                previous = activation.silu_and_mul_clamp
             import sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe as _fm
 
             # The swiglu-clamp assert lives in _fused_moe_kernel_sequence
@@ -63,11 +75,9 @@ def install(_he=None) -> None:
                 _src = "\n".join(_lines).replace(
                     _old, "assert _is_cuda or _is_xpu or _is_hip, (", 1
                 )
-                exec(compile(_src, _fm.__file__, "exec"), _fm.__dict__)
-                if _old in inspect.getsource(getattr(_fm, _name)):
-                    raise RuntimeError(
-                        "swiglu-clamp assert relax did not land"
-                    )
+                compiled = {}
+                exec(compile(_src, _fm.__file__, "exec"), _fm.__dict__, compiled)
+                setattr(_fm, _name, compiled[_name])
                 _patched = True
                 break
             if not _patched:
@@ -75,6 +85,15 @@ def install(_he=None) -> None:
                     "upstream fused_moe swiglu-clamp assert not found in"
                     " any candidate helper (source drift?)"
                 )
+            _dsv4.silu_and_mul_clamp = _ew.silu_and_mul_clamp
+            if activation is not None:
+                def silu_and_mul_clamp(input, output, swiglu_limit):
+                    return _ew.silu_and_mul_clamp(input, output, swiglu_limit)
+
+                activation.silu_and_mul_clamp = silu_and_mul_clamp
+                deep_gemm = sys.modules.get("sglang.srt.layers.moe.moe_runner.deep_gemm")
+                if getattr(deep_gemm, "silu_and_mul_clamp", None) is previous:
+                    deep_gemm.silu_and_mul_clamp = silu_and_mul_clamp
             logging.getLogger("hcu.adapter").info(
                 "HCU adapter: DSV4 swiglu-clamp MoE activation routed to"
                 " adapter triton (silu_and_mul_clamp)"

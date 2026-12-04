@@ -78,6 +78,16 @@ L1.5 v2/代表矩阵的下列 HCU 计数是**拆分前兼容快照的历史证�
 本轮完整矩阵原始报告、逐 case outcomes 和源码归档保存在仓库外，证据包
 SHA256 为 `558624986541b8436dd960f49aa01c3ce17f5f8d63bd599bff038061438118bd`。
 社区固定 commit 为 `baa9befa381511cd4d56f83980951e5a45fffc6d`。
+
+每个 SGLang 发布版有一份绑定清单：`tests/manifests/l15_v0522.json` 是矩阵默认，
+`l15_v0523.json` 与 `l15_v100.json` 分别绑定 v0.5.23 和 v1.0.0（v0.5.22 的 exact
+nodeid 快照与它共用同一绑定）。对非默认版本的源码树运行就绪门时，用
+`L15_UPSTREAM_MANIFEST=tests/manifests/<清单>` 指定绑定，例如
+`L15_UPSTREAM_MANIFEST=tests/manifests/l15_v100.json bash ci/l15_readiness_gate.sh /path/to/sglang`；
+`ci/l16_model_readiness_gate.sh` 与 `ci/l1_gpu_gate.sh` 的五家族段读取同一变量，
+`tools.l15_upgrade_check` 对应 `--upstream-manifest`。绑定哈希取发布 tag 的 git blob
+字节（LF）：2026-11-20 起 v0.5.22 清单曾被 autocrlf 检出的 CRLF 哈希覆盖，Linux
+源码树一律 binding mismatch；现已恢复，并由 `tests/adapter/test_l15_bindings.py` 钉死。
 L1.6 候选 `bb3e4f3` 的五类 dummy 与一个真实 checkpoint 共 12 个 eager/graph
 任务全部通过；真实权重的 8 个资产字节绑定和源码审计通过。该轮 L1.6 证据包
 SHA256 为 `18e165fb9e0cb623da3dbb39bb7a0547a13bc341a4ceedac9cbb79e22c4fa901`。

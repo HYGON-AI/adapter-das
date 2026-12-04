@@ -26,7 +26,7 @@ def routed_face():
     if torch.version.hip is None:
         pytest.skip("DTK AITER route requires HIP")
     from hcu_adapter.features.gdn import gdn_aiter as bridge
-    from sglang.kernels.ops.attention.fla import fused_sigmoid_gating_recurrent as face
+    face = bridge._import_fused_sigmoid_gating_recurrent()
     provider = pytest.importorskip("aiter.ops.triton.fla.fused_sigmoid_gating_recurrent")
     vendor = getattr(provider, "fused_sigmoid_gating_delta_rule_update", None)
     if vendor is None:
@@ -323,7 +323,7 @@ def test_explicit_verify_rollback_in_fresh_sglang_process():
     env.pop("_HCU_ADAPTER_ACTIVE_HOST", None)
     script = """
 from hcu_adapter.features.gdn import gdn_aiter as bridge
-from sglang.kernels.ops.attention.fla import fused_sigmoid_gating_recurrent as face
+face = bridge._import_fused_sigmoid_gating_recurrent()
 fn = face.fused_sigmoid_gating_delta_rule_update
 assert not hasattr(fn, bridge._VERIFY_MARKER)
 assert bridge._VERIFY_DISPATCH not in fn.__globals__

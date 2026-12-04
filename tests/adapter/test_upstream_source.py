@@ -144,11 +144,12 @@ def test_green_component_cannot_hide_source_mutation(tree, tmp_path, monkeypatch
     adapter = tmp_path.with_name(tmp_path.name + "-adapter")
     (adapter / "tests").mkdir(parents=True)
     (adapter / "tests/worker.py").write_text("def test_ok(): pass\n")
-    (adapter / "tests/binding.json").write_text("{}")
+    (adapter / "tests/manifests").mkdir()
+    (adapter / "tests/manifests/binding.json").write_text("{}")
     output = adapter / "result.json"
     node = "tests/worker.py::test_ok"
     document = {
-        "manifest_id": "fixture", "upstream_manifest": "tests/binding.json",
+        "manifest_id": "fixture", "upstream_manifest": "tests/manifests/binding.json",
         "defaults": {"timeout": 30}, "families": [
             {"id": "dense", "cases": [
                 {"id": "fixture", "kind": "adapter-pytest", "nodeid": node},

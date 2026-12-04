@@ -332,6 +332,10 @@ TEXT_PATCH_ALLOWLIST = {
     # kDLCUDA; ROCm tensors arrive as kDLROCM (upstream's own kDLGPU
     # indirection in utils.cuh exists for this reason). Six identical sites.
     ("platform_detect", "        .with_device<kDLCUDA>(device)"),
+    # mamba/causal_conv1d.cuh host side: SymbolicDevice is pinned to kDLCUDA
+    # in both entry points; same class as concat_mla above, rewritten to the
+    # kDLGPU indirection (sglang v1.0.0 reaches this kernel from Mamba2).
+    ("platform_detect", "  device_sym.set_options<kDLCUDA>();"),
     # gemm/dot_product.cuh: bf16 dot-product accumulation decomposes
     # fp32x2_t (HIP float2, anonymous union) — third site of the same ABI
     # fact after rope.cuh / fused_store_index_cache.cuh. .x/.y member reads.

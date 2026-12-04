@@ -97,6 +97,7 @@ HCU_ADAPTER_HOST=none python3 ci/upstream_diff.py /path/to/sglang \
 HIP_VISIBLE_DEVICES=0 CUDA_VISIBLE_DEVICES=0 HCU_ADAPTER_HOST=none \
   python3 -m tools.l15_upgrade_check --up-tree /path/to/sglang \
   --baseline-ref <old-commit> --candidate-ref <new-commit> \
+  --upstream-manifest tests/manifests/<候选发布版绑定清单>.json \
   --checkpoint /path/to/local-real-checkpoint
 ```
 
@@ -111,6 +112,11 @@ checkpoint 的 eager/graph 冒烟。任何阶段失败停止；每次删除旧�
 拒绝错误 artifact 或其他 upstream commit 的绿色报告。只有全部实际通过才
 写 `ready=true`。`--audit-only` 只生成静态报告，始终保留 `ready=false`。
 版本升级后应审查并更新矩阵及其绑定 manifest，而不是跳过指纹检查。
+候选树不是矩阵默认的 v0.5.22 时，先为该发布版登记绑定清单
+（`tests/manifests/l15_v<版本>.json`，两文件 sha256 取自 tag 的 git blob，
+`git cat-file blob <tag>:python/pyproject.toml | sha256sum`），再用
+`--upstream-manifest` 指定；组件门与模型冒烟两个 GPU 阶段都按该清单绑定。
+`l15_v0523.json`（v0.5.23）与 `l15_v100.json`（v1.0.0）已登记。
 静态漂移经审查且适配修复后，可用 `--reviewed-drift <已审查的对账JSON>`
 显式接受该份差异；工具核对 baseline、candidate 和完整 changes 精确一致，
 拒绝旧版本或其他变更的报告，并在 verdict 记录接受来源。该选项仍强制执行

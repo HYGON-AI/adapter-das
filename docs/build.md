@@ -117,8 +117,9 @@ pip install "$(ls -t dist/hcu_adapter-*.whl | head -1)[sglang-runtime,sglang-dif
 - 三个 extra 的分工：`sglang-runtime` 官方 sglang 运行时、`sglang-diffusion`
   扩散入口、`hcu-runtime` DTK vendor 栈（aiter/flash_attn/deep_ep/nixl/vllm 等）。
 - `hcu-runtime` 另有三个可独立安装的子 extra：`hcu-runtime-kernels`
-  （aiter/flash_attn/deepgemm 等内核）、`hcu-runtime-serve`（vllm/tilelang/
-  lmcache/mooncake/nixl）、`hcu-runtime-aux`（torchvision/torchaudio）。
+  （aiter/flash_attn/deepgemm/sageattention-das 等内核）、`hcu-runtime-serve`
+  （vllm/tilelang/lmcache/mooncake/nixl）、`hcu-runtime-aux`（torchvision/
+  torchaudio）。
   `hcu-runtime` 通过自引用这三个子 extra 组合，包清单只在子 extra 维护一处
   （L0 校验组合关系）。镜像构建按子 extra 分 `RUN` 层、最后补装
   `hcu-runtime` 收尾，可避免单个 docker layer 超过仓库上限；torch/triton 是

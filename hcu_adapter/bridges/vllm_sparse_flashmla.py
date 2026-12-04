@@ -35,21 +35,42 @@ class _Publication:
     functions: tuple
 
 
+def _validate_sparse_prefill_abi(provider):
+    """Accept the legacy ABI and the audited optional MSA extension only."""
+    parameters = inspect.signature(provider).parameters
+    names = ('q', 'kv', 'indices', 'sm_scale', 'd_v', 'attn_sink', 'topk_length')
+    items = tuple(parameters.values())
+    if tuple(parameters)[:len(names)] != names:
+        raise ValueError('DTK sparse FlashMLA prefill ABI is unsupported')
+    defaults = (inspect.Parameter.empty,) * 4 + (512, None, None)
+    for parameter, default in zip(items[:len(names)], defaults):
+        if (parameter.kind != inspect.Parameter.POSITIONAL_OR_KEYWORD
+                or parameter.default != default):
+            raise ValueError('DTK sparse FlashMLA prefill ABI is unsupported')
+    extra = items[len(names):]
+    if not extra:
+        return
+    # DTK vendor's extended wrapper keeps its sparse path when these options
+    # retain their defaults; no MSA feature is enabled by this Adapter.
+    optional = (
+        ('v', None), ('q_scale', None), ('k_scale', None), ('v_scale', None),
+        ('p_scale', None), ('kv_block_indexes', None), ('block_size', 128),
+        ('causal', False), ('qo_offset', None), ('seqused_k', None),
+        ('page_table', None), ('kv_indices', None), ('cu_seqlens_q', None),
+        ('cu_seqlens_k', None),
+    )
+    if tuple(p.name for p in extra) != tuple(name for name, _ in optional):
+        raise ValueError('DTK sparse FlashMLA optional ABI is unsupported')
+    for index, (parameter, (_, default)) in enumerate(zip(extra, optional)):
+        kind = (inspect.Parameter.POSITIONAL_OR_KEYWORD if index == 0
+                else inspect.Parameter.KEYWORD_ONLY)
+        if parameter.kind != kind or parameter.default != default:
+            raise ValueError('DTK sparse FlashMLA optional ABI is unsupported')
+
+
 def _native_provider():
     vendor = import_module('flash_mla.flash_mla_interface')
-    parameters = inspect.signature(vendor.flash_mla_sparse_fwd).parameters
-    names = ('q', 'kv', 'indices', 'sm_scale', 'd_v', 'attn_sink', 'topk_length')
-    prefix = tuple(parameters.values())[:len(names)]
-    tail = tuple(parameters.values())[len(names):]
-    defaults = {'d_v': 512, 'attn_sink': None, 'topk_length': None}
-    if (tuple(p.name for p in prefix) != names
-            or any(p.kind != inspect.Parameter.POSITIONAL_OR_KEYWORD
-                   or p.default != defaults.get(p.name, inspect.Parameter.empty)
-                   for p in prefix)
-            or any(p.kind not in (inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                                  inspect.Parameter.KEYWORD_ONLY)
-                   or p.default is inspect.Parameter.empty for p in tail)):
-        raise ValueError('DTK sparse FlashMLA prefill ABI is unsupported')
+    _validate_sparse_prefill_abi(vendor.flash_mla_sparse_fwd)
     decode = inspect.signature(vendor.flash_mla_with_kvcache).parameters
     if not {'q', 'k_cache', 'block_table', 'cache_seqlens', 'head_dim_v',
             'tile_scheduler_metadata', 'is_fp8_kvcache', 'indices',

@@ -146,11 +146,15 @@ def test_swiglu_bridge_binds_the_moved_clamp_with_the_host_keyword(
 
 
 @pytest.mark.parametrize("module", ("norm_rope", "elementwise"))
-def test_norm_rope_bridge_routes_the_host_module(fake_module, module):
+def test_norm_rope_bridge_routes_the_host_module(fake_module, monkeypatch, module):
     dsv4_features = fake_module("hcu_adapter.features.dsv4")
     for name in ("dsv4_silu_fused_quant", "dsv4_mhc_stats", "dsv4_sparse_triton_gates"):
         setattr(dsv4_features, name, Mock())
     fake_module("sglang.srt.utils.common")
+    if module == "elementwise":
+        # When running against sglang v0.5.23/v1.0.0, real norm_rope is already
+        # in sys.modules; remove it so the legacy elementwise fallback executes.
+        monkeypatch.delitem(sys.modules, f"{ROPE}.norm_rope", raising=False)
     owner = fake_module(f"{ROPE}.{module}")
     owner._is_hip, owner._is_xpu = False, True
 

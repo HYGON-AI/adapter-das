@@ -33,12 +33,15 @@ def _run_required_case(case_class, method_name, reason, source):
                  if isinstance(node, ast.ClassDef) and node.name == case_class.__name__)
     method = next(node for node in owner.body
                   if isinstance(node, ast.FunctionDef) and node.name == method_name)
-    assert len(method.decorator_list) == 1, "Upstream skip contract changed"
-    decorator = method.decorator_list[0]
-    expected = ast.parse(
-        f"@unittest.skipUnless(is_hip(), {reason!r})\ndef check(self): pass"
-    ).body[0].decorator_list[0]
-    assert ast.dump(decorator) == ast.dump(expected), "Upstream skip contract changed"
+    # sglang v1.0.0 dropped the skip: upstream requires the method itself, so
+    # there is nothing to unwrap; any other decorator is still a drift.
+    if method.decorator_list:
+        assert len(method.decorator_list) == 1, "Upstream skip contract changed"
+        decorator = method.decorator_list[0]
+        expected = ast.parse(
+            f"@unittest.skipUnless(is_hip(), {reason!r})\ndef check(self): pass"
+        ).body[0].decorator_list[0]
+        assert ast.dump(decorator) == ast.dump(expected), "Upstream skip contract changed"
     original = getattr(case_class, method_name)
     if getattr(original, "__unittest_skip__", False):
         assert original.__unittest_skip_why__ == reason

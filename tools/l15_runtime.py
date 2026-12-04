@@ -220,7 +220,8 @@ print('L15_RUNTIME ' + json.dumps({
     # design; its load evidence is asserted in the probe instead of an
     # origin-path check.
     runtime.update(adapter=git_stamp(adapter_root), upstream=git_stamp(up_tree),
-                   binding_files=hashes, source_integrity=integrity)
+                   binding_files=hashes, source_integrity=integrity,
+                   binding_manifest=Path(binding_manifest).resolve().as_posix())
     runtime["host"] = host
     return runtime
 

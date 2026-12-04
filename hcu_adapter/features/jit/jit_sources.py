@@ -27,6 +27,7 @@ _LOCK = threading.RLock()
 _TRANSFORMS = (
     "jit_rope", "jit_store_cache", "jit_ptgq", "jit_dpskmeta",
     "jit_quant_fp8", "jit_warp", "jit_concat_mla", "jit_dot_product",
+    "jit_mamba_conv",
 )
 _MARKER = "_hcu_jit_input_binding"
 _DISPATCH = "_hcu_jit_input_dispatch"
@@ -37,10 +38,23 @@ def _digest(data):
 
 
 def _community_root(root):
-    """The community checkout root (nearest ancestor containing .git)."""
+    """The community tree root confining in-repo header symlinks.
+
+    Prefer the nearest ancestor containing ``.git``; for non-git checkouts or
+    installed packages (tarball/wheel/synced tree), confine symlinks to the
+    owning ``sglang/kernels`` package root so ``jit/include/...`` links into
+    sibling ``aot/include/...`` (sglang v1.0.0 gguf headers) stay permitted
+    while arbitrary escapes are still refused.
+    """
     for candidate in (root, *root.parents):
         if (candidate / ".git").exists():
             return candidate
+    if (
+        root.name == "jit"
+        and root.parent.name == "kernels"
+        and (root.parent / "__init__.py").is_file()
+    ):
+        return root.parent
     return root
 
 

@@ -440,3 +440,18 @@ Metadata uses no hardware subgroup collectives; software copy groups are not
 warp32 assertions. Resolve mapped pinned-host aliases and preserve async lifetime.
 Carry #69057 valid-front packing for counts+attention on both resident-only and
 swap paths without migrating the newer owner ABI. DFly and Graph stay unqualified.
+
+
+For sparse FlashMLA provider drift, compare the vendor wrapper's actual sparse
+branch before admitting optional MSA parameters. Retain the exact sparse prefix,
+defaults and parameter kinds; accept only the audited optional tail, reject
+unknown/required additions, and keep public backend ownership and kill switches.
+Run both signature negatives and the real BF16/packed-FP8 changed-input Graph
+checks; an ABI repair does not qualify a GLM/HY4 model or its accuracy.
+
+For Core DSA consumers, trace direct free-function calls as well as CustomOp
+instances. An OOT class does not cover a bypassing fused attention method.
+Bind only a private consumer namespace at construction, retain the original
+capture decorator and Core top-k/metadata, and reject foreign consumers. Check
+actual paged-provider signatures: the official Triton launcher has no vendor
+cache_layout keyword. Test native prefill, ragged MTP and changed-input Graph.

@@ -451,11 +451,18 @@ if [ -n "$UP_TREE" ] && [ "$L15_UPSTREAM_MODE" != "off" ]; then
         family_out="$L15_RESULT_ROOT/family-$(date +%Y%m%dT%H%M%S)-$$.json"
         echo "L1: === l15_family_matrix ($L15_FAMILY_MATRIX_MODE, families=$L15_FAMILY_MATRIX_FAMILIES) ==="
         family_rc=0
+        # A tree of another SGLang release than the matrix's default binding
+        # names its binding manifest through L15_UPSTREAM_MANIFEST.
+        family_binding=()
+        if [ -n "${L15_UPSTREAM_MANIFEST:-}" ]; then
+            family_binding=(--upstream-manifest "$L15_UPSTREAM_MANIFEST")
+        fi
         env HCU_DEEPGEMM_BRIDGE=1 PYTHONPATH="$ROOT:$UP_TREE/python" \
             python3 tools/l15_family_matrix.py run \
                 --up-tree "$UP_TREE" \
                 --adapter-root "$ROOT" \
                 --families "$L15_FAMILY_MATRIX_FAMILIES" \
+                "${family_binding[@]}" \
                 --out "$family_out" || family_rc=$?
         if [ "$family_rc" -eq 0 ]; then
             echo "L1: l15_family_matrix PASS (artifact=$family_out)"

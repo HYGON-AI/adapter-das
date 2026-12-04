@@ -141,10 +141,30 @@ def _env(up_tree: Path, adapter_root: Path) -> dict[str, str]:
     return test_env(up_tree, adapter_root)
 
 
-def run(document: Mapping[str, Any], up_tree: Path, adapter_root: Path, selected: set[str], out: Path) -> bool:
+def _binding_manifest(adapter_root: Path, relative: Any) -> Path:
+    """Resolve the upstream binding manifest inside the adapter checkout.
+
+    Each SGLang release tree has its own binding manifest under
+    tests/manifests/ (the same directory validate() confines the matrix's
+    upstream_manifest to); a path outside it is refused so a run can never be
+    bound by a file the repository does not carry.
+    """
+    binding = _contained(adapter_root, relative)
+    try:
+        binding.relative_to((adapter_root / "tests" / "manifests").resolve())
+    except ValueError as exc:
+        raise MatrixError(f"upstream_manifest: binding manifests live under tests/manifests/: {relative}") from exc
+    return binding
+
+
+def run(document: Mapping[str, Any], up_tree: Path, adapter_root: Path, selected: set[str], out: Path,
+        binding_manifest: Any = None) -> bool:
     if not selected or selected - FAMILIES:
         raise MatrixError("select at least one valid family")
-    binding = _contained(adapter_root, document["upstream_manifest"])
+    # The matrix's own upstream_manifest binds its default tree; another release
+    # tree selects its binding explicitly instead of editing the shared cases.
+    binding = _binding_manifest(
+        adapter_root, document["upstream_manifest"] if binding_manifest is None else binding_manifest)
     runtime = preflight(up_tree, adapter_root, binding)
     env = _env(up_tree, adapter_root)
     timeout = int(document["defaults"]["timeout"])
@@ -190,7 +210,9 @@ def run(document: Mapping[str, Any], up_tree: Path, adapter_root: Path, selected
             print(f"L1.5 matrix: {family['id']}/{case['id']} {'PASS' if passed else 'FAIL'}")
     integrity = audit_source(up_tree, runtime["upstream"]["commit"])
     all_passed = all_passed and integrity["passed"]
-    artifact = {"schema_version": 1, "artifact": "l15-family-matrix-run", "manifest_id": document["manifest_id"], "runtime": runtime, "families": sorted(selected), "passed": all_passed, "results": results, "source_integrity_after": integrity}
+    artifact = {"schema_version": 1, "artifact": "l15-family-matrix-run", "manifest_id": document["manifest_id"],
+                "upstream_manifest": binding.relative_to(adapter_root.resolve()).as_posix(),
+                "runtime": runtime, "families": sorted(selected), "passed": all_passed, "results": results, "source_integrity_after": integrity}
     out.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{out.name}.", dir=str(out.parent))
     try:
@@ -213,6 +235,8 @@ def main() -> int:
     parser.add_argument("command", choices=("validate", "run"))
     parser.add_argument("--manifest", type=Path, default=Path("tests/manifests/l15_family_matrix_v1.json"))
     parser.add_argument("--up-tree", type=Path)
+    parser.add_argument("--upstream-manifest", type=Path,
+                        help="binding manifest for --up-tree when it is not the matrix's default SGLang release")
     parser.add_argument("--adapter-root", type=Path, default=Path.cwd())
     parser.add_argument("--families", default=",".join(sorted(FAMILIES)))
     parser.add_argument("--out", type=Path, default=Path("results/l15-family-matrix/run.json"))
@@ -229,7 +253,8 @@ def main() -> int:
         unknown = selected - FAMILIES
         if unknown:
             raise MatrixError(f"unknown families: {sorted(unknown)}")
-        return 0 if run(document, args.up_tree.resolve(), args.adapter_root.resolve(), selected, args.out.resolve()) else 1
+        return 0 if run(document, args.up_tree.resolve(), args.adapter_root.resolve(), selected, args.out.resolve(),
+                         args.upstream_manifest) else 1
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         if args.command == "run":
             write_json(args.out.resolve(), {

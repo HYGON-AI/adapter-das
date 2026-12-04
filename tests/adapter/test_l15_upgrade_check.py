@@ -16,7 +16,7 @@ def args(tmp_path):
     return SimpleNamespace(
         up_tree=tmp_path, baseline_ref="baseline", candidate_ref="candidate",
         out=tmp_path / "upgrade.json", checkpoint=tmp_path / "checkpoint",
-        audit_only=False, timeout=30,
+        audit_only=False, timeout=30, upstream_manifest=None,
     )
 
 
@@ -122,3 +122,35 @@ def test_upgrade_invokes_l16_after_components_and_binds_candidate(monkeypatch, a
     monkeypatch.setattr(upgrade, "run_job", job)
     assert upgrade.run(args) is expected
     assert json.loads(args.out.read_text())["ready"] is expected
+
+
+def test_explicit_binding_reaches_both_gpu_stages(monkeypatch, args):
+    from pathlib import Path
+    setup(monkeypatch)
+    binding = Path(upgrade.__file__).resolve().parents[1] / "tests/manifests/l15_v100.json"
+    args.upstream_manifest = binding
+    calls = []
+
+    def job(argv, **kwargs):
+        calls.append(argv)
+        is_model = "tools.l16_model_readiness" in argv
+        Path(argv[argv.index("--out") + 1]).write_text(json.dumps({
+            "artifact": "l16-model-readiness" if is_model else "l15-family-matrix-run",
+            "passed": True, "runtime": {"upstream": {"commit": "new"}},
+        }))
+        return {"returncode": 0, "timed_out": False}
+
+    monkeypatch.setattr(upgrade, "run_job", job)
+    assert upgrade.run(args)
+    components, models = calls
+    assert components[components.index("--upstream-manifest") + 1] == str(binding)
+    assert models[models.index("--binding-manifest") + 1] == str(binding)
+    assert json.loads(args.out.read_text())["upstream_manifest"] == str(binding)
+
+
+def test_binding_outside_the_repository_manifests_is_refused(monkeypatch, args, tmp_path):
+    setup(monkeypatch)
+    monkeypatch.setattr(upgrade, "run_job", lambda *a, **k: pytest.fail("unexpected GPU job"))
+    args.upstream_manifest = tmp_path / "elsewhere.json"
+    with pytest.raises(ValueError, match="tests/manifests"):
+        upgrade.run(args)

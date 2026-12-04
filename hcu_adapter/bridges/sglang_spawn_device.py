@@ -105,12 +105,19 @@ def _install_function(entry):
 
 def install():
     from hcu_adapter.infra import registry
-    from sglang.srt.utils.common import maybe_reindex_device_id
+    import sglang.srt.utils.common as common
 
-    _install_function(maybe_reindex_device_id)
+    # sglang v1.0.0 moved maybe_reindex_device_id from utils.common to utils.device;
+    # keep utils.common first for v0.5.22 / v0.5.23 backward compatibility.
+    if hasattr(common, "maybe_reindex_device_id"):
+        owner = common
+    else:
+        from sglang.srt.utils import device as owner
+
+    _install_function(owner.maybe_reindex_device_id)
     registry.register(
         "platform_detect", _device_context,
-        target="sglang.srt.utils.common:maybe_reindex_device_id",
+        target=f"{owner.__name__}:maybe_reindex_device_id",
         mechanism=registry.MECH_REBIND,
         detail="parent-scoped spawn hint; logical GPU selected before bootstrap",
     )

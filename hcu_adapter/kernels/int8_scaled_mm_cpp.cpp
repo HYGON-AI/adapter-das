@@ -23,6 +23,14 @@ void check(hipblasStatus_t status) {
 void hip_check(hipError_t status) {
     if(status!=hipSuccess)throw std::runtime_error("HIP failure");
 }
+struct Handle {
+    hipblasLtHandle_t value=nullptr;
+
+    Handle() {check(hipblasLtCreate(&value));}
+    Handle(const Handle&)=delete;
+    Handle& operator=(const Handle&)=delete;
+    ~Handle() {hipblasLtDestroy(value);}
+};
 void save_plan(const std::string& filename,const std::string& solution) {
     // Tuning threads may concurrently publish the same geometry. Each writes
     // a fresh inode before atomically replacing the plan in the same directory.
@@ -47,9 +55,8 @@ struct State {
     std::array<hipblasLtMatrixLayout_t,4> layouts{};
     hipblasLtMatmulAlgo_t algo{};
     bool ready=false,rejected=false,tuned=false;
-    State(int m,int n,int k) {
+    State(hipblasLtHandle_t context,int m,int n,int k) : handle(context) {
       try {
-        check(hipblasLtCreate(&handle));
         check(hipblasLtMatmulDescCreate(&desc,HIPBLAS_COMPUTE_32I,HIP_R_32F));
         hipblasOperation_t ta=HIPBLAS_OP_T,tb=HIPBLAS_OP_N;
         check(hipblasLtMatmulDescSetAttribute(desc,HIPBLASLT_MATMUL_DESC_TRANSA,&ta,sizeof(ta)));
@@ -73,17 +80,17 @@ struct State {
         if(pref)hipblasLtMatmulPreferenceDestroy(pref);
         for(auto layout:layouts)if(layout)hipblasLtMatrixLayoutDestroy(layout);
         if(desc)hipblasLtMatmulDescDestroy(desc);
-        if(handle)hipblasLtDestroy(handle);
     }
     void scales(const void* sa,const void* sw) {
         check(hipblasLtMatmulDescSetAttribute(desc,HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER,&sw,sizeof(sw)));
         check(hipblasLtMatmulDescSetAttribute(desc,HIPBLASLT_MATMUL_DESC_B_SCALE_POINTER,&sa,sizeof(sa)));
     }
-    void run(const hipblasLtMatmulAlgo_t& selected,const void* a,const void* w,void* out,hipStream_t stream) {
+    void run(hipblasLtHandle_t execution_handle,const hipblasLtMatmulAlgo_t& selected,
+             const void* a,const void* w,void* out,hipStream_t stream) {
         // This installed INT8 ABI consumes integer alpha/beta even with FP32
         // token/channel scale pointers. C is INT32 and D is BF16, as in LightOp.
         const int32_t alpha=1,beta=0;
-        check(hipblasLtMatmul(handle,desc,&alpha,w,layouts[0],a,layouts[1],&beta,
+        check(hipblasLtMatmul(execution_handle,desc,&alpha,w,layouts[0],a,layouts[1],&beta,
             out,layouts[2],out,layouts[3],&selected,nullptr,0,stream));
     }
     void tune(const void* a,const void* w,void* out,hipStream_t stream,
@@ -112,6 +119,7 @@ struct State {
         // stream participating in distributed execution. Offline tuning is
         // explicitly requested by the caller and persists its selected name.
         if(!persist) {algo=choices[0].algo;ready=true;return;}
+        Handle tuning_handle;
         hipEvent_t begin=nullptr,end=nullptr;
         hipStream_t tuning_stream=nullptr;
         try {
@@ -125,7 +133,7 @@ struct State {
                 try {
                     hip_check(hipStreamBeginCapture(tuning_stream,hipStreamCaptureModeThreadLocal));
                     capturing=true;
-                    for(int i=0;i<16;++i)run(candidate,a,w,out,tuning_stream);
+                    for(int i=0;i<16;++i)run(tuning_handle.value,candidate,a,w,out,tuning_stream);
                     auto status=hipStreamEndCapture(tuning_stream,&graph);
                     capturing=false;
                     hip_check(status);
@@ -164,7 +172,10 @@ struct State {
             ready=true;tuned=true;
             if(!filename.empty())save_plan(filename,hipblaslt_ext::getSolutionNameFromAlgo(handle,algo));
         } catch(...) {
-            if(tuning_stream)hipStreamDestroy(tuning_stream);
+            if(tuning_stream) {
+                (void)hipStreamSynchronize(tuning_stream);
+                (void)hipStreamDestroy(tuning_stream);
+            }
             if(begin)hipEventDestroy(begin);
             if(end)hipEventDestroy(end);
             throw;
@@ -172,48 +183,87 @@ struct State {
         hipStreamDestroy(tuning_stream);hipEventDestroy(begin);hipEventDestroy(end);
     }
 };
-// Descriptors own no tensors or device scratch. A separate cache for each host
-// thread and device avoids descriptor mutation across concurrent host calls.
-// Streams can share the host descriptor: matmul copies kernel parameters when
-// enqueued, and there is no shared device workspace or cached tensor pointer.
-using Key=std::tuple<int,int,int,int>;
-thread_local std::map<Key,std::unique_ptr<State>> cache;
+// The handle owns a device synchronizer even for zero-workspace algorithms.
+// Keep it on one stream; shapes on that stream retain independent descriptors
+// and algorithm selection. Descriptors are destroyed before the handle.
+struct StreamPlans {
+    Handle handle;
+    std::map<std::tuple<int,int,int>,std::unique_ptr<State>> shapes;
+};
+using StreamKey=std::tuple<int,bool,unsigned long long>;
+thread_local std::map<StreamKey,StreamPlans> streams;
+constexpr int max_explicit_streams=4;
+
+bool can_admit_explicit_stream(int device) {
+    int count=0;
+    for(auto plan=streams.lower_bound({device,true,0});
+        plan!=streams.end() && std::get<0>(plan->first)==device;++plan) {
+        if(++count==max_explicit_streams)return false;
+    }
+    return true;
+}
+
+StreamKey stream_key(int device,hipStream_t stream) {
+    const bool explicit_stream=stream && stream!=hipStreamLegacy && stream!=hipStreamPerThread;
+    unsigned long long id=stream==hipStreamPerThread ? 1 : 0;
+    // An explicit stream's address can be recycled after it is destroyed.
+    if(explicit_stream)hip_check(hipStreamGetId(stream,&id));
+    return {device,explicit_stream,id};
+}
 }
 
 // 0=fallback without touching output; 1=executed; negative=execution failure.
 extern "C" int hcu_int8_lt_run(int m,int n,int k,const void* a,const void* w,
         const void* sa,const void* sw,void* out,void* raw_stream,
         const char* cache_directory,int allow_tune) {
+    // A captured matmul retains its handle's synchronizer. Graph replay can
+    // run on a different stream, so capture must use the original provider.
+    if(!allow_tune)return 0;
     try {
         int device;hip_check(hipGetDevice(&device));
         auto stream=static_cast<hipStream_t>(raw_stream);
-        Key key{device,m,n,k};
+        const auto stream_id=stream_key(device,stream);
+        auto plans=streams.find(stream_id);
+        if(plans==streams.end()) {
+            // Keep the default streams available even after exhausting the
+            // explicit-stream budget. Cached handles may still be in flight.
+            if(std::get<1>(stream_id) && !can_admit_explicit_stream(device))return 0;
+            plans=streams.try_emplace(stream_id).first;
+        }
+        auto& cache=plans->second.shapes;
+        auto key=std::make_tuple(m,n,k);
         auto entry=cache.find(key);
         if(entry==cache.end()) {
-            if(!allow_tune)return 0;
-            entry=cache.emplace(key,std::make_unique<State>(m,n,k)).first;
+            entry=cache.emplace(key,std::make_unique<State>(plans->second.handle.value,m,n,k)).first;
         }
         State& state=*entry->second;state.scales(sa,sw);
         if(state.rejected)return 0;
         if(!state.ready || (allow_tune==2 && !state.tuned)) {
-            if(!allow_tune)return 0;
             const std::string filename=cache_directory && *cache_directory ?
                 std::string(cache_directory)+"/"+std::to_string(m)+"_"+
                 std::to_string(n)+"_"+std::to_string(k)+".plan" : "";
             state.tune(a,w,out,stream,filename,allow_tune==2);
             if(!state.ready) {state.rejected=true;return 0;}
         }
-        state.run(state.algo,a,w,out,stream);return 1;
+        state.run(state.handle,state.algo,a,w,out,stream);return 1;
     } catch(...) {return -1;}
 }
 
 extern "C" int hcu_int8_lt_name(int device,int m,int n,int k,char* output,size_t size) {
     try {
-        auto entry=cache.find(Key{device,m,n,k});
-        if(entry==cache.end() || !entry->second->ready)return 0;
-        State& state=*entry->second;
-        auto name=hipblaslt_ext::getSolutionNameFromAlgo(state.handle,state.algo);
-        if(name.size()+1>size)return -1;
-        std::memcpy(output,name.c_str(),name.size()+1);return 1;
+        const auto key=std::make_tuple(m,n,k);
+        // This legacy query has no stream argument. Search warmed plans on
+        // the requested device, starting with the default stream.
+        for(auto plans=streams.lower_bound({device,false,0});
+            plans!=streams.end() && std::get<0>(plans->first)==device;++plans) {
+            const auto& cache=plans->second.shapes;
+            auto entry=cache.find(key);
+            if(entry==cache.end() || !entry->second->ready)continue;
+            State& state=*entry->second;
+            auto name=hipblaslt_ext::getSolutionNameFromAlgo(state.handle,state.algo);
+            if(name.size()+1>size)return -1;
+            std::memcpy(output,name.c_str(),name.size()+1);return 1;
+        }
+        return 0;
     } catch(...) {return -1;}
 }

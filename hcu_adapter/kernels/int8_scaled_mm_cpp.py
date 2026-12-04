@@ -90,7 +90,7 @@ def try_scaled_mm(a,w,sa,sw,*,tune=False):
     """a[M,K], w[N,K], FP32 token/channel scales; output BF16 or None.
 
     Shape families are bounded by the vendor tile domain, never by one batch
-    size or request length. Unseen capture shapes retain the original provider.
+    size or request length. Graph capture and excess streams use the fallback.
     Pass tune=True only during independent offline tuning; serving reads its
     cached solution or uses the current vendor default without benchmarking.
     """
@@ -110,11 +110,11 @@ def try_scaled_mm(a,w,sa,sw,*,tune=False):
         capturing=torch.cuda.is_current_stream_capturing()
         if tune and (capturing or torch.distributed.is_initialized()):
             raise RuntimeError('INT8 tuning requires independent execution outside graph capture')
-        if capturing and _library.cache_info().currsize==0:return None
+        if capturing:return None
         lib=_library()
         if lib is None:return None
         directory=_plan_directory(lib.plan_root,a.device)
-        allow_tune=0 if capturing else (2 if tune else 1)
+        allow_tune=2 if tune else 1
         out=torch.empty((m,n),device=a.device,dtype=torch.bfloat16)
         result=lib.hcu_int8_lt_run(m,n,k,a.data_ptr(),w.data_ptr(),sa.data_ptr(),sw.data_ptr(),
             out.data_ptr(),torch.cuda.current_stream(a.device).cuda_stream,directory,allow_tune)

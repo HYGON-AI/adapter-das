@@ -212,6 +212,14 @@ BACKEND_CATALOG = {
             "note": "FP8 SHUFFLE scoring, delayed mHC and empty CT linear on the owned eager model."}},
     },
 
+    "vllm_qwen4_ple_checkpoint": {
+        "var": None,
+        "summary": "vLLM Qwen4Exp AMD PLE prefill checkpoint compatibility",
+        "backends": {
+            "stock": {"status": "candidate", "note": "Default: preserve Core PLE behavior"},
+            "core": {"status": "candidate", "note": "Explicit audited v0.33 AMD PLE history export through Core checkpoint APIs; model/Graph validation pending"},
+        },
+    },
     "mamba_state_scatter": {
         "var": None,
         "summary": "SGLang Mamba verify-state copy launch geometry",

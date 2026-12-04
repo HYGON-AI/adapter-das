@@ -20,6 +20,7 @@ OWNERS = (
     ('vllm_flashmla', 'prefill'),
     ('vllm_flashmla_decode', 'decode'),
     ('vllm_pcp', 'pcp'),
+    ('vllm_qwen4_ple_checkpoint', 'ple-checkpoint'),
 )
 
 

@@ -283,6 +283,9 @@ def require_runtime_healthy() -> None:
     from hcu_adapter.bridges.vllm_pcp import require_healthy as require_pcp_healthy
 
     require_pcp_healthy()
+    from hcu_adapter.bridges.vllm_qwen4_ple_checkpoint import require_healthy as require_ple_checkpoint_healthy
+
+    require_ple_checkpoint_healthy()
 
 
 def require_extension_healthy(capability: str) -> None:
@@ -688,6 +691,10 @@ def hcu_runtime_plugin() -> None:
         from hcu_adapter.bridges.vllm_minimax_abi import install as install_minimax_abi
 
         install_minimax_abi()
+        if Version(vllm_version).release[:2] == (0, 33):
+            from hcu_adapter.bridges.vllm_qwen4_ple_checkpoint import install as install_ple_checkpoint
+
+            install_ple_checkpoint()
         context = ExtensionContext(
             adapter_version=_installed_adapter_version(),
             vllm_version=vllm_version,

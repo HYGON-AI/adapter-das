@@ -51,7 +51,7 @@ def checkpoint_family(path):
 
 def parse_options(argv):
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    parser.add_argument("--config", type=Path)
+    parser.add_argument("--config")
     parser.add_argument("--model-path", "--model", type=Path)
     parser.add_argument("--disaggregation-ib-device")
     parser.add_argument("--ep-size", "--expert-parallel-size", "--ep", default="1")
@@ -74,18 +74,23 @@ def parse_options(argv):
     if argv and not argv[0].startswith("-"):
         argv = ["--model-path", *argv]
     args, _ = parser.parse_known_args(argv)
-    if "--config" not in argv or not args.config or not args.config.is_file():
+    if args.config is None:
         return args
+    if not args.config:
+        parser.error("--config requires a YAML file path")
+    config_path = Path(args.config)
+    if not config_path.is_file():
+        parser.error(f"--config file not found: {config_path}")
 
     # Merge only the launch settings used here, before importing SGLang.
     import yaml
 
-    with args.config.open(encoding="utf-8") as stream:
+    with config_path.open(encoding="utf-8") as stream:
         settings = yaml.safe_load(stream)
     if settings is None:
         return args
     if not isinstance(settings, dict):
-        raise ValueError(f"{args.config}: SGLang config must be a mapping")
+        raise ValueError(f"{config_path}: SGLang config must be a mapping")
     defaults = []
     for key, value in settings.items():
         flag = "--" + key.replace("_", "-")
@@ -113,6 +118,8 @@ def validate_role(preset, role, args):
         if args.disaggregation_mode != role:
             raise SystemExit(f"{preset} requires --disaggregation-mode {role}")
         return
+    if role not in ("ifb", "ifb-cp", "ifb-dp"):
+        raise SystemExit(f"{preset} has an unsupported launch role: {role}")
     if args.disaggregation_mode in ("prefill", "decode"):
         raise SystemExit(f"{preset} requires IFB mode; remove --disaggregation-mode {args.disaggregation_mode}")
 
@@ -133,7 +140,9 @@ def apply_official_defaults(argv, original):
     marker = "_HCU_GLM53_REEXEC_PID"
     if os.environ.pop(marker, None) == str(os.getpid()):
         return
-    if "--help" in argv or "-h" in argv:
+    option_end = argv.index("--") if "--" in argv else len(argv)
+    options = argv[:option_end]
+    if "--help" in options or "-h" in options:
         return
     args = parse_options(argv)
     config = hcu_config.load()
@@ -147,6 +156,7 @@ def apply_official_defaults(argv, original):
     preset, _ = hcu_env.resolve("HCU_CONFIG")
     role = None
     if preset.startswith("builtin:glm53-"):
+        # The loader resolves exact legacy aliases to the canonical recipe.
         _, expected_family, role = Path(config["path"]).stem.split("-", 2)
         if family != expected_family:
             raise SystemExit(f"{preset} requires a local GLM-5.3 {expected_family} checkpoint and HCU plugin")
@@ -170,6 +180,14 @@ def apply_official_defaults(argv, original):
                 f"{key}={env[key]}({source})" for key, source in sorted(sources.items())
             ), extra={"once_per_service": True},
         )
-    if env != os.environ:
+    # SGLang v0.5.22's YAML merger only recognizes a standalone --config.
+    server_argv = []
+    for arg in options:
+        if arg.startswith("--config="):
+            server_argv.extend(arg.split("=", 1))
+        else:
+            server_argv.append(arg)
+    if env != os.environ or len(server_argv) != option_end:
         env[marker] = str(os.getpid())
-        os.execve(sys.executable, [sys.executable, *original[1:]], env)
+        prefix = original[1:len(original) - len(argv)]
+        os.execve(sys.executable, [sys.executable, *prefix, *server_argv, *argv[option_end:]], env)

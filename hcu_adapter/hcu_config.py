@@ -929,9 +929,13 @@ for _op, _providers in _DEEPINFER_CATALOG.items():
 CONFIG_NAME = "hcu_adapter"
 _BUILTIN_ALIASES = {
     "glm53-fp8-prefill-cp8.yaml": "glm53-fp8-prefill.yaml",
+    "glm53-fp8-prefill-pp2-cp8-ep8.yaml": "glm53-fp8-prefill.yaml",
+    "glm53-fp8-decode-dp32-ep32-vp4.yaml": "glm53-fp8-decode.yaml",
     "glm53-fp8-ifb-cp8.yaml": "glm53-fp8-ifb-cp.yaml",
+    "glm53-fp8-ifb-cp8-ep8.yaml": "glm53-fp8-ifb-cp.yaml",
     "glm53-fp8-ifb-dp8.yaml": "glm53-fp8-ifb-dp.yaml",
     "glm53-fp8-ifb-dcp4.yaml": "glm53-fp8-ifb-dp.yaml",
+    "glm53-w4a8-prefill-pp2-cp8-ep8.yaml": "glm53-w4a8-prefill.yaml",
     "glm53-w4a8-ifb-tp8.yaml": "glm53-w4a8-ifb.yaml",
 }
 _STATE = {"loaded": False, "path": None, "ops": {}, "overrides": {}, "hosts": {}}

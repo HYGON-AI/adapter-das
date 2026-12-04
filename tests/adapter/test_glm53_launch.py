@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 import pytest
@@ -114,7 +115,8 @@ def test_positional_model_after_model_type(model_type, tmp_path):
     assert args.pp_size == 2
 
 
-def test_sglang_config_supplies_pd_options(launch, tmp_path, monkeypatch):
+@pytest.mark.parametrize("separator", [" ", "="], ids=["separate", "equals"])
+def test_sglang_config_supplies_pd_options(launch, tmp_path, monkeypatch, separator):
     server = tmp_path / "server.yaml"
     server.write_text("""\
 disaggregation-mode: prefill
@@ -125,14 +127,50 @@ moe-a2a-backend: deepep
 ep-size: 8
 """, encoding="utf-8")
     monkeypatch.setenv("NCCL_IB_HCA", "shca_1")
-    env = launch("fp8-prefill", f"--config {server}")
+    option = f"--config{separator}{server}"
+    execve = os.execve
+
+    def check_forwarded_config(executable, argv, env):
+        assert argv[argv.index("--config") + 1] == str(server)
+        execve(executable, argv, env)
+
+    monkeypatch.setattr(os, "execve", check_forwarded_config)
+    env = launch("fp8-prefill", option)
     assert env["SGLANG_HCU_GLM_CT_BF16_ROUTER"] == "1"
     assert env["MC_TE_FILTERS"] == env["MC_ALLOWED_IBV_DEVICES"] == "shca_0"
     assert env["ROCSHMEM_ALLOWED_IBV_DEVICES"] == "shca_1"
-    env = launch("fp8-prefill", f"--pp-size 1 --config {server}")
+    env = launch("fp8-prefill", f"--pp-size 1 {option}")
     assert env["SGLANG_HCU_GLM53_FP8_K1_AUTO_BUILD"] == "1"
     with pytest.raises(SystemExit, match="requires --disaggregation-mode prefill"):
-        launch("fp8-prefill", f"--config {server} --disaggregation-mode decode")
+        launch("fp8-prefill", f"{option} --disaggregation-mode decode")
+
+
+@pytest.mark.parametrize("options", [("--config",), ("--config=",)])
+def test_sglang_config_requires_a_value(options, capsys):
+    with pytest.raises(SystemExit) as exc:
+        glm53_launch.parse_options(options)
+    assert exc.value.code == 2
+    assert "--config" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("separator", [" ", "="], ids=["separate", "equals"])
+def test_sglang_config_reports_missing_file(tmp_path, capsys, separator):
+    server = tmp_path / "missing.yaml"
+    with pytest.raises(SystemExit) as exc:
+        glm53_launch.parse_options(f"--config{separator}{server}".split())
+    assert exc.value.code == 2
+    assert f"config file not found: {server}" in capsys.readouterr().err
+
+
+def test_sglang_config_ignores_options_after_separator(tmp_path):
+    server = tmp_path / "server.yaml"
+    server.write_text("pp-size: 2\n", encoding="utf-8")
+    args = glm53_launch.parse_options(["--", "--config", str(server), f"--config={server}"])
+    assert args.config is None
+    assert args.pp_size == 1
+
+    args = glm53_launch.parse_options([f"--config={server}", "--", "--config=missing.yaml"])
+    assert args.pp_size == 2
 
 
 def test_sglang_config_supplies_ifb_parallel_options(launch, tmp_path):
@@ -212,7 +250,11 @@ def test_fp8_prefill_transport_and_pipeline_defaults(launch, monkeypatch):
 
 @pytest.mark.parametrize("old,new,options", [
     ("fp8-prefill-cp8", "fp8-prefill", "--disaggregation-mode prefill"),
+    ("fp8-prefill-pp2-cp8-ep8", "fp8-prefill", "--disaggregation-mode prefill --pp-size 2"),
+    ("w4a8-prefill-pp2-cp8-ep8", "w4a8-prefill", "--disaggregation-mode prefill --pp-size 2"),
+    ("fp8-decode-dp32-ep32-vp4", "fp8-decode", "--disaggregation-mode decode --attn-dp-size 32 --ep-size 32"),
     ("fp8-ifb-cp8", "fp8-ifb-cp", "--enable-prefill-cp --attn-cp-size 8"),
+    ("fp8-ifb-cp8-ep8", "fp8-ifb-cp", "--enable-prefill-cp --attn-cp-size 8 --ep-size 8"),
     ("fp8-ifb-dp8", "fp8-ifb-dp", "--attn-dp-size 8"),
     ("fp8-ifb-dcp4", "fp8-ifb-dp", "--attn-dp-size 2"),
     ("w4a8-ifb-tp8", "w4a8-ifb", ""),
@@ -223,3 +265,50 @@ def test_old_glm53_builtin_names(launch, caplog, old, new, options):
     assert f"builtin:glm53-{old}.yaml is deprecated; use builtin:glm53-{new}.yaml" in caplog.text
     if old == "fp8-ifb-dcp4":
         assert env["SGLANG_DSA_FUSE_TOPK"] == "0"
+
+    role = new.split("-", 1)[1]
+    for mode in ("prefill", "decode"):
+        if role != mode:
+            error = "requires IFB mode" if role.startswith("ifb") else f"requires --disaggregation-mode {role}"
+            with pytest.raises(SystemExit, match=error):
+                launch(old, f"{options} --disaggregation-mode {mode}")
+    if role in ("prefill", "decode"):
+        with pytest.raises(SystemExit, match=f"requires --disaggregation-mode {role}"):
+            launch(old)
+    elif role == "ifb-cp":
+        with pytest.raises(SystemExit, match="requires --enable-prefill-cp"):
+            launch(old)
+    elif role == "ifb-dp":
+        with pytest.raises(SystemExit, match="requires --attn-dp-size"):
+            launch(old)
+
+
+def test_unknown_topology_suffix_is_not_a_builtin(launch):
+    with pytest.raises(hcu_config.HcuConfigError, match="Missing built-in launch config"):
+        launch("fp8-prefill-unknown", "--disaggregation-mode prefill")
+
+
+@pytest.mark.parametrize("old,new", [
+    ("fp8-prefill-pp2-cp8-ep8", "fp8-prefill"),
+    ("fp8-decode-dp32-ep32-vp4", "fp8-decode"),
+])
+def test_legacy_glm53_builtin_loads_during_bootstrap(old, new):
+    env = dict(os.environ, HCU_ADAPTER_HOST="none", HCU_CONFIG=f"builtin:glm53-{old}.yaml")
+    env.pop("HCU_ADAPTER_LOG", None)
+    result = subprocess.run(
+        [sys.executable, "-c", "from hcu_adapter import hcu_config; print(hcu_config.path())"],
+        cwd=Path(glm53_launch.__file__).resolve().parents[1],
+        env=env, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert Path(result.stdout.strip()).name == f"glm53-{new}.yaml"
+
+
+def test_custom_config_uses_launch_options_instead_of_filename(launch, tmp_path):
+    builtin = Path(glm53_launch.__file__).with_name("launch_configs") / "glm53-fp8-decode.yaml"
+    custom = tmp_path / "glm53-fp8-prefill-pp2-cp8-ep8.yaml"
+    custom.write_bytes(builtin.read_bytes())
+    options = "--disaggregation-mode decode"
+    expected = launch("fp8-decode", options)
+    expected["HCU_CONFIG"] = str(custom)
+    assert launch("fp8-decode", options, config=custom) == expected

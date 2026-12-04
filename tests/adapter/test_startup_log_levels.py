@@ -100,6 +100,7 @@ PER_PROCESS = {
     "infra/mapped_host_dtk.py _device_ptr_for_host_tensor PLE hipHostGetDevicePointer failed rc=%s",
     "infra/mapped_host_dtk.py register_mapped_host_chunks HiSparse HCU host registration retry (rc",
     "infra/platform_seam.py install HCU adapter: CUDA face unavailable at in",
+    "infra/post_import.py find_spec HCU adapter: post-import watch for %s ca",
     "infra/registry.py log_summary HCU adapter runtime: %-18s <- %-40s [%s/",
     "infra/registry.py log_summary HCU adapter runtime: catalog ops on upst",
     "infra/registry.py log_summary HCU adapter runtime: no ops installed (p",

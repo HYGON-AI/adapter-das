@@ -99,6 +99,8 @@
   "tests/adapter/test_platform_seam_ar_hw_truth.py",
   "tests/adapter/test_platform_seam_stale_bindings.py",
   "tests/adapter/test_platform_version_gates.py",
+  "tests/adapter/test_post_import.py",
+  "tests/adapter/test_post_import_sites.py",
   "tests/adapter/test_prefill_bcg_gate.py",
   "tests/adapter/test_quantization_owner_policy.py",
   "tests/adapter/test_relative_import_resolution.py",

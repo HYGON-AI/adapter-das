@@ -54,6 +54,8 @@ export HCU_CONFIG="${HCU_CONFIG:-builtin:glm53-fp8-ifb-dp8.yaml}"
 
 FP8 IFB CP8、DP8（含 HiSparse）和 DCP4 的 YAML 设置 `SGLANG_HCU_LIGHTOP_PAGED_MQA_NATIVE_SCHEDULE=1`，由 LightOp 自行调度 paged MQA。显式设置为 `0` 可恢复传入调度表。其他配置未指定此项时沿用 `SGLANG_HCU_GLM53_FP8_DECODE_NATIVE_OPS` 的原有行为。
 
+GLM-5.3 W4A8 Decode、FP8 Decode 和 FP8 IFB DP8 配方设置 `SGLANG_HCU_DRAFT_VP_AITER_GATHER=1`。使用配套 plugin 和官方入口时，EAGLE top-1、TP 等于 attention DP、开启 DP LM-head 且 PP/CP/DCP 均为 1 的拓扑会按每节点 TP rank 数自动选 VP8 或 VP4。AITER 收集隐藏状态，RCCL 汇总候选 token。显式的 `--speculative-draft-lm-head-vp-size` 优先，设为 1 可关闭 VP。要在相同 VP 组大小下对照 RCCL，请固定该参数并设置 `SGLANG_HCU_DRAFT_VP_AITER_GATHER=0`。
+
 节点的 socket 网卡、集合通信 IB 网卡、设备可见性、代理和 BLAS 路径由部署方
 提供。未覆盖时，GLOO 继承 socket 网卡，DeepEP 的 ROCSHMEM 继承集合通信
 IB 网卡；需要的 Mooncake 过滤器取本节点的 `--disaggregation-ib-device`。

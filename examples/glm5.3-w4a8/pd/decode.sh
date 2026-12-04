@@ -10,15 +10,25 @@ export NO_PROXY="*" no_proxy="*"
 export PYTHONDONTWRITEBYTECODE=1
 
 # DTK26.10 candidate; set node and coordinator variables per topology.json.
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 NODE_HOST="${NODE_HOST:?Set node IP}"
 NODE_IFNAME="${NODE_IFNAME:-bond1}"
 HOST="${HOST:-${NODE_HOST}}"
 SOCKET_IFNAME="${SOCKET_IFNAME:-${NODE_IFNAME}}"
 IB_DEVICES="${IB_DEVICES:-shca_0,shca_1,shca_2,shca_3}"
 mkdir -p /var/log/shca
-# shellcheck source=examples/glm5.3-w4a8/pd/common.sh
-source "${SCRIPT_DIR}/common.sh"
+# Runtime paths
+: "${ADAPTER_DIR:?Set adapter source root}"
+: "${PLUGIN_DIR:?Set plugin source root}"
+: "${SGLANG_DIR:?Set official SGLang 0.5.22 source root}"
+: "${MODEL_PATH:?Set the compressed-tensors GLM-5.3 checkpoint path}"
+export PYTHONPATH="$ADAPTER_DIR:$SGLANG_DIR/python:$PLUGIN_DIR${PYTHONPATH:+:$PYTHONPATH}"
+export HCU_PLATFORM_SEMANTICS=cuda
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-/var/cache/glm53-candidate/triton}"
+export TORCH_EXTENSIONS_DIR="${TORCH_EXTENSIONS_DIR:-/var/cache/glm53-candidate/torch_extensions}"
+glm_ninja_bin="$(HCU_ADAPTER_HOST=none python3 -c 'import ninja; print(ninja.BIN_DIR)')"
+export PATH="$glm_ninja_bin:$PATH"
+unset NCCL_TOPO_FILE
 
 export NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-${SOCKET_IFNAME}}"
 export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-${SOCKET_IFNAME}}"
@@ -54,8 +64,14 @@ DCP_SIZE="${DCP_SIZE:-1}"
 
 case "${DCP_SIZE}" in
     1)
-        attention_args=(--dp-size "${DP_SIZE:-16}" --enable-dp-attention)
-        draft_vp_size=8
+        attn_dp_size="${DP_SIZE:-${TP_SIZE}}"
+        if (( attn_dp_size == TP_SIZE && TP_SIZE % (NNODES * 8) == 0 )); then
+            draft_vp_size="${DRAFT_VP_SIZE:-8}"
+        elif (( attn_dp_size == TP_SIZE && TP_SIZE % (NNODES * 4) == 0 )); then
+            draft_vp_size="${DRAFT_VP_SIZE:-4}"
+        else
+            draft_vp_size="${DRAFT_VP_SIZE:-1}"
+        fi
         dsa_prefill_backend=flashmla_auto
         ;;
     2|4|8)
@@ -68,7 +84,6 @@ case "${DCP_SIZE}" in
             echo "For this EAGLE topology use DP_SIZE=${attn_dp_size} with TP_SIZE=${TP_SIZE} and DCP_SIZE=${DCP_SIZE}" >&2
             exit 1
         fi
-        attention_args=(--attn-dp-size "${attn_dp_size}" --dcp-size "${DCP_SIZE}" --dcp-comm-backend ag_rs)
         draft_vp_size=1
         dsa_prefill_backend=flashmla_kv
         export SGLANG_DSA_FUSE_TOPK=0
@@ -90,7 +105,9 @@ exec python3 -m sglang.launch_server \
     --node-rank "${NODE_RANK}" \
     --tp-size "${TP_SIZE}" \
     --moe-dense-tp-size 1 \
-    "${attention_args[@]}" \
+    --attn-dp-size "${attn_dp_size}" \
+    --dcp-size "${DCP_SIZE}" \
+    --dcp-comm-backend ag_rs \
     --ep-size "${EP_SIZE}" \
     --moe-a2a-backend deepep \
     --enable-dp-lm-head \

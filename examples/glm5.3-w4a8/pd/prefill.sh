@@ -16,8 +16,19 @@ NODE_IFNAME="${NODE_IFNAME:-bond1}"
 HOST="${HOST:-${NODE_HOST}}"
 SOCKET_IFNAME="${SOCKET_IFNAME:-${NODE_IFNAME}}"
 IB_DEVICES="${IB_DEVICES:-shca_0,shca_1,shca_2,shca_3}"
-# shellcheck source=examples/glm5.3-w4a8/pd/common.sh
-source "${SCRIPT_DIR}/common.sh"
+# Runtime paths
+: "${ADAPTER_DIR:?Set adapter source root}"
+: "${PLUGIN_DIR:?Set plugin source root}"
+: "${SGLANG_DIR:?Set official SGLang 0.5.22 source root}"
+: "${MODEL_PATH:?Set the compressed-tensors GLM-5.3 checkpoint path}"
+export PYTHONPATH="$ADAPTER_DIR:$SGLANG_DIR/python:$PLUGIN_DIR${PYTHONPATH:+:$PYTHONPATH}"
+export HCU_PLATFORM_SEMANTICS=cuda
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-/var/cache/glm53-candidate/triton}"
+export TORCH_EXTENSIONS_DIR="${TORCH_EXTENSIONS_DIR:-/var/cache/glm53-candidate/torch_extensions}"
+glm_ninja_bin="$(HCU_ADAPTER_HOST=none python3 -c 'import ninja; print(ninja.BIN_DIR)')"
+export PATH="$glm_ninja_bin:$PATH"
+unset NCCL_TOPO_FILE
 
 export NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-${SOCKET_IFNAME}}"
 export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-${SOCKET_IFNAME}}"
@@ -80,6 +91,10 @@ exec python3 -m sglang.launch_server \
     --quantization compressed-tensors \
     --moe-runner-backend deep_gemm \
     --enable-cache-report \
+    --speculative-algorithm EAGLE \
+    --speculative-num-steps 5 \
+    --speculative-eagle-topk 1 \
+    --speculative-num-draft-tokens 6 \
     --disaggregation-mode prefill \
     --disaggregation-transfer-backend mooncake \
     --disaggregation-bootstrap-port "${BOOTSTRAP_PORT}" \

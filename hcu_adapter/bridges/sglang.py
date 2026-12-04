@@ -495,18 +495,13 @@ def install() -> None:
             )
 
         try:
-            import sgl_kernel as _sk
+            from hcu_adapter.grammar_bitmask import install_apply_token_bitmask_inplace_cuda
 
-            if not hasattr(_sk, "apply_token_bitmask_inplace_cuda"):
-                # sglang's xgrammar shim takes the HIP branch and imports this from
-                # sgl_kernel; bridge it to the in-tree triton op (CUDA branch).
-                from sglang.kernels.ops.grammar.bitmask_ops import (
-                    apply_token_bitmask_inplace_triton as _bitmask_triton,
-                )
-
-                _sk.apply_token_bitmask_inplace_cuda = _bitmask_triton
-        except Exception:
-            pass
+            install_apply_token_bitmask_inplace_cuda()
+        except ImportError:
+            logging.getLogger("hcu.adapter").warning(
+                "HCU adapter: grammar bitmask bridge unavailable", exc_info=True
+            )
 
         # Debug facility: HCU_FP8_TRACE=1 logs every fp8 apply call (shapes +
         # OK/RAISE) to /tmp/fp8_trace.log — serve-time GEMM-path localization.

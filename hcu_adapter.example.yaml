@@ -5,7 +5,8 @@
 # Validate your file:  python tools/hcu_config_wizard.py --check <path>
 # Interactive builder: python tools/hcu_config_wizard.py
 version: 1
-ops:
+ops: {}
+# Replace `ops: {}` with `ops:` and uncomment the entries you need.
   # gated activation | triton | lightop | torch          (default triton)
   # silu_and_mul: lightop
 

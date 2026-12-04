@@ -102,14 +102,13 @@ no_proxy
 """.split())
 
 
-def automatic_values(args, family, env):
+def automatic_values(args, family, env, *, role=None):
     """Inherit deployment inputs after explicit and file settings are combined."""
     auto = {}
     if family is None:
         return auto
     ep = args.moe_a2a_backend == "deepep" and args.ep_size != "1"
     pd = args.disaggregation_transfer_backend == "mooncake"
-    decode = args.disaggregation_mode == "decode"
     fp8 = family == "fp8"
     w4 = family == "w4a8"
     hca = env.get("NCCL_IB_HCA")
@@ -117,18 +116,29 @@ def automatic_values(args, family, env):
         auto["GLOO_SOCKET_IFNAME"] = env["NCCL_SOCKET_IFNAME"]
     if ep and hca:
         auto["ROCSHMEM_ALLOWED_IBV_DEVICES"] = hca
-    if pd and args.disaggregation_ib_device and (decode or w4):
+    if pd and args.disaggregation_ib_device:
         auto["MC_TE_FILTERS"] = args.disaggregation_ib_device
         if fp8:
             auto["MC_ALLOWED_IBV_DEVICES"] = args.disaggregation_ib_device
+    if fp8 and role == "prefill":
+        # The PP1 K1 hook is qualified only for TP8/CP8/EP8/PP1. Keep the
+        # existing PP2 router and transport settings on the pipeline path.
+        if args.pp_size == 1:
+            auto["SGLANG_HCU_GLM53_FP8_K1_AUTO_BUILD"] = "1"
+            auto["SGLANG_DSA_FUSE_TOPK"] = "1"
+        else:
+            auto["SGLANG_HCU_GLM_CT_BF16_ROUTER"] = "1"
+            auto["MC_ENABLE_DEST_DEVICE_AFFINITY"] = "1"
+    if fp8 and role == "ifb-dp":
+        auto["SGLANG_DSA_FUSE_TOPK"] = "0" if args.dcp_size > 1 else "1"
     if w4 and "NO_PROXY" in env:
         auto["no_proxy"] = env["NO_PROXY"]
     return auto
 
 
-def resolve_environment(args, family, inherited, configured, keys):
+def resolve_environment(args, family, inherited, configured, keys, *, role=None):
     # Rules that depend on site inputs see the same explicit/config precedence.
-    auto = automatic_values(args, family, {**configured, **inherited})
+    auto = automatic_values(args, family, {**configured, **inherited}, role=role)
     # Preserve the channel-INT4 checkpoint contract even with a custom YAML.
     defaults = {"HCU_W4A8_MOE": "native"} if family == "w4a8" else {}
     env = inherited.copy()

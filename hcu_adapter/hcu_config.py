@@ -45,6 +45,7 @@ UI both render from it. status:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 
@@ -926,21 +927,31 @@ for _op, _providers in _DEEPINFER_CATALOG.items():
     }
 
 CONFIG_NAME = "hcu_adapter"
+_BUILTIN_ALIASES = {
+    "glm53-fp8-prefill-cp8.yaml": "glm53-fp8-prefill.yaml",
+    "glm53-fp8-ifb-cp8.yaml": "glm53-fp8-ifb-cp.yaml",
+    "glm53-fp8-ifb-dp8.yaml": "glm53-fp8-ifb-dp.yaml",
+    "glm53-fp8-ifb-dcp4.yaml": "glm53-fp8-ifb-dp.yaml",
+    "glm53-w4a8-ifb-tp8.yaml": "glm53-w4a8-ifb.yaml",
+}
 _STATE = {"loaded": False, "path": None, "ops": {}, "overrides": {}, "hosts": {}}
 
 
-def _candidate_paths():
+def _candidate_paths(env):
     out = []
-    from . import hcu_env
-
-    env, _ = hcu_env.resolve("HCU_CONFIG")
     if env.startswith("builtin:"):
         name = env.removeprefix("builtin:")
         if not name.endswith(".yaml") or os.path.basename(name) != name:
             raise HcuConfigError(f"Invalid built-in launch config: {env}")
-        path = os.path.join(os.path.dirname(__file__), "launch_configs", name)
+        canonical = _BUILTIN_ALIASES.get(name, name)
+        path = os.path.join(os.path.dirname(__file__), "launch_configs", canonical)
         if not os.path.isfile(path):
             raise HcuConfigError(f"Missing built-in launch config: {env}")
+        if canonical != name:
+            logging.getLogger("hcu.adapter").warning(
+                "HCU_CONFIG=%s is deprecated; use builtin:%s", env, canonical,
+                extra={"once_per_service": True},
+            )
         return [path]
     if env:
         out.append(env)
@@ -1065,8 +1076,11 @@ def load(force=False):
     """
     if _STATE["loaded"] and not force:
         return _STATE
+    from . import hcu_env
+
+    env, _ = hcu_env.resolve("HCU_CONFIG")
     path = None
-    for cand in _candidate_paths():
+    for cand in _candidate_paths(env):
         if os.path.isfile(cand):
             path = cand
             break
@@ -1076,7 +1090,10 @@ def load(force=False):
         return _STATE
     doc = _parse_file(path)
     chosen, overrides = _validate(doc, path)
-    _STATE.update(loaded=True, ops=chosen, overrides=overrides, hosts=doc.get("hosts", {}))
+    hosts = doc.get("hosts", {})
+    if env == "builtin:glm53-fp8-ifb-dcp4.yaml":
+        hosts["sglang"]["env"].setdefault("SGLANG_DSA_FUSE_TOPK", "0")
+    _STATE.update(loaded=True, ops=chosen, overrides=overrides, hosts=hosts)
     return _STATE
 
 

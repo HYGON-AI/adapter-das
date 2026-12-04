@@ -123,7 +123,7 @@ W4A8 和 Channel FP8 的 Decode YAML 均默认启用 AITER hidden gather，可�
 `DP_SIZE` 环境变量须与 `TP_SIZE / DCP_SIZE` 一致。默认 `DCP_SIZE=1`。
 
 CT W4A8 使用脚本默认的两份 YAML。Channel FP8 使用对应 checkpoint，
-Prefill 设置 `HCU_CONFIG=builtin:glm53-fp8-prefill-cp8.yaml`，Decode 设置
+Prefill 设置 `HCU_CONFIG=builtin:glm53-fp8-prefill.yaml`，Decode 设置
 `HCU_CONFIG=builtin:glm53-fp8-decode.yaml`。两个角色均使用 `compressed-tensors`。
 脚本的 CP8 Prefill 启用 DSA cache layer split。关闭 layer split 且 Prefill
 CP 大于 1 时，两端须设置 `SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER=1`。

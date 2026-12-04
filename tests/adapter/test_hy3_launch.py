@@ -278,7 +278,7 @@ def test_existing_glm53_selection_is_preserved(tmp_path, monkeypatch, builtin):
     }))
     args = ["--model-path", str(model), "--tp-size", "8", "--quantization", "compressed-tensors"]
     if builtin:
-        monkeypatch.setenv("HCU_CONFIG", "builtin:glm53-w4a8-ifb-tp8.yaml")
+        monkeypatch.setenv("HCU_CONFIG", "builtin:glm53-w4a8-ifb.yaml")
     calls = []
     monkeypatch.setattr(os, "execve", lambda *args: calls.append(args))
     glm53_launch.apply_official_defaults(args, [sys.executable, "-m", "sglang.launch_server", *args])
@@ -287,7 +287,7 @@ def test_existing_glm53_selection_is_preserved(tmp_path, monkeypatch, builtin):
     assert calls == [expected]
     env = calls[0][2]
     if builtin:
-        assert env["HCU_CONFIG"] == "builtin:glm53-w4a8-ifb-tp8.yaml"
+        assert env["HCU_CONFIG"] == "builtin:glm53-w4a8-ifb.yaml"
     else:
         assert "HCU_CONFIG" not in env
     assert env["HCU_W4A8_MOE"] == "native"

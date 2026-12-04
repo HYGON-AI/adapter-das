@@ -44,6 +44,7 @@ SERVICE_STATE = {
     "gdn_aiter.py _install_target_verify_aiter HCU adapter: GDN verify kept upstream by",
     "gdn_aiter.py install HCU adapter: HCU_LINEAR_ATTN_GDN=%s -- G",
     "glm53_launch.py apply_official_defaults 'HCU SGLang env: ' + ' '.join((f'{key}={",
+    "hcu_config.py _candidate_paths HCU_CONFIG=%s is deprecated; use builtin",
     "kill_switch.py log_state HCU adapter: HCU_DISABLE_OPS has unknown",
     "kill_switch.py log_state HCU adapter: kill switches ACTIVE: %s",
     "mamba_state_scatter.py install HCU adapter: Mamba state scatter kept up",

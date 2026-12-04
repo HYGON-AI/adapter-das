@@ -51,14 +51,80 @@ def checkpoint_family(path):
 
 def parse_options(argv):
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    parser.add_argument("--model-path", type=Path)
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--model-path", "--model", type=Path)
     parser.add_argument("--disaggregation-ib-device")
-    parser.add_argument("--ep-size", default="1")
+    parser.add_argument("--ep-size", "--expert-parallel-size", "--ep", default="1")
+    parser.add_argument("--tp-size", "--tensor-parallel-size", type=int, default=1)
+    parser.add_argument("--pp-size", "--pipeline-parallel-size", type=int, default=1)
+    parser.add_argument("--dcp-size", "--decode-context-parallel-size", type=int, default=1)
+    parser.add_argument("--attn-cp-size", "--attention-context-parallel-size", type=int, default=1)
+    parser.add_argument("--enable-prefill-cp", action="store_true")
+    parser.add_argument("--attn-dp-size", "--attention-data-parallel-size", type=int, default=1)
+    parser.add_argument("--dp-size", "--data-parallel-size", type=int, default=1)
+    parser.add_argument("--enable-dp-attention", action="store_true")
     parser.add_argument("--disaggregation-mode")
     parser.add_argument("--disaggregation-transfer-backend")
     parser.add_argument("--moe-a2a-backend")
+    # The adapter bootstrap passes the arguments after `sglang serve`.
+    if argv and argv[0] == "--model-type":
+        argv = argv[2:]
+    elif argv and argv[0].startswith("--model-type="):
+        argv = argv[1:]
+    if argv and not argv[0].startswith("-"):
+        argv = ["--model-path", *argv]
     args, _ = parser.parse_known_args(argv)
+    if "--config" not in argv or not args.config or not args.config.is_file():
+        return args
+
+    # Merge only the launch settings used here, before importing SGLang.
+    import yaml
+
+    with args.config.open(encoding="utf-8") as stream:
+        settings = yaml.safe_load(stream)
+    if settings is None:
+        return args
+    if not isinstance(settings, dict):
+        raise ValueError(f"{args.config}: SGLang config must be a mapping")
+    defaults = []
+    for key, value in settings.items():
+        flag = "--" + key.replace("_", "-")
+        action = parser._option_string_actions.get(flag)
+        if action is None or flag == "--config" or value is None:
+            continue
+        if isinstance(action, argparse._StoreTrueAction):
+            if value is True:
+                defaults.append(flag)
+        else:
+            defaults.append(f"{flag}={value}")
+    args, _ = parser.parse_known_args([*defaults, *argv])
     return args
+
+
+def attention_dp_size(args):
+    # SGLang also interprets dp_size as attention DP in GLM prefill CP layouts.
+    if args.attn_dp_size == 1 and (args.enable_dp_attention or args.enable_prefill_cp):
+        return args.dp_size
+    return args.attn_dp_size
+
+
+def validate_role(preset, role, args):
+    if role in ("prefill", "decode"):
+        if args.disaggregation_mode != role:
+            raise SystemExit(f"{preset} requires --disaggregation-mode {role}")
+        return
+    if args.disaggregation_mode in ("prefill", "decode"):
+        raise SystemExit(f"{preset} requires IFB mode; remove --disaggregation-mode {args.disaggregation_mode}")
+
+    attn_dp = attention_dp_size(args)
+    if role == "ifb-cp":
+        if attn_dp > 1 or args.dcp_size > 1:
+            raise SystemExit(f"{preset} does not support attention DP or DCP")
+        # With attention DP disabled, SGLang defaults the CP width to TP.
+        if not args.enable_prefill_cp or max(args.attn_cp_size, args.tp_size) <= 1:
+            raise SystemExit(f"{preset} requires --enable-prefill-cp and a CP width greater than 1 (from --attn-cp-size or --tp-size)")
+    if role == "ifb-dp" and attn_dp <= 1:
+        raise SystemExit(f"{preset} requires --attn-dp-size greater than 1 or --enable-dp-attention with --dp-size greater than 1")
 
 
 def apply_official_defaults(argv, original):
@@ -79,11 +145,21 @@ def apply_official_defaults(argv, original):
     if hcu_allowed and args.model_path and (args.model_path / "config.json").is_file():
         family = checkpoint_family(args.model_path)
     preset, _ = hcu_env.resolve("HCU_CONFIG")
+    role = None
     if preset.startswith("builtin:glm53-"):
-        expected_family = preset.split("-", 2)[1]
+        _, expected_family, role = Path(config["path"]).stem.split("-", 2)
         if family != expected_family:
             raise SystemExit(f"{preset} requires a local GLM-5.3 {expected_family} checkpoint and HCU plugin")
-    env, sources = resolve_environment(args, family, os.environ, configured, LAUNCH_ENV_KEYS)
+        validate_role(preset, role, args)
+    elif (family == "fp8" and not preset.startswith("builtin:")
+          and "SGLANG_USE_FP8_W8A8_MOE" in settings.get("env", {})):
+        if args.disaggregation_mode in ("prefill", "decode"):
+            role = args.disaggregation_mode
+        elif attention_dp_size(args) > 1:
+            role = "ifb-dp"
+        elif args.enable_prefill_cp:
+            role = "ifb-cp"
+    env, sources = resolve_environment(args, family, os.environ, configured, LAUNCH_ENV_KEYS, role=role)
     if family == "w4a8" and env["HCU_W4A8_MOE"] != "native":
         raise SystemExit("GLM-5.3 W4A8 requires native MoE; check HCU_W4A8_MOE")
     if sources:

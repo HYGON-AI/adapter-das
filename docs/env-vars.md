@@ -27,7 +27,7 @@
 wheel 内置的 GLM-5.3 配方见下表。已有的 `HCU_CONFIG` 优先。以普通 FP8 IFB DP8/EP8 为例：
 
 ```bash
-export HCU_CONFIG="${HCU_CONFIG:-builtin:glm53-fp8-ifb-dp8.yaml}"
+export HCU_CONFIG="${HCU_CONFIG:-builtin:glm53-fp8-ifb-dp.yaml}"
 ```
 
 该脚本使用 full Decode Graph，每个 attention DP rank 最大 Graph BS 为 4，
@@ -37,28 +37,51 @@ export HCU_CONFIG="${HCU_CONFIG:-builtin:glm53-fp8-ifb-dp8.yaml}"
 
 | 文件 | 适用的启动脚本 |
 |---|---|
-| `glm53-w4a8-ifb-tp8.yaml` | W4A8 IFB TP8/EP1 |
+| `glm53-w4a8-ifb.yaml` | W4A8 IFB TP8/EP1 |
 | `glm53-w4a8-prefill.yaml` | W4A8 Prefill PP2/CP8/EP8 |
 | `glm53-w4a8-decode.yaml` | W4A8 Decode DP16/EP16 |
-| `glm53-fp8-ifb-cp8.yaml` | FP8 IFB CP8/EP8 |
-| `glm53-fp8-prefill-cp8.yaml` | FP8 Prefill CP8/EP8 |
-| `glm53-fp8-ifb-dp8.yaml` | FP8 IFB DP8/EP8，普通或 HiSparse |
-| `glm53-fp8-ifb-dcp4.yaml` | FP8 IFB DCP4/attention DP2/EP8 |
-| `glm53-fp8-decode.yaml` | FP8 Decode DP8/EP8、DP32/EP32、DP32/EP32 HiSparse |
+| `glm53-fp8-ifb-cp.yaml` | FP8 IFB CP8/EP8 |
+| `glm53-fp8-prefill.yaml` | FP8 Prefill CP8/EP8，含 PP1 和 PP2 |
+| `glm53-fp8-ifb-dp.yaml` | FP8 IFB DP8/EP8（普通或 HiSparse），或 DCP4/attention DP2/EP8 |
+| `glm53-fp8-decode.yaml` | FP8 Decode DP8/EP8、DP16/EP16、DP32/EP32（含 HiSparse） |
+
+选用内置配方时，`--model-path` 必须指向本地权重目录。Adapter 读取目录下的
+`config.json` 核对量化类型，并检查 HCU plugin 是否启用。Prefill 和 Decode 分别要求
+`--disaggregation-mode prefill` 和 `--disaggregation-mode decode`。IFB 使用默认模式，
+也可显式传 `--disaggregation-mode null`。FP8 `ifb-cp` 要求 `--enable-prefill-cp` 和
+大于 1 的 CP 宽度，省略 `--attn-cp-size` 时使用 TP 宽度。该配方不支持 attention DP 或 DCP，
+包括 CP 下由 `--dp-size N` 隐式开启的 attention DP。FP8 `ifb-dp` 要求大于 1 的
+`--attn-dp-size`，也支持旧写法 `--dp-size N --enable-dp-attention`（`N > 1`）。
 
 查看[镜像内置 YAML](../hcu_adapter/launch_configs)。显式 env 优先于 YAML。
-例如 YAML 中 `SGLANG_DSA_FUSE_TOPK: "1"`，临时导出
-`SGLANG_DSA_FUSE_TOPK=0` 后，进程使用 0。长期定制可复制所选 YAML，
-编辑后通过 `HCU_CONFIG=/path/to/your.yaml` 指定。自定义文件是完整配置。
+FP8 `ifb-dp` 在 `--dcp-size > 1` 时自动设置 `SGLANG_DSA_FUSE_TOPK=0`，其余情况
+沿用原 DP 配方的值 `1`。长期定制可复制所选 YAML，
+编辑后通过 `HCU_CONFIG=/path/to/your.yaml` 指定。Adapter 按实际启动参数继续派生
+FP8 的角色设置，自定义 YAML 可覆盖派生值。SGLang 的 `--config` 提供启动参数底稿，命令行参数优先。
 启动日志将镜像内置值和自定义文件值标为 `config`，环境覆盖标为 `explicit`。
+
+发布版的旧 `builtin:` 文件名仍可加载，启动时会提示替换名称。
+
+| 旧文件名 | 新文件名 |
+|---|---|
+| `glm53-fp8-prefill-cp8.yaml` | `glm53-fp8-prefill.yaml` |
+| `glm53-fp8-ifb-cp8.yaml` | `glm53-fp8-ifb-cp.yaml` |
+| `glm53-fp8-ifb-dp8.yaml` | `glm53-fp8-ifb-dp.yaml` |
+| `glm53-fp8-ifb-dcp4.yaml` | `glm53-fp8-ifb-dp.yaml`（旧名默认保留 `SGLANG_DSA_FUSE_TOPK=0`） |
+| `glm53-w4a8-ifb-tp8.yaml` | `glm53-w4a8-ifb.yaml` |
+
+FP8 Prefill 共用同一份 YAML。PP1 保留 K1 自动构建和 fused top-k，PP2 保留
+BF16 router 和 Mooncake 目标设备亲和性。K1 自动构建的适用拓扑由 plugin 检查，
+当前为 TP8/CP8/EP8/PP1。
 
 FP8 IFB CP8、DP8（含 HiSparse）和 DCP4 的 YAML 设置 `SGLANG_HCU_LIGHTOP_PAGED_MQA_NATIVE_SCHEDULE=1`，由 LightOp 自行调度 paged MQA。显式设置为 `0` 可恢复传入调度表。其他配置未指定此项时沿用 `SGLANG_HCU_GLM53_FP8_DECODE_NATIVE_OPS` 的原有行为。
 
 GLM-5.3 W4A8 Decode、FP8 Decode 和 FP8 IFB DP8 配方设置 `SGLANG_HCU_DRAFT_VP_AITER_GATHER=1`。使用配套 plugin 和官方入口时，EAGLE top-1、TP 等于 attention DP、开启 DP LM-head 且 PP/CP/DCP 均为 1 的拓扑会按每节点 TP rank 数自动选 VP8 或 VP4。AITER 收集隐藏状态，RCCL 汇总候选 token。显式的 `--speculative-draft-lm-head-vp-size` 优先，设为 1 可关闭 VP。要在相同 VP 组大小下对照 RCCL，请固定该参数并设置 `SGLANG_HCU_DRAFT_VP_AITER_GATHER=0`。
 
-节点的 socket 网卡、集合通信 IB 网卡、设备可见性、代理和 BLAS 路径由部署方
-提供。未覆盖时，GLOO 继承 socket 网卡，DeepEP 的 ROCSHMEM 继承集合通信
-IB 网卡；需要的 Mooncake 过滤器取本节点的 `--disaggregation-ib-device`。
+节点的 socket 网卡、集合通信 IB 网卡、GID、网络插件、设备可见性、代理和 BLAS
+路径由部署方提供。未覆盖时，GLOO 继承 socket 网卡，DeepEP 的 ROCSHMEM 继承
+集合通信 IB 网卡。配置 Mooncake 后，P、D 两侧的 `MC_TE_FILTERS` 都取本节点的
+`--disaggregation-ib-device`，FP8 也用它设置 `MC_ALLOWED_IBV_DEVICES`。
 W4A8 复用 `NO_PROXY` 作为 `no_proxy`。这些派生值标为 `auto`。
 W4A8 使用同一份 compressed-tensors 权重，显式要求 W4A16 时启动报错。
 未配置的其他设置沿用所属运行库的默认行为。

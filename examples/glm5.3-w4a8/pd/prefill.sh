@@ -35,8 +35,14 @@ export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-${SOCKET_IFNAME}}"
 
 # Keep deployment-specific IB selection for RCCL, DeepEP, and Mooncake.
 export NCCL_IB_HCA="${IB_DEVICES}"
+export NCCL_IB_DISABLE="${NCCL_IB_DISABLE:-0}"
 export ROCSHMEM_ALLOWED_IBV_DEVICES="${IB_DEVICES}"
 export MC_TE_FILTERS="${IB_DEVICES}"
+export NCCL_IB_GID_INDEX="${NCCL_IB_GID_INDEX:-0}"
+export NCCL_NET_PLUGIN="${NCCL_NET_PLUGIN:-shca}"
+export NCCL_PLUGIN_P2P="${NCCL_PLUGIN_P2P:-ib}"
+export ROCSHMEM_IB_GID_INDEX="${ROCSHMEM_IB_GID_INDEX:-0}"
+export MC_GID_INDEX="${MC_GID_INDEX:-0}"
 
 # Accuracy must use real speculation and expert routing.
 unset SGLANG_SIMULATE_ACC_LEN SGLANG_SIMULATE_ACC_METHOD SGLANG_SIMULATE_ACC_TOKEN_MODE

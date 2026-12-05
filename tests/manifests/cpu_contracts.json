@@ -1,6 +1,7 @@
 {
  "schema_version": 1,
  "cpu": [
+  "tests/adapter/test_qwen4_ple_checkpoint_contract.py",
   "tests/adapter/test_aiter_moe_bridge.py",
   "tests/adapter/test_ar_norm_install.py",
   "tests/adapter/test_bootstrap.py",

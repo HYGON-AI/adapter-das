@@ -115,6 +115,7 @@
   "tests/adapter/test_sglang_diffusion_platform.py",
   "tests/adapter/test_sglang_dsv4_compat.py",
   "tests/adapter/test_sglang_leaf_publication.py",
+  "tests/adapter/test_sglang_qwen4_pdl.py",
   "tests/adapter/test_sglang_spawn_device.py",
   "tests/adapter/test_sitecustomize_sequence.py",
   "tests/adapter/test_slimquant_shim.py",

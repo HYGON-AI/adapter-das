@@ -789,6 +789,15 @@ BACKEND_CATALOG = {
                               "语义=PDL 关"},
         },
     },
+    "sglang_fused_qk_pdl": {
+        "var": None,
+        "summary": "Disable the SGLang fused QK PDL launch hint on HIP.",
+        "backends": {
+            "disabled": {"status": "candidate",
+                         "note": "Preserves the fused QK computation and avoids "
+                                 "generating unsupported PDL instructions."},
+        },
+    },
     "triton_libdevice": {
         "var": None,
         "summary": "triton extra.cuda libdevice -> hip/OCML 重定向（is_cuda "

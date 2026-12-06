@@ -475,6 +475,13 @@ import must not load/JIT or inspect a device. CUDA schemas/impl are absent under
 USE_ROCM, so refuse partial registration/schema drift rather than fake capability.
 Metadata uses no hardware subgroup collectives; software copy groups are not
 warp32 assertions. Resolve mapped pinned-host aliases and preserve async lifetime.
+Keep host byte counts in `size_t` through the actual hipify build: untyped
+`std::min/max` can become HIP `int` overloads and corrupt spans above 2 GiB.
+DTK's `RANGE_SIZE` pointer attribute may write only 32 bits; use the inspected
+`hipMemPtrGetInfo` size query while retaining registered range-start, mapped,
+buffer-ID and alias-tail checks. Cover pools above 4 GiB, interior/cross-range
+views and failing queries in CPU helper tests, then run native numerical and
+changed-host Graph replay tests without changing Core or reducing the pool.
 Carry #69057 valid-front packing for counts+attention on both resident-only and
 swap paths without migrating the newer owner ABI. The target-only provider
 checks cover its resident and swap paths. Use the paired HY4 profile for

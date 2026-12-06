@@ -98,8 +98,9 @@ def test_load_rejects_other_schemas(tmp_path, monkeypatch):
 def test_shipped_manifest_classifies_the_whole_tree():
     assert cpu_contracts.findings() == []
     cpu, gpu = cpu_contracts.load()["cpu"], cpu_contracts.load()["gpu"]
-    # The five nightly reds of 2026-12-01 were CPU-runnable files only the GPU lane executed.
+    # Keep CPU-only regressions from drifting back into the GPU lane.
     for path in ("tests/adapter/test_ar_norm_install.py", "tests/adapter/test_hisparse_host_model.py",
+                 "tests/adapter/test_hisparse_registered_span.py",
                  "tests/kernels/test_dsv41_candidate_mask_oracle.py"):
         assert path in cpu, path
     assert all(reason.strip() for reason in gpu.values())

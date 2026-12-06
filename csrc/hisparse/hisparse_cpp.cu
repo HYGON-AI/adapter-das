@@ -119,8 +119,9 @@ std::vector<MappedHostSpan> mapped_host_spans(const at::Tensor& tensor) {
     uint64_t buffer_id = 0;
     check_host_query(hipPointerGetAttribute(&range_start,
         HIP_POINTER_ATTRIBUTE_RANGE_START_ADDR, ptr), "registered range start");
-    check_host_query(hipPointerGetAttribute(&range_bytes,
-        HIP_POINTER_ATTRIBUTE_RANGE_SIZE, ptr), "registered range size");
+    // DTK's RANGE_SIZE attribute writes only 32 bits. Query the allocation's
+    // full size so a registered pool >= 4 GiB retains its actual extent.
+    check_host_query(hipMemPtrGetInfo(ptr, &range_bytes), "registered range size");
     check_host_query(hipPointerGetAttribute(&mapped,
         HIP_POINTER_ATTRIBUTE_MAPPED, ptr), "registered mapping");
     check_host_query(hipPointerGetAttribute(&buffer_id,
@@ -129,7 +130,10 @@ std::vector<MappedHostSpan> mapped_host_spans(const at::Tensor& tensor) {
     TORCH_CHECK(mapped != 0 && start != 0 && cursor >= start &&
                     range_bytes <= UINTPTR_MAX - start && cursor - start < range_bytes,
                 "host_cache span is not covered by mapped HIP registered ranges");
-    const size_t covered = std::min(remaining, range_bytes - (cursor - start));
+    const size_t range_remaining = range_bytes - (cursor - start);
+    // hipify rewrites std::min to ::min, whose HIP int overload narrows byte
+    // counts. Keep this comparison in size_t, including for views >= 2 GiB.
+    const size_t covered = remaining < range_remaining ? remaining : range_remaining;
 
     // hipMemGetAddressRange is NOT a substitute: DTK reports a null base for
     // external registrations. Query the alias on the guarded hot-cache device
@@ -1585,3 +1589,4 @@ TORCH_LIBRARY_IMPL(_C_cache_ops, CUDA, m) {
   m.impl("hisparse_gather_plan", &hisparse_gather_plan);
   m.impl("hisparse_gather_compact", &hisparse_gather_compact);
 }
+

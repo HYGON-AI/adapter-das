@@ -40,6 +40,10 @@ jobs:
         run: python -m pip install tomli
       - name: Structural checks
         run: python ci/l0_gate.py
+      - name: Check host C++ compiler
+        # The registered-span regressions compile CPU C++ with ASan/UBSan.
+        # A missing toolchain must fail this job instead of skipping the cases.
+        run: c++ --version
       - name: Install CPU test dependencies
         # safetensors / transformers / compressed-tensors: pure-python reference packages three
         # cpu-listed files import (test_slimquant_shim, test_l15_checkpoint_reference,

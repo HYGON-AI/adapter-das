@@ -85,6 +85,15 @@ port, not blind hipify of the CUDA/PTX implementation:
   coherence. Mapped interior pointers are covered by eager device tests below. Asynchronous
   source lifetime beyond the tested synchronization discipline and multi-stream
   reuse remain device validation gates.
+- Registered host range sizes are queried with `hipMemPtrGetInfo`, paired with
+  the registered range-start and mapped/buffer-identity checks. On the tested
+  DTK runtime the `RANGE_SIZE` pointer attribute writes only 32 bits, truncating
+  registrations at 4 GiB. Host byte-count intersections use `size_t` comparisons:
+  Torch hipify rewrites untyped `std::min/max` to HIP global overloads that can
+  narrow to `int`. CPU regressions execute the actual helper in source and
+  hipified forms, including an 8 GiB pool, interior views beyond 4 GiB, adjacent
+  registrations, query failure and the existing gap/alias/overflow negatives.
+  These CPU cases do not replace native numerical or changed-input Graph tests.
 - All device tensors must share the hot cache's HIP device. Row bytes are dense,
   positive and 16-byte aligned; 3D physical pages may have extra pitch but must
   not overlap. Grid/index narrowing, nonnegative block parameters, int16 slots,

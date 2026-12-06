@@ -57,6 +57,7 @@ struct Region {
   unsigned mapped = 1; uint64_t device_id = 0;
 };
 std::vector<Region> regions;
+bool fail_size_query = false;
 Region* host_region(uintptr_t p) {
   for (auto& r : regions) if (p >= r.host && p - r.host < r.bytes) return &r;
   return nullptr;
@@ -79,13 +80,19 @@ hipError_t hipPointerGetAttribute(void* out, int attribute, void* pointer) {
   switch (attribute) {
     case HIP_POINTER_ATTRIBUTE_RANGE_START_ADDR:
       *static_cast<void**>(out) = reinterpret_cast<void*>(r->host); break;
-    case HIP_POINTER_ATTRIBUTE_RANGE_SIZE: *static_cast<size_t*>(out) = r->bytes; break;
+    // DTK writes only the low 32 bits for RANGE_SIZE, including on 64-bit hosts.
+    case HIP_POINTER_ATTRIBUTE_RANGE_SIZE: *static_cast<uint32_t*>(out) = r->bytes; break;
     case HIP_POINTER_ATTRIBUTE_MAPPED: *static_cast<unsigned*>(out) = r->mapped; break;
     case HIP_POINTER_ATTRIBUTE_BUFFER_ID:
       *static_cast<uint64_t*>(out) = !host && r->device_id ? r->device_id : r->id; break;
     default: return 1;
   }
   return 0;
+}
+hipError_t hipMemPtrGetInfo(void* pointer, size_t* out) {
+  Region* r = host_region(reinterpret_cast<uintptr_t>(pointer));
+  if (!r || fail_size_query) return 1;
+  *out = r->bytes; return 0;
 }
 hipError_t hipHostGetDevicePointer(void** out, void* pointer, unsigned) {
   uintptr_t p = reinterpret_cast<uintptr_t>(pointer); Region* r = host_region(p);
@@ -137,19 +144,48 @@ int main() {
   tensor.cpu = true; tensor.backing = {UINTPTR_MAX - 15, 16384}; refused();
   tensor.backing = {h, 16384};
   regions = {{h, 16384, UINTPTR_MAX - 15, 1}}; refused();
+  // Large pools are metadata-only doubles: no GiB allocation is required.
+  const uintptr_t large_host = 1ull << 40, large_device = 1ull << 44;
+  const size_t gib = 1ull << 30, large_size = 8 * gib - 8192;
+  tensor = at::Tensor{{large_host, large_size}};
+  tensor.count = large_size;
+  regions = {{large_host, large_size, large_device, 7}};
+  auto large = mapped_host_spans(tensor);
+  if (large.size() != 1 || large[0].end != large_size ||
+      large[0].device != large_device) return 7;
+  tensor.offset = 6 * gib; tensor.count = 4096;
+  if (mapped() != large_device + 6 * gib) return 8;
+  fail_size_query = true; refused(); fail_size_query = false;
+  // A layer spanning two 4GiB registrations with non-linear aliases.
+  tensor.backing.bytes = 8 * gib; tensor.offset = 3 * gib; tensor.count = 2 * gib;
+  regions = {{large_host, 4 * gib, large_device, 8},
+             {large_host + 4 * gib, 4 * gib, large_device + 4 * gib + 4096, 9}};
+  const auto wide = mapped_host_spans(tensor);
+  if (wide.size() != 2 || wide[0].end != gib || wide[1].begin != gib ||
+      wide[1].end != 2 * gib ||
+      wide[1].device != large_device + 4 * gib + 4096) return 9;
+  regions.pop_back(); refused();
   std::cout << "mapped-span positives/negative guards passed\n";
 }
 '''
 
 
-def test_actual_host_span_validation_accepts_adjacent_registrations(tmp_path):
+@pytest.mark.parametrize("hipified", (False, True), ids=("source", "hipified"))
+def test_actual_host_span_validation_accepts_adjacent_registrations(tmp_path, hipified):
     compiler = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
     if compiler is None:
         pytest.skip("host C++ compiler unavailable; not a HIP result")
     source = (ROOT / "csrc/hisparse/hisparse_cpp.cu").read_text()
     body = source[source.index("void check_host_query("):source.index("void same_device(")]
     path = tmp_path / "mapped_span.cc"
-    path.write_text(PREFIX + body + MAIN)
+    prefix = PREFIX
+    if hipified:
+        # Torch hipify maps std::min/max to global HIP overloads. Its int
+        # overload must not narrow byte counts during host range validation.
+        body = body.replace("std::min", "::min").replace("std::max", "::max")
+        prefix += "\nint min(int a, int b) { return a < b ? a : b; }\n"
+        prefix += "int max(int a, int b) { return a > b ? a : b; }\n"
+    path.write_text(prefix + body + MAIN)
     executable = tmp_path / "mapped_span"
     compile_result = subprocess.run(
         [compiler, "-std=c++17", "-O1", "-g", "-fsanitize=address,undefined",
@@ -159,3 +195,4 @@ def test_actual_host_span_validation_accepts_adjacent_registrations(tmp_path):
     result = subprocess.run([str(executable)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "mapped-span positives/negative guards passed" in result.stdout
+

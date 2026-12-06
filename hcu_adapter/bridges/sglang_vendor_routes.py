@@ -33,6 +33,14 @@ def install(_he=None) -> None:
         logging.getLogger("hcu.adapter").warning(
             "hcu adapter: triton pdl stripper not installed", exc_info=True
         )
+    try:
+        from hcu_adapter.infra import triton_pdl
+
+        triton_pdl.disable_sglang_qk_pdl()
+    except Exception:
+        logging.getLogger("hcu.adapter").warning(
+            "HCU adapter: fused QK PDL guard not installed", exc_info=True
+        )
     # KDA prefill + causal_conv1d router (2026-10-16): vendored sglang-das
     # hcu triton kernels (hcu_adapter/fla_hcu/) — parity-gated
     # replacements for the gfx938-broken stock kernels (chunk_kda wrong Aqk;

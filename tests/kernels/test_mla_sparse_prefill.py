@@ -151,6 +151,105 @@ def test_vendor_errors_propagate(monkeypatch):
     assert (a['output'] == 9).all()
 
 
+def test_can_fuse_prefill_mask_guards(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    provider = object()
+    monkeypatch.setitem(
+        sys.modules,
+        'flash_mla.flash_mla_interface',
+        SimpleNamespace(flash_mla_sparse_fwd=provider),
+    )
+    arch = {'value': 'gfx938:sramecc+:xnack-'}
+    capturing = {'value': False}
+    monkeypatch.setattr(
+        torch.cuda, 'get_device_properties', lambda dev: SimpleNamespace(gcnArchName=arch['value'])
+    )
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: capturing['value'])
+
+    q = SimpleNamespace(shape=(3, 64, 512), device=SimpleNamespace(index=0))
+    dense = torch.zeros((3, 1, 128), dtype=torch.int32)
+    lengths = torch.full((3,), 10, dtype=torch.int32)
+
+    monkeypatch.setattr(kernel, 'triton', None)
+    assert not kernel._can_fuse_prefill_mask(q, dense, lengths, provider)
+
+    monkeypatch.setattr(kernel, 'triton', SimpleNamespace())
+    assert kernel._can_fuse_prefill_mask(q, dense, lengths, provider)
+    assert kernel._can_fuse_prefill_mask(
+        q, torch.zeros((3, 1, 640), dtype=torch.int32), lengths, provider
+    )
+    assert not kernel._can_fuse_prefill_mask(q, dense, lengths, object())
+    assert not kernel._can_fuse_prefill_mask(
+        SimpleNamespace(shape=(3, 16, 512), device=SimpleNamespace(index=0)), dense, lengths, provider
+    )
+    assert not kernel._can_fuse_prefill_mask(q, torch.zeros((3, 1, 256), dtype=torch.int32), lengths, provider)
+    assert not kernel._can_fuse_prefill_mask(q, dense.transpose(0, 2), lengths, provider)
+    assert not kernel._can_fuse_prefill_mask(q, dense, torch.empty((6,), dtype=torch.int32)[::2], provider)
+
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 1)
+    assert not kernel._can_fuse_prefill_mask(q, dense, lengths, provider)
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
+
+    arch['value'] = 'gfx936'
+    assert not kernel._can_fuse_prefill_mask(q, dense, lengths, provider)
+    arch['value'] = 'gfx938'
+    capturing['value'] = True
+    assert not kernel._can_fuse_prefill_mask(q, dense, lengths, provider)
+    capturing['value'] = False
+    monkeypatch.delitem(sys.modules, 'flash_mla.flash_mla_interface', raising=False)
+    assert not kernel._can_fuse_prefill_mask(q, dense, lengths, provider)
+
+
+@pytest.mark.parametrize('rows,width,expected_grid,expected_block', [
+    (5, 128, (2,), 128),
+    (5, 640, (2,), 1024),
+])
+def test_fused_prefill_mask_path_preserves_caller_indices(
+    monkeypatch, rows, width, expected_grid, expected_block
+):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(kernel, '_supported_device', lambda q: True)
+    monkeypatch.setattr(kernel, '_can_fuse_prefill_mask', lambda q, dense, lengths, provider: True)
+    seen = {}
+
+    class _FakeKernel:
+        def __getitem__(self, grid):
+            seen['grid'] = grid
+
+            def launch(indices, lengths, prepared, rows, width, block_width, *, num_warps):
+                seen['args'] = (rows, width, block_width, num_warps, prepared.is_contiguous())
+                cols = torch.arange(width, device=indices.device)[None, None, :]
+                prepared.copy_(torch.where(cols < lengths[:, None, None], indices, -1))
+
+            return launch
+
+    monkeypatch.setattr(
+        kernel,
+        'triton',
+        SimpleNamespace(
+            cdiv=lambda a, b: (a + b - 1) // b,
+            next_power_of_2=lambda x: 1 << (x - 1).bit_length(),
+        ),
+    )
+    monkeypatch.setattr(kernel, '_mask_prefill_selectors', _FakeKernel())
+
+    a = inputs(rows=rows, heads=64, width=width, kv_rows=max(129, width + 1))
+    a['topk_length'][0] = 0
+    a['topk_length'][1] = width + 5
+    original_ids = a['indices'].clone()
+    expected = reference(a)
+    assert kernel.try_prefill(**a, provider=vector_provider)
+    assert seen['grid'] == expected_grid
+    assert seen['args'] == (rows, width, expected_block, 4, True)
+    assert_numerics(a['output'], expected)
+    assert torch.count_nonzero(a['output'][0]) == 0
+    assert torch.equal(a['indices'], original_ids)
+
+
 @pytest.fixture
 def native_provider():
     if not torch.cuda.is_available() or torch.version.hip is None:
@@ -170,6 +269,20 @@ def test_native_numerical_matrix(native_provider, rows, heads, kv_rows, lengths)
     expected = reference(a)
     assert kernel.try_prefill(**a, provider=native_provider)
     assert_numerics(a['output'], expected)
+    for key, value in before.items():
+        assert torch.equal(a[key], value), key
+
+
+@pytest.mark.parametrize('width', [128, 640])
+def test_native_fused_selector_edges(native_provider, width):
+    a = inputs(rows=5, heads=64, width=width, kv_rows=700, device='cuda', lengths=True)
+    a['topk_length'][0] = 0
+    a['topk_length'][1] = width + 7
+    before = {k: v.clone() for k, v in a.items() if isinstance(v, torch.Tensor) and k != 'output'}
+    expected = reference(a)
+    assert kernel.try_prefill(**a, provider=native_provider)
+    assert_numerics(a['output'], expected)
+    assert torch.count_nonzero(a['output'][0]) == 0
     for key, value in before.items():
         assert torch.equal(a[key], value), key
 

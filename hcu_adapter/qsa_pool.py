@@ -54,7 +54,7 @@ def install():
         def best_config(total_q):
             block, warps, stages = original_config(total_q)
             arch = getattr(sparse_attn.torch.cuda.get_device_properties(0), "gcnArchName", "").split(":", 1)[0]
-            if arch == "gfx936" and block == 64 and stages == 2:
+            if arch in ("gfx936", "gfx938") and block == 64 and stages == 2:
                 if total_q <= 64:
                     stages = 1
                 else:

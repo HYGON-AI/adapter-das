@@ -8,9 +8,13 @@ metadata returns False before touching output; vendor launch errors propagate.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import sys
 
 import torch
+
+from hcu_adapter.infra.hcu_env import resolve
 
 try:
     import triton
@@ -21,6 +25,31 @@ except ImportError:
 
 SUPPORTED_ARCHES = frozenset({'gfx936', 'gfx938'})
 SUPPORTED_HEADS = frozenset({4, 8, 16, 64, 128})
+_ZERO_COPY_ENV = 'HCU_MLA_PREFILL_ZERO_COPY'
+_ZERO_COPY_ROOT: ContextVar[torch.Tensor | None] = ContextVar(
+    'hcu_mla_prefill_zero_copy_root', default=None)
+
+
+def can_swap_prefill_output(output: torch.Tensor) -> bool:
+    value, _ = resolve(_ZERO_COPY_ENV, host='vllm')
+    return ((value or '').strip().lower()
+            not in ('', '0', 'false', 'off', 'no', 'none', 'refused')
+            and output.is_cuda and output.ndim == 3
+            and output.shape[1:] == (64, 512) and output.dtype == torch.bfloat16
+            and output._base is None and output.is_contiguous()
+            and output.storage_offset() == 0
+            and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+            and not torch.cuda.is_current_stream_capturing())
+
+
+@contextmanager
+def zero_copy_output_scope(root: torch.Tensor):
+    """Carry the exact PCP-owned output through the native prefill slices."""
+    token = _ZERO_COPY_ROOT.set(root)
+    try:
+        yield
+    finally:
+        _ZERO_COPY_ROOT.reset(token)
 
 
 def _supported_device(q):
@@ -113,5 +142,15 @@ def try_prefill(q, kv, indices, topk_length, scale, head_dim, nope_head_dim,
     sink = None if attn_sink is None else attn_sink[:q.shape[1]].contiguous()
     result, _, _ = provider(q, kv, dense, scale, 512, sink,
                            None if topk_length is None else topk_length.contiguous())
-    output.copy_(result)
+    root = _ZERO_COPY_ROOT.get()
+    if (root is not None and output.shape == root.shape
+            and output.stride() == root.stride()
+            and output.device == root.device
+            and output.data_ptr() == root.data_ptr()
+            and result.shape == root.shape and result.stride() == root.stride()
+            and result.dtype == root.dtype and result.device == root.device
+            and result.storage_offset() == 0 and result._base is None):
+        root.set_(result)
+    else:
+        output.copy_(result)
     return True

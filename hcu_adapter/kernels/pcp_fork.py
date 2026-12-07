@@ -624,6 +624,17 @@ def build_classes():
                 # Collectives already ran during preparation, including on empty ranks.
                 # AMD inverse RoPE sees only initialized, actual local query rows.
                 output[count:].zero_()
+                if (count and count == output.shape[0] and not swa.num_decodes
+                        and not swa.num_decode_tokens
+                        and getattr(self, "_hcu_flashmla_prefill_storage_swap", False)):
+                    from .mla_sparse_prefill_dtk import (
+                        can_swap_prefill_output, zero_copy_output_scope,
+                    )
+                    if can_swap_prefill_output(output):
+                        # Native inverse RoPE reads this Tensor after prefill.
+                        # Keep its identity so it sees the replacement storage.
+                        with zero_copy_output_scope(output):
+                            return forward_mqa_impl(self, q, kv, positions, output)
                 if count:
                     return forward_mqa_impl(
                         self, q[:count], kv[:count], positions[:count], output[:count]

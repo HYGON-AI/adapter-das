@@ -16,7 +16,6 @@ import torch
 from hcu_adapter.features.dsv4 import fp4_expert_load
 from hcu_adapter.features.dsv41 import fp4_indexer
 from hcu_adapter.infra import hcu_env
-from hcu_adapter.kernels import fp4_staging_triton
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -42,10 +41,18 @@ def test_dsv41_fp4_l15_manifest_is_valid_and_covers_all_domains():
     assert len(paths) == len(set(paths)) == 19
 
 
-def test_gfx946_admitted_in_platform_identity_while_64cu_staging_stays_closed(monkeypatch):
+def test_gfx946_admitted_in_platform_identity():
     assert "gfx946" in hcu_env.SUPPORTED_HCU_ARCHES
     assert hcu_env.has_fp8("gfx946") is True
     assert hcu_env.has_fp8("gfx936") is False
+
+
+def test_gfx946_64cu_staging_gate_stays_closed(monkeypatch):
+    # Imported here: the staging kernel module imports triton at module level, which the PR CPU
+    # job does not install (torch CPU wheel, no triton). A module-level import would fail
+    # collection there and take the whole contract file down with it.
+    pytest.importorskip("triton")
+    from hcu_adapter.kernels import fp4_staging_triton
 
     fp4_staging_triton._supported_device.cache_clear()
     monkeypatch.setattr(

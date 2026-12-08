@@ -1,0 +1,22 @@
+{
+  "line": "release/sglang_v1.0.0",
+  "kind": "release",
+  "host": "sglang",
+  "host_version": "1.0.0",
+  "upstream_ref": "v1.0.0",
+  "upstream_sha": "168f85b3a1d85935da845cef2dd7fdd777329db1",
+  "base_image": "10.16.1.152:5000/hcu/base_env/sglang:0.5.22-ubuntu22.04-dtk2610-py3.12-20261207-2218",
+  "environment": "uninstalled 0.5.22 sglang/plugin/adapter/kernel from daily image, built and installed adapter-das main@bc0e00da wheels (gfx938), installed upstream sglang v1.0.0@168f85b3 and plugin main@bbda332 editable",
+  "cut_from_main": "bc0e00da00793bba09d7418e0f0b701a93c01db7",
+  "cut_at": "2026-12-09",
+  "plugin_line": "sglang-plugin-das:release/sglang_v1.0.0@2002e4631acb03e0ca5fe241c3d1f5730bb82519",
+  "validation": {
+    "L0": "pass",
+    "L1": "pass",
+    "L1.5": "pass",
+    "L1.6": "not-run",
+    "coverage": "not-run",
+    "L2": "not-run"
+  },
+  "validated_at": "2026-12-09"
+}

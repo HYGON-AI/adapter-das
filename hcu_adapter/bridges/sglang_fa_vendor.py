@@ -695,7 +695,10 @@ def _install_e5m2_backend_guard():
     if not torch.version.hip or hcu_env.resolve("HCU_FA_IMPL")[0] != "vendor":
         return
     arch = hcu_env.arch_name()
-    if arch not in ("gfx928", "gfx936", "gfx938"):
+    # gfx92a is in SUPPORTED_HCU_ARCHES (platform identity) but the vendor E5M2
+    # backend has not been verified there; only gfx946 is admitted beyond the
+    # original set.
+    if arch not in ("gfx928", "gfx936", "gfx938", "gfx946"):
         return
     from sglang.srt.arg_groups import overrides
 

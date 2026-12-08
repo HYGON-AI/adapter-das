@@ -295,11 +295,14 @@ def fallback_host(monkeypatch):
     return overrides, consumer, original
 
 
-def test_e5m2_guard_updates_consumers_and_preserves_fallback(fallback_host):
+@pytest.mark.parametrize("arch", ("gfx928", "gfx92a", "gfx936", "gfx938", "gfx946"))
+def test_e5m2_guard_updates_consumers_and_preserves_fallback(fallback_host, monkeypatch, arch):
     from types import SimpleNamespace
     from hcu_adapter.bridges import sglang_fa_vendor as fa_vendor
+    from hcu_adapter.infra import hcu_env
 
     overrides, consumer, original = fallback_host
+    monkeypatch.setattr(hcu_env, "arch_name", lambda: arch)
     fa_vendor._install_e5m2_backend_guard()
     installed = overrides._attention_backend_fa3_fp8_fallback
     assert installed is consumer._attention_backend_fa3_fp8_fallback

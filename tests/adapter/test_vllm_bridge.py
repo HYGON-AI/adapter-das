@@ -140,6 +140,16 @@ def test_hcu_detection_accepts_supported_architectures(architecture, suffix):
     assert result.reason == ""
 
 
+def test_hcu_env_fp8_capability_admits_gfx946():
+    from hcu_adapter.infra import hcu_env
+
+    assert "gfx946" in hcu_env.SUPPORTED_HCU_ARCHES
+    assert hcu_env.has_fp8("gfx946") is True
+    assert hcu_env.has_fp8("gfx938") is True
+    assert hcu_env.has_fp8("gfx936") is False
+    assert hcu_env.has_fp8("gfx92a") is False
+
+
 def test_hcu_detection_rejects_non_hip_without_querying_a_device():
     torch_module, accelerator = _fake_torch(hip=None, architecture="gfx938")
 

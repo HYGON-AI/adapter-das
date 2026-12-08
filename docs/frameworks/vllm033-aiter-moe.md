@@ -12,7 +12,7 @@ experts. The official selector, method, loading, modular kernel, routing,
 prepare/finalize and TP reduction remain Core owners.
 
 Platform identity follows the shared `SUPPORTED_HCU_ARCHES` set (currently
-gfx928/gfx92a/gfx936/gfx938). There is no separate MoE architecture allowlist.
+gfx928/gfx92a/gfx936/gfx938/gfx946). There is no separate MoE architecture allowlist.
 Admission additionally requires the installed vendor's
 `aiter.fused_moe_router.feasible_layouts(FusedMoeProblem(...))` to include `raw`
 for the actual architecture, dtype, activation and local expert geometry.

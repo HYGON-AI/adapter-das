@@ -30,7 +30,7 @@ def clean_config(monkeypatch):
 
 
 @pytest.mark.parametrize('arch,version', [
-    ('gfx928', '0.33.0'), ('gfx92a', '0.33.0'),
+    ('gfx928', '0.33.0'), ('gfx92a', '0.33.0'), ('gfx946', '0.33.0'),
     ('gfx936', '0.32.1'), ('gfx938', '0.32.1')])
 def test_default_mhc_outside_scope_is_inert_and_healthy(seams, monkeypatch, arch, version):
     monkeypatch.delenv('HCU_VLLM_MHC_IMPL', raising=False)
@@ -43,7 +43,7 @@ def test_default_mhc_outside_scope_is_inert_and_healthy(seams, monkeypatch, arch
 
 
 @pytest.mark.parametrize('arch,version', [
-    ('gfx928', '0.33.0'), ('gfx92a', '0.33.0'),
+    ('gfx928', '0.33.0'), ('gfx92a', '0.33.0'), ('gfx946', '0.33.0'),
     ('gfx936', '0.32.1'), ('gfx938', '0.32.1')])
 def test_default_decode_outside_scope_is_inert(decode_setup, monkeypatch, arch, version):
     bridge, target, _, calls = decode_setup
@@ -57,7 +57,7 @@ def test_default_decode_outside_scope_is_inert(decode_setup, monkeypatch, arch, 
 
 
 @pytest.mark.parametrize('arch,version', [
-    ('gfx928', '0.33.0'), ('gfx92a', '0.33.0'),
+    ('gfx928', '0.33.0'), ('gfx92a', '0.33.0'), ('gfx946', '0.33.0'),
     ('gfx936', '0.32.1'), ('gfx938', '0.32.1')])
 def test_default_prefill_outside_scope_is_inert(prefill_setup, monkeypatch, arch, version):
     bridge, target, _, calls = prefill_setup
@@ -148,9 +148,9 @@ def test_default_decode_supported_platform_still_installs(decode_setup, monkeypa
 
 
 @pytest.mark.parametrize('arch,version', [
-    ('gfx928', '0.32.1'), ('gfx92a', '0.32.1'),
+    ('gfx928', '0.32.1'), ('gfx92a', '0.32.1'), ('gfx946', '0.32.1'),
     ('gfx936', '0.32.1'), ('gfx938', '0.32.1'),
-    ('gfx928', '0.33.0'), ('gfx92a', '0.33.0')])
+    ('gfx928', '0.33.0'), ('gfx92a', '0.33.0'), ('gfx946', '0.33.0')])
 def test_general_plugin_does_not_require_v41_features(monkeypatch, arch, version):
     """Real host callback + both real feature installers; no V4.1 construction."""
     from hcu_adapter.bridges import vllm_mhc, vllm_flashmla_decode

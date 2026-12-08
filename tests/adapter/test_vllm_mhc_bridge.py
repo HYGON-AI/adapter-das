@@ -127,7 +127,7 @@ def test_admitted_arch_publishes_official_torch_candidate(seams,monkeypatch,arch
     assert s.envs.environment_variables[s.m.COMPILE_FACTOR]().startswith('official-torch:')
 
 
-@pytest.mark.parametrize('arch',['gfx928','gfx92a','gfx942',None])
+@pytest.mark.parametrize('arch',['gfx928','gfx92a','gfx946','gfx942',None])
 def test_unvalidated_arch_rejected_before_import(seams,monkeypatch,arch):
     monkeypatch.setattr(host,'detect_hcu',lambda:host.HcuDetection(True,arch,'test'))
     monkeypatch.setattr(seams.m,'import_module',lambda name:pytest.fail('unvalidated arch imported '+name))

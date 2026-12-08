@@ -22,13 +22,13 @@ from hcu_adapter.infra.extensions import (
     RequiredExtensionError,
     activate_extensions,
 )
+from hcu_adapter.infra.hcu_env import SUPPORTED_HCU_ARCHES
 from hcu_adapter.infra.runtime_lifecycle import ProcessLocalLifecycle
 
 LOG = logging.getLogger("hcu.adapter")
 
 
 SUPPORTED_VLLM_RELEASE_PREFIXES = frozenset({(0, 32), (0, 33)})
-SUPPORTED_HCU_ARCHES = frozenset({"gfx928", "gfx92a", "gfx936", "gfx938"})
 HYGON_PCI_VENDOR_ID = "0x1d94"
 _PCI_DEVICES_ROOT = Path("/sys/bus/pci/devices")
 _PLATFORM_CLASS = "hcu_adapter.bridges.vllm.HcuPlatform"

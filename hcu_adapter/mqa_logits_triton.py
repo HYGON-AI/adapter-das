@@ -145,7 +145,9 @@ def triton_paged_mqa_logits(
         if q_fp8.dim() == 4
         else q_fp8
     )
-    q_b = _as_view(q_flat, _fp8_view_dtype()).to(torch.float32).contiguous()
+    if q_flat.dtype in (torch.uint8, torch.int8):
+        q_flat = _as_view(q_flat, _fp8_view_dtype())
+    q_b = q_flat.to(torch.float32).contiguous()
     N, H, D = q_b.shape
 
     kv = kv_cache_fp8
@@ -272,16 +274,15 @@ def triton_ragged_mqa_logits(q_fp8, kv, kv_scales, weights, cu_starts, cu_ends):
     (which stays the golden + the HCU_MQA_LOGITS_IMPL!=triton path)."""
     from .dsa_mqa_logits_emu import _as_view, _fp8_view_dtype
 
-    k_fp8, scale = kv, kv_scales
-    if k_fp8.dtype in (torch.uint8, torch.int8):
-        k_u8 = k_fp8.contiguous().view(torch.uint8)
-    else:
-        k_u8 = _as_view(k_fp8.contiguous(), _fp8_view_dtype()).view(torch.uint8)
-    T, D = k_u8.shape
-    if _fp8_view_dtype() is not torch.float8_e4m3fn:
-        raise NotImplementedError("fnuz pool: ragged triton arm is e4m3fn-only")
     q_flat = q_fp8.reshape(-1, q_fp8.shape[-2], q_fp8.shape[-1]) if q_fp8.dim() == 4 else q_fp8
-    q_b = _as_view(q_flat, _fp8_view_dtype()).to(torch.float32).contiguous()
+    if q_flat.dtype in (torch.uint8, torch.int8):
+        q_flat = _as_view(q_flat, _fp8_view_dtype())
+    k_dtype = _fp8_view_dtype() if kv.dtype in (torch.uint8, torch.int8) else kv.dtype
+    if k_dtype is not torch.float8_e4m3fn:
+        raise NotImplementedError("ragged triton arm requires an e4m3fn pool")
+    k_u8 = kv.contiguous().view(torch.uint8)
+    T, D = k_u8.shape
+    q_b = q_flat.to(torch.float32).contiguous()
     N, H, _ = q_b.shape
     w = weights.reshape(N, H).to(torch.float32).contiguous()
     ks = cu_starts.to(torch.int32).reshape(-1).contiguous()

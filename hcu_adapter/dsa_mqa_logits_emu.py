@@ -78,8 +78,49 @@ def fp8_paged_mqa_logits(
             print(f"[HCU mqain] q_abs={qs:.4f} kv_abs={ks:.4f} qshape={tuple(q_fp8.shape)} kvshape={tuple(kv_cache_fp8.shape)}", flush=True)
         except Exception as e:
             print("[HCU mqain] err", e, flush=True)
+
+    impl = "loop"
+    try:
+        from .hcu_env import resolve
+
+        impl, _src = resolve("HCU_MQA_LOGITS_IMPL")
+    except Exception:
+        pass
     if max_context_len is None:
         max_context_len = int(block_table.shape[1]) * 64
+    if impl == "vendor":
+        # R-02: DTK deepgemm wheel native path, A/B tier (parity gate
+        # tests/kernels/test_mqa_vendor_gfx938.py; layout unvalidated).
+        from .mqa_vendor import deepgemm_paged_mqa_logits as _dg
+
+        return _dg(
+            q_fp8,
+            kv_cache_fp8,
+            weights,
+            context_lens,
+            block_table,
+            schedule_metadata=schedule_metadata,
+            max_context_len=max_context_len,
+            clean_logits=clean_logits,
+        )
+    if impl == "triton":
+        # R-02 homegrown tier: reads the REAL SetKAndS pool layout (16-tile
+        # interleave + tail scales) that this emu's flat (T,132) unpack
+        # misreads — correctness fix + single-launch decode graph. Parity
+        # gate tests/kernels/test_mqa_triton_gfx938.py.
+        from .mqa_logits_triton import triton_paged_mqa_logits as _tri
+
+        return _tri(
+            q_fp8,
+            kv_cache_fp8,
+            weights,
+            context_lens,
+            block_table,
+            schedule_metadata=schedule_metadata,
+            max_context_len=max_context_len,
+            clean_logits=clean_logits,
+        )
+
     N = q_fp8.shape[0] if q_fp8.dim() == 3 else q_fp8.shape[0] * q_fp8.shape[1]
     if q_fp8.dim() == 4:
         q_flat = q_fp8.reshape(-1, q_fp8.shape[-2], q_fp8.shape[-1])
@@ -164,45 +205,6 @@ def fp8_paged_mqa_logits(
     # 45 layers ~= 17k of the ~24k graph nodes = the submission bottleneck).
     # Large-N (prefill) keeps the loop: full-window gather there would need
     # N*T*128*2B transient memory (8K tokens x 64K window = impossible).
-    impl = "loop"
-    try:
-        from .hcu_env import resolve
-
-        impl, _src = resolve("HCU_MQA_LOGITS_IMPL")
-    except Exception:
-        pass
-    if impl == "vendor":
-        # R-02: DTK deepgemm wheel native path, A/B tier (parity gate
-        # tests/kernels/test_mqa_vendor_gfx938.py; layout unvalidated).
-        from .mqa_vendor import deepgemm_paged_mqa_logits as _dg
-
-        return _dg(
-            q_fp8,
-            kv_cache_fp8,
-            weights,
-            context_lens,
-            block_table,
-            schedule_metadata=schedule_metadata,
-            max_context_len=max_context_len,
-            clean_logits=clean_logits,
-        )
-    if impl == "triton":
-        # R-02 homegrown tier: reads the REAL SetKAndS pool layout (16-tile
-        # interleave + tail scales) that this emu's flat (T,132) unpack
-        # misreads — correctness fix + single-launch decode graph. Parity
-        # gate tests/kernels/test_mqa_triton_gfx938.py.
-        from .mqa_logits_triton import triton_paged_mqa_logits as _tri
-
-        return _tri(
-            q_fp8,
-            kv_cache_fp8,
-            weights,
-            context_lens,
-            block_table,
-            schedule_metadata=schedule_metadata,
-            max_context_len=max_context_len,
-            clean_logits=clean_logits,
-        )
     vec_max = int(os.environ.get("HCU_MQA_VEC_MAXROWS", "32"))
     if impl == "vec" and N <= vec_max:
         T_all = min(int(max_context_len), bt.shape[1] * PS)

@@ -33,6 +33,7 @@ LOG = logging.getLogger("hcu.adapter")
 
 # canonical name -> (what gets blocked, opt-in env that re-enables it)
 SWITCHES = {
+    "diffusion_bf16_gemm": ("DTK rocBLAS BF16 GEMM; native PyTorch fallback", None),
     "vllm_hisparse": ("Explicit Core033 HiSparse provider; startup refusal without fallback", None),
     "hy4_mooncake_grouping_reuse": ("Plugin invocation-local Mooncake grouping; native builder fallback", None),
     "hy4_prefill_workspace": ("Plugin PCP KV workspace coalescing; startup-only native builder fallback", None),

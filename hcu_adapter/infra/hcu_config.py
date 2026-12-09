@@ -813,6 +813,16 @@ BACKEND_CATALOG = {
             },
         },
     },
+    "diffusion_bf16_gemm": {
+        "var": None,
+        "summary": "SGLang Diffusion DTK BF16 线性投影",
+        "backends": {
+            "dtk": {
+                "status": "candidate",
+                "note": "gfx936 显式 opt-in，BF16 输入输出及 FP32 累加。快关恢复 Torch。",
+            },
+        },
+    },
     "diffusion_fa2": {
         "summary": "SGLang Diffusion FA / FA2 后端",
         "backends": {

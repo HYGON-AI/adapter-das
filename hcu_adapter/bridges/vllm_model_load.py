@@ -24,15 +24,35 @@ POST_MODEL_LOAD_WORKER = "hcu_adapter.bridges.vllm_worker.Worker"
 OFFICIAL_MODEL_LOAD_WORKER = "vllm.v1.worker.gpu_worker.Worker"
 
 
+def _fp8_pcp_worker_inherits_load_seam(worker_path: str) -> bool:
+    if worker_path != "hcu_vllm_das.dsv41.worker.HcuDSV41PcpWorker":
+        return False
+
+    from importlib import import_module
+    from hcu_adapter.bridges.vllm_worker import Worker
+
+    module, _, class_name = worker_path.rpartition(".")
+    candidate = getattr(import_module(module), class_name, None)
+    return (
+        isinstance(candidate, type)
+        and issubclass(candidate, Worker)
+        and all(
+            getattr(candidate, name) is getattr(Worker, name)
+            for name in ("load_model", "reload_weights", "_start_weight_update")
+        )
+    )
+
+
 def _worker_unavailable_reason(vllm_config) -> str | None:
     """Fail-closed coverage query for a *resolved* VllmConfig.
 
-    Only the Adapter's exact worker path and synchronous uni/mp startup are
-    covered. Foreign workers/subclasses and unresolved configuration are not
-    inferred to support this seam. This query does not register a callback.
+    Synchronous uni/mp startup requires the Adapter worker or a reviewed
+    worker that inherits its lifecycle entry points. This query does not
+    register a callback.
     """
     parallel = vllm_config.parallel_config
-    if parallel.worker_cls != POST_MODEL_LOAD_WORKER:
+    if (parallel.worker_cls != POST_MODEL_LOAD_WORKER
+            and not _fp8_pcp_worker_inherits_load_seam(parallel.worker_cls)):
         return f"worker {parallel.worker_cls!r} does not provide the Adapter load seam"
     if parallel.distributed_executor_backend not in ("uni", "mp"):
         return "post-model-load requires the resolved uni or mp executor"

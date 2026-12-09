@@ -97,20 +97,22 @@ def install() -> bool:
                     # it can report success with unwritten output. Qualification
                     # and official fallback cover all shapes without a blacklist.
                     return original(A, B, As, Bs, out_dtype, bias)
-                # Graphs can replay on different streams. Keep FP8 capture off
-                # both vendor paths, whose eager handles cannot follow replay.
                 capturing = torch.cuda.is_current_stream_capturing()
-                if A.dtype == torch.float8_e4m3fn and capturing:
-                    return original(A, B, As, Bs, out_dtype, bias)
-                if A.device not in native_warmed_devices and not capturing:
+                if A.dtype == torch.float8_e4m3fn:
+                    if not capturing and out_dtype == torch.bfloat16 and bias is None:
+                        sa = As.reshape(-1, 1).expand(A.shape[0], 1).contiguous()
+                        sb = Bs.reshape(-1, 1).expand(B.shape[1], 1).contiguous()
+                        optimized = try_scaled_mm(A, B.t(), sa, sb)
+                        if optimized is not None:
+                            return optimized
+                    # LightOp owns a single handle per device. Only the default
+                    # eager stream may use it, including its first (warmup) call.
+                    if capturing or torch.cuda.current_stream(A.device) != torch.cuda.default_stream(A.device):
+                        # Triton addresses scales by element offset, without strides.
+                        return original(A, B, As.contiguous(), Bs.contiguous(), out_dtype, bias)
+                elif A.device not in native_warmed_devices and not capturing:
                     scaled_mm(A, B, As, Bs, out_dtype, bias, gemm=vendor)
                     native_warmed_devices.add(A.device)
-                if A.dtype == torch.float8_e4m3fn and out_dtype == torch.bfloat16 and bias is None:
-                    sa = As.reshape(-1, 1).expand(A.shape[0], 1).contiguous()
-                    sb = Bs.reshape(-1, 1).expand(B.shape[1], 1).contiguous()
-                    optimized = try_scaled_mm(A, B.t(), sa, sb)
-                    if optimized is not None:
-                        return optimized
                 return scaled_mm(A, B, As, Bs, out_dtype, bias, gemm=vendor)
         return original(A, B, As, Bs, out_dtype, bias)
 

@@ -151,6 +151,357 @@ def test_vendor_errors_propagate(monkeypatch):
     assert (a['output'] == 9).all()
 
 
+def test_can_fuse_prefill_mask_guards(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    provider = object()
+    monkeypatch.setitem(
+        sys.modules,
+        'flash_mla.flash_mla_interface',
+        SimpleNamespace(flash_mla_sparse_fwd=provider),
+    )
+    arch = {'value': 'gfx938:sramecc+:xnack-'}
+    capturing = {'value': False}
+    monkeypatch.setattr(
+        torch.cuda, 'get_device_properties', lambda dev: SimpleNamespace(gcnArchName=arch['value'])
+    )
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: capturing['value'])
+
+    q = SimpleNamespace(shape=(3, 64, 512), device=SimpleNamespace(index=0))
+    dense = torch.zeros((3, 1, 128), dtype=torch.int32)
+    lengths = torch.full((3,), 10, dtype=torch.int32)
+
+    monkeypatch.setattr(kernel, 'triton', None)
+    assert not kernel._can_fuse_prefill_mask(q, dense, lengths, provider)
+
+    monkeypatch.setattr(kernel, 'triton', SimpleNamespace())
+    assert kernel._can_fuse_prefill_mask(q, dense, lengths, provider)
+    assert kernel._can_fuse_prefill_mask(
+        q, torch.zeros((3, 1, 640), dtype=torch.int32), lengths, provider
+    )
+    assert not kernel._can_fuse_prefill_mask(q, dense, lengths, object())
+    assert not kernel._can_fuse_prefill_mask(
+        SimpleNamespace(shape=(3, 16, 512), device=SimpleNamespace(index=0)), dense, lengths, provider
+    )
+    assert not kernel._can_fuse_prefill_mask(q, torch.zeros((3, 1, 256), dtype=torch.int32), lengths, provider)
+    assert not kernel._can_fuse_prefill_mask(q, dense.transpose(0, 2), lengths, provider)
+    assert not kernel._can_fuse_prefill_mask(q, dense, torch.empty((6,), dtype=torch.int32)[::2], provider)
+
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 1)
+    assert not kernel._can_fuse_prefill_mask(q, dense, lengths, provider)
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
+
+    arch['value'] = 'gfx936'
+    assert not kernel._can_fuse_prefill_mask(q, dense, lengths, provider)
+    arch['value'] = 'gfx938'
+    capturing['value'] = True
+    assert not kernel._can_fuse_prefill_mask(q, dense, lengths, provider)
+    capturing['value'] = False
+    monkeypatch.delitem(sys.modules, 'flash_mla.flash_mla_interface', raising=False)
+    assert not kernel._can_fuse_prefill_mask(q, dense, lengths, provider)
+
+
+@pytest.mark.parametrize('rows,width,expected_grid,expected_block', [
+    (5, 128, (2,), 128),
+    (5, 640, (2,), 1024),
+])
+def test_fused_prefill_mask_path_preserves_caller_indices(
+    monkeypatch, rows, width, expected_grid, expected_block
+):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(kernel, '_supported_device', lambda q: True)
+    monkeypatch.setattr(kernel, '_can_fuse_prefill_mask', lambda q, dense, lengths, provider: True)
+    seen = {}
+
+    class _FakeKernel:
+        def __getitem__(self, grid):
+            seen['grid'] = grid
+
+            def launch(indices, lengths, prepared, rows, width, block_width, *, num_warps):
+                seen['args'] = (rows, width, block_width, num_warps, prepared.is_contiguous())
+                cols = torch.arange(width, device=indices.device)[None, None, :]
+                prepared.copy_(torch.where(cols < lengths[:, None, None], indices, -1))
+
+            return launch
+
+    monkeypatch.setattr(
+        kernel,
+        'triton',
+        SimpleNamespace(
+            cdiv=lambda a, b: (a + b - 1) // b,
+            next_power_of_2=lambda x: 1 << (x - 1).bit_length(),
+        ),
+    )
+    monkeypatch.setattr(kernel, '_mask_prefill_selectors', _FakeKernel())
+
+    a = inputs(rows=rows, heads=64, width=width, kv_rows=max(129, width + 1))
+    a['topk_length'][0] = 0
+    a['topk_length'][1] = width + 5
+    original_ids = a['indices'].clone()
+    expected = reference(a)
+    assert kernel.try_prefill(**a, provider=vector_provider)
+    assert seen['grid'] == expected_grid
+    assert seen['args'] == (rows, width, expected_block, 4, True)
+    assert_numerics(a['output'], expected)
+    assert torch.count_nonzero(a['output'][0]) == 0
+    assert torch.equal(a['indices'], original_ids)
+
+
+def test_can_swap_prefill_output_guards(monkeypatch):
+    from types import SimpleNamespace
+
+    from hcu_adapter.infra import hcu_env
+
+    monkeypatch.delenv('HCU_MLA_PREFILL_ZERO_COPY', raising=False)
+    monkeypatch.delenv('HCU_CONFIG', raising=False)
+    assert 'HCU_MLA_PREFILL_ZERO_COPY' in hcu_env.REGISTRY
+    assert hcu_env.resolve('HCU_MLA_PREFILL_ZERO_COPY', host='vllm') == ('1', 'default')
+
+    monkeypatch.setattr(torch, 'is_grad_enabled', lambda: False)
+    monkeypatch.setattr(torch.compiler, 'is_compiling', lambda: False)
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
+
+    assert not kernel.can_swap_prefill_output(torch.empty((4, 64, 512), dtype=torch.bfloat16))
+
+    def fake_tensor(**overrides):
+        attrs = dict(
+            is_cuda=True,
+            ndim=3,
+            shape=(4, 64, 512),
+            dtype=torch.bfloat16,
+            _base=None,
+            is_contiguous=lambda: True,
+            storage_offset=lambda: 0,
+        )
+        attrs.update(overrides)
+        return SimpleNamespace(**attrs)
+
+    assert kernel.can_swap_prefill_output(fake_tensor())
+    for off_val in ('0', 'false', 'off', 'no', 'FALSE', 'none', 'refused'):
+        monkeypatch.setenv('HCU_MLA_PREFILL_ZERO_COPY', off_val)
+        assert not kernel.can_swap_prefill_output(fake_tensor())
+    monkeypatch.setenv('HCU_MLA_PREFILL_ZERO_COPY', '1')
+    assert kernel.can_swap_prefill_output(fake_tensor())
+
+    assert not kernel.can_swap_prefill_output(fake_tensor(_base=object()))
+    assert not kernel.can_swap_prefill_output(fake_tensor(is_contiguous=lambda: False))
+    assert not kernel.can_swap_prefill_output(fake_tensor(storage_offset=lambda: 1))
+    assert not kernel.can_swap_prefill_output(fake_tensor(shape=(4, 16, 512)))
+    assert not kernel.can_swap_prefill_output(fake_tensor(dtype=torch.float16))
+
+    monkeypatch.setattr(torch, 'is_grad_enabled', lambda: True)
+    assert not kernel.can_swap_prefill_output(fake_tensor())
+    monkeypatch.setattr(torch, 'is_grad_enabled', lambda: False)
+
+    monkeypatch.setattr(torch.compiler, 'is_compiling', lambda: True)
+    assert not kernel.can_swap_prefill_output(fake_tensor())
+    monkeypatch.setattr(torch.compiler, 'is_compiling', lambda: False)
+
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: True)
+    assert not kernel.can_swap_prefill_output(fake_tensor())
+
+
+def test_zero_copy_output_scope_swaps_and_falls_back(monkeypatch):
+    monkeypatch.setattr(kernel, '_supported_device', lambda q: True)
+
+    a = inputs(rows=4, heads=64)
+    expected = reference(a)
+    root = a['output']
+    orig_ptr = root.data_ptr()
+    owned_result, _, _ = vector_provider(
+        a['q'], a['kv'],
+        torch.where(
+            torch.arange(128)[None, None, :] < a['topk_length'][:, None, None],
+            a['indices'].reshape(4, 1, -1),
+            -1,
+        ),
+        a['scale'], 512, a['attn_sink'][:64], a['topk_length'],
+    )
+    assert owned_result._base is None and owned_result.storage_offset() == 0
+    owned_ptr = owned_result.data_ptr()
+    assert owned_ptr != orig_ptr
+
+    with kernel.zero_copy_output_scope(root):
+        assert kernel.try_prefill(**a, provider=lambda *args: (owned_result, None, None))
+    assert kernel._ZERO_COPY_ROOT.get() is None
+    assert root.data_ptr() == owned_ptr
+    assert_numerics(root, expected)
+
+    # Same-shape view output (e.g. output[0:]) sharing root storage still swaps root.
+    a_same_view = inputs(rows=4, heads=64)
+    root_sv = a_same_view['output']
+    orig_sv_ptr = root_sv.data_ptr()
+    view_output = root_sv[0:]
+    assert view_output is not root_sv and view_output._base is root_sv
+    assert view_output.data_ptr() == orig_sv_ptr
+    owned_sv, _, _ = vector_provider(
+        a_same_view['q'], a_same_view['kv'],
+        torch.where(
+            torch.arange(128)[None, None, :] < a_same_view['topk_length'][:, None, None],
+            a_same_view['indices'].reshape(4, 1, -1),
+            -1,
+        ),
+        a_same_view['scale'], 512, a_same_view['attn_sink'][:64], a_same_view['topk_length'],
+    )
+    assert owned_sv._base is None and owned_sv.data_ptr() != orig_sv_ptr
+    a_same_view['output'] = view_output
+    expected_sv = reference(a_same_view)
+    with kernel.zero_copy_output_scope(root_sv):
+        assert kernel.try_prefill(**a_same_view, provider=lambda *args: (owned_sv, None, None))
+    assert kernel._ZERO_COPY_ROOT.get() is None
+    assert root_sv.data_ptr() == owned_sv.data_ptr()
+    assert_numerics(root_sv, expected_sv)
+
+    # View result (_base is not None) must fall back to copy_ instead of set_.
+    a_view = inputs(rows=4, heads=64)
+    root_view = a_view['output']
+    view_orig_ptr = root_view.data_ptr()
+    backing = torch.empty((6, 64, 512), dtype=torch.bfloat16)
+    view_res = backing[:4]
+    assert view_res._base is backing
+    with kernel.zero_copy_output_scope(root_view):
+        def return_view(*args):
+            computed, _, _ = vector_provider(*args)
+            view_res.copy_(computed)
+            return view_res, None, None
+        assert kernel.try_prefill(**a_view, provider=return_view)
+    assert root_view.data_ptr() == view_orig_ptr
+    assert_numerics(root_view, reference(a_view))
+
+    # Slice output whose shape differs from root must fall back to copy_.
+    a_slice = inputs(rows=4, heads=64)
+    full_root = torch.full((6, 64, 512), 9., dtype=torch.bfloat16)
+    full_ptr = full_root.data_ptr()
+    a_slice['output'] = full_root[:4]
+    with kernel.zero_copy_output_scope(full_root):
+        assert kernel.try_prefill(**a_slice, provider=vector_provider)
+    assert full_root.data_ptr() == full_ptr
+    assert_numerics(full_root[:4], reference(a_slice))
+
+    # Exception inside scope still restores ContextVar.
+    with pytest.raises(RuntimeError, match='scope error'):
+        with kernel.zero_copy_output_scope(root):
+            raise RuntimeError('scope error')
+    assert kernel._ZERO_COPY_ROOT.get() is None
+
+
+def test_pcp_fork_forward_mqa_zero_copy_scope(monkeypatch):
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    from hcu_adapter.kernels import pcp_fork
+
+    calls = []
+    root_ref = {}
+    can_swap = {'value': True}
+    ctx = {'value': None}
+
+    class _FakeRoCmAttention:
+        def forward_mqa(self, q, kv, positions, output):
+            calls.append((output is root_ref['tensor'], output.shape[0], kernel._ZERO_COPY_ROOT.get()))
+            return 'ok'
+
+    class _FakeBackend:
+        pass
+
+    class _FakeSwaBackend:
+        pass
+
+    class _FakeSparseIndexer:
+        pass
+
+    class _FakeIndexer:
+        pass
+
+    class _FakeAttention:
+        forward = lambda self, *args, **kwargs: None
+        _alloc_attn_out = lambda self, *args, **kwargs: None
+
+    stubs = {
+        'vllm': (),
+        'vllm.config': (('get_current_vllm_config', lambda: None),),
+        'vllm.forward_context': (('get_forward_context', lambda: ctx['value']),),
+        'vllm.model_executor': (),
+        'vllm.model_executor.layers': (),
+        'vllm.model_executor.layers.sparse_attn_indexer': (('SparseAttnIndexer', _FakeSparseIndexer),),
+        'vllm.models': (),
+        'vllm.models.deepseek_v41': (),
+        'vllm.models.deepseek_v41.amd': (),
+        'vllm.models.deepseek_v41.amd.rocm': (
+            ('DeepseekV41ROCMAiterMLAAttention', _FakeRoCmAttention),
+            ('DeepseekV41ROCMAiterMLASparseBackend', _FakeBackend),
+            ('DeepseekV41ROCMAiterSparseSWABackend', _FakeSwaBackend),
+        ),
+        'vllm.models.deepseek_v41.attention': (
+            ('DeepseekV4Attention', _FakeAttention),
+            ('DeepseekV4Indexer', _FakeIndexer),
+        ),
+    }
+    for name, attrs in stubs.items():
+        mod = ModuleType(name)
+        mod.__path__ = []
+        for attr, val in attrs:
+            setattr(mod, attr, val)
+        monkeypatch.setitem(sys.modules, name, mod)
+    for name in stubs:
+        if '.' in name:
+            parent, child = name.rsplit('.', 1)
+            setattr(sys.modules[parent], child, sys.modules[name])
+
+    monkeypatch.setattr(pcp_fork, '_classes', None)
+    monkeypatch.setattr(pcp_fork, '_forward_mqa_provider', None)
+    monkeypatch.setattr(pcp_fork, '_forward_context_resolver', lambda: ctx['value'])
+    monkeypatch.setattr(kernel, 'can_swap_prefill_output', lambda out: can_swap['value'])
+
+    attn_cls = pcp_fork.build_classes()['attention']
+    attn = attn_cls.__new__(attn_cls)
+    attn.swa_cache_layer = SimpleNamespace(prefix='swa')
+
+    q = torch.empty((4, 64, 512), dtype=torch.bfloat16)
+    kv = torch.empty((4, 1, 512), dtype=torch.bfloat16)
+    positions = torch.zeros((4,), dtype=torch.int64)
+
+    def run_case(*, decodes=0, decode_tokens=0, prefill_tokens=4, swap_opt=True, can_swap_flag=True):
+        calls.clear()
+        out = torch.full((4, 64, 512), 9., dtype=torch.bfloat16)
+        root_ref['tensor'] = out
+        attn._hcu_flashmla_prefill_storage_swap = swap_opt
+        can_swap['value'] = can_swap_flag
+        swa = SimpleNamespace(
+            num_decodes=decodes,
+            num_decode_tokens=decode_tokens,
+            num_prefill_tokens=prefill_tokens,
+        )
+        ctx['value'] = SimpleNamespace(attn_metadata={'swa': swa})
+        assert attn.forward_mqa(q, kv, positions, out) == 'ok'
+        assert kernel._ZERO_COPY_ROOT.get() is None
+        return calls[-1], out
+
+    # 1. Pure full-row prefill with swap flag & guard active -> enters zero_copy_output_scope.
+    (is_root, rows, scoped), _ = run_case()
+    assert is_root and rows == 4 and scoped is root_ref['tensor']
+
+    # 2. Storage swap disabled on attention layer -> no scope, sliced output passed.
+    (is_root, rows, scoped), _ = run_case(swap_opt=False)
+    assert not is_root and rows == 4 and scoped is None
+
+    # 3. Mixed decode/prefill -> no scope, sliced output passed.
+    (is_root, rows, scoped), _ = run_case(decodes=1, decode_tokens=1, prefill_tokens=3)
+    assert not is_root and rows == 4 and scoped is None
+
+    # 4. Partial active count (< output.shape[0]) -> zeroes tail and skips scope.
+    (is_root, rows, scoped), out_partial = run_case(prefill_tokens=2)
+    assert not is_root and rows == 2 and scoped is None
+    assert torch.count_nonzero(out_partial[2:]) == 0
+
+    # 5. can_swap_prefill_output returns False -> no scope, sliced output passed.
+    (is_root, rows, scoped), _ = run_case(can_swap_flag=False)
+    assert not is_root and rows == 4 and scoped is None
+
+
 @pytest.fixture
 def native_provider():
     if not torch.cuda.is_available() or torch.version.hip is None:
@@ -170,6 +521,20 @@ def test_native_numerical_matrix(native_provider, rows, heads, kv_rows, lengths)
     expected = reference(a)
     assert kernel.try_prefill(**a, provider=native_provider)
     assert_numerics(a['output'], expected)
+    for key, value in before.items():
+        assert torch.equal(a[key], value), key
+
+
+@pytest.mark.parametrize('width', [128, 640])
+def test_native_fused_selector_edges(native_provider, width):
+    a = inputs(rows=5, heads=64, width=width, kv_rows=700, device='cuda', lengths=True)
+    a['topk_length'][0] = 0
+    a['topk_length'][1] = width + 7
+    before = {k: v.clone() for k, v in a.items() if isinstance(v, torch.Tensor) and k != 'output'}
+    expected = reference(a)
+    assert kernel.try_prefill(**a, provider=native_provider)
+    assert_numerics(a['output'], expected)
+    assert torch.count_nonzero(a['output'][0]) == 0
     for key, value in before.items():
         assert torch.equal(a[key], value), key
 

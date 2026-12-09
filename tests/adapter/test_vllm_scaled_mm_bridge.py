@@ -143,9 +143,16 @@ def test_scaled_mm_warmup_and_fallback_use_tensor_device(
     a = SimpleNamespace(device=owner, dtype=dtype, shape=(7, 1024))
     b = SimpleNamespace(shape=(1024, 1024), t=lambda: object())
     sa, sb = torch.ones(7, 1), torch.ones(1024, 1)
+    if dtype == torch.int8:
+        expected = 'optimized' if optimized else 'official'
+    elif capturing:
+        expected = 'official'
+    elif optimized:
+        expected = 'optimized'
+    else:
+        expected = 'native'
     for _ in range(2):
-        assert module.triton_scaled_mm(a, b, sa, sb, torch.bfloat16) == (
-            'optimized' if optimized else ('official' if dtype == torch.int8 else 'native'))
+        assert module.triton_scaled_mm(a, b, sa, sb, torch.bfloat16) == expected
         assert state['device'] == caller
-    assert state['native_calls'] == (0 if dtype == torch.int8 else
-                                   (0 if capturing else 1) + (0 if optimized else 2))
+    warmed = dtype == torch.float8_e4m3fn and not capturing
+    assert state['native_calls'] == int(warmed) + (2 if expected == 'native' else 0)

@@ -12,7 +12,7 @@ def gfx938():
 @pytest.mark.parametrize('m',[1,7,17,35,42,48,64,65,129,256])
 @pytest.mark.parametrize('shape',[(1024,1024),(2048,4096)])
 @torch.inference_mode()
-def test_native_provider_changed_graph_and_streams(m,shape):
+def test_native_provider_changed_inputs_and_streams(m,shape):
     from hcu_adapter.kernels.fp8_scaled_mm_cpp import try_scaled_mm
     from hcu_adapter.kernels.scaled_mm_lightop import scaled_mm
     from lightop.gemm_ops import hipblaslt_w8a8_channelwise_gemm
@@ -25,18 +25,19 @@ def test_native_provider_changed_graph_and_streams(m,shape):
     def native():return scaled_mm(a,w.T,sa,sw,torch.bfloat16,None,gemm=hipblaslt_w8a8_channelwise_gemm)
     first=call();assert first is not None
     stream=torch.cuda.Stream();stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        for _ in range(3):call()
-    stream.synchronize();graph=torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph,stream=stream):result=call()
     for repeat in range(3):
         a.copy_((torch.randn_like(a,dtype=torch.float32)*(repeat+1)).to(a.dtype))
         sa.uniform_(.001,.1);sw.uniform_(.001,.1)
-        eager=call();expected=native();graph.replay();torch.cuda.synchronize()
-        assert torch.equal(eager.view(torch.uint8),result.view(torch.uint8))
-        af,bf=result.float(),expected.float()
-        assert float((af-bf).norm()/bf.norm())<=.005
-        assert float(torch.nn.functional.cosine_similarity(af.flatten(),bf.flatten(),dim=0))>=.99999
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            result=call()
+        eager=call();expected=native();torch.cuda.synchronize()
+        assert result is not None
+        assert torch.equal(result.view(torch.uint8),eager.view(torch.uint8))
+        for actual in (result,eager):
+            af,bf=actual.float(),expected.float()
+            assert float((af-bf).norm()/bf.norm())<=.005
+            assert float(torch.nn.functional.cosine_similarity(af.flatten(),bf.flatten(),dim=0))>=.99999
         for _ in range(5):assert torch.equal(call().view(torch.uint8),eager.view(torch.uint8))
 
 @pytest.mark.parametrize('m,n,k,dtype',[(0,1024,1024,torch.float8_e4m3fn),
@@ -51,17 +52,20 @@ def test_unsupported_is_untouched(m,n,k,dtype):
     assert (a.float()==0).all() and (w.float()==1).all()
 
 @torch.inference_mode()
-def test_cold_capture_returns_native_without_query_or_tuning():
+@pytest.mark.parametrize('warm', [False, True])
+def test_capture_returns_triton_without_using_a_stream_handle(warm):
     from hcu_adapter.kernels.fp8_scaled_mm_cpp import try_scaled_mm
     a=torch.ones(23,1152,device='cuda').to(torch.float8_e4m3fn)
     w=torch.ones(1088,1152,device='cuda').to(a.dtype)
     sa=torch.ones(23,1,device='cuda');sw=torch.ones(1088,1,device='cuda')
+    if warm:
+        assert try_scaled_mm(a,w,sa,sw) is not None
     graph=torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):assert try_scaled_mm(a,w,sa,sw) is None
     graph.replay()
 
 
-def test_native_fallback_handle_is_initialized_in_fresh_process():
+def test_tuned_eager_and_concurrent_triton_replays_in_fresh_process():
     import subprocess
     import sys
     from pathlib import Path
@@ -70,4 +74,4 @@ def test_native_fallback_handle_is_initialized_in_fresh_process():
     result=subprocess.run([sys.executable,str(script)],stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,text=True,timeout=180)
     assert result.returncode==0,result.stdout
-    assert '3 changed-input replays passed' in result.stdout
+    assert 'concurrent changed-input replays passed' in result.stdout

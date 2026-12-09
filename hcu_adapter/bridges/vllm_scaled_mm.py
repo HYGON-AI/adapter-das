@@ -97,11 +97,12 @@ def install() -> bool:
                     # it can report success with unwritten output. Qualification
                     # and official fallback cover all shapes without a blacklist.
                     return original(A, B, As, Bs, out_dtype, bias)
-                # The vendor lazily creates a per-device handle. Keep this eager
-                # initialization even when every warmup call takes the tuned path:
-                # an unseen graph shape must be able to use the original fallback.
-                if (A.device not in native_warmed_devices
-                        and not torch.cuda.is_current_stream_capturing()):
+                # Graphs can replay on different streams. Keep FP8 capture off
+                # both vendor paths, whose eager handles cannot follow replay.
+                capturing = torch.cuda.is_current_stream_capturing()
+                if A.dtype == torch.float8_e4m3fn and capturing:
+                    return original(A, B, As, Bs, out_dtype, bias)
+                if A.device not in native_warmed_devices and not capturing:
                     scaled_mm(A, B, As, Bs, out_dtype, bias, gemm=vendor)
                     native_warmed_devices.add(A.device)
                 if A.dtype == torch.float8_e4m3fn and out_dtype == torch.bfloat16 and bias is None:

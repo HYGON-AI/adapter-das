@@ -16,15 +16,7 @@ from hcu_adapter import hip_metadata
 _AFFECTED_RUNTIME = ("libgalaxyhip.so.5.2.26365.2328-0599bcb4", 70226365)
 _COV_FLAG_PREFIX = "-mcode-object-version="
 _COV5_LOCK = Lock()
-
-
-def _reset_cov5_lock():
-    global _COV5_LOCK
-    _COV5_LOCK = Lock()
-
-
-if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_reset_cov5_lock)
+_NATIVE_COV5_FUNCTIONS = {}
 
 
 @cache
@@ -32,17 +24,21 @@ def _architecture(device):
     return hip_metadata.device_properties(device).gcnArchName.split(":", 1)[0]
 
 
-def _aicc_available():
+@cache
+def _aicc_available(path_env):
+    # get_hcu_compiler reads PATH internally. Its value is the cache key.
     from tilelang.contrib.hcu import get_hcu_compiler
 
     return get_hcu_compiler() == "aicc"
 
 
-@cache
-def _auto_target():
-    from tilelang.backend.target import determine_target
+def _is_hcu_gfx938(target, target_get_mcpu):
+    return target.kind.name == "hcu" and target_get_mcpu(target) == "gfx938"
 
-    return determine_target(return_object=True)
+
+@cache
+def _auto_is_hcu_gfx938(determine_target, target_get_mcpu):
+    return _is_hcu_gfx938(determine_target(return_object=True), target_get_mcpu)
 
 
 def _uses_hcu_aicc():
@@ -58,10 +54,11 @@ def _uses_hcu_aicc():
 
     default = env.get_default_target()
     if default == "auto" and Target.current(allow_none=True) is None:
-        target = _auto_target()
+        is_hcu_gfx938 = _auto_is_hcu_gfx938(determine_target, target_get_mcpu)
     else:
         target = determine_target(default, return_object=True)
-    return target.kind.name == "hcu" and target_get_mcpu(target) == "gfx938" and _aicc_available()
+        is_hcu_gfx938 = _is_hcu_gfx938(target, target_get_mcpu)
+    return is_hcu_gfx938 and _aicc_available(os.environ.get("PATH", ""))
 
 
 def _cov5_pass_configs(pass_configs, compile_flags):
@@ -140,9 +137,38 @@ def _cov5_functions(pid, pre, post):
 
 def native_mhc_functions(device, pre, post):
     """Select private JITs only for the affected CUDA tensor and HCU compiler path."""
-    if device.type != "cuda" or _architecture(device) != "gfx938":
+    device_type = device.type
+    if device_type != "cuda":
+        return pre, post
+    index = device.index
+    if index is None:
+        index = hip_metadata.current_device()
+    if _architecture(index) != "gfx938":
         return pre, post
     if hip_metadata.runtime_identity() != _AFFECTED_RUNTIME or not _uses_hcu_aicc():
         return pre, post
-    with _COV5_LOCK:
-        return _cov5_functions(os.getpid(), pre, post)
+
+    # Check the target before consulting the cache because it can be scoped.
+    pid = os.getpid()
+    key = (pid, device_type, index, pre, post)
+    functions = _NATIVE_COV5_FUNCTIONS.get(key)
+    if functions is None:
+        with _COV5_LOCK:
+            functions = _NATIVE_COV5_FUNCTIONS.get(key)
+            if functions is None:
+                functions = _cov5_functions(pid, pre, post)
+                _NATIVE_COV5_FUNCTIONS[key] = functions
+    return functions
+
+
+def _reset_cov5_lock():
+    global _COV5_LOCK
+    _COV5_LOCK = Lock()
+    _NATIVE_COV5_FUNCTIONS.clear()
+    _architecture.cache_clear()
+    _aicc_available.cache_clear()
+    _auto_is_hcu_gfx938.cache_clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_cov5_lock)

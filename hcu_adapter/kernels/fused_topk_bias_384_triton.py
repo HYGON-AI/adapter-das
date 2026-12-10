@@ -3,11 +3,11 @@
 
 Each token is handled by one wave64 (64 lanes x 6 experts/lane = 384 experts
 exact), performing 6 unmasked coalesced wave64 loads with zero shared memory
-and zero dead lanes. Supports both ``sigmoid`` (bypassing AITER's 8x32=256
-expert cap) and ``sqrtsoftplus`` (DeepSeek-V4.1), optional per-expert
-``e_score_correction_bias``, optional vision ``bias_vl`` sentinel selection,
-optional padding row masking, renormalization, ``routed_scaling_factor``, and
-``int32``/``int64`` expert indices with deterministic lowest-ID tie-breaking.
+and zero dead lanes. Qualifies FP32 ``sqrtsoftplus`` routing (DeepSeek-V4.1)
+with optional per-expert ``e_score_correction_bias``, optional vision
+``bias_vl`` sentinel selection, optional padding row masking, renormalization,
+``routed_scaling_factor``, and ``int32``/``int64`` expert indices with
+deterministic lowest-ID tie-breaking and strictly unique expert selection.
 """
 from __future__ import annotations
 
@@ -29,10 +29,20 @@ _SCORING_MODES = {
 def _compute_expert_score(x, SCORING_MODE: tl.constexpr):
     if SCORING_MODE == 0:
         return tl.sigmoid(x)
-    # Match Core's beta=1, threshold=20 FP32 expression, including the
-    # rounding of 1 + exp(x). Retaining sub-ULP scores changes Top-K ties.
-    softplus = tl.where(x > 20.0, x, tl.log(1.0 + tl.exp(x)))
-    return tl.sqrt(softplus)
+    # Match Core dsv4_topk.py: tl.sqrt(tl.where(x > 20.0, x, tl.log(1.0 + tl.exp(x)))).
+    return tl.sqrt(tl.where(x > 20.0, x, tl.log(1.0 + tl.exp(x))))
+
+
+@triton.jit
+def _sanitize_score(s):
+    neg_inf = -float("inf")
+    return tl.where((s == s) & (s != neg_inf), s, 0.0)
+
+
+@triton.jit
+def _sanitize_candidate(c):
+    neg_inf = -float("inf")
+    return tl.where(c == c, c, neg_inf)
 
 
 @triton.jit
@@ -58,41 +68,61 @@ def _select_topk_64x6_store(
     RENORM: tl.constexpr,
     HAS_PADDING: tl.constexpr,
 ):
-    c0 = tl.where(c0 == c0, c0, -1e30)
-    c1 = tl.where(c1 == c1, c1, -1e30)
-    c2 = tl.where(c2 == c2, c2, -1e30)
-    c3 = tl.where(c3 == c3, c3, -1e30)
-    c4 = tl.where(c4 == c4, c4, -1e30)
-    c5 = tl.where(c5 == c5, c5, -1e30)
+    s0 = _sanitize_score(s0)
+    s1 = _sanitize_score(s1)
+    s2 = _sanitize_score(s2)
+    s3 = _sanitize_score(s3)
+    s4 = _sanitize_score(s4)
+    s5 = _sanitize_score(s5)
+
+    c0 = _sanitize_candidate(c0)
+    c1 = _sanitize_candidate(c1)
+    c2 = _sanitize_candidate(c2)
+    c3 = _sanitize_candidate(c3)
+    c4 = _sanitize_candidate(c4)
+    c5 = _sanitize_candidate(c5)
 
     neg_inf = -float("inf")
+    used0 = l < 0
+    used1 = l < 0
+    used2 = l < 0
+    used3 = l < 0
+    used4 = l < 0
+    used5 = l < 0
     w_sum = 0.0
     sel_w = tl.zeros([64], dtype=tl.float32)
     sel_id = tl.zeros([64], dtype=tl.int32)
 
     for k in tl.static_range(6):
+        eff0 = tl.where(used0, neg_inf, c0)
+        eff1 = tl.where(used1, neg_inf, c1)
+        eff2 = tl.where(used2, neg_inf, c2)
+        eff3 = tl.where(used3, neg_inf, c3)
+        eff4 = tl.where(used4, neg_inf, c4)
+        eff5 = tl.where(used5, neg_inf, c5)
+
         lmax = tl.maximum(
-            tl.maximum(tl.maximum(c0, c1), tl.maximum(c2, c3)),
-            tl.maximum(c4, c5),
+            tl.maximum(tl.maximum(eff0, eff1), tl.maximum(eff2, eff3)),
+            tl.maximum(eff4, eff5),
         )
         gmax = tl.max(lmax, axis=0)
 
         cand = tl.where(
-            c0 == gmax,
+            (~used0) & (eff0 == gmax),
             l,
             tl.where(
-                c1 == gmax,
+                (~used1) & (eff1 == gmax),
                 l + 64,
                 tl.where(
-                    c2 == gmax,
+                    (~used2) & (eff2 == gmax),
                     l + 128,
                     tl.where(
-                        c3 == gmax,
+                        (~used3) & (eff3 == gmax),
                         l + 192,
                         tl.where(
-                            c4 == gmax,
+                            (~used4) & (eff4 == gmax),
                             l + 256,
-                            tl.where(c5 == gmax, l + 320, 384),
+                            tl.where((~used5) & (eff5 == gmax), l + 320, 384),
                         ),
                     ),
                 ),
@@ -123,12 +153,12 @@ def _select_topk_64x6_store(
         )
         sw = tl.sum(win_v, axis=0)
 
-        c0 = tl.where(l == eid, neg_inf, c0)
-        c1 = tl.where(l + 64 == eid, neg_inf, c1)
-        c2 = tl.where(l + 128 == eid, neg_inf, c2)
-        c3 = tl.where(l + 192 == eid, neg_inf, c3)
-        c4 = tl.where(l + 256 == eid, neg_inf, c4)
-        c5 = tl.where(l + 320 == eid, neg_inf, c5)
+        used0 = used0 | (l == eid)
+        used1 = used1 | (l + 64 == eid)
+        used2 = used2 | (l + 128 == eid)
+        used3 = used3 | (l + 192 == eid)
+        used4 = used4 | (l + 256 == eid)
+        used5 = used5 | (l + 320 == eid)
 
         is_slot = l == k
         sel_w = tl.where(is_slot, sw, sel_w)
@@ -172,12 +202,12 @@ def _topk_bias_384_k6_64x6_kernel(
     l = tl.arange(0, 64)
     base = gating_output_ptr + row.to(tl.int64) * 384
 
-    s0 = _compute_expert_score(tl.load(base + l).to(tl.float32), SCORING_MODE)
-    s1 = _compute_expert_score(tl.load(base + l + 64).to(tl.float32), SCORING_MODE)
-    s2 = _compute_expert_score(tl.load(base + l + 128).to(tl.float32), SCORING_MODE)
-    s3 = _compute_expert_score(tl.load(base + l + 192).to(tl.float32), SCORING_MODE)
-    s4 = _compute_expert_score(tl.load(base + l + 256).to(tl.float32), SCORING_MODE)
-    s5 = _compute_expert_score(tl.load(base + l + 320).to(tl.float32), SCORING_MODE)
+    s0 = _sanitize_score(_compute_expert_score(tl.load(base + l).to(tl.float32), SCORING_MODE))
+    s1 = _sanitize_score(_compute_expert_score(tl.load(base + l + 64).to(tl.float32), SCORING_MODE))
+    s2 = _sanitize_score(_compute_expert_score(tl.load(base + l + 128).to(tl.float32), SCORING_MODE))
+    s3 = _sanitize_score(_compute_expert_score(tl.load(base + l + 192).to(tl.float32), SCORING_MODE))
+    s4 = _sanitize_score(_compute_expert_score(tl.load(base + l + 256).to(tl.float32), SCORING_MODE))
+    s5 = _sanitize_score(_compute_expert_score(tl.load(base + l + 320).to(tl.float32), SCORING_MODE))
 
     if HAS_BIAS:
         b0 = tl.load(correction_bias_ptr + l).to(tl.float32)
@@ -288,7 +318,7 @@ def supported_topk_384_k6(
     gating_output: torch.Tensor,
     e_score_correction_bias: torch.Tensor | None = None,
     *,
-    scoring_func: str = "sigmoid",
+    scoring_func: str = "sqrtsoftplus",
     topk: int = _TOPK,
     renormalize: bool = True,
     routed_scaling_factor: float = 1.0,
@@ -304,9 +334,9 @@ def supported_topk_384_k6(
         or torch.is_grad_enabled()
         or gating_output.ndim != 2
         or gating_output.shape[1] != _EXPERTS
-        or gating_output.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+        or gating_output.dtype != torch.float32
         or not gating_output.is_contiguous()
-        or scoring_func not in _SCORING_MODES
+        or scoring_func != "sqrtsoftplus"
         or topk != _TOPK
         or not (
             isinstance(routed_scaling_factor, (int, float))
@@ -331,7 +361,7 @@ def fused_topk_bias_384_k6(
     gating_output: torch.Tensor,
     e_score_correction_bias: torch.Tensor | None = None,
     *,
-    scoring_func: str = "sigmoid",
+    scoring_func: str = "sqrtsoftplus",
     topk: int = _TOPK,
     renormalize: bool = True,
     routed_scaling_factor: float = 1.0,

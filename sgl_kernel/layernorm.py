@@ -110,6 +110,18 @@ def _try_lightop_fused_add(input, residual, weight, eps, gemma):
         or input.shape != residual.shape
         or weight.dim() != 1
         or weight.shape[0] != input.shape[-1]
+        or (
+            _FUSED_ADD_IMPL == "lightop_opt"
+            and (
+                gemma
+                or input.dtype != torch.bfloat16
+                or residual.dtype != torch.bfloat16
+                or weight.dtype != torch.bfloat16
+                or not weight.is_contiguous()
+                or input.device != residual.device
+                or input.device != weight.device
+            )
+        )
     ):
         return False
     fn = _LIGHTOP_FUSED_ADD[1] if gemma else _LIGHTOP_FUSED_ADD[0]
@@ -157,7 +169,11 @@ def _lightop_rmsnorm(input, weight, eps, out):
     if not input.numel():
         return out
     x = input.contiguous().view(-1, input.shape[-1])
-    y = out.contiguous().view_as(x)
+    y = (
+        torch.empty_like(x)
+        if out.data_ptr() == input.data_ptr()
+        else out.contiguous().view_as(x)
+    )
     if _RMS_IMPL == "lightop_opt":
         lightop.op.rms_norm_opt(y, x, weight.contiguous(), eps)
     else:

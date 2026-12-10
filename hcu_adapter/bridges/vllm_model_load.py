@@ -51,9 +51,17 @@ def _worker_unavailable_reason(vllm_config) -> str | None:
     register a callback.
     """
     parallel = vllm_config.parallel_config
-    if (parallel.worker_cls != POST_MODEL_LOAD_WORKER
-            and not _fp8_pcp_worker_inherits_load_seam(parallel.worker_cls)):
-        return f"worker {parallel.worker_cls!r} does not provide the Adapter load seam"
+    worker = parallel.worker_cls
+    if worker != POST_MODEL_LOAD_WORKER:
+        try:
+            inherits_load_seam = _fp8_pcp_worker_inherits_load_seam(worker)
+        except Exception as error:
+            # Plugin import and class inspection can fail while resolving an
+            # optional worker. Keep both coverage queries fail-closed.
+            return (f"cannot verify the Adapter load seam for worker {worker!r}: "
+                    f"{type(error).__name__}: {error}")
+        if not inherits_load_seam:
+            return f"worker {worker!r} does not provide the Adapter load seam"
     if parallel.distributed_executor_backend not in ("uni", "mp"):
         return "post-model-load requires the resolved uni or mp executor"
     if parallel.enable_elastic_ep:

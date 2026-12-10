@@ -10,6 +10,7 @@ from hcu_adapter.infra.kill_switch import op_disabled
 _OP = "vllm_tokenizer_aliases"
 _UPSTREAM_PATTERN = "deepseek-ai/deepseek-r1-distill-llama-*"
 _ALIASES = (
+    "deepseek-r1-distill-llama-70b-quantized.w8a8",
     "hygon/deepseek-r1-distill-llama-70b-quantized.w8a8",
     "*/deepseek-r1-distill-llama-70b-quantized.w8a8",
 )

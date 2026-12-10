@@ -35,13 +35,19 @@ def checkpoint(tmp_path):
     return root
 
 
+@pytest.mark.parametrize("path_kind", ["absolute", "basename", "dot-relative"])
 @pytest.mark.parametrize("text", [
     "hello world\n中文 café", "def answer():\n    return 42\n", "  two  spaces\tand\n\nlines",
 ])
-def test_mirrored_bytelevel_checkpoint_preserves_ids_and_text(checkpoint, text):
+def test_mirrored_bytelevel_checkpoint_preserves_ids_and_text(checkpoint, text, path_kind, monkeypatch):
     reference = TokenizersBackend.from_pretrained(checkpoint, local_files_only=True)
+    monkeypatch.chdir(checkpoint.parent)
+    model_path = {
+        "absolute": str(checkpoint), "basename": checkpoint.name,
+        "dot-relative": "./" + checkpoint.name,
+    }[path_kind]
     bridge.install()
-    actual = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
+    actual = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
     expected_ids = reference.encode(text, add_special_tokens=False)
     assert actual.encode(text, add_special_tokens=False) == expected_ids
     assert actual.decode(expected_ids) == text

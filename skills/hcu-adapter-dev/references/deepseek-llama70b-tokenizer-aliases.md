@@ -23,6 +23,16 @@ It does not enable later dependency versions. A fresh-process
 this is a diagnostic rollback, not a passing model configuration. Other models
 or a same-named checkpoint with different tokenizer assets need a new audit.
 
+For parent-directory launches, also retain the exact bare-basename alias
+`deepseek-r1-distill-llama-70b-quantized.w8a8`. Patterns containing `/` cannot
+match the bare model directory passed from its parent. The real AutoTokenizer
+regression covers absolute paths, bare relative names and `./`-relative paths
+with identical whitespace/Unicode/code input IDs and ByteLevel decode results.
+Do not generalize this exception to all Llama tokenizers or parent path names.
+This review follow-up passes the 15-case tokenizer suite on Transformers
+5.20.2 / tokenizers 0.23.3 with GPUs hidden. It does not repeat service or the
+full-model historical qualification below.
+
 ## Regression and deployment gates
 
 `tests/adapter/test_tokenizer_alias_bridge.py` uses actual AutoTokenizer and

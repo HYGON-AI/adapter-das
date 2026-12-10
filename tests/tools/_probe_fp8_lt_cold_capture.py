@@ -31,10 +31,14 @@ def main():
 
     cases = []
     capture_stream = torch.cuda.Stream()
-    for rows in (42, 57):
+    for rows in (42, 57, 1):
         x = torch.randn(rows, 1024, device="cuda").to(dtype)
         sx = torch.rand(rows, 2, device="cuda")[:, :1]
-        assert not sx.is_contiguous()
+        if rows == 1:
+            x = x.expand(3, -1)[:1]
+            assert x.is_contiguous() and x.stride() == (0, 1)
+        else:
+            assert not sx.is_contiguous()
         call(x, sx)
         assert _library.cache_info().currsize == 1
         capture_stream.wait_stream(torch.cuda.current_stream())

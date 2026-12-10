@@ -108,6 +108,11 @@ def install() -> bool:
                     # LightOp owns a single handle per device. Only the default
                     # eager stream may use it, including its first (warmup) call.
                     if capturing or torch.cuda.current_stream(A.device) != torch.cuda.default_stream(A.device):
+                        # A contiguous singleton row can have stride (0, 1).
+                        # Triton also validates the leading stride. Rebuild the
+                        # view from the dense row without copying its storage.
+                        if A.shape[0] == 1:
+                            A = A[0].unsqueeze(0)
                         # Triton addresses scales by element offset, without strides.
                         return original(A, B, As.contiguous(), Bs.contiguous(), out_dtype, bias)
                 elif A.device not in native_warmed_devices and not capturing:

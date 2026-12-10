@@ -1,5 +1,25 @@
 # DeepSeek 70B W8A8: tokenizer mirror identity
 
+## Hub-cache and normalized-path review follow-up
+
+Core resolves a Hub ID to a local snapshot before AutoTokenizer construction.
+Normalize paths only when checking this bridge's three audited aliases and
+recover the exact Hygon repository identity only from its standard cache
+directory plus `snapshots/<40-hex-commit>`. Preserve unrelated repository and
+upstream pattern matching, the standard-library matcher, loader function
+identity and remote-code precedence. Refuse a foreign module-scoped matcher;
+never patch the global fnmatch module or edit Core/checkpoint files.
+
+The regression constructs a real offline Hub cache, executes Core's actual
+`resolve_tokenizer_args`, then checks AutoTokenizer ByteLevel IDs and Unicode,
+spaces and newlines. Also cover trailing `/`, `/.` and unrelated cache names.
+These CPU regressions do not requalify historical model serving or HumanEval.
+The dependency-only tokenizer CI executes the real offline Hub-cache test but
+explicitly deselects `real_core_hub_resolution`, which requires the paired Core
+runtime. Run the entire file without that filter in the GPU-hidden model
+environment to exercise Core resolution as well; no optional import skip hides
+this separate integration gate.
+
 ## Ownership and scope
 
 Transformers 5.20.2 already routes `deepseek-ai/deepseek-r1-distill-llama-*`

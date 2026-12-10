@@ -26,6 +26,11 @@ on:
             type: choice
             options: [sglang, vllm, all]
             default: sglang
+        full-kernels:
+            description: 'kernels 段跑全量（不按 tools/l1_affected.py 的受影响选集）'
+            type: boolean
+            required: false
+            default: false
 permissions:
   contents: read
 
@@ -93,6 +98,7 @@ jobs:
       # L1 按这个目录安装 whl，不自己拼路径：merge 的提交号由 build 算出来，
       # 让 L1 自己推等于两边各算一遍，迟早对不上
       wheel_dir: ${{ steps.stage.outputs.wheel_dir }}
+      source_tree: ${{ steps.stage.outputs.source_tree }}
       # dual = main 线（两个 dist）；single = release 线（一个 sgl-kernel 含两个包）
       whl_model: ${{ steps.build.outputs.whl_model }}
     steps:
@@ -183,6 +189,7 @@ jobs:
           cp repair/*.whl "$WHEEL_DIR"/
           ls -l "$WHEEL_DIR"
           echo "wheel_dir=$WHEEL_DIR" >> "$GITHUB_OUTPUT"
+          echo "source_tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
 
   l0:
     name: L0 structural gate
@@ -410,10 +417,52 @@ jobs:
             echo "TVM_FFI_DISABLE_TORCH_C_DLPACK=1" >> "$GITHUB_ENV"
           fi
 
+      # tests/adapter/test_paged_mqa_aiter_dispatch.py::test_ui_export_load_provider_round_trip needs a
+      # JS runtime and the image has none: without this the PR lane is red on those three cases
+      # (46594291936, 46628739189). The nightly installs node the same way before its gate.
+      # 15 min covers the one run that fills the shared cache on a bad egress day; the
+      # runs after it copy the 30 MiB tarball in seconds.
+      - name: Install node (ui export round-trip tests)
+        timeout-minutes: 15
+        run: bash ci/install_node.sh
+
+      # W4-3: the kernels segment spreads over 4 pytest workers when pytest-xdist is importable.
+      # The CI image ships without it and the gate then runs that tail serially (~250s slower,
+      # "L1: WARN pytest-xdist absent"). Best effort: the image's pytest stays pinned, and a
+      # failed install only costs the speed -- the gate degrades on its own.
+      - name: Install pytest-xdist (kernels parallelism)
+        timeout-minutes: 3
+        continue-on-error: true
+        run: |
+          pin="$(mktemp)"
+          python3 -c 'import pytest; print("pytest==" + pytest.__version__)' > "$pin"
+          python3 -m pip install -q -c "$pin" pytest-xdist
+          python3 -c 'import importlib.metadata as im, pytest; print("pytest", pytest.__version__, "+ pytest-xdist", im.version("pytest-xdist"))'
+
+      # The PR lane runs the test files the change can reach (tools/l1_affected.py); the nightly
+      # keeps the whole inventory. A FULL verdict removes the file, so the gate runs its default.
+      # HEAD here is the PR merged into its base: origin/<base> is the merge base.
+      - name: Select affected tests (tools/l1_affected.py)
+        if: ${{ inputs.full-kernels != true }}
+        timeout-minutes: 5
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref || github.ref_name }}
+        run: |
+          rm -f "$RUNNER_TEMP/l1_affected.txt"
+          base="origin/$BASE_REF"
+          if ! git rev-parse --verify -q "$base" >/dev/null; then
+            echo "::warning::no ref $base -- the kernels segment runs its full inventory"
+            exit 0
+          fi
+          python3 -m tools.l1_affected select --base "$base" --explain --out "$RUNNER_TEMP/l1_affected.txt"
+
       - name: L1 GPU gate (ci/l1_gpu_gate.sh)
         # 脚本内各段超时之和（×2）约 3.7h（含 l15_upstream 60min + l15_mech 40min
         # + manifest collect 30min）；暖缓存时全车 ~20-30 分钟，上限只裁剪冷容器
         timeout-minutes: 300
+        env:
+          # 上一步的选集；文件不存在时 kernels 段跑全量（与 nightly 相同）
+          L1_AFFECTED_FILE: ${{ runner.temp }}/l1_affected.txt
         # 容器里只有分到的那张卡，编号固定为 0；直接传 0，跳过 rocm-smi 的空闲卡探测。
         # --up-tree 钉死上游树：l15_* 段从 SKIP 变为真实执行，且 SHA 已由 fetch 步骤校验
         run: bash ci/l1_gpu_gate.sh 0 --up-tree "$HCU_UP_TREE"
@@ -438,10 +487,15 @@ jobs:
   cleanup-label:
     name: Cleanup CI label
     if: ${{ always() && github.event_name == 'pull_request_target' && contains(fromJSON('["sglang", "vllm", "ci-sglang", "ci-vllm", "ci-hcu", "ci-all"]'), github.event.label.name) }}
-    needs: [image, build, l0, l1, vllm-lane]
+    needs: [image, build, l0, l1, vllm-lane, vllm-l15]
     runs-on: ubuntu-latest
     permissions:
+      # PR labels are removed through the issues endpoint, but GITHUB_TOKEN is
+      # only allowed to do that on a pull request with pull-requests: write
+      # (with issues: write alone every DELETE since #226 was refused: the
+      # label stayed and the job went red; aiter-das declares both and gets 200).
       issues: write
+      pull-requests: write
     steps:
       - name: Remove CI label
         env:
@@ -454,6 +508,7 @@ jobs:
             -H "Authorization: Bearer ${GH_TOKEN}" \
             -H 'Accept: application/vnd.github+json' \
             "https://api.github.com/repos/${REPO}/issues/${PR_NUMBER}/labels/${LABEL}")
+          echo "DELETE label '${LABEL}' from ${REPO}#${PR_NUMBER}: HTTP ${status}"
           [[ "${status}" == 200 || "${status}" == 404 ]]
 
   vllm-lane:
@@ -604,3 +659,22 @@ jobs:
           path: vllm-lane-logs/
           if-no-files-found: ignore
           retention-days: 7
+
+  vllm-l15:
+    name: L1.5 vLLM upstream gate
+    needs: [image, l0, build]
+    if: >-
+      (github.event_name == 'workflow_dispatch' &&
+       (inputs.lane == 'vllm' || inputs.lane == 'all')) ||
+      (github.event_name == 'pull_request_target' &&
+       github.event.action == 'labeled' && github.event.pull_request.base.ref == 'main' &&
+       contains(fromJSON('["vllm", "ci-vllm", "ci-all"]'), github.event.label.name))
+    uses: ./.github/workflows/vllm-validation.yml
+    with:
+      image: ${{ needs.image.outputs.image }}
+      ref: ${{ github.event.pull_request.merge_commit_sha || (inputs.pr-number != '' && format('refs/pull/{0}/merge', inputs.pr-number)) || github.sha }}
+      suite: upstream
+      wheel-dir: ${{ needs.build.outputs.wheel_dir }}
+      source-tree: ${{ needs.build.outputs.source_tree }}
+      pip-index-url: ${{ inputs.pip_index_url || vars.PIP_INDEX_URL }}
+      pip-trusted-host: ${{ inputs.pip_trusted_host || vars.PIP_TRUSTED_HOST }}

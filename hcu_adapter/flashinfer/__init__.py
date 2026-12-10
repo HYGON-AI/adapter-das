@@ -33,7 +33,13 @@ Per-subtask #229/#234 findings, the main import surfaces covered:
                                         未皂数）
 """
 
+import sys
+
 from hcu_adapter._base import ABSENT, LibStubFinder, is_registered
+from hcu_adapter.flashinfer.sampling import (
+    top_k_renorm_probs,
+    top_p_renorm_probs,
+)
 
 
 def rmsnorm(input, weight, eps=1e-6, out=None, enable_pdl=None):
@@ -58,6 +64,16 @@ class _FlashInferFinder(LibStubFinder):
         super().__init__(
             "flashinfer",
             allowlist={
+                # raise AttributeError so `from flashinfer import sampling`
+                # falls through to importing submodule `flashinfer.sampling`
+                # instead of binding a Missing handle.
+                "flashinfer": {
+                    "sampling": ABSENT,
+                },
+                "flashinfer.sampling": {
+                    "top_p_renorm_probs": top_p_renorm_probs,
+                    "top_k_renorm_probs": top_k_renorm_probs,
+                },
                 "flashinfer.norm": {
                     "rmsnorm": rmsnorm,
                     "fused_add_rmsnorm": fused_add_rmsnorm,
@@ -94,8 +110,6 @@ class _FlashInferFinder(LibStubFinder):
 
 def register() -> None:
     if not is_registered(_FlashInferFinder, "flashinfer"):
-        import sys
-
         sys.meta_path.insert(0, _FlashInferFinder())
 
     try:
@@ -127,19 +141,20 @@ def register() -> None:
             top_k_top_p_sampling_from_probs,
         )
 
-        _FI_SAMPLING_ALLOW = {
-            "flashinfer.sampling": {
-                "min_p_sampling_from_probs": min_p_sampling_from_probs,
-                "softmax": softmax,
-                "top_k_top_p_sampling_from_probs": top_k_top_p_sampling_from_probs,
-            },
-        }
         _f = next(
             f
             for f in sys.meta_path
             if isinstance(f, _FlashInferFinder)
         )
-        _f.allowlist.update(_FI_SAMPLING_ALLOW)
+        _f.allowlist.setdefault("flashinfer.sampling", {}).update(
+            {
+                "min_p_sampling_from_probs": min_p_sampling_from_probs,
+                "softmax": softmax,
+                "top_p_renorm_probs": top_p_renorm_probs,
+                "top_k_renorm_probs": top_k_renorm_probs,
+                "top_k_top_p_sampling_from_probs": top_k_top_p_sampling_from_probs,
+            }
+        )
         try:
             from hcu_adapter.infra import registry as _reg
 

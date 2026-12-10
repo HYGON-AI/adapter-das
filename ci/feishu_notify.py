@@ -27,9 +27,11 @@ import time
 import urllib.request
 
 JOBS = [
-    ("l15", "L1.5 上游门禁"),
+    ("l15", "L1.5 SGLang 上游门禁"),
     ("vllm-lane", "L1 vLLM 宿主车道"),
-    ("l2", "L2 端到端模型"),
+    ("l2", "L2 SGLang 端到端模型"),
+    ("vllm-l15", "L1.5 vLLM 上游门禁"),
+    ("vllm-l2", "L2 vLLM 端到端模型"),
 ]
 ICON = {"success": "✅", "failure": "❌", "cancelled": "⚪", "skipped": "⏭️"}
 GATES = [
@@ -64,26 +66,42 @@ def job_results(needs):
     return {jid: needs.get(jid, {}).get("result", "skipped") for jid, _ in JOBS}
 
 
-def overall(results):
+def overall(results, needs=None):
+    # observe affects job exit status, never the meaning of recorded failures.
+    for value in (needs or {}).values():
+        outputs = value.get("outputs", {})
+        for key in ("summary", "models"):
+            try:
+                artifact = json.loads(outputs.get(key) or "{}")
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(artifact, dict):
+                continue
+            items = artifact.get("items", {})
+            if artifact.get("verdict") == "FAIL" or (isinstance(items, dict) and "FAIL" in items.values()):
+                return "存在失败", "red"
+            if key == "models" and any(isinstance(gates, dict) and "FAIL" in gates.values()
+                                       for gates in artifact.values()):
+                return "存在失败", "red"
     states = set(results.values())
-    if states == {"success"}:
-        return "全部通过", "green"
     if "failure" in states or "cancelled" in states:
         return "存在失败", "red"
+    if states - {"skipped"} == {"success"}:
+        return ("已执行车道通过" if "skipped" in states else "全部通过"), "green"
     return "未完整执行", "grey"
 
 
-def l2_markdown(needs):
-    raw = needs.get("l2", {}).get("outputs", {}).get("models") or ""
+def l2_markdown(needs, jid="l2", label="SGLang L2", order_env="L2_MODELS"):
+    raw = needs.get(jid, {}).get("outputs", {}).get("models") or ""
     try:
         models = json.loads(raw) if raw else {}
     except json.JSONDecodeError:
         models = {}
     if not models:
-        return "**L2 判定**\n未取到 result 文件（suite 未执行或该 job 被取消）"
+        return f"**{label} 判定**\n未取到 result 文件（suite 未执行或该 job 被取消）"
 
-    order = env("L2_MODELS").split() or list(models)
-    lines = ["**L2 判定**"]
+    order = env(order_env).split() or list(models)
+    lines = [f"**{label} 判定**"]
     for mid in order:
         gates = models.get(mid) or {}
         if not gates:
@@ -124,7 +142,7 @@ def details_markdown(needs, results):
     """
     lines = []
     for jid, label in JOBS:
-        if jid == "l2":
+        if jid in ("l2", "vllm-l2"):
             continue
         result = results.get(jid, "skipped")
         items = job_items(needs, jid)
@@ -187,6 +205,8 @@ def build_card(needs, results, status_text, template):
         elements.append({"tag": "div", "text": {"tag": "lark_md", "content": details}})
         elements.append({"tag": "hr"})
     elements.append({"tag": "div", "text": {"tag": "lark_md", "content": l2_markdown(needs)}})
+    elements.append({"tag": "div", "text": {"tag": "lark_md", "content":
+        l2_markdown(needs, "vllm-l2", "vLLM L2", "VLLM_L2_MODELS")}})
     if run_url:
         elements.append(
             {
@@ -241,7 +261,7 @@ def build_card(needs, results, status_text, template):
 def main():
     needs = load_needs()
     results = job_results(needs)
-    status_text, template = overall(results)
+    status_text, template = overall(results, needs)
     payload = build_card(needs, results, status_text, template)
 
     webhook = env("FEISHU_WEBHOOK")

@@ -14,7 +14,9 @@ def test_prefill_top512_preserves_multiblock_order(candidate_mask):
     from hcu_adapter.kernels.indexer_prefill_candidates_triton import select_masked_prefill_topk
     from hcu_adapter.kernels.indexer_prefill_wide_topk_triton import select_wide_prefill_topk
     from hcu_adapter.kernels.indexer_topk_post_triton import finish_topk
-    from vllm.model_executor.kernels.attention.dsa.candidate_blocks import apply_candidate_mask
+    # The upstream Triton mask does not compile on the CI image's Triton; the
+    # oracle is its torch transcription (checked against a loop reading).
+    from dsv41_candidate_mask_oracle import apply_candidate_mask
 
     device = 'cuda'
     generator = torch.Generator(device=device).manual_seed(314)
@@ -38,13 +40,97 @@ def test_prefill_top512_preserves_multiblock_order(candidate_mask):
         candidates = torch.randint(-1, width // 8 + 4, (rows, 2048), device=device,
                                    dtype=torch.int32, generator=generator)
         candidates[:, -1] = candidates[:, 0]
-        apply_candidate_mask(expected_scores, starts, ends, candidates, 8)
+        expected_scores = apply_candidate_mask(expected_scores, starts, ends, candidates, 8)
         assert select_masked_prefill_topk(scores, ends, candidates, out, 8)
     else:
         assert select_wide_prefill_topk(scores, starts, ends, out)
     values, indices = expected_scores.topk(512, dim=1)
     expected = finish_topk(values, indices, starts, ends, 512, width)
     assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize('rows,width', [(1, 4), (7, 32772), (128, 65536)])
+def test_native_fp4_candidate_prefill(rows, width):
+    from hcu_adapter.kernels.indexer_live_mask_triton import mask_decode_candidates
+    from hcu_adapter.kernels.indexer_prefill_candidates_triton import write_prefill_candidate_blocks
+    from hcu_adapter.kernels.indexer_topk_lightop import select_topk
+
+    device = 'cuda'
+    rng = torch.Generator(device=device).manual_seed(301)
+    cols = torch.arange(width, device=device)
+    # A permutation gives unique finite scores, including unique block maxima.
+    scores = torch.randperm(width, device=device, generator=rng).float().repeat(rows, 1)
+    ends = torch.randint(1, width + 1, (rows,), device=device, dtype=torch.int32, generator=rng)
+    ends[-1] = width
+    if rows > 1:
+        ends[:3] = torch.tensor([0, 3, 513], device=device, dtype=torch.int32)
+    starts = torch.zeros_like(ends)
+    live = cols < ends[:, None]
+    causal = scores.masked_fill(~live, -float('inf'))
+    nblocks = (width + 7) // 8
+    block_scores = torch.nn.functional.pad(causal, (0, nblocks * 8 - width),
+                                           value=-float('inf')).reshape(rows, nblocks, 8).amax(2)
+    block_ids = torch.arange(nblocks, device=device)
+    newest = (ends[:, None] - 1) // 8
+    block_scores.masked_fill_(block_ids == newest, float('inf'))
+    top = block_scores.topk(min(nblocks, 2048), dim=1)
+    expected = torch.full((rows, 2048), -1, device=device, dtype=torch.int32)
+    expected[:, :top.indices.shape[1]] = top.indices.masked_fill(top.values == -float('inf'), -1)
+
+    # Bounds must exclude uninitialized logits tails, including at the writer.
+    scores.masked_fill_(~live, float('nan'))
+    bank = torch.empty_like(expected)
+    assert write_prefill_candidate_blocks(scores, ends, bank, 8)
+    assert torch.equal(bank.sort(dim=1).values, expected.sort(dim=1).values)
+
+    for reader in [False, True]:
+        if reader:
+            assert mask_decode_candidates(scores, ends, bank, 8)
+            from dsv41_candidate_mask_oracle import apply_candidate_mask
+            causal = apply_candidate_mask(causal, starts, ends, expected, 8)
+        indices = select_topk(scores, starts, ends, 512, valid_lengths=ends)
+        assert indices is not None
+        top = causal.topk(min(width, 512), dim=1)
+        target = torch.full_like(indices, -1)
+        target[:, :top.indices.shape[1]] = top.indices.masked_fill(top.values == -float('inf'), -1)
+        assert torch.equal(indices.sort(dim=1).values, target.sort(dim=1).values)
+        short = ends <= 512
+        assert torch.equal(indices[short].masked_fill(indices[short] < 0, width),
+                           target[short].masked_fill(target[short] < 0, width).sort(dim=1).values)
+
+
+def test_native_candidate_prefill_preserves_tied_cutoff_scores_and_newest_block():
+    from hcu_adapter.kernels.indexer_live_mask_triton import mask_decode_candidates
+    from hcu_adapter.kernels.indexer_prefill_candidates_triton import write_prefill_candidate_blocks
+    from hcu_adapter.kernels.indexer_topk_lightop import select_topk
+
+    width = 32772
+    scores = torch.zeros((3, width), device='cuda')
+    scores[0, :256] = 1.0
+    scores[1, 1::2] = -0.0
+    scores[2, 7] = float('nan')
+    lengths = torch.tensor([32768, 23115, 19], dtype=torch.int32, device='cuda')
+    bank = torch.empty((3, 2048), device='cuda', dtype=torch.int32)
+    assert write_prefill_candidate_blocks(scores, lengths, bank, 8)
+    for row in range(3):
+        live = bank[row][bank[row] >= 0]
+        assert live.numel() == min(2048, (lengths[row].item() + 7) // 8)
+        assert live.unique().numel() == live.numel()
+        assert torch.any(live == (lengths[row] - 1) // 8)
+    assert (bank[0, :, None] == torch.arange(32, device='cuda')).any(dim=0).all()
+
+    starts = torch.zeros_like(lengths)
+    from dsv41_candidate_mask_oracle import apply_candidate_mask
+    expected = apply_candidate_mask(scores, starts, lengths, bank, 8)
+    reference = expected.topk(512, dim=1).values
+    assert mask_decode_candidates(scores, lengths, bank, 8)
+    positions = select_topk(scores, starts, lengths, 512, valid_lengths=lengths)
+    assert positions is not None
+    valid = positions >= 0
+    assert torch.all(~valid | (positions < lengths[:, None]))
+    actual = scores.gather(1, positions.long().clamp_min(0)).masked_fill_(~valid, -float('inf'))
+    torch.testing.assert_close(actual.sort(dim=1).values,
+                               reference.sort(dim=1).values, rtol=0, atol=0, equal_nan=True)
 
 
 @pytest.mark.parametrize('page_size', [32, 64])

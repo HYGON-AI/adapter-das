@@ -1,9 +1,10 @@
 # gfx938 dense INT8 port from the audited upstream Adapter
 
-The gaoffang fork at 603274d predates the generic dense INT8 hipBLASLt provider.
-Carry only the two provider files, their scaled-MM integration/admission and
-contract/native regressions from Adapter b9c0a9f. Do not merge the other 209
-upstream commits. Relevant lineage starts at 5f56a78, includes c9e9277 and the
+The original gaoffang fork at 603274d predates the generic dense INT8 hipBLASLt
+provider. The initial model port carried only the two provider files, their
+scaled-MM integration/admission and contract/native regressions from Adapter
+b9c0a9f, rather than the other 209 upstream commits. Relevant lineage starts at
+5f56a78, includes c9e9277 and the
 handle/stream/Graph lifetime fixes through 8813c8a. This is a selective port of
 existing code, not a new tuning result or an independently measured speedup.
 
@@ -61,3 +62,24 @@ Python overlay plus installed native qualification, not a complete rebuilt-wheel
 model qualification or a speedup claim. The payload-only Adapter wheel test
 passes for both native sources. Historical modified-Core 152/164 is not this
 run's score. See the external final delivery receipt for the committed heads.
+
+## PR319 main refresh — 2026-12-10
+
+The existing model PR is refreshed by merging upstream main at
+`f875bed7fe8cee5a7f247473b2a6874844e586b7`, without rewriting feature commits.
+Preserve both catalog additions, upstream CuteDSL/Sleep guidance and the
+upstream FP8/INT8 wheel-payload regression; regenerate the tier matrix from
+the merged catalog. The original INT8 provider files already match this main
+and must not overwrite newer upstream owners. The tokenizer integration test
+is classified with its pinned dedicated CPU job rather than silently omitted
+from the manifest or added to the minimal dependency suite.
+Select the dense INT8 contracts through the main CPU manifest rather than
+retaining the initial port's duplicate hand-written workflow step. The two
+metadata/binding-only `test_vllm_scaled_mm_*` suites join the existing offline
+CPU allowlist, while loaded SGLang processes retain the vLLM-host isolation
+guard. Require actual CPU execution rather than counting host-scoped skips.
+
+The full-model results above belong to the original qualified source heads.
+CPU conflict-resolution checks do not qualify this refreshed main combination
+as a second service/HumanEval run. Keep the merge regression evidence separate
+from the original source/native manifests.

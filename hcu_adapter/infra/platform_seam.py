@@ -109,6 +109,12 @@ def _install_gfx_probe_guard(_common):
         return False
 
     targets = [_pkg, _c]
+    try:
+        from sglang.srt.utils import device as _d  # noqa: PLC0415
+    except ImportError:
+        _d = None
+    if _d is not None and _d not in targets:
+        targets.append(_d)
     if _common is not None and _common not in targets:
         targets.append(_common)
     for target in targets:
@@ -143,18 +149,36 @@ def _replace_version_gates(common, pkg):
     callers). Returns the replaced names.
     """
 
-    def _false():
+    def _false(*_args, **_kwargs):
         return False
 
     check = getattr(common, "_check_cuda_device_version", None)
     if check is None:
         return []
     import functools as _ft
+    import types as _types
+
+    # Guard _check_cuda_device_version itself too so any indirect or newly added
+    # wrapper calling it on HCU (torch.version.cuda is None) returns False
+    # instead of raising AttributeError('NoneType' has no attribute 'split').
+    common._check_cuda_device_version = _false
 
     names = []
     for name in list(vars(common)):
+        if name == "_check_cuda_device_version":
+            continue
         inner = getattr(getattr(common, name), "__wrapped__", None)
-        if isinstance(inner, _ft.partial) and inner.func is check:
+        is_partial_gate = isinstance(inner, _ft.partial) and inner.func is check
+        # sglang v1.0.0 replaced lru_cache(partial(_check_cuda_device_version, ...))
+        # with @lru_cache def is_sm90_supported(): return _check_cuda_device_version(...)
+        is_def_gate = (
+            isinstance(inner, _types.FunctionType)
+            and (
+                "_check_cuda_device_version" in inner.__code__.co_names
+                or "_check_cuda_device_version" in inner.__code__.co_freevars
+            )
+        )
+        if is_partial_gate or is_def_gate:
             setattr(common, name, _false)
             names.append(name)
     if pkg is not None:

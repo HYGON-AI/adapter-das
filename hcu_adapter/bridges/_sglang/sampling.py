@@ -1,15 +1,7 @@
-def top_k_renorm_probs(probs, top_k):
-    # 替代档: sgl_kernel.sampling.top_k_renorm_prob；此桥复用上游 Triton。
-    from sglang.kernels.ops.sampling.renorm_triton import top_k_renorm_probs_triton
-
-    return top_k_renorm_probs_triton(probs, top_k)
-
-
-def top_p_renorm_probs(probs, top_p):
-    # 替代档: sgl_kernel.sampling.top_p_renorm_prob；此桥复用上游 Triton。
-    from sglang.kernels.ops.sampling.renorm_triton import top_p_renorm_probs_triton
-
-    return top_p_renorm_probs_triton(probs, top_p)
+from hcu_adapter.flashinfer.sampling import (
+    top_k_renorm_probs,
+    top_p_renorm_probs,
+)
 
 
 def install():

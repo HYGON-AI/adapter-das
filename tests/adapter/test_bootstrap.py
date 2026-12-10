@@ -285,6 +285,7 @@ def _arm_install(monkeypatch, *, hip=True, host="sglang", common_failure=None, l
     monkeypatch.setattr(bootstrap, "_installed_pid", None)
     monkeypatch.delenv(ACTIVE_HOST_ENV, raising=False)
     monkeypatch.setenv("HCU_ADAPTER_HOST", "auto")
+    monkeypatch.setenv("HCU_ADAPTER_LOG", "0")
     # pytest's own command line launches no host; stand in for the process
     # under test, in the shape sitecustomize sees: a server launch, or pytest
     # itself when ``launch`` is off.
@@ -309,7 +310,7 @@ def test_install_runs_common_before_the_selected_host(monkeypatch, caplog, host)
     bootstrap.install()
 
     assert events == ["common", host]
-    assert f"host={host} source=argv" in caplog.text
+    assert caplog.messages == ["HCU adapter active"]
 
 
 def test_deepinfer_installs_without_the_early_common_bridge(monkeypatch, caplog):
@@ -318,7 +319,7 @@ def test_deepinfer_installs_without_the_early_common_bridge(monkeypatch, caplog)
     bootstrap.install()
 
     assert events == ["deepinfer"]
-    assert "host=deepinfer source=argv" in caplog.text
+    assert caplog.messages == ["HCU adapter active"]
 
 
 @pytest.mark.parametrize("hip", [True, False])
@@ -582,7 +583,7 @@ def test_real_interpreter_launch_forms(tmp_path, arguments, host):
     if host is None:
         assert adapter_lines == []
     else:
-        assert adapter_lines == [f" bootstrap: host={host} source=argv"]
+        assert adapter_lines == [" active"]
         assert f"HOST {host}" in stdout
 
 

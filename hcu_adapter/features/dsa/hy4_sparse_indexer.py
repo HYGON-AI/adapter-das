@@ -243,6 +243,16 @@ class DecodeLayout:
 
 
 def make_paged(provider, layout=None):
+    parameters = inspect.signature(provider).parameters
+    takes_layout = 'cache_layout' in parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+    # Main supports legacy fixed-NORMAL providers with positional aliases.
+    # Validate the actual call shape, rather than requiring parameter names.
+    try:
+        inspect.signature(provider).bind(
+            *([None] * 6), **({'cache_layout': 'NORMAL'} if takes_layout else {}))
+    except TypeError as error:
+        raise RuntimeError('HCU paged MQA provider ABI is unsupported') from error
     def paged(q, kv_cache, weights, context_lens, block_tables,
               schedule_metadata, max_model_len, indices=None):
         if q[1] is not None or indices is not None:
@@ -251,8 +261,9 @@ def make_paged(provider, layout=None):
             weights = layout.weights(weights)
         if weights.shape[0] != q[0].shape[0] * q[0].shape[1]:
             raise ValueError('HY4 paged indexer Q and weights have different padded row counts')
+        kwargs = {'cache_layout': 'NORMAL'} if takes_layout else {}
         return provider(q[0], kv_cache, weights, context_lens, block_tables,
-                        max_model_len, cache_layout='NORMAL')
+                        max_model_len, **kwargs)
     return paged
 
 
@@ -369,3 +380,14 @@ def forward(layer, hidden_states, q_quant, k, weights):
             or layer.candidate_blocks is not None):
         raise ValueError('HY4 HCU indexer requires FP8 ratio1/DCP1 without candidate blocks')
     return route(layer, hidden_states, q_quant, k, weights)
+
+
+def get_operator(config=None):
+    """Expose the existing non-MX Core body to compatible DSA consumers.
+
+    The historical operator name is retained; metadata/top-k/Graph semantics
+    stay with the original body. The caller owns its consumer binding.
+    """
+    prepare(config)
+    _check()
+    return _state[2]

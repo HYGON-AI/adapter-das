@@ -86,27 +86,48 @@ def _install_fwd_h_aiter(registry):
 
     _orig_fwd_h = _cdh.chunk_gated_delta_rule_fwd_h
 
+    def _upstream_fallback(
+        k, w, u, g, gk, initial_state, initial_state_indices,
+        save_new_value, cu_seqlens, chunk_indices, use_exp2,
+        inplace_update, track_state, track_chunk_idx, chunk_offsets,
+    ):
+        return _orig_fwd_h(
+            k=k, w=w, u=u, g=g, gk=gk, initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            save_new_value=save_new_value, cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices, use_exp2=use_exp2,
+            inplace_update=inplace_update, track_state=track_state,
+            track_chunk_idx=track_chunk_idx, chunk_offsets=chunk_offsets,
+        )
+
     def chunk_gated_delta_rule_fwd_h(
         k, w, u, g=None, gk=None, initial_state=None,
         initial_state_indices=None, save_new_value=True,
         cu_seqlens=None, chunk_indices=None, use_exp2=False,
         inplace_update=True, track_state=None, track_chunk_idx=None,
+        chunk_offsets=None,
     ):
-        # aiter instantiates K=V=128 BT=64 (the GDN production shape);
-        # anything else keeps the upstream triton kernel.
+        # chunk_offsets is the static per-sequence chunk table a CUDA-graph
+        # captured prefill builds (sglang v1.0.0 gdn_prefill_graph.py). It must
+        # reach the aiter kernel: left unset, the kernel rebuilds the table
+        # from cu_seqlens through a tensor cache and replays capture-time
+        # values. Eager callers pass None on every release, where the kernel
+        # derives the table exactly as upstream does.
         if gk is not None or track_state is not None or use_exp2:
-            return _orig_fwd_h(
+            return _upstream_fallback(
                 k, w, u, g, gk, initial_state, initial_state_indices,
                 save_new_value, cu_seqlens, chunk_indices, use_exp2,
-                inplace_update, track_state, track_chunk_idx,
+                inplace_update, track_state, track_chunk_idx, chunk_offsets,
             )
         B, T, Hg, K = k.shape
         H, V = u.shape[-2], u.shape[-1]
+        # aiter instantiates K=V=128 BT=64 (the GDN production shape);
+        # anything else keeps the upstream triton kernel.
         if K != 128 or V != 128:
-            return _orig_fwd_h(
+            return _upstream_fallback(
                 k, w, u, g, gk, initial_state, initial_state_indices,
                 save_new_value, cu_seqlens, chunk_indices, use_exp2,
-                inplace_update, track_state, track_chunk_idx,
+                inplace_update, track_state, track_chunk_idx, chunk_offsets,
             )
         import aiter.ops.fla as _afla
 
@@ -135,6 +156,7 @@ def _install_fwd_h_aiter(registry):
             save_new_value=save_new_value,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
+            chunk_offsets=chunk_offsets,
             transpose_state_layout=True,
         )
         if valid_mask is not None:
@@ -216,7 +238,7 @@ _VERIFY_REQUIRED = frozenset((
 ))
 _VERIFY_UNSUPPORTED = (
     "cache_ring", "match_cutedsl_decode", "replayssm_rawv", "replayssm_rawk",
-    "replayssm_g", "replayssm_beta",
+    "replayssm_g", "replayssm_beta", "ring_indices",
 )
 
 
@@ -420,7 +442,7 @@ def _bind_target_verify_aiter(function, vendor, torch, *, policy="aiter"):
         if not forwarded["b"].is_contiguous():
             forwarded["b"] = forwarded["b"].contiguous()
         if not announced:
-            LOG.info("HCU adapter: GDN target_verify executing AITER "
+            LOG.debug("HCU adapter: GDN target_verify executing AITER "
                         "(%s; policy=%s, arch=%s)", vendor.__module__, policy,
                         device_arches.get(p["q"].device.index, "explicit"))
             announced = True
@@ -435,16 +457,31 @@ def _bind_target_verify_aiter(function, vendor, torch, *, policy="aiter"):
     return function
 
 
+def _import_fused_sigmoid_gating_recurrent():
+    # sglang v1.0.0 moved fused_sigmoid_gating_recurrent from attention.fla to
+    # attention.linear; keep both paths for v0.5.22/v0.5.23 backward compat.
+    # 替代档: 宿主 linear/fla sigmoid-gating 面（target-verify 对拍与回退的契约锚）
+    try:
+        from sglang.kernels.ops.attention.linear import (  # 替代档: 宿主 linear sigmoid-gating 面
+            fused_sigmoid_gating_recurrent as face,
+        )
+        return face
+    except ImportError:
+        from sglang.kernels.ops.attention.fla import (  # 替代档: 宿主 fla sigmoid-gating 面
+            fused_sigmoid_gating_recurrent as face,
+        )
+        return face
+
+
 def _load_target_verify_providers():
     import torch
     if torch.version.hip is None:
         return None
-    # 替代档: 宿主 fla sigmoid-gating 面（target-verify 对拍与回退的契约锚）
-    from sglang.kernels.ops.attention.fla import fused_sigmoid_gating_recurrent as face
+    face = _import_fused_sigmoid_gating_recurrent()
     from aiter.ops.triton.fla.fused_sigmoid_gating_recurrent import (
         fused_sigmoid_gating_delta_rule_update as vendor,
     )
-    return torch, face.fused_sigmoid_gating_delta_rule_update, vendor
+    return torch, face.fused_sigmoid_gating_delta_rule_update, vendor, face.__name__
 
 
 def _install_target_verify_aiter():
@@ -465,7 +502,11 @@ def _install_target_verify_aiter():
         providers = _load_target_verify_providers()
         if providers is None:
             return
-        torch, function, vendor = providers
+        if len(providers) == 4:
+            torch, function, vendor, face_module = providers
+        else:
+            torch, function, vendor = providers
+            face_module = "sglang.kernels.ops.attention.fla.fused_sigmoid_gating_recurrent"
         _bind_target_verify_aiter(function, vendor, torch, policy=mode)
     except (ImportError, OSError, AttributeError, RuntimeError, TypeError, ValueError):
         if mode == "aiter":
@@ -476,8 +517,7 @@ def _install_target_verify_aiter():
     from hcu_adapter.infra import registry
     registry.register(
         "linear_attn_gdn_verify", vendor,
-        target=("sglang.kernels.ops.attention.fla.fused_sigmoid_gating_recurrent."
-                "fused_sigmoid_gating_delta_rule_update"),
+        target=f"{face_module}.fused_sigmoid_gating_delta_rule_update",
         mechanism=registry.MECH_REBIND,
         detail="policy=" + mode + "; BF16 target_verify; FP32 state/snapshots; "
                "auto admits qualified gfx936/gfx938, TP2 H8/HV24 draft4; no fixed batch ceiling; "

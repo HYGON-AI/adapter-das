@@ -207,14 +207,15 @@ def test_hip_platform_resolves_silu_to_aot_and_calls_without_jit(monkeypatch, tm
     assert spec.KernelBackend.JIT in op.available_backends()
     assert spec.KernelBackend.AOT in op.available_backends()
     assert op.auto_selected_backend() is spec.KernelBackend.AOT
-    assert op.dispatch_forward().__name__ == "forward_aot"
+    resolve = getattr(op, "dispatch_forward", op._resolve_forward_method)
+    assert resolve().__name__ == "forward_aot"
 
     # Control: the same mock on CUDA resolves to JIT. If a platform-seam
     # regression ever reports CUDA semantics on HIP, the real call flips back
     # to the 33s ninja build and this contrast is what notices.
     monkeypatch.setattr(fused_op, "_platform", lambda: cuda)
     assert op.auto_selected_backend() is spec.KernelBackend.JIT
-    assert op.dispatch_forward().__name__ == "forward_jit"
+    assert resolve().__name__ == "forward_jit"
 
     monkeypatch.setattr(fused_op, "_platform", lambda: hip)
 

@@ -243,3 +243,17 @@ lane acquires no new skipped case:
 ```sh
 HIP_VISIBLE_DEVICES=0,1 python tools/check_paged_mqa_mask_multidevice.py
 ```
+
+## Direct Core DSA consumers
+
+Core GLM DSA attention calls the free sparse indexer function directly, so an
+OOT SparseAttnIndexer class does not intercept that call. The paired Plugin
+uses bridges.vllm_dsa_indexer.bind_attention_indexer at model construction.
+It binds a private copy of the unchanged Core consumer to the existing non-MX
+operator, preserving Core metadata/top-k, bounded prefill and paged decode/MTP.
+Class globals and cached aliases remain unchanged; shuffled caches, PCP/DCP,
+foreign owners and incompatible head geometry are refused. The legacy HY4
+operator name remains a compatibility name, not a different GLM algorithm.
+Official six-argument paged Triton functions receive no vendor-only cache_layout
+keyword. Vendor signatures retaining that keyword keep their existing NORMAL
+layout contract. GPU/Graph component evidence does not qualify full GLM quality.

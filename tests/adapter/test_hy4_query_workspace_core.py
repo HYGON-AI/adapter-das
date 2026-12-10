@@ -81,7 +81,7 @@ def test_original_flashmla_constructor_keeps_global_kv_reservation(monkeypatch):
     assert cfg.scheduler_config.max_num_batched_tokens == 98304
 
 
-def test_owned_mro_preserves_native_constructor_forward_and_sink():
+def test_owned_mro_preserves_native_constructor_forward_and_sink(monkeypatch):
     from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseImpl as Native
     from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseImpl
     vendor = NS(flash_mla_sparse_fwd=lambda *a, **kw: None,
@@ -92,6 +92,22 @@ def test_owned_mro_preserves_native_constructor_forward_and_sink():
     assert middle is not Native
     assert middle.__init__.__code__ is FlashMLASparseImpl.__init__.__code__
     assert middle.__init__.__globals__ is not FlashMLASparseImpl.__init__.__globals__
-    assert impl.__init__ is Native.__init__
+    # #268 wraps Core's constructor to append the GLM current-stream decision.
+    # The wrapper must be transparent: Core's constructor receives the call
+    # unchanged and the decision is read from the config afterwards.
+    assert impl.__init__ is not Native.__init__
+    seen = []
+    monkeypatch.setattr(Native, '__init__', lambda self, *a, **kw: seen.append((a, kw)))
+    monkeypatch.setattr('vllm.config.get_current_vllm_config', _glm_free_config)
+    marker = object()
+    instance = impl(marker, scale=.125, num_heads=64)
+    assert seen == [((marker,), dict(scale=.125, num_heads=64))]
+    assert instance._glm_current_stream is False
     assert impl.forward_mqa is Native.forward_mqa
     assert impl._sinks_for_query is Native._sinks_for_query
+
+
+def _glm_free_config():
+    return NS(model_config=NS(hf_text_config=NS(model_type='deepseek_v32')),
+        cache_config=NS(cache_dtype='fp8_ds_mla'), attention_config=NS(hisparse_config=None),
+        parallel_config=NS(prefill_context_parallel_size=1, decode_context_parallel_size=1))

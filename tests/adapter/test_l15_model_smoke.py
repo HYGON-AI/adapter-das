@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -27,6 +28,14 @@ def test_tiny_models_are_separate_architectures():
     assert configs[-1]["layer_types"] == ["linear_attention", "full_attention"]
     with pytest.raises(ValueError, match="unknown"):
         tiny_config("typo")
+
+
+def test_tiny_mamba_declares_the_norm_upstream_reads():
+    # sglang's Mamba2DecoderLayer reads config.rms_norm unconditionally and
+    # transformers' Mamba2Config carries no default for it, so a config that
+    # omits the field fails at model build (every dummy-mamba L1.6 run since
+    # #77). The dummy must declare what a real Mamba2 checkpoint declares.
+    assert tiny_config("mamba")["rms_norm"] is True
 
 
 def test_default_binding_manifest_is_anchored_to_repository(tmp_path, monkeypatch):
@@ -378,6 +387,12 @@ def test_timeout_stops_own_descendants(tmp_path, nested):
     assert result["timed_out"] and result["returncode"] == 124
     child = int(pid_log.read_text().strip())
     stat = Path(f"/proc/{child}/stat")
+    # The kill is sent before run_job returns; a loaded runner (the CPU job runs four files at
+    # once) may still be tearing the descendant down when we look. Give it a bounded wait
+    # instead of reading /proc once -- a descendant that survives is still a failure.
+    deadline = time.monotonic() + 10
+    while stat.exists() and stat.read_text().split()[2] != "Z" and time.monotonic() < deadline:
+        time.sleep(0.05)
     if stat.exists():
         assert stat.read_text().split()[2] == "Z", "timed-out child still executing"
 

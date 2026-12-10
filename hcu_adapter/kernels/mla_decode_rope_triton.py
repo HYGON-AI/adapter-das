@@ -16,6 +16,20 @@ except ImportError:
 
 _LOG = logging.getLogger('vllm.hcu_adapter')
 _qualified_inverse_rope = set()
+_preflight = {'refusal': None}
+
+
+def inverse_rope_refusal():
+    """Why the last preflight in this process refused the fused writeback; None if it did not."""
+    return _preflight['refusal']
+
+
+def _refuse(inputs, output, expected, rows, heads, with_extra):
+    differing = int((output.view(torch.uint8) != expected.view(torch.uint8)).sum().item())
+    _preflight['refusal'] = '%s: %d of %d output bytes differ from vLLM Core (rows=%d heads=%d extra=%s)' % (
+        inputs, differing, output.numel() * 2, rows, heads, with_extra)
+    _LOG.warning('HCU inverse RoPE preflight output differs from vLLM Core -- %s; fused writeback refused',
+                 _preflight['refusal'])
 
 
 def _native_entries(native):
@@ -101,11 +115,42 @@ def qualify_inverse_rope(device):
                         result, output, main, extra, positions, cos_sin,
                         heads, with_extra, 16, num_warps=4)
                     if not torch.equal(output.view(torch.uint8), expected.view(torch.uint8)):
-                        _LOG.warning('HCU inverse RoPE preflight output differs from vLLM Core')
+                        _refuse('deterministic angles', output, expected, rows, heads, with_extra)
+                        return False
+            # The deterministic angles above do not reach the inputs on which the fused
+            # kernel and vLLM Core disagree on some gfx938 nodes (K8s L1 lane,
+            # 2026-12-03: 1-ULP odd-lane differences for m >= 17 only; not reproduced
+            # on the validation hosts, cause not established). Seeded random angles and
+            # inputs make the preflight see the arithmetic the serving path sees; a
+            # mismatch refuses the fused writeback instead of surfacing later.
+            generator = torch.Generator(device=device).manual_seed(231211)
+            for rows, heads in ((17, 64), (42, 128), (129, 64), (256, 128)):
+                angle = torch.randn(512, 32, device=device, generator=generator)
+                cos_sin = torch.cat((angle.cos(), angle.sin()), dim=1)
+                for with_extra in (False, True):
+                    result = (torch.randn(rows, heads, 512, device=device, dtype=torch.float32,
+                                          generator=generator) * .25).to(torch.bfloat16)
+                    output = torch.empty_like(result)
+                    main = torch.randint(-1, 3, (rows,), device=device, dtype=torch.int32,
+                                         generator=generator)
+                    extra = (torch.randint(0, 3, (rows,), device=device, dtype=torch.int32,
+                                           generator=generator) if with_extra else None)
+                    positions = torch.randint(0, 512, (rows,), device=device, dtype=torch.int64,
+                                              generator=generator)
+                    live = main > 0 if extra is None else main + extra > 0
+                    expected = torch.where(live[:, None, None], result, 0.)
+                    entries[1](expected, positions, cos_sin, 64)
+                    _mask_copy_inverse_rope_heads[(rows, triton.cdiv(heads,16))](
+                        result, output, main, extra, positions, cos_sin,
+                        heads, with_extra, 16, num_warps=4)
+                    if not torch.equal(output.view(torch.uint8), expected.view(torch.uint8)):
+                        _refuse('random angles', output, expected, rows, heads, with_extra)
                         return False
         except (AttributeError, OSError, TypeError, ValueError, RuntimeError) as error:
+            _preflight['refusal'] = 'preflight unavailable: %s' % error
             _LOG.warning('HCU inverse RoPE preflight unavailable: %s', error)
             return False
+    _preflight['refusal'] = None
     _qualified_inverse_rope.add((os.getpid(), device, *entries))
     _LOG.info('HCU fused MLA inverse RoPE writeback admitted after native preflight')
     return True

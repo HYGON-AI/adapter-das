@@ -232,6 +232,34 @@ _PATCHES = {
             "        const float other = __shfl_xor(data[i], mask, kWarpThreads);"
             "  // HCU: no mask-form shuffle",
         ),
+        # kBatchedRopeOrder (USE_ROCM, kApplyNorm = false) reproduces the gfx950
+        # Triton contraction -- sine product rounded, one fma with the cosine --
+        # so the fused store stays bitwise equal to the batched Triton kernel it
+        # replaces. Triton on HCU emits two rounded products and then the add /
+        # sub (v_pk_mul_f32, v_add_f32 / v_sub_f32, no fma), so there the
+        # uncontracted order is the bitwise one. With fmaf about 2 in 100000 of
+        # the bf16 rope elements came out one ULP apart and upstream's
+        # test_dsv4_q_rope_store.py (rtol = atol = 0) failed; identical block in
+        # the v0.5.22 / v0.5.23 / v1.0.0 trees (L1.5, 2026-12-03). DTK defines
+        # __fmul_rn / __fsub_rn / __fadd_rn as plain ops without
+        # OCML_BASIC_ROUNDED_OPERATIONS, so hipcc contracts them back into fma
+        # unless contraction is turned off on the block itself.
+        (
+            "  if constexpr (kBatchedRopeOrder) {\n"
+            "    rotated = {\n"
+            "        fmaf(x_real, freq_real, -__fmul_rn(x_imag, freq_imag)),\n"
+            "        fmaf(x_imag, freq_real, __fmul_rn(x_real, freq_imag)),\n"
+            "    };",
+            "  if constexpr (kBatchedRopeOrder) {\n"
+            "#if defined(__clang__)\n"
+            "#pragma clang fp contract(off)\n"
+            "#endif\n"
+            "    rotated = {\n"
+            "        x_real * freq_real - x_imag * freq_imag,"
+            "  // HCU: Triton here rounds both products\n"
+            "        x_imag * freq_real + x_real * freq_imag,\n"
+            "    };",
+        ),
     ],
     "deepseek_v4/topk_bf16_small.cuh": [
         (

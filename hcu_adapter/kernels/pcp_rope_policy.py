@@ -20,11 +20,9 @@ def _process_arch(_pid):
 
 
 def _compatible_route():
-    from .pcp_fork import selected_mode as pcp_mode
+    from .pcp_fork import may_select_native_pcp
 
-    pcp_enabled = os.environ.get("VLLM_HCU_DSV41_PCP_ATTENTION", "")
-    return (pcp_enabled.strip().lower() in {"1", "true", "yes", "on"}
-            and pcp_mode() == "native" and _process_arch(os.getpid()) == "gfx938")
+    return may_select_native_pcp() and _process_arch(os.getpid()) == "gfx938"
 
 
 def selected_mode(op):

@@ -38,6 +38,8 @@ _PROBE_OPS = (
     "sgl_per_token_group_quant_8bit",
     "sgl_per_token_group_quant_8bit_v2",
     "silu_and_mul",
+    "transfer_kv_per_layer_mla",
+    "transfer_kv_all_layer_mla",
 )
 
 _STATE = None  # None = unprobed, then True/False

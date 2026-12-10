@@ -17,7 +17,7 @@
 #     --build-arg BASE_IMAGE=192.0.2.152:5000/hcu/base/dtk:26.10-ubuntu22.04-py3.12 \
 #     --build-arg PYPI_URL=http://<pypi-host>/pypi \
 #     --build-arg RESOURCE_SERVER_URL=http://<resource-server> \
-#     -t adapter:sglang0.5.22-dtk2610-py312 .
+#     -t adapter:sglang1.0.0-dtk2610-py312 .
 
 # 基础镜像来自镜像总表 ${HARBOR_SITE}/hcu/base/dtk:<DTK版本>-<OS>-py<Python版本>；
 # 基础镜像自带 ENV DTK_VERSION（token 格式 dtk2604/dtk2610），pip 归档路径用它拼接。
@@ -95,7 +95,7 @@ RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
     "hcu-adapter[hcu-runtime]"
 
 # 官方 sglang 零修改；--no-deps 是策略：依赖由 adapter extras 提供，避免解析 CUDA-only 包。
-ARG SGLANG_VERSION=0.5.22
+ARG SGLANG_VERSION=1.0.0
 ARG SGLANG_EXTRA_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple/
 ARG SGLANG_TRUSTED_HOST=mirrors.cloud.tencent.com
 RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir --no-deps \

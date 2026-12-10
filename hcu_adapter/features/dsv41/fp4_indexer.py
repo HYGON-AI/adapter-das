@@ -125,8 +125,8 @@ def validate_config(cfg, *, block_size=None):
     if pcp not in (1, 4, 8):
         errors.append('PCP1 or constrained PCP4/PCP8 required')
     if pcp in (4, 8):
-        from hcu_adapter.kernels.pcp_fork import selected_mode
-        if selected_mode() != 'native':
+        from hcu_adapter.kernels.pcp_fork import mode_for_config
+        if mode_for_config(cfg) != 'native':
             errors.append(f'FP4 PCP{pcp} requires HCU_VLLM_PCP_IMPL=native')
         if cfg.kv_transfer_config is not None:
             from hcu_adapter.kernels.pcp_fork import validate_kv_transfer_config, PcpAttentionError

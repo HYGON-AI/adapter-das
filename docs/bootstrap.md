@@ -362,11 +362,10 @@ python3 -m sglang.launch_server \
 
 **启动正确的signature**（日志里按序出现才算起活）：
 
-1. 每个进程一行 `[时间] HCU adapter bootstrap: host=sglang source=…`（sitecustomize
-   挂载成功）；顶层进程另有 `HCU adapter config: …`（逐项后端来源）、`HCU adapter env: …`
-   （逐项生效值及来源）、安装链末尾的 `HCU adapter runtime: <op> <- <impl> …` 每算子表和
-   服务级状态行——每服务只打一次，spawn 子进程默认只剩各自的 bootstrap 行（失败/拒绝
-   报告除外）。"已安装/已路由"类确认行默认静默，`HCU_ADAPTER_LOG=info` 才打；
+1. 默认在顶层进程显示一行 `[时间] HCU adapter active`。`HCU_ADAPTER_LOG=1`
+   显示各进程的 host 选择、`HCU adapter config:` 与 `HCU adapter env:`，
+   以及桥接后的 `HCU adapter runtime:` 算子表。`HCU_ADAPTER_LOG=2`
+   另显示运行诊断。各档保留失败告警。
 2. `Loading weights …`→`Capture …`（graph 桶逐个捕完，无 OOM）；
 3. `The server is fired up and ready to roll!`（监听就绪）。
 
@@ -428,4 +427,21 @@ cannot see this guard and will enter the CUDA driver path on HCU.
 配套 plugin 分支 feat/qwen38-pd-prefill-opt-v0522 基于 81315b299ff4620205372e1b9997b226e3fb650b，官方 SGLang 保持 release/v0.5.22 的 baa9befa381511cd4d56f83980951e5a45fffc6d。此前 2026-11-16 服务 smoke/质量及三长度短测使用旧 plugin 28861d1、adapter 2e723cc；属于旧证据，不外推到本次上游同步后的新组合。新分支未重启服务、未执行 GPU/Graph/模型性能验收；本次离线检查结果另列。
 
 本次离线检查：bootstrap、multimem、上游AITER MoE bridge和JIT sources共79项通过、16项跳过；显式指定官方SGLang树运行multimem消费者契约，未执行GPU编译或真实collective。L0为GREEN（31条提示，未宣称strict通过），源码/空白检查通过。完整日志在外部实验目录pd-disag/codex-work/upstream-pr-20261116/logs，服务和模型验证仍pending。
+
+## JIT Ninja Child Isolation (2026-11-17)
+
+The official JIT builder invokes `ninja` through a subprocess. When the
+installed Ninja launcher is Python, inheriting the adapter bootstrap can
+load the full GPU runtime inside a compiler helper. V4.1 HiSparse cold-build
+testing reproduced a successful link followed by `rtnl_tc_unregister` at
+helper exit, making the parent reject the build.
+
+`hcu_adapter/features/jit/jit_build_log.py` now gives only the official Ninja module a
+private subprocess facade. Ninja commands reuse the existing TVM-FFI clean
+build environment: no `PYTHONPATH`, and both host selectors set to `none`.
+Parent environment, global `subprocess`, non-Ninja commands, timeout,
+compiler flags, device visibility, failures, and existing builder aliases
+are preserved. No official source file is changed. Regression coverage is
+in `tests/adapter/test_jit_build_log.py`. This does not claim to fix native
+library cleanup in the full model process itself.
 

@@ -220,6 +220,18 @@ TEXT_PATCH_ALLOWLIST = {
         "platform_detect",
         "        const float other = __shfl_xor_sync(0xFFFFFFFFu, data[i], mask, kWarpThreads);",
     ),
+    # deepseek_v4/main_norm_rope.cuh kBatchedRopeOrder: the gfx950 Triton
+    # contraction order (sine product rounded, one fma) is not what Triton emits
+    # on HCU (both products rounded, then add / sub); the fused Q RoPE store has
+    # to stay bitwise equal to the batched Triton kernel it replaces.
+    (
+        "platform_detect",
+        "  if constexpr (kBatchedRopeOrder) {\n"
+        "    rotated = {\n"
+        "        fmaf(x_real, freq_real, -__fmul_rn(x_imag, freq_imag)),\n"
+        "        fmaf(x_imag, freq_real, __fmul_rn(x_real, freq_imag)),\n"
+        "    };",
+    ),
     (
         "platform_detect",
         '  asm volatile("mov.u32 %0, %%laneid;" : "=r"(lane_id));',
@@ -332,6 +344,10 @@ TEXT_PATCH_ALLOWLIST = {
     # kDLCUDA; ROCm tensors arrive as kDLROCM (upstream's own kDLGPU
     # indirection in utils.cuh exists for this reason). Six identical sites.
     ("platform_detect", "        .with_device<kDLCUDA>(device)"),
+    # mamba/causal_conv1d.cuh host side: SymbolicDevice is pinned to kDLCUDA
+    # in both entry points; same class as concat_mla above, rewritten to the
+    # kDLGPU indirection (sglang v1.0.0 reaches this kernel from Mamba2).
+    ("platform_detect", "  device_sym.set_options<kDLCUDA>();"),
     # gemm/dot_product.cuh: bf16 dot-product accumulation decomposes
     # fp32x2_t (HIP float2, anonymous union) — third site of the same ABI
     # fact after rope.cuh / fused_store_index_cache.cuh. .x/.y member reads.

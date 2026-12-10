@@ -303,6 +303,16 @@ Preserve upstream tokenizer selection for the Hygon DeepSeek 70B W8A8 mirror
 
 路由变量：（auto）
 
+## vllm_minimax_m3_sparse_decode
+
+M3 HCU one-stage sparse decode launch
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| native-one-stage | candidate Core math retained; exact AST; GPU n |
+
+路由变量：（auto）
+
 ## vllm_minimax_qknorm_abi
 
 vLLM MiniMax fused qknorm native ABI compatibility
@@ -373,7 +383,8 @@ MLA HiCache byte transfers through device pointer tables and pinned host memory
 
 | 档位 | 状态 / 备注 |
 |---|---|
-| triton | candidate Layer-first and page-first MLA trans |
+| triton | candidate Legacy byte-addressed Triton path re |
+| cpp | candidate Native AOT kvcacheio transfer.cu (up |
 
 路由变量：（auto）
 
@@ -644,6 +655,16 @@ SGLang Diffusion FA / FA2 后端
 | 档位 | 状态 / 备注 |
 |---|---|
 | vendor | candidate FA 保留官方后端标识，packed varlen 走 DTK FA2； |
+
+路由变量：（auto）
+
+## diffusion_sol_attn
+
+SGLang Diffusion Sol-Attn DAS 后端
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate gfx936 BF16、head dim 128。显式 sol_attn |
 
 路由变量：（auto）
 

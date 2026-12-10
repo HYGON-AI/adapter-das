@@ -203,3 +203,26 @@ def test_partition_registration_preserves_other_compile_modes(monkeypatch, parti
     monkeypatch.setattr(owner, '_state', (os.getpid(), None, None, None, None))
     owner.prepare(NS(compilation_config=compilation))
     assert compilation.splitting_ops == expected
+
+
+def test_paged_accepts_legacy_fixed_normal_layout_provider():
+    from hcu_adapter.features.dsa.hy4_sparse_indexer import make_paged
+    calls = []
+    def provider(q, cache, weights, lengths, table, max_len):
+        calls.append((q, cache, weights, lengths, table, max_len))
+        return 'legacy'
+    query, weights = NS(shape=(2, 2, 32, 128)), NS(shape=(4, 32))
+    function = make_paged(provider)
+    assert function((query, None), 'kv', weights, 'lengths', 'table', None, 128) == 'legacy'
+    assert calls == [(query, 'kv', weights, 'lengths', 'table', 128)]
+
+
+def test_paged_overrides_optional_layout_with_normal():
+    from hcu_adapter.features.dsa.hy4_sparse_indexer import make_paged
+    calls = []
+    def provider(q, cache, weights, lengths, table, max_len, *, cache_layout='SHUFFLE'):
+        calls.append(cache_layout)
+        return 'modern'
+    query, weights = NS(shape=(2, 2, 32, 128)), NS(shape=(4, 32))
+    assert make_paged(provider)((query, None), 'kv', weights, 'lengths', 'table', None, 128) == 'modern'
+    assert calls == ['NORMAL']

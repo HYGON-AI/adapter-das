@@ -49,10 +49,15 @@ def tiny_config(family):
             moe_layer_freq=1, scoring_func="softmax",
         )
     elif family == "mamba":
+        # sglang's Mamba2 model reads config.rms_norm unconditionally while
+        # transformers' Mamba2Config has no such default (5.19: absent), so
+        # every dummy-mamba launch since #77 died in Mamba2DecoderLayer with
+        # "no attribute 'rms_norm'". Real Mamba2 checkpoints ship it as True.
         config.update(
             model_type="mamba2", architectures=["Mamba2ForCausalLM"],
             expand=2, num_heads=8, head_dim=32, state_size=16,
             n_groups=1, conv_kernel=4, layer_norm_epsilon=1e-5,
+            rms_norm=True,
         )
     elif family == "hybrid":
         config.update(

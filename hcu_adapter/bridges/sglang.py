@@ -428,13 +428,21 @@ def install() -> None:
                 "HCU adapter: sampling not installed", exc_info=True,
             )
 
-        # P7 (governance 3b-8, 2026-11-19): the tier resolution table is
-        # the ONE thing serve startup prints loudly -- one line per op
-        # (op -> impl [role/mechanism] via target) plus the catalog ops
-        # still on the upstream path. Performance triage starts here:
-        # diff this table between the fast day and the slow day.
-        # Once per service (2026-11-28): a spawn child inherits the host
-        # selection and prints no table; HCU_ADAPTER_LOG=info|debug forces it.
+        try:
+            from hcu_adapter.infra.mapped_host_dtk import (
+                install_engram_host_mapping,
+                install_hip_library_lookup,
+            )
+
+            install_hip_library_lookup()
+            install_engram_host_mapping()
+        except Exception:
+            logging.getLogger("hcu.adapter").warning(
+                "HCU adapter: mapped host HIP lookup / Engram mapping not installed",
+                exc_info=True,
+            )
+
+        # Compare the resolved operator bindings with HCU_ADAPTER_LOG=1 or 2.
         try:
             from hcu_adapter.infra import hcu_env, registry
 

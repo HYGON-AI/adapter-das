@@ -76,7 +76,8 @@ def test_built_classes_retain_core_forward_metadata_and_sink_validation():
     assert backend.supports_sink()
     assert not backend.supports_dcp()
     assert impl.forward_mqa is Native.forward_mqa
-    assert impl.__init__ is Native.__init__
+    # Main wraps construction for GLM current-stream top-k; keep its owner.
+    assert Native in impl.__mro__
     assert impl._sinks_for_query is Native._sinks_for_query
     assert builder.build is Builder.build
     assert impl._bf16_flash_mla_kernel.__code__ is Native._bf16_flash_mla_kernel.__code__
@@ -193,3 +194,30 @@ def test_prefill_larger_than_decode_capacity_uses_native_temporary_converter(mon
     assert calls[0][0] == (req_ids, table, logical)
     assert calls[0][1]['return_valid_counts'] is True
     assert 'out' not in calls[0][1]
+
+
+@pytest.mark.parametrize('model_type,expected', [('glm_moe_dsa', True), ('other', False)])
+def test_main_glm_constructor_delegates_then_scopes_current_stream(monkeypatch, model_type, expected):
+    from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseImpl as Native
+    import vllm.config as config
+    calls = []
+    def native_init(self, *args, **kwargs):
+        calls.append((args, kwargs))
+        self.index_group = 'original'
+        self.group_conversion_decode_only = False
+    monkeypatch.setattr(Native, '__init__', native_init)
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type)),
+        cache_config=SimpleNamespace(cache_dtype='fp8_ds_mla'),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1))
+    monkeypatch.setattr(config, 'get_current_vllm_config', lambda: cfg)
+    vendor = SimpleNamespace(flash_mla_sparse_fwd=vendor_sparse,
+        flash_mla_with_kvcache=lambda **kwargs: None,
+        get_mla_metadata=lambda *args, **kwargs: None)
+    impl = kernel.build_backend(vendor).get_impl_cls()
+    value = impl('sentinel', marker=1)
+    assert calls == [(('sentinel',), {'marker': 1})]
+    assert value._glm_current_stream is expected
+    assert value.group_conversion_decode_only is expected
+    assert value.index_group == (None if expected else 'original')

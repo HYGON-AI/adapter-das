@@ -6,7 +6,7 @@ import torch
 
 from hcu_adapter.infra.kill_switch import op_disabled
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("hcu.adapter")
 
 
 @lru_cache(maxsize=1)
@@ -35,7 +35,7 @@ def _supported(q, k):
 
 @lru_cache(maxsize=2)
 def _log_success(kind):
-    logger.info("QSA MQA BoltOPs %s active", kind)
+    logger.debug("QSA MQA BoltOPs %s active", kind)
 
 
 def prefill(original, q, k, row_starts, row_ends, score_scale=None):

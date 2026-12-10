@@ -118,6 +118,7 @@ sources = [
     "csrc/elementwise/concat_mla_k_hcu.cu",
     "csrc/elementwise/copy.cu",
     "csrc/gemm/per_token_group_quant_8bit_hcu.cu",
+    "csrc/kvcacheio/transfer.cu",
 ]
 
 cxx_flags = ["-O3", "-w"]
@@ -185,6 +186,16 @@ if "--hisparse-only" in sys.argv:
     ext_modules = [hisparse_ext]
 else:
     ext_modules.append(hisparse_ext)
+    # Separate dispatcher library so the optional provider can coexist with
+    # upstream sgl_kernel, and only this extension links hipBLASLt.
+    ext_modules.append(CUDAExtension(
+        name="sgl_kernel.dsv41_int8_ops",
+        sources=["csrc/gemm/dsv41_int8_hip.cu"],
+        extra_compile_args={"nvcc": hipcc_flags, "cxx": cxx_flags},
+        libraries=[*libraries, "hipblaslt"],
+        extra_link_args=extra_link_args,
+        py_limited_api=False,
+    ))
 
 setup(
     name="sgl-kernel",

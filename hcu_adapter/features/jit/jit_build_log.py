@@ -17,8 +17,7 @@ layout in the v0.5.21 and v0.5.22 trees -- and emits one line per attempt:
 
 Sinks:
 
-    1. stderr (flushed) -- visible for manual debugging; pytest fd-capture
-       swallows it under the gate, which is why 2 exists.
+    1. stderr (flushed) -- failure reports and level-2 adapter diagnostics.
     2. the progress journal ``$HCU_JIT_PROGRESS_LOG`` (default
        ``/tmp/hcu_jit_progress.log``; set empty ``=""`` to disable), written
        with O_APPEND + os.write => immune to pytest capture and block
@@ -45,12 +44,15 @@ def journal_path():
     return os.environ.get("HCU_JIT_PROGRESS_LOG", "/tmp/hcu_jit_progress.log")
 
 
-def emit(line):
-    try:
-        sys.stderr.write(line + "\n")
-        sys.stderr.flush()
-    except Exception:  # stderr closed under some harnesses; never fatal
-        pass
+def emit(line, *, failed=False):
+    from hcu_adapter.infra.hcu_env import adapter_log_mode
+
+    if failed or adapter_log_mode() == 2:
+        try:
+            sys.stderr.write(line + "\n")
+            sys.stderr.flush()
+        except Exception:  # stderr closed under some harnesses; never fatal
+            pass
     path = journal_path()
     if not path:
         return
@@ -64,11 +66,30 @@ def emit(line):
         pass  # journal is best-effort observability, never a boot blocker
 
 
+class _BuildSubprocess:
+    def __init__(self, original):
+        self.original = original
+
+    def __getattr__(self, name):
+        return getattr(self.original, name)
+
+    def run(self, command, *args, **kwargs):
+        if isinstance(command, (list, tuple)) and command and pathlib.Path(command[0]).name == "ninja":
+            from hcu_adapter.infra.tvmffi_warmup import _clean_build_env
+
+            environment = kwargs.get("env")
+            kwargs["env"] = _clean_build_env(os.environ if environment is None else environment)
+        return self.original.run(command, *args, **kwargs)
+
+
 def wrap(mod):
     """Monkeypatch ``mod.build`` with the reporting wrapper (idempotent)."""
     real = getattr(mod, "build", None)
     if real is None or getattr(real, _MARK, False):
         return mod
+    subprocess_module = getattr(mod, "subprocess", None)
+    if subprocess_module is not None and not isinstance(subprocess_module, _BuildSubprocess):
+        mod.subprocess = _BuildSubprocess(subprocess_module)
 
     @functools.wraps(real)
     def build(*, spec, build_dir, build_file):
@@ -81,7 +102,8 @@ def wrap(mod):
             dt = time.monotonic() - t0
             emit(
                 f"HCU JIT: FAILED {name} in {dt:.0f}s "
-                f"(ninja detail in RuntimeError above; build_dir kept: {build_dir})"
+                f"(ninja detail in RuntimeError above; build_dir kept: {build_dir})",
+                failed=True,
             )
             raise
         dt = time.monotonic() - t0

@@ -320,7 +320,7 @@ def _do_rmsnorm(
                 "rmsnorm: explicit tier %r cannot serve this call (%s); "
                 "runtime fallback is forbidden (governance 3b-8) -- %s"
                 % (impl, reason, fix))
-        logging.getLogger("hcu.adapter").info(
+        logging.getLogger("hcu.adapter").debug(
             "rmsnorm: auto reroute %s -> triton (%s)", impl, reason)
 
     if gemma and impl != "triton":
@@ -441,7 +441,7 @@ def _do_fused_add(
                     "serve this call (dtype/shape contract); runtime "
                     "fallback is forbidden (governance 3b-8) -- select "
                     "triton explicitly")
-            logging.getLogger("hcu.adapter").info(
+            logging.getLogger("hcu.adapter").debug(
                 "fused_add_rmsnorm: auto reroute lightop -> triton "
                 "(static capability guard)")
         else:

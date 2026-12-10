@@ -21,6 +21,7 @@ the L1 kernels segment together with tests/adapter).
 import os
 import sys
 import types
+from unittest.mock import Mock
 
 import pytest
 
@@ -58,7 +59,9 @@ def _stub_builder(ok=True, result="stub.so"):
     return build, calls
 
 
-def test_success_emits_compiling_and_built(journal, capsys):
+@pytest.mark.parametrize("level,console", [("0", False), ("1", False), ("2", True)])
+def test_success_emits_compiling_and_built(journal, capsys, monkeypatch, level, console):
+    monkeypatch.setenv("HCU_ADAPTER_LOG", level)
     mod = types.SimpleNamespace(build=_stub_builder()[0])
     jit_build_log.wrap(mod)
 
@@ -72,11 +75,11 @@ def test_success_emits_compiling_and_built(journal, capsys):
     assert lines[-1].startswith("HCU JIT: built sgl_kernel_jit_metadata in ")
     assert "-> /tmp/b/stub.so" in lines[-1]
     assert " in 0s " in lines[-1] or " in 1s " in lines[-1]  # elapsed present
-    # stderr mirror also fired (dual sink)
-    assert "HCU JIT: compiling" in capsys.readouterr().err
+    assert ("HCU JIT: compiling" in capsys.readouterr().err) is console
 
 
-def test_failure_emits_failed_line_and_reraises(journal):
+def test_failure_emits_failed_line_and_reraises(journal, monkeypatch, capsys):
+    monkeypatch.setenv("HCU_ADAPTER_LOG", "0")
     real, calls = _stub_builder(ok=False)
     mod = types.SimpleNamespace(build=real)
     jit_build_log.wrap(mod)
@@ -89,6 +92,7 @@ def test_failure_emits_failed_line_and_reraises(journal):
     lines = _read_journal(journal)
     assert lines[0].startswith("HCU JIT: compiling sgl_kernel_jit_dpsk_v4_topk")
     assert lines[-1].startswith("HCU JIT: FAILED sgl_kernel_jit_dpsk_v4_topk in ")
+    assert "HCU JIT: FAILED" in capsys.readouterr().err
     # retry-by-caller re-enters a fresh pair of lines (the retry-storm killer)
     with pytest.raises(RuntimeError):
         mod.build(spec=_Spec("sgl_kernel_jit_dpsk_v4_topk"),
@@ -115,6 +119,53 @@ def test_journal_disabled_by_empty_env(tmp_path, monkeypatch):
 
     mod.build(spec=_Spec("m"), build_dir="/d", build_file="bf")
     assert not list(tmp_path.iterdir())  # nothing written anywhere
+
+
+def test_ninja_child_does_not_reenter_adapter_or_change_parent(monkeypatch, journal):
+    monkeypatch.setenv("PYTHONPATH", "/adapter:/official")
+    monkeypatch.setenv("HCU_ADAPTER_HOST", "sglang")
+    monkeypatch.setenv("_HCU_ADAPTER_ACTIVE_HOST", "sglang")
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "3")
+    parent = dict(os.environ)
+    run = Mock(return_value="built")
+    subprocess_module = types.SimpleNamespace(run=run, PIPE=-1)
+    mod = types.ModuleType("stub_ninja")
+    mod.subprocess = subprocess_module
+    exec("def build(*, spec, build_dir, build_file):\n    return subprocess.run(['ninja', '-f', build_file], cwd=build_dir, check=False)\n", mod.__dict__)
+    cached_alias = mod.build
+    jit_build_log.wrap(mod)
+    facade = mod.subprocess
+    jit_build_log.wrap(mod)
+    assert mod.subprocess is facade
+    assert mod.subprocess.PIPE == -1
+    assert subprocess_module.run is run
+    assert cached_alias(spec=_Spec("m"), build_dir="/tmp/b", build_file="build.ninja") == "built"
+    env = run.call_args.kwargs["env"]
+    assert "PYTHONPATH" not in env
+    assert env["HCU_ADAPTER_HOST"] == env["_HCU_ADAPTER_ACTIVE_HOST"] == "none"
+    assert env["HIP_VISIBLE_DEVICES"] == "3"
+    assert dict(os.environ) == parent
+
+
+def test_ninja_child_preserves_explicit_environment_and_failure():
+    run = Mock(side_effect=RuntimeError("compile failed"))
+    facade = jit_build_log._BuildSubprocess(types.SimpleNamespace(run=run))
+    env = {"PYTHONPATH": "/adapter", "CC": "compiler", "HCU_ADAPTER_HOST": "sglang"}
+    with pytest.raises(RuntimeError, match="compile failed"):
+        facade.run(["/usr/bin/ninja"], env=env, timeout=30)
+    assert run.call_args.kwargs["env"]["CC"] == "compiler"
+    assert run.call_args.kwargs["env"]["HCU_ADAPTER_HOST"] == "none"
+    assert env["PYTHONPATH"] == "/adapter"
+    assert env["HCU_ADAPTER_HOST"] == "sglang"
+    assert run.call_args.kwargs["timeout"] == 30
+
+
+def test_non_ninja_child_keeps_original_environment():
+    run = Mock()
+    facade = jit_build_log._BuildSubprocess(types.SimpleNamespace(run=run))
+    env = {"PYTHONPATH": "/adapter", "HCU_ADAPTER_HOST": "sglang"}
+    facade.run(["compiler", "input.cpp"], env=env)
+    assert run.call_args.kwargs["env"] is env
 
 
 if __name__ == "__main__":

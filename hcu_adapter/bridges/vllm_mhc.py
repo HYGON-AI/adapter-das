@@ -20,6 +20,7 @@ from pathlib import Path
 
 from packaging.version import Version
 
+from hcu_adapter.features.dsv41.pcp_defaults import supports_native_pcp_defaults
 from hcu_adapter.infra import hcu_env
 from hcu_adapter.infra import registry
 from hcu_adapter.infra.kill_switch import op_disabled
@@ -58,6 +59,7 @@ class _Publication:
     provider: object = None
     mega_provider: object = None
     mega_runtime: object = None
+    mega_requires_pcp: bool = False
 
 
 def selected_mode() -> str:
@@ -99,18 +101,28 @@ def selected_delayed_fusion(mode):
 
 
 @lru_cache(maxsize=1)
-def _supports_mega_default():
-    from hcu_adapter.bridges.vllm import detect_hcu, _installed_vllm_version
+def _default_mega_provider():
+    from hcu_adapter.bridges.vllm import detect_hcu
 
-    if _installed_vllm_version() != '0.33.0+dtk2610.torch2130.2611101131.g7364da':
-        return False
-    try:
-        if metadata.version('deepgemm') != '2.1.0+dtk2610.torch2130.2611122142.g793351':
-            return False
-    except metadata.PackageNotFoundError:
-        return False
     detected = detect_hcu()
-    return detected.detected and detected.architecture == 'gfx938'
+    if not detected.detected or detected.architecture != 'gfx938':
+        return None
+    try:
+        deepgemm_version = metadata.version('deepgemm')
+    except metadata.PackageNotFoundError:
+        deepgemm_version = 'unknown'
+    try:
+        backend = import_module('hcu_adapter.kernels.mhc_mega')
+        provider = backend.load_provider()
+    except (ImportError, AttributeError, OSError, TypeError, ValueError, RuntimeError) as error:
+        LOG.info('Mega mHC unavailable with DeepGEMM %s; using ordinary mHC: %s',
+                 deepgemm_version, error)
+        return None
+
+    # Compatible DeepGEMM builds enable Mega mHC globally by default (both
+    # Prefill and Decode); small-row batches (<= 64) still take the verified
+    # split boundary fast-path in HcuMHCPreDelayedOp.forward_hip.
+    return provider, False
 
 
 def selected_mega():
@@ -122,8 +134,16 @@ def selected_mega():
     if value == '0':
         return False
     if source == 'default':
-        return selected_mode() == 'aiter' and _supports_mega_default()
+        return selected_mode() == 'aiter' and _default_mega_provider() is not None
     return True
+
+
+def _mega_requires_pcp():
+    _, source = hcu_env.resolve(MEGA_VARIABLE, host='vllm')
+    if source != 'default' or selected_mode() != 'aiter':
+        return False
+    default = _default_mega_provider()
+    return default is not None and default[1]
 
 
 def _refuse(reason, error=None):
@@ -143,7 +163,9 @@ def _check_publication(p):
     if (selected_mode() != p.mode or selected_split_k(p.mode) != p.split_k
             or selected_delayed_fusion(p.mode) != p.delayed_fusion_requested):
         _refuse('mHC startup policy changed after registration; start a fresh process')
-    if selected_mega() != (p.mega_provider is not None):
+    mega_enabled = selected_mega()
+    if (mega_enabled != (p.mega_provider is not None)
+            or (mega_enabled and _mega_requires_pcp() != p.mega_requires_pcp)):
         _refuse('mHC mega startup policy changed after registration; start a fresh process')
     _check_providers(p)
     for original, replacement in zip(p.originals, p.replacements):
@@ -280,7 +302,8 @@ def _declare(mhc, kernels, ir):
 
 
 
-def _declare_aiter(mhc, kernels, ir, backend, provider, split_k, mega=None, *, mega_provider=None):
+def _declare_aiter(mhc, kernels, ir, backend, provider, split_k, mega=None, *,
+                   mega_provider=None, mega_requires_pcp=False):
     global torch
     torch = import_module('torch')
     runtime = backend.MhcAiterRuntime(provider, kernels, ir.ops.rms_norm,
@@ -382,6 +405,14 @@ def _declare_aiter(mhc, kernels, ir, backend, provider, split_k, mega=None, *, m
                 sinkhorn_repeat,n_splits,tile_n,norm_weight,norm_eps)
 
     class HcuMHCPreDelayedOp(mhc.MHCPreDelayedOp):
+        def __init__(self):
+            super().__init__()
+            self._mega_enabled = mega is not None
+            if self._mega_enabled and mega_requires_pcp:
+                from vllm.config import get_current_vllm_config_or_none
+
+                self._mega_enabled = supports_native_pcp_defaults(get_current_vllm_config_or_none())
+
         def forward_hip(self, residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
                         hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat, pre_mix=None,
                         x=None, norm_weight=None, norm_eps=1e-6, sublayer_out=None,
@@ -391,7 +422,8 @@ def _declare_aiter(mhc, kernels, ir, backend, provider, split_k, mega=None, *, m
             # dense fn; never reinterpret the packed cache as dense weights.
             if _failure is not None:
                 raise MhcCompatibilityError(_failure)
-            if mega is not None and mega.supported(
+            use_mega = mega is not None and (not mega_requires_pcp or self._mega_enabled)
+            if use_mega and mega.supported(
                     residual, fn, hc_scale, hc_base, pre_mix, x, norm_weight,
                     sublayer_out, post_layer_mix, comb_res_mix, sinkhorn_repeat):
                 # The existing split boundary preserves native Torch BF16
@@ -415,7 +447,7 @@ def _declare_aiter(mhc, kernels, ir, backend, provider, split_k, mega=None, *, m
                     residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
                     hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
                     pre_mix, sublayer_out, post_layer_mix, comb_res_mix)
-            if mega is not None:
+            if use_mega:
                 _check_dispatch_provider(mega_provider)
             if (x is None and split_k == 'auto' and provider.project is not None
                     and provider.tilelang_enabled and provider.tilelang_pre is not None
@@ -551,9 +583,14 @@ def install() -> bool:
                 raise MhcCompatibilityError(f'official mHC delayed ABI changed: {attribute}')
         mega = None
         mega_provider = None
+        mega_requires_pcp = mega_requested and _mega_requires_pcp()
         if mega_requested:
             mega_backend = import_module('hcu_adapter.kernels.mhc_mega')
-            mega_provider = mega_backend.load_provider()
+            _, source = hcu_env.resolve(MEGA_VARIABLE, host='vllm')
+            if source == 'default':
+                mega_provider, _ = _default_mega_provider()
+            else:
+                mega_provider = mega_backend.load_provider()
             mega = mega_backend.MhcMegaRuntime(
                 mega_provider, import_module('torch').ops.vllm.hc_collapse_triton)
         if aiter_mode:
@@ -572,7 +609,8 @@ def install() -> bool:
         if aiter_mode:
             backend = import_module('hcu_adapter.kernels.mhc_aiter')
             declarations, runtime = _declare_aiter(
-                mhc, kernels, ir, backend, provider, split_k, mega, mega_provider=mega_provider)
+                mhc, kernels, ir, backend, provider, split_k, mega,
+                mega_provider=mega_provider, mega_requires_pcp=mega_requires_pcp)
             names = ('hcu_adapter_mhc_pre','hcu_adapter_mhc_fused',
                      'hcu_adapter_mhc_delayed','hcu_adapter_mhc_post','hcu_adapter_mhc_boundary')
         else:
@@ -593,6 +631,7 @@ def install() -> bool:
                        delayed_fusion_sources=None,
                        provider=None if provider is None else provider.fingerprint(),
                        mega_requested=mega_requested,
+                       mega_requires_pcp=mega_requires_pcp,
                        mega=None if mega_provider is None else mega_provider.fingerprint())
         prefix = 'aiter' if aiter_mode else 'official-torch'
         impl = 'aiter' if aiter_mode and provider.available else 'torch'
@@ -632,7 +671,8 @@ def install() -> bool:
             envs.environment_variables[COMPILE_FACTOR] = factor_getter
             _publication = _Publication(os.getpid(), owners,
                 tuple(item[2] for item in declarations[:len(owners)]), envs, factor_getter, factor,
-                mode, split_k, delayed_fusion_requested, provider, mega_provider, mega)
+                mode, split_k, delayed_fusion_requested, provider, mega_provider, mega,
+                mega_requires_pcp)
             _check_publication(_publication)
             detail = (f'candidate {detected.architecture}/v0.33 AITER HIP mHC '
                       f'pre/delayed/fused/post via public OOT; split-K={split_k}; '

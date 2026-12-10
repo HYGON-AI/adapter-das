@@ -139,6 +139,9 @@ hcu-runtime-kernels = [
     "flash_kda",
     "flash_mla",
     "lightop",
+    # HCU SageAttention port (INT8 QK / FP8 or BF16 PV, gfx92a/gfx936/gfx938);
+    # the archive builds it for the pinned torch, module name sageattention.
+    "sageattention-das",
 ]
 hcu-runtime-serve = [
     "vllm",

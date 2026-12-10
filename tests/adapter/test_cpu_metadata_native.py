@@ -9,10 +9,30 @@ import random
 import subprocess
 import threading
 import time
+from unittest import mock
 
 import pytest
 
 SOURCE = Path(__file__).resolve().parents[2] / "csrc/distributed/cpu_metadata.cc"
+
+
+@pytest.fixture
+def bridge_free_children():
+    """Start one test's spawn children without the host bridge.
+
+    A spawn child takes its environment when ``Process.start()`` runs, so under
+    ``HCU_ADAPTER_HOST=sglang`` -- the L1 gate exports it for the whole kernels
+    segment -- every child installed the full bridge at interpreter start although
+    these files only drive the C ABI and its ctypes transport and never read the
+    variable. Measured in the CI image on nmz26 (64 GiB cgroup): this file peaked
+    at 38.45 GiB and ran 142 s, the transport file at 9.19 GiB and 371 s; started
+    bridge-free they take 0.46 GiB / 1.6 s and 5.74 GiB / 180 s. In the K8s L1
+    lane (64 GiB pod) two xdist workers died in the same second, one of them
+    inside this file's world=16 case (2026-12-03). ``none`` is the public off
+    switch and wins over the key a host parent leaves for its children.
+    """
+    with mock.patch.dict(os.environ, {"HCU_ADAPTER_HOST": "none"}):
+        yield
 
 
 def library(path):
@@ -78,7 +98,7 @@ def run_rank(binary, path, rank, world, size):
 
 
 @pytest.mark.parametrize("world", [3, 5, 16])
-def test_full_int32_sum_pipelined_epochs_with_skew(binary, tmp_path, world):
+def test_full_int32_sum_pipelined_epochs_with_skew(binary, tmp_path, world, bridge_free_children):
     lib = library(binary)
     path = str(tmp_path / "shared")
     mem, _ = init_file(path, lib, world, 7 * world)

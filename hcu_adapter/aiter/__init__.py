@@ -134,6 +134,14 @@ def _hcu_cp_gather_indexer_k_quant_cache(
     dst_scale.copy_(s_out)
 
 
+def _hcu_reshape_and_cache(*args, **kwargs):
+    # Real cache writer; this shim does not change cache layout or tensor bytes.
+    from aiter.ops.cache import reshape_and_cache
+    if not callable(reshape_and_cache):
+        raise RuntimeError('HCU AITER cache writer is unavailable')
+    return reshape_and_cache(*args, **kwargs)
+
+
 def _extra(fullname):
     if fullname == "aiter.ops.triton.utils.types":
         return {"e4m3_dtype": torch.float8_e4m3fn}
@@ -208,7 +216,8 @@ def _extra(fullname):
         except Exception:
             return {}
     if fullname == "aiter":
-        return {"silu_and_mul": _hcu_silu_and_mul, "dtypes": _AiterDtypes}
+        return {"silu_and_mul": _hcu_silu_and_mul, "dtypes": _AiterDtypes,
+                "reshape_and_cache": _hcu_reshape_and_cache}
     return {}
 
 

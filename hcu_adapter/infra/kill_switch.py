@@ -64,6 +64,7 @@ SWITCHES = {
 
     "qsa_mqa": ("QSA MQA BoltOPs dispatch (falls back to Torch reference)", None),
     "vllm_minimax_prefill": ("MiniMax Plugin prefill fusion; startup veto retains the stock composition", None),
+    "vllm_minimax_m3_sparse_decode": ("M3 HCU sparse decode one-stage compatibility; disabling rejects launch", None),
     "vllm_minimax_qknorm_abi": ("vLLM MiniMax fused native ABI bridge; disabling rejects old ABI", None),
     "vllm_sparse_indexer": ("vLLM C4 indexer public OOT compatibility; fresh-process stock fallback", "HCU_VLLM_SPARSE_INDEXER_IMPL"),
     "vllm_mhc": ("vLLM official Torch/AITER mHC compatibility registration (startup only)", "HCU_VLLM_MHC_IMPL"),
@@ -138,7 +139,7 @@ def log_state():
         if unknown:
             LOG.warning(
                 "HCU adapter: HCU_DISABLE_OPS has unknown names %s"
-                " (registered: %s)", unknown, sorted(SWITCHES), extra={"once_per_service": True}
+                " (registered: %s)", unknown, sorted(SWITCHES)
             )
         LOG.warning(
             "HCU adapter: kill switches ACTIVE: %s", ", ".join(off), extra={"once_per_service": True}

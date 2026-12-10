@@ -214,9 +214,8 @@ sglang 符号面，shim 妥协不进契约。
    （失败置 None 落下一档）、"无调优配置→stock triton (log-once)"、
    桥安装失败静默走上游，均属违规。合法形态：**启动期一次性解析**到
    唯一实现档（按静态平台事实的 auto 规则属选择、非降级），解析结果
-   集中打印（P7：serve 启动一次、一行一算子 op→档→依据→安装状态，
-   仅顶层进程打印、spawn 子进程不重复，口径见 §4；安装链碎行降 INFO
-   默认静默，仅 WARNING+ 出声，`HCU_ADAPTER_LOG` 显式放开），该档运行期
+   在 `HCU_ADAPTER_LOG=1` 或 `2` 时集中打印（P7：一行一算子
+   op→档→依据→安装状态，口径见 §4），该档运行期
    故障带算子名硬报错。性能问题的第一排查步
    是对比 tier 解析表——静默降级让"实际跑的什么档"不可考，此为
    本条立法动机。serve 地板：native 必需（`HCU_REQUIRE_NATIVE` 硬门）
@@ -246,18 +245,14 @@ sglang 符号面，shim 妥协不进契约。
 - **人读**：启动日志 `HCU adapter runtime:` 每算子一行
   （`op <- impl [role/mechanism] via target`），即"谁在跑"的 tier 解析表。
   sglang 桥在其 install() 末尾打印；链头时机尚无绑定，不在那里打。
-- **启动日志口径（2026-11-28 定）**：摘要**每服务一次**——配置行、环境行
-  `HCU adapter env:` 与每算子表只在顶层进程打印；spawn 子进程继承父进程的
-  选择、重放同一条安装链，默认只保留每进程一行 `HCU adapter bootstrap: host=…
-  source=…`。安装链的"已安装/已路由/已启用"确认行一律 INFO、默认静默，
-  `HCU_ADAPTER_LOG=info|debug` 显式放开（逐进程排查，子进程也补打摘要与状态行）。
-  WARNING+ 只留给拒绝、回退、失败、未安装、冷缓存构建，以及不在表里的
-  操作员可见状态；服务级状态行带 `extra=SERVICE_STATE`，同样只在顶层
-  进程打印——spawn 子进程默认只剩自己的 bootstrap 行和失败/拒绝报告。
-  新增 except 之外的 WARNING 须进
-  `tests/adapter/test_startup_log_levels.py` 的分类名单。宿主配置日志之前，
-  adapter 行自带 `[时间]` 前缀直写 stderr。性能问题的第一排查步仍是对比
-  tier 解析表——静默的是确认行，不是状态行。
+- **日志口径**：`HCU_ADAPTER_LOG=0` 为默认值，正常启动只在顶层进程输出
+  一行 `HCU adapter active`。`1`（`info`）显示各进程的启动摘要和
+  INFO 确认行。`2`（`debug`）额外显示算子命中等 DEBUG 运行诊断。
+  用 `1` 对比启动期的 tier 解析表，用 `2` 查看请求期实际执行路径。
+  带 `extra=SERVICE_STATE` 的已有常规状态在 `1` 和 `2` 显示。
+  失败、拒绝等未标记的 WARNING 及以上级别在各档可见。新增 except
+  之外的 WARNING 须进 `tests/adapter/test_startup_log_levels.py`
+  的分类名单。宿主配置日志之前，adapter 行自带时间戳直写 stderr。
 - **机读**：`HCU_ADAPTER_DUMP=路径` 启动时写 JSON（算子→活跃实现+机制+来源、
   未绑定的 catalog 算子清单、全部 env 生效值+来源）；`=1` 打进日志。
   CI 归因脚本与配置级二分（一次翻一个 catalog 条目重跑 e2e）消费它。
@@ -534,14 +529,16 @@ Adapter 不保存 Plugin backend 路径，正式 registry 发布与健康检查�
   `packaging/hcu-adapter/VERSION`）。两包版本号第二位表示线路：`0` = main 主线
   （`0.0.1+hcu.dev0`），奇数（`0.1.x`、`0.3.x`…）= sglang 发版线，偶数
   （`0.2.x`、`0.4.x`…）= vllm 发版线；拉出 release 分支时按线路定死，上游基线不再
-  编入版本号；镜像 Dockerfile 随分支走：main 钉 `0.0.1`（主线），发版分支在
+  编入公共版本号（发版线的宿主版本只写在构建戳里，见 §7.5）；镜像
+  Dockerfile 随分支走：main 钉 `0.0.1`（主线），发版分支在
   自己的 Dockerfile 里钉具体线路版本（如 sglang 线 `0.1.0`、vllm 线 `0.2.0`）。
   互锁：hcu-adapter 依赖 `sgl-kernel==<内核公共版本>[+<平台标签>[.<戳>]]` 精确等号，
   禁止 `>=`/`~`。构建期由 `packaging/hcu-adapter/_pin.py` 从单一版本源渲染 pin：
   `packaging/build.sh` 用 setup_hip.py 编译 native 内核，并把同一个
   `DAS_PLATFORM_TAG=dtk<DTK>.torch<TORCH>`（native 扩展的 ABI 标签）和
-  `DAS_BUILD_STAMP=<时间>.g<commit>` 传给两张 wheel（渲染为
-  `+dtk<DTK>.torch<TORCH>.<时间>.g<commit>`），内核与 adapter 依赖逐字互锁；
+  `DAS_BUILD_STAMP=<时间>.g<commit>[.<host><版本>]` 传给两张 wheel（渲染为
+  `+dtk<DTK>.torch<TORCH>.<时间>.g<commit>[.<host><版本>]`，如 `.sglang1.0.0`、
+  `.vllm0.32.0`），内核与 adapter 依赖逐字互锁；
   无戳时平台标签仍保留（精确等号），只有直接 `pip wheel` 的纯 python 变体
   （测试/开发）才退回 `+hcu.<戳>` 或内核公共版本等号。
   `ci/l0_gate.py` 与 `packaging/build.sh` 双重校验。当初评估解耦的结论：单
@@ -560,6 +557,35 @@ Adapter 不保存 Plugin backend 路径，正式 registry 发布与健康检查�
   kernel 共享 `sgl_kernel`、格式规范与 conformance 单测**单源**——判别
   仍走 §0 问句，与"动机是性能"无关。
 
+
+### 7.5 分支与发版线（2026-12-08 定，双宿主共用）
+
+本仓为 sglang 与 vLLM 双宿主共用适配层，发版线机制按双宿主对称设计：sglang 侧与
+`sglang-plugin-das` `docs/governance.md` §7 配对，上游每出一个正式 tag 拉一条同名线
+`release/sglang_v<tag>`；vLLM 侧预留同构机制（`release/vllm_v<tag>`），具体拉线节奏
+由 vLLM owner 自主决定。
+
+| 分支 | 收什么 | 版本号（§7.4） |
+|---|---|---|
+| `main` | 双宿主共用唯一开发入口：行为还原、算子与路由演进、对新上游版本的适配；sglang 侧只追最新正式 tag，vLLM 侧追当前目标基线（§7.4），两宿主均不强制在 main 上长期向旧版兼容 | `0.0.x` |
+| `release/sglang_v<tag>` | sglang 发版线（配对 `sglang-plugin-das` 同名线）；拉出后只收 bug 修复和不改产品行为的改动，由 reviewer 把控 | 奇数位，一条线一个：`release/sglang_v0.5.22` 是 `0.1.x`，之后的线依次取下一个未用的奇数位 |
+| `release/vllm_v<tag>` | vLLM 发版线（配对 `vllm-plugin-das`）；按 vLLM owner 节奏启用，可复用同一套线卡与构建戳机制 | 偶数位，一条线一个（`0.2.x`、`0.4.x`…） |
+
+- **拉线与线卡**：发版线与对应宿主 plugin 仓同一时点、从各自的 main 头拉出。本线上：
+  `sgl_kernel/version.py` 与 `packaging/hcu-adapter/VERSION` 按 §7.4 定死线路版本，
+  Dockerfile 钉本线版本，写入线卡 `ci/line_card.json`（release 线使用宿主中立字段
+  `"kind": "release"`、`"host": "sglang" | "vllm"`、`"host_version": "<tag>"`、
+  `"plugin_line"`；sglang 线向后兼容 `"sglang"` 键）。main 上如落开发态线卡
+  （`"kind": "development"`），用于记录双宿主当前目标基线，不触发构建戳后缀。
+- **workflow 的上游版本**：sglang 侧 `pr-hcu-test.yml` 与 `hcu-nightly-test.yml` 现在把
+  `SGLANG_REF` 写死在 `release/v0.5.22`；改成读线卡之前，新 sglang 线上的 PR 与夜间
+  workflow 仍按 0.5.22 的上游树跑，不能当作对该线的验证。L1.5 的 binding manifest 已按
+  版本备好：`tests/manifests/l15_v0522.json`、`l15_v0523.json`、`l15_v100.json`。vLLM 侧
+  独立走 `vllm-validation.yml`，与 sglang 线互不干扰。
+- **过渡例外**：`release/sglang_v0.5.22` 继续与 main 一起维护，不补线卡。
+- **出包**：`kind == "release"` 的发版线上，`packaging/build.sh` 从 `ci/line_card.json`
+  读取宿主与版本，在构建戳末尾追加 `.<host><版本>`（如 `.sglang1.0.0`、`.vllm0.32.0`），
+  两张 wheel 同戳；main（无线卡或 `kind == "development"`）与未启用线卡的分支不带宿主后缀。
 
 ## 算子三居地图与宿主绑定层
 

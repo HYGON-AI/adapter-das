@@ -240,7 +240,7 @@ class _FastLaunch:
         kernel = self._fn[grid](*args)
         self._sites[key] = (kernel, kernel.run,
                             driver.active.get_current_device())
-        LOG.info(
+        LOG.debug(
             "triton fast launch armed for %s: grid=%s sites=%d",
             getattr(self._fn, "__name__", self._fn), tuple(grid),
             len(self._sites),

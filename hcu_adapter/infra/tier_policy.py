@@ -48,7 +48,7 @@ def _probe(op: str, tier: str, probe: Probe) -> Any:
         key = (op, tier)
         if key not in _FAILED:
             _FAILED.add(key)
-            LOG.info("[HCU tier] %s: %s probe failed (%s)", op, tier, exc)
+            LOG.debug("[HCU tier] %s: %s probe failed (%s)", op, tier, exc)
         return None
     return impl
 
@@ -57,7 +57,7 @@ def _log(op: str, tier: str, source: str) -> None:
     key = (op, tier)
     if key not in _LOGGED:
         _LOGGED.add(key)
-        LOG.info("[HCU tier] %s -> %s (%s)", op, tier, source)
+        LOG.debug("[HCU tier] %s -> %s (%s)", op, tier, source)
 
 
 def pick(

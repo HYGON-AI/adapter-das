@@ -49,6 +49,17 @@ HiSparse 构建 helper 必须按当前 checkout 的文件路径加载，不能�
 `--hisparse-only`、旧包/旧 helper 缓存及缺失 checkout helper；build API doubles
 只证明构建入口的来源与参数，不能替代真实 HIP 编译或配套 wheel 验证。
 
+普通 HIP 构建也产出 `sgl_kernel/dsv41_int8_ops*.so`。此扩展链接 DTK 的
+`libhipblaslt.so.0`，并使用独立的 `hcu_dsv41_int8` dispatcher 命名空间，
+可与 `native_ops` 共存。vLLM 插件通过 `hcu_adapter.kernels.dsv41_int8_cpp.try_projection`
+调用，原有 `HCU_DSV41_WOA_SGLANG_INT8` 开关仍默认关闭。
+
+开发时如果 `PYTHONPATH` 把 checkout 排在 wheel 前面，Python 会选择 checkout 的
+`sgl_kernel`。要在这种模式下运行可选 HIP 路径，请从同一 checkout 执行
+`python setup_hip.py build_ext --inplace`，将扩展生成在被选中的包目录内。
+缺少扩展或运行库、设备或张量不满足准入时，调用方继续使用已有的投影实现。
+HIP 量化保留原候选的 `roundf`（ties away from zero）和 `1e-10` absmax 下限。
+
 ## 3. 版本与戳规则
 
 | 项 | 来源 | main 当前值 |
@@ -106,8 +117,9 @@ pip install "$(ls -t dist/hcu_adapter-*.whl | head -1)[sglang-runtime,sglang-dif
 - 三个 extra 的分工：`sglang-runtime` 官方 sglang 运行时、`sglang-diffusion`
   扩散入口、`hcu-runtime` DTK vendor 栈（aiter/flash_attn/deep_ep/nixl/vllm 等）。
 - `hcu-runtime` 另有三个可独立安装的子 extra：`hcu-runtime-kernels`
-  （aiter/flash_attn/deepgemm 等内核）、`hcu-runtime-serve`（vllm/tilelang/
-  lmcache/mooncake/nixl）、`hcu-runtime-aux`（torchvision/torchaudio）。
+  （aiter/flash_attn/deepgemm/sageattention-das 等内核）、`hcu-runtime-serve`
+  （vllm/tilelang/lmcache/mooncake/nixl）、`hcu-runtime-aux`（torchvision/
+  torchaudio）。
   `hcu-runtime` 通过自引用这三个子 extra 组合，包清单只在子 extra 维护一处
   （L0 校验组合关系）。镜像构建按子 extra 分 `RUN` 层、最后补装
   `hcu-runtime` 收尾，可避免单个 docker layer 超过仓库上限；torch/triton 是

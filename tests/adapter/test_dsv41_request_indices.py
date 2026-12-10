@@ -93,3 +93,27 @@ def test_late_dispatch_drift_is_rejected():
     function.__globals__[bridge._DISPATCH] = object()
     with pytest.raises(RuntimeError, match="changed after installation"):
         bridge._install_function(function)
+
+
+def test_v100_ragged_verify_layout_contract_is_accepted():
+    v100_source = """def token_req_indices(forward_batch, *, num_tokens=None):
+    req = forward_batch.req_pool_indices.to(torch.int64)
+    if forward_batch.forward_mode.is_decode():
+        return req
+    if forward_batch.forward_mode.is_target_verify():
+        layout = getattr(forward_batch, "ragged_verify_layout", None)
+        if layout is not None:
+            rows = layout
+            return torch.cat([req, req.new_zeros(1)])[rows]
+        return torch.repeat_interleave(
+            req, int(forward_batch.spec_info.draft_token_num), output_size=num_tokens)
+    assert forward_batch.forward_mode.is_extend()
+    return torch.repeat_interleave(
+        req, forward_batch.extend_seq_lens.to(torch.int64), output_size=num_tokens)
+"""
+    function = _function(v100_source)
+    bridge._install_function(function)
+    assert function(_batch("extend", (16,), (6,)), num_tokens=8).tolist() == [16] * 6 + [0, 0]
+    b = _batch("verify", (7, 9), (2, 3))
+    b.ragged_verify_layout = torch.tensor([0, 1, 2], dtype=torch.int64)
+    assert function(b, num_tokens=3).tolist() == [7, 9, 0]

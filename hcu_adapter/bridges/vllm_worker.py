@@ -28,6 +28,13 @@ def _check_optimized_owners():
 
 
 class Worker(OfficialWorker):
+    def init_device(self):
+        if self.vllm_config.model_config.enable_sleep_mode:
+            from hcu_adapter.bridges.vllm_sleep import install
+
+            install(self.vllm_config)
+        return super().init_device()
+
     def _make_model_runner(self):
         from hcu_adapter.bridges.vllm_model_runner import create_model_runner
         from hcu_adapter.features.hy4 import pcp_profile

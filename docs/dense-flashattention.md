@@ -35,3 +35,25 @@ int32 序列边界使用连续布局，切分边界和最大长度由调用方�
 该路径需要真实 DTK wheel，支持 BF16/FP16。DTK FA2 不可用或设置
 `HCU_DISABLE_OPS=vendor_fa` 时，FA 交给上游 resolver，显式 FA2 报错。
 已有 FA3 桥仍通过 `HCU_FA_IMPL` 选择 provider。
+
+## MiniMax-H3 Sol-Attn DAS
+
+SGLang v0.5.22 的 gfx936 HCU Diffusion 平台支持显式为 DiT 选择 `sol_attn`。
+在服务环境中安装 `sol-attn-das` wheel 和 DTK `flash_attn` wheel。启动时
+向现有 `sglang serve` 命令传入以下参数。
+
+```bash
+--component-attention-backends text_encoder=torch_sdpa,transformer=sol_attn,video_vae=torch_sdpa \
+--attention-backend-config '{"tau":1.0,"thresh_type":"diag","kv_splits":"auto","sink_start":0,"sink_tokens":951,"dense_steps":10,"dense_layers":"0,1","dense_backend":"fa"}'
+```
+
+DAS 使用连续 BF16 输入，head dim 为 128，只支持非因果 attention。
+`kv_splits=auto` 解析为 1。sink 范围以每条有效序列的长度为准。
+示例配置的前 10 步和第 0、1 层使用 DTK FA2，其余调用 DAS。H3 尾部 padding
+不参与 attention，输出恢复为原 packed 形状。`vendor_fa` 快关也会拒绝
+此后端。切回 `transformer=fa` 可恢复原有 dense 路径。H3 Ring 仍要求 `fa`。
+`sol-attn-das` 是可选依赖。显式选择 `sol_attn` 时，adapter 会检查 wheel
+能否在服务进程中导入。wheel 缺失或依赖加载失败时会在后端选择阶段报错，
+并保留底层错误。选择 `fa` 的服务无需安装此 wheel。
+
+DAS 首次运行会触发 JIT 和 autotune。默认 dense 调度下，两步预热只覆盖 FA2。

@@ -264,6 +264,9 @@ def require_runtime_healthy() -> None:
     _RUNTIME_ACTIONS.require_runtime_healthy()
     if _RUNTIME_ACTIONS.runtime_action_in_progress():
         return
+    from hcu_adapter.bridges.vllm_cutedsl_router import require_healthy as require_cutedsl_router_healthy
+
+    require_cutedsl_router_healthy()
     from hcu_adapter.bridges.vllm_mhc import require_healthy as require_mhc_healthy
     from hcu_adapter.bridges.vllm_sparse_indexer import require_healthy as require_indexer_healthy
 
@@ -485,6 +488,11 @@ def _hcu_platform_class() -> type:
 
             validate_config_switches(vllm_config)
             configure_cache_dtype(vllm_config)
+            version = _installed_vllm_version()
+            if version is not None and Version(version).release[:2] == (0, 33):
+                from hcu_adapter.features.dsa.glm_flashmla import configure as configure_glm_flashmla
+
+                configure_glm_flashmla(vllm_config, detect_hcu().architecture)
             _configure_indexer_kv_dtype(vllm_config)
             # Core validates the effective config and chooses its default worker.
             from hcu_adapter.bridges.vllm_moe_aiter import configure_padding_policy
@@ -543,6 +551,22 @@ def _hcu_platform_class() -> type:
                 _require_flash_capability()
                 # The owner publishes via vLLM's public backend registry.
                 # Official ROCm selection owns class lookup and validation.
+            if (
+                selected_backend == AttentionBackendEnum.FLASHMLA
+                and uses_mla
+                and not uses_sparse
+                and (
+                    detect_hcu().architecture, attn_selector_config.kv_cache_dtype,
+                ) in {
+                    ("gfx936", "auto"),
+                    ("gfx936", "bfloat16"),
+                    ("gfx936", "fp8_e5m2"),
+                    ("gfx938", "fp8_e4m3"),
+                }
+            ):
+                from hcu_adapter.kernels.vllm_dense_flashmla_dtk import register_backend
+
+                register_backend(attn_selector_config.kv_cache_dtype)
             if selected_backend == AttentionBackendEnum.FLASHMLA_SPARSE:
                 from hcu_adapter.bridges.vllm_sparse_flashmla import require_available
 
@@ -599,8 +623,8 @@ def _log_post_install_bindings() -> None:
 
     bound = registry.records()
     for op in ("vllm_flashmla_prefill", "vllm_flashmla_decode"):
-        LOG.warning("HCU adapter install-done: %s <- %s", op,
-                    bound[op]["impl"] if op in bound else "NOT-BOUND")
+        LOG.info("HCU adapter install-done: %s <- %s", op,
+                 bound[op]["impl"] if op in bound else "NOT-BOUND")
     dump_path, _ = hcu_env.resolve("HCU_ADAPTER_DUMP")
     if dump_path and dump_path != "1":
         try:
@@ -638,6 +662,9 @@ def hcu_runtime_plugin() -> None:
 
         install_scaled_mm()
         if Version(vllm_version).release[:2] == (0, 33):
+            from hcu_adapter.bridges.vllm_cutedsl_router import install as install_cutedsl_router
+
+            install_cutedsl_router()
             from hcu_adapter.bridges.vllm_input_quant_lightop import (
                 install as install_input_quant_lightop,
             )
@@ -658,7 +685,11 @@ def hcu_runtime_plugin() -> None:
         install_sparse_indexer()
         from hcu_adapter.bridges.vllm_sparse_flashmla import install as install_sparse_flashmla
 
-        install_sparse_flashmla()
+        if install_sparse_flashmla():
+            from hcu_adapter.features.dsa.glm_flashmla import SUPPORTED_ARCHES, register_model
+
+            if detect_hcu().architecture in SUPPORTED_ARCHES:
+                register_model()
         from hcu_adapter.bridges.vllm_flashmla import install as install_flashmla_prefill
 
         install_flashmla_prefill()
@@ -671,6 +702,9 @@ def hcu_runtime_plugin() -> None:
         from hcu_adapter.bridges.vllm_minimax_abi import install as install_minimax_abi
 
         install_minimax_abi()
+        from hcu_adapter.bridges.vllm_minimax_sparse import install as install_minimax_sparse
+
+        install_minimax_sparse()
         context = ExtensionContext(
             adapter_version=_installed_adapter_version(),
             vllm_version=vllm_version,

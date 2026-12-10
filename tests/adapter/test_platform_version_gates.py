@@ -88,6 +88,45 @@ def test_missing_check_is_a_noop():
     assert common.is_sm90_supported() is True
 
 
+def test_v100_lru_cache_def_gates_and_helper_replaced():
+    """sglang v1.0.0 device.py uses @lru_cache def wrappers calling _check_cuda_device_version."""
+    device = types.ModuleType("fake_utils_device")
+
+    def _check_cuda_device_version(device_capability_majors, cuda_version):
+        raise AttributeError("'NoneType' object has no attribute 'split'")
+
+    device._check_cuda_device_version = _check_cuda_device_version
+
+    @functools.lru_cache(maxsize=1)
+    def is_sm90_supported():
+        return _check_cuda_device_version([9], (12, 3))
+
+    @functools.lru_cache(maxsize=1)
+    def is_blackwell_supported():
+        return _check_cuda_device_version([10, 11, 12], (12, 8))
+
+    device.is_sm90_supported = is_sm90_supported
+    device.is_blackwell_supported = is_blackwell_supported
+    device.is_blackwell = is_blackwell_supported
+    device.get_device_sm = lambda: 938
+
+    pkg = types.ModuleType("fake_utils_v100")
+    pkg.is_sm90_supported = device.is_sm90_supported
+    pkg.is_blackwell_supported = device.is_blackwell_supported
+    pkg.is_blackwell = device.is_blackwell
+    pkg.get_device_sm = device.get_device_sm
+
+    gates = platform_seam._replace_version_gates(device, pkg)
+    assert set(gates) == {"is_sm90_supported", "is_blackwell_supported", "is_blackwell"}
+    assert device._check_cuda_device_version([9], (12, 3)) is False
+    for obj in (device, pkg):
+        assert obj.is_sm90_supported() is False
+        assert obj.is_blackwell_supported() is False
+        assert obj.is_blackwell() is False
+        assert obj.get_device_sm() == 938
+    assert device.is_sm90_supported is pkg.is_sm90_supported
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in sorted(globals().items()):

@@ -87,7 +87,10 @@ SHA256 `fb0d986dc83de401e352bb787677ccc241042dde68cf6a2876b15ca53521a55b`。
 
 ## 固定边界
 
-- 绑定社区 sglang v0.5.22 源码树；
+- 绑定社区 sglang 发布版源码树：矩阵默认绑定 v0.5.22
+  （`tests/manifests/l15_v0522.json`），v0.5.23 与 v1.0.0 各有一份绑定清单
+  （`l15_v0523.json`、`l15_v100.json`），其他版本的树用 `--upstream-manifest`
+  指定；绑定哈希取发布 tag 的 git blob 字节，不取本地检出的行尾；
 - adapter 优先进入 `PYTHONPATH`，不修改上游源码；
 - 恰好 1 张 HCU；
 - 无服务、无模型权重、无外部网络；
@@ -101,6 +104,10 @@ python tools/l15_family_matrix.py validate
 python tools/l15_family_matrix.py run \
   --up-tree "$HCU_UP_TREE" \
   --families dense,mla,moe,quantization,mamba \
+  --out results/l15-family-matrix/run.json
+# 非 v0.5.22 的源码树显式选择该版本的绑定清单
+python tools/l15_family_matrix.py run \
+  --up-tree "$HCU_UP_TREE" --upstream-manifest tests/manifests/l15_v100.json \
   --out results/l15-family-matrix/run.json
 ```
 
@@ -144,6 +151,8 @@ python tools/l15_family_matrix.py run \
   真实 CUDAGraph replay，也不证明完整模型的压缩状态或数值正确。
   该社区 fixture 显式设置 `fused_compress=True`，因此验证的是融合路径；
   真实模型是否选用该路径须另取调用证据，不能据此排除未融合压缩链的问题。
+  sglang v1.0.0 起上游去掉了这三个方法上的 `skipUnless(is_hip())`，入口对
+  “无装饰器”形态直接执行原方法并要求其通过；其他装饰器仍视为漂移。
 - `mla-dsv41-unfused-pair-graph` 直接执行社区后端的未融合
   `_low_ratio_pair_partners`、真实 `CompressStatePool` 和原始
   `DeepseekV41Compressor.pool_pairs`。独立 CPU 历史保留每个逻辑 token，
@@ -241,6 +250,14 @@ MoE 10、Quantization 10、Mamba 7。所有参数节点和上游 subTest 均通�
 每项只捕获一次真实 graph，三轮改变输入、残差及权重，检查 eager、
 graph 输出、存回残差和权重未被改写。此项验证指定数值路径，
 不替代 HF cast-before-multiply、vendor 档或整模型精度验收。
+
+2026-12-02 更正：Torch 档已按治理 3b-9 退出运行时梯，显式请求
+`HCU_FUSED_ADD_RMS_IMPL=torch` 直接报错（见
+`test_fused_add_torch_tier_retired_from_runtime`），本项只覆盖 Triton 的
+8 个参数节点。#152（2026-11-20）退役该档时未同步这里的参数化，此后本
+case 在每棵上游源码树上都失败（报错来自 adapter 自身，与上游树无关）；
+family lane 默认不在 CI 运行（`L15_FAMILY_MATRIX_MODE` 默认 off），所以
+未被发现。
 
 修复后的 Dense 家族正式运行 **4/4 PASS**，其中新增项的 8 个参数节点
 全部 setup/call/teardown 通过，无 skip/xfail、收集错误或超时；

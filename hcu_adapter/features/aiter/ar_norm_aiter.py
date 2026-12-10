@@ -246,7 +246,7 @@ def _install_dispatch():
                     if out is not None:
                         if not _ONCE["served"]:
                             _ONCE["served"] = True
-                            LOG.info(
+                            LOG.debug(
                                 "[HCU ar+norm] fused AR+RMSNorm serving"
                                 " (aiter GraphSafe, R-09(1))")
                         return out

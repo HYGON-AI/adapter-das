@@ -388,7 +388,7 @@ def _install_triton_decode(_sk_fa, registry):
             global _DECODE_HITS
             _DECODE_HITS += 1
             if _DECODE_HITS == 1 or _DECODE_HITS % 20000 == 0:
-                LOG.info(
+                LOG.debug(
                     "HCU adapter: triton decode face hit #%d (B=%d)",
                     _DECODE_HITS, q.shape[0],
                 )
@@ -423,7 +423,7 @@ def _install_triton_decode(_sk_fa, registry):
             global _WIDE_HITS
             _WIDE_HITS += 1
             if _WIDE_HITS == 1 or _WIDE_HITS % 20000 == 0:
-                LOG.info(
+                LOG.debug(
                     "HCU adapter: triton wide-window face hit #%d "
                     "(B=%d L=%d)",
                     _WIDE_HITS, q.shape[0], q.shape[1],
@@ -544,7 +544,7 @@ def _install_triton_decode(_sk_fa, registry):
         if _varlen_triton_ok(p):
             _VARLEN_HITS += 1
             if _VARLEN_HITS == 1 or _VARLEN_HITS % 20000 == 0:
-                LOG.info(
+                LOG.debug(
                     "HCU adapter: triton varlen prefill face hit #%d "
                     "(M=%d B=%d)",
                     _VARLEN_HITS, p["q"].shape[0],

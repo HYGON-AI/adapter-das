@@ -37,23 +37,19 @@ _spawned_child = False
 
 LOG = logging.getLogger("hcu.adapter")
 
-# extra=SERVICE_STATE marks a WARNING that reports service-level state (an effective
-# route, a gate, an environment fact): the top-level process prints it once, spawn
-# children do not repeat it. Failures and refusals stay unmarked: every process reports its own.
+# Mark routine service state separately from warnings about failures and refusals.
 SERVICE_STATE = {"once_per_service": True}
 
 
-class _ServiceStateOnce(logging.Filter):
-    """Drop service-level state lines in a spawn child: its parent already printed them."""
+class _ServiceStateFilter(logging.Filter):
+    """Hide routine service-state warnings at log level 0."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         if record.levelno != logging.WARNING or not getattr(record, "once_per_service", False):
             return True
-        if not _spawned_child:
-            return True
         from hcu_adapter.infra import hcu_env
 
-        return hcu_env.summary_forced()
+        return hcu_env.summary_due()
 
 
 class _UntilHostLogging(logging.Filter):
@@ -76,24 +72,17 @@ def _boot_handler() -> logging.StreamHandler:
 def _apply_adapter_log_level() -> None:
     """Default-quiet adapter chatter, and a timestamp on what remains.
 
-    Install-path INFO lines (225+ call sites) only appear with an explicit
-    HCU_ADAPTER_LOG=info|debug; WARNING and above always propagate. Until the
-    host configures its own logging (sglang does that long after
-    sitecustomize) the adapter's lines go straight to stderr in the host's
-    ``[time] message`` shape, not through logging's bare last-resort handler;
-    afterwards the host handler owns formatting and output.
+    INFO describes startup and DEBUG describes runtime diagnostics. Until
+    the host configures logging, visible records go straight to stderr in
+    the host's ``[time] message`` shape.
     """
     from . import hcu_env
 
-    level, _ = hcu_env.resolve("HCU_ADAPTER_LOG")
-    level = (level or "").strip().lower()
-    LOG.setLevel(
-        {"debug": logging.DEBUG, "info": logging.INFO}.get(level, logging.WARNING)
-    )
+    LOG.setLevel((logging.WARNING, logging.INFO, logging.DEBUG)[hcu_env.adapter_log_mode()])
     if not LOG.handlers:
         LOG.addHandler(_boot_handler())
-    if not any(isinstance(item, _ServiceStateOnce) for item in LOG.filters):
-        LOG.addFilter(_ServiceStateOnce())
+    if not any(isinstance(item, _ServiceStateFilter) for item in LOG.filters):
+        LOG.addFilter(_ServiceStateFilter())
 
 
 _apply_adapter_log_level()
@@ -339,7 +328,12 @@ def install() -> None:
     _installed_pid = pid
     _spawned_child = ACTIVE_HOST_ENV in os.environ
     propagate_host(host, os.environ)
-    LOG.warning("HCU adapter bootstrap: host=%s source=%s", host, source)
+    from . import hcu_env
+
+    if hcu_env.summary_due():
+        LOG.info("HCU adapter bootstrap: host=%s source=%s", host, source)
+    elif not _spawned_child:
+        LOG.warning("HCU adapter active")
 
     env_snapshot = {k: os.environ.get(k) for k in _IMPORT_LEAKED_ENV}
     try:

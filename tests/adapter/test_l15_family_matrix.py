@@ -202,3 +202,71 @@ def test_rejects_overlapping_nodeids_even_with_distinct_case_ids(variant):
         cases[0]["nodeid"] = original + "[shape]"
     cases.append(duplicate)
     assert "overlapping selection" in matrix.validate(document)[0]
+
+
+def _run_single_case(tmp_path, monkeypatch, binding=None):
+    """Drive run() on a one-case adapter matrix; return (bindings preflight saw, artifact)."""
+    import subprocess
+    node = "tests/worker.py::test_ok"
+    (tmp_path / "tests/manifests").mkdir(parents=True)
+    (tmp_path / "tests/worker.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+    for name in ("default.json", "l15_v100.json"):
+        (tmp_path / "tests/manifests" / name).write_text("{}", encoding="utf-8")
+    (tmp_path / "outside.json").write_text("{}", encoding="utf-8")
+    document = repository_matrix()
+    document["upstream_manifest"] = "tests/manifests/default.json"
+    document["families"] = [{"id": "dense", "cases": [
+        {"id": "fixture", "kind": "adapter-pytest", "nodeid": node}]}]
+    bindings = []
+
+    def preflight(up_tree, adapter_root, binding):
+        bindings.append(Path(binding).relative_to(adapter_root).as_posix())
+        return {"upstream": {"commit": "fixture"}}
+
+    def run(argv, **kwargs):
+        Path(kwargs["env"]["L15_PYTEST_REPORT"]).write_text(json.dumps({
+            "artifact": "l15-pytest-outcomes", "exitstatus": 0, "collection_errors": [],
+            "tests": [{"nodeid": node, "outcome": "passed",
+                       "phases": {"call": {"outcome": "passed"}}}],
+        }))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(matrix, "preflight", preflight)
+    monkeypatch.setattr(matrix, "audit_source", lambda *a: {"passed": True})
+    monkeypatch.setattr(matrix.subprocess, "run", run)
+    out = tmp_path / "run.json"
+    assert matrix.run(document, tmp_path, tmp_path, {"dense"}, out, binding)
+    return bindings, json.loads(out.read_text(encoding="utf-8"))
+
+
+def test_matrix_default_binding_is_used_without_an_override(tmp_path, monkeypatch):
+    bindings, artifact = _run_single_case(tmp_path, monkeypatch)
+    assert bindings == ["tests/manifests/default.json"]
+    assert artifact["upstream_manifest"] == "tests/manifests/default.json"
+
+
+def test_explicit_binding_manifest_binds_another_release_tree(tmp_path, monkeypatch):
+    # Another SGLang release reuses the shared cases with its own binding.
+    bindings, artifact = _run_single_case(
+        tmp_path, monkeypatch, binding="tests/manifests/l15_v100.json")
+    assert bindings == ["tests/manifests/l15_v100.json"]
+    assert artifact["upstream_manifest"] == "tests/manifests/l15_v100.json"
+
+
+@pytest.mark.parametrize("binding", ["outside.json", "tests/worker.py", "../escape.json"])
+def test_binding_manifest_outside_tests_manifests_is_refused(tmp_path, monkeypatch, binding):
+    with pytest.raises(matrix.MatrixError,
+                       match="binding manifests live under tests/manifests/|path escapes root"):
+        _run_single_case(tmp_path, monkeypatch, binding=binding)
+
+
+def test_cli_forwards_upstream_manifest_to_run(monkeypatch, tmp_path):
+    seen = {}
+    monkeypatch.setattr(matrix, "run", lambda *args: seen.setdefault("args", args) and True)
+    binding = "tests/manifests/l15_v100.json"
+    monkeypatch.setattr(matrix.sys, "argv", [
+        "l15_family_matrix.py", "run", "--manifest", str(ROOT / "tests/manifests/l15_family_matrix_v1.json"),
+        "--up-tree", str(tmp_path), "--adapter-root", str(tmp_path), "--families", "dense",
+        "--upstream-manifest", binding, "--out", str(tmp_path / "run.json")])
+    assert matrix.main() == 0
+    assert seen["args"][3:] == ({"dense"}, (tmp_path / "run.json").resolve(), Path(binding))

@@ -272,9 +272,11 @@ def test_real_vllm_bootstrap_common_logs_once_then_actual_runtime_preserves_poli
     names = ("HCU_ADAPTER_VLLM_REQUIRED_EXTENSIONS", "HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES")
     # Only registered requirements participate; unrelated auto rules and the
     # topology/JIT providers must not touch hardware in this CPU contract.
-    # The default all-empty line below concerns this controlled subset only;
-    # other real registry entries (for example HOST) may still be logged.
-    monkeypatch.setattr(hcu_env, "REGISTRY", {key: hcu_env.REGISTRY[key] for key in names})
+    # Enable the real logging policy explicitly while keeping unrelated
+    # registry entries outside this controlled CPU contract.
+    monkeypatch.setattr(hcu_env, "REGISTRY",
+                        {key: hcu_env.REGISTRY[key] for key in (*names, "HCU_ADAPTER_LOG")})
+    monkeypatch.setenv("HCU_ADAPTER_LOG", "1")
     monkeypatch.setattr(hcu_config, "lookup", lambda name: None)
     monkeypatch.setattr(hcu_config, "summary_line", lambda: "")
     monkeypatch.setattr(nccl_topo_guard, "install", lambda: order.append("topology-double"))
@@ -297,7 +299,7 @@ def test_real_vllm_bootstrap_common_logs_once_then_actual_runtime_preserves_poli
     observer = Order()
     logger.addHandler(observer)
     try:
-        with caplog.at_level(logging.WARNING, logger="hcu.adapter"):
+        with caplog.at_level(logging.INFO, logger="hcu.adapter"):
             bootstrap.install()
             bootstrap.install()
             for attempt in range(2):
@@ -314,11 +316,12 @@ def test_real_vllm_bootstrap_common_logs_once_then_actual_runtime_preserves_poli
     assert len(summaries) == 1
     assert order == ["actual-summary", "topology-double", "warmup-double"]
     if mode == "default":
-        assert summaries == ["HCU adapter env: all defaults (no explicit HCU_* vars)"]
+        assert summaries == ["HCU adapter env: HCU_ADAPTER_LOG=1(explicit)"]
     else:
         for name in names:
             assert name + "=" in summaries[0]
-        assert summaries[0].count("(explicit)") == 2
+        assert "HCU_ADAPTER_LOG=1(explicit)" in summaries[0]
+        assert summaries[0].count("(explicit)") == 3
     assert "host=vllm source=explicit" in caplog.text
     assert checks == ([] if mode == "malformed" else ["version"])
     assert len(contexts) == (0 if mode == "malformed" else 1)

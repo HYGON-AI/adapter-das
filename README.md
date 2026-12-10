@@ -61,8 +61,8 @@ NVIDIA CUDA）上有的行为，HCU 上补齐到一致（影子库/
 双 dist（governance §7.4）：`sgl-kernel` native 影子内核（setup_hip.py 编译，
 缺 native 时回退 triton/torch 档）+ `hcu-adapter` 适配层（sitecustomize + 桥 +
 vllm entry-points），版本线各自独立、`==` 互锁（构建期把同一个
-`DAS_PLATFORM_TAG=dtk<DTK>.torch<TORCH>` 与 `DAS_BUILD_STAMP=<时间>.g<commit>`
-渲染成 `+dtk<DTK>.torch<TORCH>.<时间>.g<commit>` 写入两包版本，adapter 精确依赖
+`DAS_PLATFORM_TAG=dtk<DTK>.torch<TORCH>` 与 `DAS_BUILD_STAMP=<时间>.g<commit>[.<host><版本>]`
+渲染成 `+dtk<DTK>.torch<TORCH>.<时间>.g<commit>[.<host><版本>]` 写入两包版本，adapter 精确依赖
 同标签内核，无需上传后处理），`sgl_kernel/__init__` 哨兵防半装（只装内核不装
 适配层 → import 期响亮报错）。构建标签、互锁、`--no-stamp`、安装组合与排障见
 [docs/build.md](docs/build.md)。
@@ -132,10 +132,10 @@ kv cache io 的 triton·torch 实现，API 逐字对齐官方 sgl-kernel）见
 
 **推荐形态 = 零环境变量起服**（"正确部署零环境变量"是本项目的回归治理
 原则）：平台语义、JIT 预热关闭、模型感知默认（DSA 融合逃生门等）均由
-adapter 自动落位，启动日志开头可见每个生效值及来源（顶层进程的
-`HCU adapter env:` 摘要行，以及安装链末尾的 `HCU adapter runtime:` 每算子表；
-两者每服务只打一次，spawn 子进程不重复）。"已安装/已路由"类确认行默认静默，
-`HCU_ADAPTER_LOG=info` 才显示。手敲 env 只用于调试/隔离。
+adapter 自动落位。默认（`HCU_ADAPTER_LOG=0`）每个服务只显示一行
+`HCU adapter active` 常规日志。`HCU_ADAPTER_LOG=1` 显示启动详情，包括
+`HCU adapter env:` 生效值与来源，以及 `HCU adapter runtime:` 算子绑定表。
+`HCU_ADAPTER_LOG=2` 额外显示请求期间的算子命中和运行诊断。各档保留失败告警。
 
 ```bash
 export PYTHONPATH=/path/to/hcu-sglang-adapter:/path/to/sglang/python

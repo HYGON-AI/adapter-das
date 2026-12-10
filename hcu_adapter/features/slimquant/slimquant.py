@@ -48,7 +48,7 @@ import types
 
 import torch
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("hcu.adapter")
 
 _ROUTED_EXPERT_RE = re.compile(
     r"\.(?:mlp\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)"

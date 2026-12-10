@@ -8,8 +8,8 @@ from .indexer_topk_lightop import _radix_key, select_topk_candidates
 from .indexer_topk_post_triton import finish_topk
 
 
-@triton.jit
-def _unsorted_indices(logits, candidates, lengths, output, row_stride: tl.constexpr):
+@triton.jit(do_not_specialize=['row_stride'])
+def _unsorted_indices(logits, candidates, lengths, output, row_stride):
     row = tl.program_id(0).to(tl.int64)
     lane = tl.arange(0, 1024)
     idx = tl.load(candidates + row * 1024 + lane)

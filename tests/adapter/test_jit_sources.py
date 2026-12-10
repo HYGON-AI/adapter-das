@@ -31,7 +31,7 @@ def _snapshot(root):
 def _synthetic(root):
     from hcu_adapter.features.jit import (
         jit_rope, jit_store_cache, jit_ptgq, jit_dpskmeta, jit_quant_fp8,
-        jit_warp, jit_concat_mla, jit_dot_product,
+        jit_warp, jit_concat_mla, jit_dot_product, jit_mamba_conv,
     )
     files = {}
 
@@ -40,6 +40,9 @@ def _synthetic(root):
 
     for name, needle, _ in jit_rope._PATCHES:
         add("csrc/" + name, needle)
+    # One site per entry point of the mamba causal conv1d kernel.
+    add("csrc/" + jit_mamba_conv._RELPATH, jit_mamba_conv._NEEDLE)
+    add("csrc/" + jit_mamba_conv._RELPATH, jit_mamba_conv._NEEDLE)
     for module in (jit_store_cache, jit_concat_mla):
         for needle, _ in module._PATCHES:
             add("csrc/" + module._RELPATH, needle)
@@ -119,6 +122,55 @@ def test_diffusion_qknorm_rope_hip_portability_is_staged(tmp_path):
     assert "x0 = xy.x, x1 = xy.y" in compiler_input
     assert "w0 = weights.x, w1 = weights.y" in compiler_input
     assert any(relative_path in record["target"] for _, record in manifest["records"])
+
+
+def test_dsv4_q_rope_takes_the_order_triton_emits_on_hcu(tmp_path):
+    """kBatchedRopeOrder: the batched Triton kernel it replaces rounds both products."""
+    from hcu_adapter.features.jit import jit_dpskmeta
+
+    root = tmp_path / "community" / "jit"
+    root.mkdir(parents=True)
+    _synthetic(root)
+    relative_path = "csrc/deepseek_v4/main_norm_rope.cuh"
+    needle, replacement = jit_dpskmeta._PATCHES["deepseek_v4/main_norm_rope.cuh"][-1]
+    assert needle.count("fmaf(") == 2 and "fmaf(" not in replacement
+    assert "#pragma clang fp contract(off)" in replacement
+    before = _snapshot(root)
+    bundle, manifest = bridge.prepare(root, tmp_path / "cache")
+    compiler_input = (bundle / relative_path).read_text()
+    assert _snapshot(root) == before
+    assert needle not in compiler_input
+    assert compiler_input.count(replacement) == 1
+    assert any(
+        relative_path in record["target"] and record.get("detail") == needle
+        for _, record in manifest["records"]
+    )
+
+
+def test_mamba_causal_conv1d_accepts_hcu_tensors(tmp_path):
+    """Both entry points pin the device to kDLCUDA; HCU tensors arrive as kDLROCM."""
+    from hcu_adapter.features.jit import jit_mamba_conv
+
+    root = tmp_path / "community" / "jit"
+    root.mkdir(parents=True)
+    _synthetic(root)
+    relative_path = "csrc/" + jit_mamba_conv._RELPATH
+    before = (root / relative_path).read_bytes()
+    bundle, manifest = bridge.prepare(root, tmp_path / "cache")
+    compiler_input = (bundle / relative_path).read_text()
+    assert (root / relative_path).read_bytes() == before
+    assert compiler_input.count(jit_mamba_conv._REPLACEMENT) == 2
+    assert jit_mamba_conv._NEEDLE not in compiler_input
+    registered = [(args, record) for args, record in manifest["records"]
+                  if relative_path in record["target"]]
+    assert len(registered) == 2
+    assert {args[0] for args, _ in registered} == {"platform_detect"}
+    assert {record["detail"] for _, record in registered} == {jit_mamba_conv._NEEDLE}
+    # A release that already spells the device check its own way is left alone.
+    (root / relative_path).write_text(jit_mamba_conv._REPLACEMENT + "\n")
+    bundle, manifest = bridge.prepare(root, tmp_path / "cache")
+    assert (bundle / relative_path).read_text() == jit_mamba_conv._REPLACEMENT + "\n"
+    assert not [r for _, r in manifest["records"] if relative_path in r["target"]]
 
 
 @pytest.fixture(params=["offline", "community-git"])
@@ -303,6 +355,23 @@ def test_out_of_tree_symlink_is_refused(source, tmp_path):
         pytest.skip("host does not permit symlink creation")
     with pytest.raises(RuntimeError, match="escapes community tree"):
         bridge.prepare(root, tmp_path / "cache")
+
+
+def test_nongit_kernels_root_confines_aot_symlink(tmp_path):
+    """Non-git/installed v1.0.0 trees confine jit->aot symlinks to sglang/kernels."""
+    kernels = tmp_path / "sglang" / "kernels"
+    jit_root = kernels / "jit"
+    aot_hdr = kernels / "aot" / "include" / "sgl_kernel" / "quantization" / "gguf" / "device_compat.cuh"
+    jit_root.mkdir(parents=True)
+    aot_hdr.parent.mkdir(parents=True)
+    (kernels / "__init__.py").write_text("", encoding="utf-8")
+    aot_hdr.write_text("// header\n", encoding="utf-8")
+
+    community = bridge._community_root(jit_root)
+    assert community == kernels
+    assert community in aot_hdr.resolve().parents
+    outside = tmp_path / "outside.h"
+    assert community not in outside.resolve().parents
 
 
 class _SpecCaptured(Exception):

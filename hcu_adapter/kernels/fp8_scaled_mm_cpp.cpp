@@ -194,22 +194,30 @@ extern "C" int hcu_fp8_lt_run(int m,int n,int k,const void* a,const void* w,
         }
         State& state=*entry->second;state.scales(sa,sw);
         auto& slot=owner->second;
-        slot.recyclable=false;
-        if(!state.ready) {
-            state.tune(slot.handle.value,a,w,out,stream);
+        try {
             if(!state.ready) {
-                // No heuristic was admitted, so tune did not enqueue a GEMM.
-                state.rejected=true;
-                slot.recyclable=true;
-                return 0;
+                state.tune(slot.handle.value,a,w,out,stream);
+                if(!state.ready) {
+                    // No GEMM was enqueued. Keep the previous completion fence.
+                    state.rejected=true;
+                    return 0;
+                }
             }
+            state.run(slot.handle.value,state.algo,a,w,out,stream);
+            if(slot.completed) {
+                hip_check(hipEventRecord(slot.completed,stream));
+                slot.last_used=++use_sequence;
+                slot.recyclable=true;
+            }
+        } catch(...) {
+            // Tuning or launch may already have enqueued work beyond the
+            // previous event. Drain only this stream before permitting reuse.
+            if(slot.completed) {
+                slot.recyclable=hipStreamSynchronize(stream)==hipSuccess;
+                if(slot.recyclable)slot.last_used=0;
+            }
+            throw;
         }
-        state.run(slot.handle.value,state.algo,a,w,out,stream);
-        if(slot.completed) {
-            hip_check(hipEventRecord(slot.completed,stream));
-            slot.last_used=++use_sequence;
-        }
-        slot.recyclable=true;
         return 1;
     } catch(...) {return -1;}
 }

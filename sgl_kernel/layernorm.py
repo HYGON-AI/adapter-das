@@ -40,10 +40,8 @@ def _resolve_rms_impl():
         try:
             from hcu_adapter import hcu_env
 
-            impl, source = hcu_env.resolve("HCU_RMS_NORM_IMPL")
+            impl, _src = hcu_env.resolve("HCU_RMS_NORM_IMPL")
             if impl in ("triton", "aiter", "lightop", "torch"):
-                _RMS_IMPL = impl
-            elif impl == "lightop_opt" and source in ("explicit", "config"):
                 _RMS_IMPL = impl
         except Exception:
             import traceback
@@ -63,18 +61,12 @@ def _resolve_fused_add_impl():
     (same policy as HCU_SILU_MUL_IMPL)."""
     global _FUSED_ADD_IMPL, _LIGHTOP_FUSED_ADD
     if _FUSED_ADD_IMPL is None:
-        explicit_opt = False
+        _FUSED_ADD_IMPL = "triton"
         try:
             from hcu_adapter import hcu_env
 
-            impl, source = hcu_env.resolve("HCU_FUSED_ADD_RMS_IMPL")
-            explicit_opt = impl == "lightop_opt" and source in ("explicit", "config")
-            if explicit_opt:
-                from lightop import gemma_fused_add_rmsnorm, op
-
-                _LIGHTOP_FUSED_ADD = (op.fused_add_rms_norm_opt, gemma_fused_add_rmsnorm)
-                _FUSED_ADD_IMPL = impl
-            elif impl == "lightop":
+            impl, _src = hcu_env.resolve("HCU_FUSED_ADD_RMS_IMPL")
+            if impl == "lightop":
                 from lightop import fused_add_rms_norm, gemma_fused_add_rmsnorm
 
                 _LIGHTOP_FUSED_ADD = (fused_add_rms_norm, gemma_fused_add_rmsnorm)
@@ -82,15 +74,11 @@ def _resolve_fused_add_impl():
             elif impl in ("triton", "torch"):
                 _FUSED_ADD_IMPL = impl
         except Exception:
-            if explicit_opt:
-                raise
             # visibility beats silence: a silent vendor-probe failure reads
             # as "auto mode" and hides a real wheel/env problem.
             import traceback
 
             traceback.print_exc()
-        if _FUSED_ADD_IMPL is None:
-            _FUSED_ADD_IMPL = "triton"
     return _FUSED_ADD_IMPL
 
 
@@ -106,22 +94,18 @@ def _try_lightop_fused_add(input, residual, weight, eps, gemma):
         _LIGHTOP_FUSED_ADD is None
         or not input.is_cuda
         or input.dtype not in (torch.bfloat16, torch.float16)
-        or not (input.is_contiguous() and residual.is_contiguous())
+        or input.dtype != residual.dtype
+        or input.dtype != weight.dtype
+        or not (
+            input.is_contiguous()
+            and residual.is_contiguous()
+            and weight.is_contiguous()
+        )
         or input.shape != residual.shape
         or weight.dim() != 1
         or weight.shape[0] != input.shape[-1]
-        or (
-            _FUSED_ADD_IMPL == "lightop_opt"
-            and (
-                gemma
-                or input.dtype != torch.bfloat16
-                or residual.dtype != torch.bfloat16
-                or weight.dtype != torch.bfloat16
-                or not weight.is_contiguous()
-                or input.device != residual.device
-                or input.device != weight.device
-            )
-        )
+        or input.device != residual.device
+        or input.device != weight.device
     ):
         return False
     fn = _LIGHTOP_FUSED_ADD[1] if gemma else _LIGHTOP_FUSED_ADD[0]
@@ -133,8 +117,6 @@ def _try_lightop_fused_add(input, residual, weight, eps, gemma):
            weight, eps)
         return True
     except Exception:
-        if _FUSED_ADD_IMPL == "lightop_opt":
-            raise
         import traceback
 
         traceback.print_exc()
@@ -174,10 +156,7 @@ def _lightop_rmsnorm(input, weight, eps, out):
         if out.data_ptr() == input.data_ptr()
         else out.contiguous().view_as(x)
     )
-    if _RMS_IMPL == "lightop_opt":
-        lightop.op.rms_norm_opt(y, x, weight.contiguous(), eps)
-    else:
-        lightop.rms_norm(x, weight.contiguous(), eps, out=y)
+    lightop.rms_norm(x, weight.contiguous(), eps, out=y)
     if y.data_ptr() != out.data_ptr():
         out.copy_(y.view_as(out))
     return out
@@ -297,7 +276,7 @@ def _do_rmsnorm(
         impl = "triton"  # vendor backend covers the plain norm only
     if impl == "torch" or not input.is_cuda:
         return _rmsnorm_native(input, weight, eps, gemma, out)
-    if impl in ("lightop", "lightop_opt"):
+    if impl == "lightop":
         # Only the BF16 plain-norm contract has been qualified with this provider.
         # Other dtypes and Gemma retain the existing Triton implementation.
         if input.dtype == weight.dtype == out.dtype == torch.bfloat16:
@@ -386,7 +365,7 @@ def _do_fused_add(
     gemma: bool,
 ) -> None:
     impl = _resolve_fused_add_impl()
-    if impl in ("lightop", "lightop_opt") and _try_lightop_fused_add(
+    if impl == "lightop" and _try_lightop_fused_add(
         input, residual, weight, eps, gemma
     ):
         return

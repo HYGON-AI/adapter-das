@@ -50,6 +50,12 @@ jobs:
           python -m tools.l15_family_matrix validate
           python -m tools.l16_model_readiness validate
           bash -n ci/l1_gpu_gate.sh ci/l15_readiness_gate.sh ci/l16_model_readiness_gate.sh
+      - name: Dense INT8 capture and execution contracts
+        run: |
+          python -m pytest -q --noconftest \
+            tests/adapter/test_int8_scaled_mm_capture_contract.py \
+            tests/adapter/test_vllm_scaled_mm_bridge.py \
+            tests/adapter/test_vllm_scaled_mm_failed_shapes.py
       - name: CPU and orchestration contracts
         run: |
           python -m pytest -q --junitxml=cpu-results.xml \

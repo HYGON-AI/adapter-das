@@ -1,5 +1,19 @@
 # vLLM LightOp scaled-MM integration
 
+## gfx938 dense INT8 model-port update
+
+The DeepSeek-R1-Distill-Llama-70B W8A8 model branch carries the audited
+`int8_scaled_mm_cpp` provider from upstream Adapter b9c0a9f. For gfx938 INT8,
+BF16/no-bias execution uses its hipBLASLt qualification and graph/stream-owned
+handles; unsupported cases use the original official Triton implementation,
+not the installed legacy channelwise wrapper. Admission no longer blacklists
+fixed M/N/K shapes and permits independently tested INT8 matrix tails. Other
+architectures, FP8 routes and Core quantization/loading retain their policy.
+The build includes the native source in the Adapter wheel. The historical
+scope and results below predate this model port and do not qualify its final
+service, accuracy, new native implementation or performance. See
+[model-port scope and lineage](../../skills/hcu-adapter-dev/references/deepseek-llama70b-int8.md).
+
 Recorded before implementation, 2026-11-08.
 
 ## Scope and placement

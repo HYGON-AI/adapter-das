@@ -1,5 +1,37 @@
 # DeepSeek 70B W8A8: tokenizer mirror identity
 
+## Explicit-config identity review follow-up
+
+The audited mirror aliases must match the actual tokenizer argument, not
+`config._name_or_path`: callers may supply an empty `LlamaConfig()` or reuse a
+configuration from another model. The private config-reader wrapper records
+both the original tokenizer argument and its local-directory provenance in a
+ContextVar after the original reader succeeds, clearing stale identity before
+each read. Only the bridge's aliases use this recorded argument; original
+upstream patterns keep their original semantics. Normalize alias comparison
+case after probing the original case-sensitive local path. Do not mutate the
+caller's config, wrap AutoTokenizer, broaden the allowlist, or change the global
+fnmatch module.
+
+Regress both directions with actual AutoTokenizer: the target tokenizer with
+empty/unrelated config retains ByteLevel IDs and whitespace/Unicode decoding;
+an ordinary local tokenizer or another organization's Hub/cache tokenizer with
+a target config keeps its original class, IDs, decode and serialized backend.
+Cover local/relative paths, exact Hygon Hub IDs, snapshots, thread-isolated
+identity and trusted remote-code precedence with explicit config. These CPU
+checks do not requalify historical serving or HumanEval results.
+
+2026-12-10 CPU-only review validation on Transformers 5.20.2 / tokenizers
+0.23.3: the new explicit-config cases fail 13/14 on the previous head
+`89aa93e6`; after repair, the full tokenizer file passes 67 cases, including
+the real Core resolver integration. The dependency-only path passes 64 cases
+with the 3 Core integration cases explicitly deselected and Core imports
+blocked. The tokenizer, CPU ops, INT8, bootstrap, manifest and packaging
+regressions pass 312 cases in separate per-file interpreters; strict L0 is
+GREEN with 0 warnings. Torch emits existing JIT deprecation warnings in the
+runtime environment. No GPU, model service or HumanEval run is part of this
+review repair.
+
 ## Hub-ID scope review follow-up
 
 The suffix wildcard must not select another organization's same-named Hub
@@ -10,8 +42,8 @@ with an existing local directory instead of accepting it by spelling alone.
 Transformers lowercases its
 matcher input: do not infer local ownership by searching case-folded directory
 names. Its module-private config-reader wrapper delegates to the original
-reader unchanged, then retains the original path's local-directory identity in
-a ContextVar before matching. Check the reader's owner before publication;
+reader unchanged, then retains the original tokenizer argument together with
+its local-directory identity in a ContextVar before matching. Check the reader's owner before publication;
 retain AutoTokenizer's class/method identity and the standard fnmatch module.
 
 Use actual offline caches for `unrelated-org/<checkpoint>` and

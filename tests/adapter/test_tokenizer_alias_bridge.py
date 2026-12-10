@@ -6,7 +6,7 @@ import threading
 
 import pytest
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers
-from transformers import AutoTokenizer, TokenizersBackend
+from transformers import AutoConfig, AutoTokenizer, LlamaConfig, TokenizersBackend
 from transformers.models.auto import tokenization_auto
 
 from hcu_adapter.bridges import vllm_tokenizer_aliases as bridge
@@ -21,7 +21,7 @@ def isolated_patterns(monkeypatch):
                 else tokenization_auto.get_tokenizer_config)
     monkeypatch.setattr(tokenization_auto, "get_tokenizer_config", original)
     monkeypatch.setattr(bridge, "_config_loader", None)
-    monkeypatch.setattr(bridge, "_local_checkpoint", ContextVar("test_local_checkpoint", default=False))
+    monkeypatch.setattr(bridge, "_tokenizer_checkpoint", ContextVar("test_tokenizer_checkpoint", default=None))
     monkeypatch.setattr(
         tokenization_auto,
         "MODEL_IDS_TO_TOKENIZERS_BACKEND",
@@ -119,8 +119,6 @@ def test_exact_hygon_hub_id_preserves_bytelevel_routing(checkpoint, hub_checkpoi
 
 
 def test_local_checkpoint_with_reused_config_preserves_bytelevel_routing(checkpoint):
-    from transformers import AutoConfig
-
     config = AutoConfig.from_pretrained(checkpoint, local_files_only=True)
     copied = checkpoint.parent / "local-copy" / checkpoint.name
     shutil.copytree(checkpoint, copied)
@@ -131,6 +129,68 @@ def test_local_checkpoint_with_reused_config_preserves_bytelevel_routing(checkpo
     expected_ids = reference.encode(text, add_special_tokens=False)
     assert actual.encode(text, add_special_tokens=False) == expected_ids
     assert actual.decode(expected_ids) == text
+
+
+@pytest.mark.parametrize("source", ["local", "relative", "hub", "snapshot"])
+@pytest.mark.parametrize("config_kind", ["empty", "unrelated"])
+def test_target_tokenizer_uses_its_own_identity_with_explicit_config(
+    checkpoint, hub_checkpoint, monkeypatch, source, config_kind,
+):
+    cache, snapshot = hub_checkpoint
+    unrelated = checkpoint.parent / "ordinary-llama"
+    shutil.copytree(checkpoint, unrelated)
+    config = (LlamaConfig() if config_kind == "empty"
+              else AutoConfig.from_pretrained(unrelated, local_files_only=True))
+    original_identity = config._name_or_path
+    monkeypatch.chdir(checkpoint.parent)
+    name = {
+        "local": checkpoint, "relative": "./" + checkpoint.name + "/.",
+        "hub": "hygon/" + checkpoint.name, "snapshot": snapshot,
+    }[source]
+    reference = TokenizersBackend.from_pretrained(checkpoint, local_files_only=True)
+    bridge.install()
+    actual = AutoTokenizer.from_pretrained(
+        name, config=config, cache_dir=cache, local_files_only=True,
+    )
+    text = "hello world\n中文 café"
+    expected_ids = reference.encode(text, add_special_tokens=False)
+    assert type(actual) is type(reference)
+    assert actual.encode(text, add_special_tokens=False) == expected_ids
+    assert actual.decode(expected_ids) == text
+    assert config._name_or_path == original_identity
+
+
+@pytest.mark.parametrize("hub_checkpoint", ["unrelated-org"], indirect=True)
+@pytest.mark.parametrize("source", ["local", "hub", "snapshot"])
+@pytest.mark.parametrize("config_kind", ["local", "hub"])
+def test_non_target_tokenizer_is_not_routed_by_target_config(
+    checkpoint, hub_checkpoint, source, config_kind,
+):
+    cache, snapshot = hub_checkpoint
+    unrelated = checkpoint.parent / "ordinary-llama"
+    shutil.copytree(checkpoint, unrelated)
+    config = (AutoConfig.from_pretrained(checkpoint, local_files_only=True)
+              if config_kind == "local"
+              else LlamaConfig(_name_or_path="hygon/" + checkpoint.name))
+    original_identity = config._name_or_path
+    name = {
+        "local": unrelated, "hub": "unrelated-org/" + checkpoint.name,
+        "snapshot": snapshot,
+    }[source]
+    reference = AutoTokenizer.from_pretrained(
+        name, config=config, cache_dir=cache, local_files_only=True,
+    )
+    bridge.install()
+    actual = AutoTokenizer.from_pretrained(
+        name, config=config, cache_dir=cache, local_files_only=True,
+    )
+    text = "hello world\n中文 café"
+    expected_ids = reference.encode(text, add_special_tokens=False)
+    assert type(actual) is type(reference)
+    assert actual.encode(text, add_special_tokens=False) == expected_ids
+    assert actual.decode(expected_ids) == reference.decode(expected_ids)
+    assert actual.backend_tokenizer.to_str() == reference.backend_tokenizer.to_str()
+    assert config._name_or_path == original_identity
 
 
 @pytest.mark.parametrize("hub_checkpoint", ["unrelated-org", "hygon-fork"], indirect=True)
@@ -228,7 +288,7 @@ def test_local_provenance_is_isolated_between_threads(checkpoint, hub_checkpoint
     def lookup(name):
         tokenization_auto.get_tokenizer_config(name, cache_dir=cache, local_files_only=True)
         barrier.wait(timeout=10)
-        return bridge._MATCHER.fnmatch(name.lower(), bridge._ALIASES[2])
+        return bridge._MATCHER.fnmatch("unrelated-config", bridge._ALIASES[2])
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         results = list(executor.map(lookup, (local_name, remote_name)))
@@ -322,6 +382,13 @@ def test_snapshot_identity_does_not_admit_other_repositories(repository, commit)
     assert not any(bridge._MATCHER.fnmatch(name, pattern) for pattern in bridge._ALIASES)
 
 
+@pytest.mark.parametrize("source", ["hub", "snapshot"])
+def test_original_case_hygon_identity_matches_without_config_context(checkpoint, source):
+    name = ("hygon/" + checkpoint.name if source == "hub" else
+            "/cache/models--hygon--" + checkpoint.name + "/snapshots/" + "a" * 40)
+    assert bridge._MATCHER.fnmatch(name, bridge._ALIASES[1])
+
+
 def test_normalization_does_not_change_upstream_patterns_or_standard_matcher():
     import fnmatch
 
@@ -359,7 +426,8 @@ def test_unrelated_metaspace_tokenizer_keeps_original_class(checkpoint):
     assert after.backend_tokenizer.to_str() == before.backend_tokenizer.to_str()
 
 
-def test_remote_tokenizer_still_wins(checkpoint):
+@pytest.mark.parametrize("explicit_config", [False, True])
+def test_remote_tokenizer_still_wins(checkpoint, explicit_config):
     (checkpoint / "custom_tokenizer.py").write_text(
         "from transformers import TokenizersBackend\n"
         "class CustomTokenizer(TokenizersBackend):\n    pass\n"
@@ -369,7 +437,10 @@ def test_remote_tokenizer_still_wins(checkpoint):
     config["auto_map"] = {"AutoTokenizer": [None, "custom_tokenizer.CustomTokenizer"]}
     config_path.write_text(json.dumps(config))
     bridge.install()
-    actual = AutoTokenizer.from_pretrained(checkpoint, trust_remote_code=True, local_files_only=True)
+    kwargs = {"config": LlamaConfig()} if explicit_config else {}
+    actual = AutoTokenizer.from_pretrained(
+        checkpoint, trust_remote_code=True, local_files_only=True, **kwargs,
+    )
     assert type(actual).__name__ == "CustomTokenizer"
 
 

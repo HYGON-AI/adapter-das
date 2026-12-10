@@ -22,14 +22,16 @@ _ALIASES = (
 )
 
 
-_local_checkpoint = ContextVar("hcu_local_tokenizer_checkpoint", default=False)
+_tokenizer_checkpoint = ContextVar("hcu_tokenizer_checkpoint", default=None)
 _config_loader = None
 
 
 class _CheckpointMatcher:
     def fnmatch(self, name, pattern):
         if pattern in _ALIASES and isinstance(name, str):
-            name = posixpath.normpath(name)
+            checkpoint = _tokenizer_checkpoint.get()
+            name, local = checkpoint if checkpoint is not None else (name, False)
+            name = posixpath.normpath(name.lower())
             parts = name.split("/")
             if (
                 len(parts) >= 3
@@ -38,7 +40,7 @@ class _CheckpointMatcher:
                 and re.fullmatch(r"[0-9a-f]{40}", parts[-1])
             ):
                 name = _ALIASES[1]
-            elif name != _ALIASES[1] and not _local_checkpoint.get():
+            elif name != _ALIASES[1] and not local:
                 return False
         return fnmatch.fnmatch(name, pattern)
 
@@ -84,18 +86,18 @@ def install() -> bool:
         target="transformers.models.auto.tokenization_auto.MODEL_IDS_TO_TOKENIZERS_BACKEND",
         mechanism=registry.MECH_SEAM,
         source=__name__,
-        detail="Exact Hygon 70B W8A8 Hub identity and local paths; relative-path provenance retained before case folding; AutoTokenizer unchanged",
+        detail="Exact Hygon 70B W8A8 tokenizer argument and local paths, independent of config identity; local provenance retained before case folding; AutoTokenizer unchanged",
     )
     if _config_loader is None:
         @wraps(original)
         def read_config(pretrained_model_name_or_path, *args, **kwargs):
-            _local_checkpoint.set(False)
+            _tokenizer_checkpoint.set(None)
             config = original(pretrained_model_name_or_path, *args, **kwargs)
             try:
                 local = Path(pretrained_model_name_or_path).is_dir()
             except OSError:
                 local = False
-            _local_checkpoint.set(local)
+            _tokenizer_checkpoint.set((str(pretrained_model_name_or_path), local))
             return config
 
         _config_loader = original, read_config

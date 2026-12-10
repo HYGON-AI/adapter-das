@@ -114,9 +114,13 @@ def attention_dp_size(args):
 
 
 def validate_role(preset, role, args):
-    if role in ("prefill", "decode"):
-        if args.disaggregation_mode != role:
-            raise SystemExit(f"{preset} requires --disaggregation-mode {role}")
+    if role in ("prefill", "supernode-prefill"):
+        if args.disaggregation_mode != "prefill":
+            raise SystemExit(f"{preset} requires --disaggregation-mode prefill")
+        return
+    if role in ("decode", "supernode-decode"):
+        if args.disaggregation_mode != "decode":
+            raise SystemExit(f"{preset} requires --disaggregation-mode decode")
         return
     if role not in ("ifb", "ifb-cp", "ifb-dp"):
         raise SystemExit(f"{preset} has an unsupported launch role: {role}")

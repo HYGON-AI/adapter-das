@@ -40,6 +40,8 @@ export HCU_CONFIG="${HCU_CONFIG:-builtin:glm53-fp8-ifb-dp.yaml}"
 | `glm53-w4a8-ifb.yaml` | W4A8 IFB TP8/EP1 |
 | `glm53-w4a8-prefill.yaml` | W4A8 Prefill PP2/CP8/EP8 |
 | `glm53-w4a8-decode.yaml` | W4A8 Decode DP16/EP16 |
+| `glm53-w4a8-supernode-prefill.yaml` | 超节点（Supernode BW1300 4×144G）W4A8 Prefill 1P8（PP1/TP8/CP8/EP8 MegaMoE fabric） |
+| `glm53-w4a8-supernode-decode.yaml` | 超节点（Supernode BW1300 4×144G）W4A8 Decode 1D16（TP16/DP16/EP16 MNVL DeepEP low_latency） |
 | `glm53-fp8-ifb-cp.yaml` | FP8 IFB CP8/EP8 |
 | `glm53-fp8-prefill.yaml` | FP8 Prefill CP8/EP8，含 PP1 和 PP2 |
 | `glm53-fp8-ifb-dp.yaml` | FP8 IFB DP8/EP8（普通或 HiSparse），或 DCP4/attention DP2/EP8 |
@@ -77,6 +79,8 @@ BF16 router 和 Mooncake 目标设备亲和性。K1 自动构建的适用拓扑�
 FP8 IFB CP8、DP8（含 HiSparse）和 DCP4 的 YAML 设置 `SGLANG_HCU_LIGHTOP_PAGED_MQA_NATIVE_SCHEDULE=1`，由 LightOp 自行调度 paged MQA。显式设置为 `0` 可恢复传入调度表。其他配置未指定此项时沿用 `SGLANG_HCU_GLM53_FP8_DECODE_NATIVE_OPS` 的原有行为。
 
 GLM-5.3 W4A8 Decode、FP8 Decode 和 FP8 IFB DP8 配方设置 `SGLANG_HCU_DRAFT_VP_AITER_GATHER=1`。使用配套 plugin 和官方入口时，EAGLE top-1、TP 等于 attention DP、开启 DP LM-head 且 PP/CP/DCP 均为 1 的拓扑会按每节点 TP rank 数自动选 VP8 或 VP4。AITER 收集隐藏状态，RCCL 汇总候选 token。显式的 `--speculative-draft-lm-head-vp-size` 优先，设为 1 可关闭 VP。要在相同 VP 组大小下对照 RCCL，请固定该参数并设置 `SGLANG_HCU_DRAFT_VP_AITER_GATHER=0`。
+
+GLM-5.3 超节点（Supernode，BW1300 `gfx938` 4×144G）专属 W4A8 配方拆分在 `glm53-w4a8-supernode-prefill.yaml` 与 `glm53-w4a8-supernode-decode.yaml`：Prefill 侧开启 MegaMoE `fabric` 直通与 PD 尾块/CP 优化，Decode 侧开启 `ROCSHMEM_IPC_MNVL=1`（`NPES=32`）、`DEEPEP_ENABLE_LL_LAYERED_OPT=0` 与纯 LightOp 融合（禁用 `hcu_ops`），且 P/D 两侧均使用 FP8 Index-K（不设 `SGLANG_DSA_HCU_INT8_INDEX_K_CACHE=1`）。原有 `glm53-w4a8-{prefill,decode,ifb}.yaml` 继续保留为非超节点 8 卡机（BW1000）配方。
 
 节点的 socket 网卡、集合通信 IB 网卡、GID、网络插件、设备可见性、代理和 BLAS
 路径由部署方提供。未覆盖时，GLOO 继承 socket 网卡，DeepEP 的 ROCSHMEM 继承

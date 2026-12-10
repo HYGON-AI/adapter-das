@@ -20,6 +20,8 @@ PRESETS = [
     ("fp8-ifb-dp", "--attn-dp-size 8"),
     ("w4a8-prefill", "--disaggregation-mode prefill"),
     ("w4a8-decode", "--disaggregation-mode decode"),
+    ("w4a8-supernode-prefill", "--disaggregation-mode prefill"),
+    ("w4a8-supernode-decode", "--disaggregation-mode decode"),
     ("w4a8-ifb", ""),
 ]
 SITE_KEYS = set("""
@@ -71,15 +73,52 @@ def test_glm53_preset_files():
 
 @pytest.mark.parametrize("preset,options", PRESETS)
 def test_glm53_preset_loads_without_site_settings(launch, preset, options):
+    import yaml
+
+    builtin = Path(glm53_launch.__file__).with_name("launch_configs") / f"glm53-{preset}.yaml"
+    configured = yaml.safe_load(builtin.read_text(encoding="utf-8"))["hosts"]["sglang"]["env"]
+    assert set(configured) <= LAUNCH_ENV_KEYS
     env = launch(preset, options)
     assert env["SGLANG_USE_LIGHTOP"] == "1"
     assert SITE_KEYS.isdisjoint(env)
+    for key, value in configured.items():
+        assert env[key] == str(value)
     if preset.startswith("w4a8-"):
         assert env["HCU_W4A8_MOE"] == "native"
+        assert "SGLANG_GLM_HCU_GEMM" not in env
+    if preset == "w4a8-supernode-prefill":
+        assert "SGLANG_DSA_HCU_INT8_INDEX_K_CACHE" not in env
+        assert env["MEGAMOE_DCU_PEER_MEMORY"] == "fabric"
+        assert env["SGLANG_HCU_MEGA_MOE_RUNTIME"] == "megamoe"
+        assert env["SGLANG_USE_LIGHTOP_W4A8_MARLIN_MOE"] == "0"
+        assert env["SGLANG_PREFILL_SKIP_INTERMEDIATE_LM_HEAD"] == "1"
+        assert env["SGLANG_GLM_DRAFT_PREFILL_TAIL_ROWS"] == "1"
+        assert env["SGLANG_DISAGG_STREAM_DSA_INDEX_K"] == "1"
+        assert env["SGLANG_DISAGG_CP0_ONLY_AUX"] == "1"
+        assert env["SGLANG_ENABLE_CP_V2"] == "1"
+        assert env["SGLANG_HCU_USE_LIGHTOP_ROPE"] == "1"
+        assert env["SGLANG_HCU_GLM_CT_BF16_ROUTER"] == "1"
+    elif preset == "w4a8-supernode-decode":
+        assert "SGLANG_DSA_HCU_INT8_INDEX_K_CACHE" not in env
+        assert env["DEEPEP_ENABLE_LL_LAYERED_OPT"] == "0"
+        assert env["ROCSHMEM_IPC_MNVL"] == "1"
+        assert env["ROCSHMEM_IPC_MNVL_NPES"] == "32"
+        assert env["SGLANG_USE_LIGHTOP_W4A8_MARLIN_MOE"] == "0"
+        assert env["SGLANG_LIGHTOP_MLA_KV_FUSED"] == "1"
+        assert env["SGLANG_LIGHTOP_FUSION_PHASES"] == "verify,draft_decode,draft_extend"
+        assert env["SGLANG_GLM_INT8_NORM_QUANT"] == "1"
+        assert env["SGLANG_GLM_INT8_SILU_QUANT"] == "1"
+        assert env["SGLANG_HCU_USE_LIGHTOP_ROPE"] == "1"
+    elif preset in ("w4a8-prefill", "w4a8-decode"):
+        assert env["SGLANG_DSA_HCU_INT8_INDEX_K_CACHE"] == "1"
+        assert env["SGLANG_OPT_USE_TOPK_V2"] == "0"
 
 
 @pytest.mark.parametrize("preset,options,error", [
     ("fp8-prefill", "", "requires --disaggregation-mode prefill"),
+    ("w4a8-supernode-prefill", "", "requires --disaggregation-mode prefill"),
+    ("w4a8-supernode-prefill", "--disaggregation-mode decode", "requires --disaggregation-mode prefill"),
+    ("w4a8-supernode-decode", "--disaggregation-mode prefill", "requires --disaggregation-mode decode"),
     ("w4a8-decode", "--disaggregation-mode prefill", "requires --disaggregation-mode decode"),
     ("w4a8-ifb", "--disaggregation-mode decode", "requires IFB mode"),
     ("fp8-ifb-cp", "--attn-cp-size 8", "requires --enable-prefill-cp"),

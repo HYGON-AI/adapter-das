@@ -1,5 +1,8 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 import json
 import shutil
+import threading
 
 import pytest
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers
@@ -14,6 +17,11 @@ def isolated_patterns(monkeypatch):
     import fnmatch
 
     monkeypatch.setattr(tokenization_auto, "fnmatch", fnmatch)
+    original = (bridge._config_loader[0] if bridge._config_loader is not None
+                else tokenization_auto.get_tokenizer_config)
+    monkeypatch.setattr(tokenization_auto, "get_tokenizer_config", original)
+    monkeypatch.setattr(bridge, "_config_loader", None)
+    monkeypatch.setattr(bridge, "_local_checkpoint", ContextVar("test_local_checkpoint", default=False))
     monkeypatch.setattr(
         tokenization_auto,
         "MODEL_IDS_TO_TOKENIZERS_BACKEND",
@@ -64,15 +72,167 @@ def test_mirrored_bytelevel_checkpoint_preserves_ids_and_text(checkpoint, text, 
 
 
 @pytest.fixture
-def hub_checkpoint(checkpoint, tmp_path):
+def hub_checkpoint(checkpoint, tmp_path, request):
     cache = tmp_path / "hub"
-    repository = cache / ("models--hygon--" + checkpoint.name)
+    namespace = getattr(request, "param", "hygon")
+    repository = cache / ("models--" + namespace + "--" + checkpoint.name)
     commit = "a" * 40
     snapshot = repository / "snapshots" / commit
     shutil.copytree(checkpoint, snapshot)
     (repository / "refs").mkdir()
     (repository / "refs" / "main").write_text(commit)
     return cache, snapshot
+
+
+@pytest.mark.parametrize("parent_name", ["local-models", "MixedCaseParent"])
+@pytest.mark.parametrize("prefix", ["", "./"])
+def test_nested_local_checkpoint_preserves_bytelevel_routing(
+    checkpoint, monkeypatch, parent_name, prefix,
+):
+    launch_directory = checkpoint.parent
+    parent = launch_directory / parent_name
+    parent.mkdir()
+    root = checkpoint.rename(parent / checkpoint.name)
+    monkeypatch.chdir(launch_directory)
+    reference = TokenizersBackend.from_pretrained(root, local_files_only=True)
+    bridge.install()
+    actual = AutoTokenizer.from_pretrained(
+        prefix + parent_name + "/" + root.name, local_files_only=True,
+    )
+    text = "hello world\n中文 café"
+    expected_ids = reference.encode(text, add_special_tokens=False)
+    assert actual.encode(text, add_special_tokens=False) == expected_ids
+    assert actual.decode(expected_ids) == text
+
+
+def test_exact_hygon_hub_id_preserves_bytelevel_routing(checkpoint, hub_checkpoint):
+    cache, _ = hub_checkpoint
+    reference = TokenizersBackend.from_pretrained(checkpoint, local_files_only=True)
+    bridge.install()
+    actual = AutoTokenizer.from_pretrained(
+        "hygon/" + checkpoint.name, cache_dir=cache, local_files_only=True,
+    )
+    text = "hello world\n中文 café"
+    expected_ids = reference.encode(text, add_special_tokens=False)
+    assert actual.encode(text, add_special_tokens=False) == expected_ids
+    assert actual.decode(expected_ids) == text
+
+
+def test_local_checkpoint_with_reused_config_preserves_bytelevel_routing(checkpoint):
+    from transformers import AutoConfig
+
+    config = AutoConfig.from_pretrained(checkpoint, local_files_only=True)
+    copied = checkpoint.parent / "local-copy" / checkpoint.name
+    shutil.copytree(checkpoint, copied)
+    reference = TokenizersBackend.from_pretrained(checkpoint, local_files_only=True)
+    bridge.install()
+    actual = AutoTokenizer.from_pretrained(copied, config=config, local_files_only=True)
+    text = "hello world\n中文 café"
+    expected_ids = reference.encode(text, add_special_tokens=False)
+    assert actual.encode(text, add_special_tokens=False) == expected_ids
+    assert actual.decode(expected_ids) == text
+
+
+@pytest.mark.parametrize("hub_checkpoint", ["unrelated-org", "hygon-fork"], indirect=True)
+@pytest.mark.parametrize("local_collision", [False, True])
+def test_other_hub_ids_keep_upstream_tokenizer_routing(
+    checkpoint, hub_checkpoint, monkeypatch, local_collision,
+):
+    cache, snapshot = hub_checkpoint
+    namespace = snapshot.parents[1].name.split("--")[1]
+    model_name = namespace + "/" + checkpoint.name
+    monkeypatch.chdir(checkpoint.parent)
+    if local_collision:
+        local = checkpoint.parent / namespace / checkpoint.name.lower()
+        shutil.copytree(checkpoint, local)
+    reference = AutoTokenizer.from_pretrained(
+        model_name, cache_dir=cache, local_files_only=True,
+    )
+    text = "hello world\n中文 café"
+    expected_ids = reference.encode(text, add_special_tokens=False)
+    expected_decode = reference.decode(expected_ids)
+    bridge.install()
+    actual = AutoTokenizer.from_pretrained(
+        model_name, cache_dir=cache, local_files_only=True,
+    )
+    assert type(actual) is type(reference)
+    assert actual.encode(text, add_special_tokens=False) == expected_ids
+    assert actual.decode(expected_ids) == expected_decode
+    assert actual.backend_tokenizer.to_str() == reference.backend_tokenizer.to_str()
+
+
+def test_bare_hub_id_is_not_treated_as_a_local_directory(checkpoint, hub_checkpoint, monkeypatch):
+    cache, snapshot = hub_checkpoint
+    shutil.copytree(snapshot.parents[1], cache / ("models--" + checkpoint.name))
+    monkeypatch.chdir(cache)
+    reference = AutoTokenizer.from_pretrained(
+        checkpoint.name, cache_dir=cache, local_files_only=True,
+    )
+    bridge.install()
+    actual = AutoTokenizer.from_pretrained(
+        checkpoint.name, cache_dir=cache, local_files_only=True,
+    )
+    assert type(actual) is type(reference)
+    assert actual.encode("hello world\n中文 café") == reference.encode("hello world\n中文 café")
+
+
+def test_missing_relative_directory_is_not_a_local_alias(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    name = "unrelated-org/" + bridge._ALIASES[0]
+    assert not bridge._MATCHER.fnmatch(name, bridge._ALIASES[2])
+
+
+@pytest.mark.parametrize("selected_parent", ["local-models", "LOCAL-MODELS"])
+def test_case_distinct_relative_directories_preserve_local_routing(
+    checkpoint, monkeypatch, selected_parent,
+):
+    for parent_name in ("local-models", "LOCAL-MODELS"):
+        shutil.copytree(checkpoint, checkpoint.parent / parent_name / checkpoint.name)
+    monkeypatch.chdir(checkpoint.parent)
+    reference = TokenizersBackend.from_pretrained(checkpoint, local_files_only=True)
+    bridge.install()
+    actual = AutoTokenizer.from_pretrained(
+        selected_parent + "/" + checkpoint.name, local_files_only=True,
+    )
+    text = "hello world\n中文 café"
+    expected_ids = reference.encode(text, add_special_tokens=False)
+    assert actual.encode(text, add_special_tokens=False) == expected_ids
+    assert actual.decode(expected_ids) == text
+
+
+@pytest.mark.parametrize("hub_checkpoint", ["unrelated-org"], indirect=True)
+def test_unreadable_local_probe_preserves_hub_routing(checkpoint, hub_checkpoint, monkeypatch):
+    def refuse(name):
+        raise PermissionError("directory listing denied")
+
+    cache, _ = hub_checkpoint
+    name = "unrelated-org/" + checkpoint.name
+    reference = AutoTokenizer.from_pretrained(name, cache_dir=cache, local_files_only=True)
+    bridge.install()
+    monkeypatch.setattr(bridge, "Path", refuse)
+    actual = AutoTokenizer.from_pretrained(name, cache_dir=cache, local_files_only=True)
+    assert type(actual) is type(reference)
+    assert actual.encode("hello world\n中文 café") == reference.encode("hello world\n中文 café")
+
+
+@pytest.mark.parametrize("hub_checkpoint", ["unrelated-org"], indirect=True)
+def test_local_provenance_is_isolated_between_threads(checkpoint, hub_checkpoint, monkeypatch):
+    cache, _ = hub_checkpoint
+    remote_name = "unrelated-org/" + checkpoint.name
+    local_name = remote_name.lower()
+    shutil.copytree(checkpoint, checkpoint.parent / local_name)
+    monkeypatch.chdir(checkpoint.parent)
+    bridge.install()
+    barrier = threading.Barrier(2)
+
+    def lookup(name):
+        tokenization_auto.get_tokenizer_config(name, cache_dir=cache, local_files_only=True)
+        barrier.wait(timeout=10)
+        return bridge._MATCHER.fnmatch(name.lower(), bridge._ALIASES[2])
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(lookup, (local_name, remote_name)))
+    assert results == [True, False]
 
 
 def test_real_offline_hub_cache_preserves_bytelevel_routing(checkpoint, hub_checkpoint):
@@ -113,12 +273,34 @@ def test_real_core_hub_resolution_preserves_bytelevel_routing(checkpoint, hub_ch
     assert actual.decode(expected_ids) == text
 
 
+@pytest.mark.parametrize("source", ["hub", "local"])
+def test_real_core_hub_resolution_with_cached_tokenizer(
+    checkpoint, hub_checkpoint, monkeypatch, source,
+):
+    from vllm.tokenizers.registry import get_tokenizer
+
+    cache, _ = hub_checkpoint
+    name = "hygon/" + checkpoint.name if source == "hub" else str(checkpoint)
+    monkeypatch.setenv("VLLM_USE_MODELSCOPE", "False")
+    bridge.install()
+    actual = get_tokenizer(name, tokenizer_mode="hf", download_dir=str(cache))
+    reference = TokenizersBackend.from_pretrained(checkpoint, local_files_only=True)
+    text = "hello world\n中文 café"
+    expected_ids = reference.encode(text, add_special_tokens=False)
+    assert actual.encode(text, add_special_tokens=False) == expected_ids
+    assert actual.decode(expected_ids) == text
+
+
 def test_install_preserves_loader_identity_and_existing_patterns():
     loader = AutoTokenizer.from_pretrained.__func__
+    config_reader = tokenization_auto.get_tokenizer_config
     original = tuple(tokenization_auto.MODEL_IDS_TO_TOKENIZERS_BACKEND)
     assert bridge.install()
     assert not bridge.install()
     assert AutoTokenizer.from_pretrained.__func__ is loader
+    assert bridge._config_loader[0] is config_reader
+    assert tokenization_auto.get_tokenizer_config is bridge._config_loader[1]
+    assert tokenization_auto.get_tokenizer_config.__wrapped__ is config_reader
     assert tuple(tokenization_auto.MODEL_IDS_TO_TOKENIZERS_BACKEND) == original + bridge._ALIASES
 
 
@@ -156,6 +338,14 @@ def test_foreign_matcher_is_rejected_before_alias_publication(monkeypatch):
     original = tuple(tokenization_auto.MODEL_IDS_TO_TOKENIZERS_BACKEND)
     monkeypatch.setattr(tokenization_auto, "fnmatch", object())
     with pytest.raises(RuntimeError, match="matcher changed owner"):
+        bridge.install()
+    assert tuple(tokenization_auto.MODEL_IDS_TO_TOKENIZERS_BACKEND) == original
+
+
+def test_foreign_config_reader_is_rejected_before_alias_publication(monkeypatch):
+    original = tuple(tokenization_auto.MODEL_IDS_TO_TOKENIZERS_BACKEND)
+    monkeypatch.setattr(tokenization_auto, "get_tokenizer_config", lambda *args, **kwargs: {})
+    with pytest.raises(RuntimeError, match="config reader changed owner"):
         bridge.install()
     assert tuple(tokenization_auto.MODEL_IDS_TO_TOKENIZERS_BACKEND) == original
 

@@ -1,5 +1,28 @@
 # DeepSeek 70B W8A8: tokenizer mirror identity
 
+## Hub-ID scope review follow-up
+
+The suffix wildcard must not select another organization's same-named Hub
+repository. Keep exact `hygon/<checkpoint>` selection and the audited local
+basename, explicit local paths and exact Hygon cache identity. A two-component
+relative name or bare basename can also be a Hub ID: qualify every local alias
+with an existing local directory instead of accepting it by spelling alone.
+Transformers lowercases its
+matcher input: do not infer local ownership by searching case-folded directory
+names. Its module-private config-reader wrapper delegates to the original
+reader unchanged, then retains the original path's local-directory identity in
+a ContextVar before matching. Check the reader's owner before publication;
+retain AutoTokenizer's class/method identity and the standard fnmatch module.
+
+Use actual offline caches for `unrelated-org/<checkpoint>` and
+`hygon-fork/<checkpoint>` and compare the original tokenizer class, IDs, decode
+and serialized backend before and after installation. Also retain exact Hygon
+Hub-ID and snapshot checks, plus nested relative directories with mixed-case
+names. Include a remote ID whose lowercased spelling names an existing local
+directory: the original Hub ID must still keep upstream routing. Test
+case-distinct local parents and thread-isolated provenance as separate cases.
+This scoped CPU regression does not requalify the historical full model.
+
 ## Hub-cache and normalized-path review follow-up
 
 Core resolves a Hub ID to a local snapshot before AutoTokenizer construction.

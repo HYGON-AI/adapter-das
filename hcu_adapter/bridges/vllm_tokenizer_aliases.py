@@ -1,6 +1,9 @@
 """Preserve upstream tokenizer routing for the audited Hygon checkpoint mirror."""
 
+from contextvars import ContextVar
+from functools import wraps
 from importlib import import_module, metadata
+from pathlib import Path
 import fnmatch
 import posixpath
 import re
@@ -19,6 +22,10 @@ _ALIASES = (
 )
 
 
+_local_checkpoint = ContextVar("hcu_local_tokenizer_checkpoint", default=False)
+_config_loader = None
+
+
 class _CheckpointMatcher:
     def fnmatch(self, name, pattern):
         if pattern in _ALIASES and isinstance(name, str):
@@ -31,6 +38,8 @@ class _CheckpointMatcher:
                 and re.fullmatch(r"[0-9a-f]{40}", parts[-1])
             ):
                 name = _ALIASES[1]
+            elif name != _ALIASES[1] and not _local_checkpoint.get():
+                return False
         return fnmatch.fnmatch(name, pattern)
 
     def __getattr__(self, name):
@@ -42,6 +51,7 @@ _MATCHER = _CheckpointMatcher()
 
 def install() -> bool:
     """Retain the upstream loader and normalize only the audited mirror identities."""
+    global _config_loader
     version = Version(metadata.version("transformers"))
     if not Version("5.16.1") <= version < Version("5.21.0"):
         return False
@@ -57,6 +67,16 @@ def install() -> bool:
         raise RuntimeError("Transformers tokenizer checkpoint allowlist drift")
     if auto.fnmatch is not fnmatch and auto.fnmatch is not _MATCHER:
         raise RuntimeError("Transformers tokenizer checkpoint matcher changed owner")
+    original = auto.get_tokenizer_config
+    if _config_loader is not None:
+        if original is not _config_loader[1]:
+            raise RuntimeError("Transformers tokenizer config reader changed owner")
+    elif (
+        getattr(original, "__module__", None) != auto.__name__
+        or getattr(original, "__qualname__", None) != "get_tokenizer_config"
+        or hasattr(original, "__wrapped__")
+    ):
+        raise RuntimeError("Transformers tokenizer config reader changed owner")
     missing = [alias for alias in _ALIASES if alias not in patterns]
     registry.register(
         op=_OP,
@@ -64,8 +84,22 @@ def install() -> bool:
         target="transformers.models.auto.tokenization_auto.MODEL_IDS_TO_TOKENIZERS_BACKEND",
         mechanism=registry.MECH_SEAM,
         source=__name__,
-        detail="Hygon 70B W8A8 mirror, normalized local paths and exact Hub cache identity; upstream loader unchanged",
+        detail="Exact Hygon 70B W8A8 Hub identity and local paths; relative-path provenance retained before case folding; AutoTokenizer unchanged",
     )
+    if _config_loader is None:
+        @wraps(original)
+        def read_config(pretrained_model_name_or_path, *args, **kwargs):
+            _local_checkpoint.set(False)
+            config = original(pretrained_model_name_or_path, *args, **kwargs)
+            try:
+                local = Path(pretrained_model_name_or_path).is_dir()
+            except OSError:
+                local = False
+            _local_checkpoint.set(local)
+            return config
+
+        _config_loader = original, read_config
+        auto.get_tokenizer_config = read_config
     patterns.extend(missing)
     auto.fnmatch = _MATCHER
     return bool(missing)

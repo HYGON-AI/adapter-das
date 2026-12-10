@@ -302,7 +302,7 @@ BACKEND_CATALOG = {
         "backends": {
             "upstream-checkpoint-aliases": {
                 "status": "candidate",
-                "note": "Transformers 5.16.1 to 5.20.x checkpoint allowlist only; no callable, Core or checkpoint rewrite; full model gates pending",
+                "note": "Transformers 5.16.1 to 5.20.x checkpoint allowlist and config-reader provenance; AutoTokenizer, Core and checkpoint unchanged; full model gates pending",
             },
         },
     },

@@ -15,8 +15,8 @@
 `--preflight-only`，不会启动模型或申请 GPU：
 
 ```bash
-export SGLANG_TREE=/home/lipenghui/lph-adapter/sglang-0.5.22-pristine-iter7
-export ADAPTER_TREE=/home/lipenghui/lph-adapter/adapter-das
+export SGLANG_TREE=/path/to/sglang-0.5.22
+export ADAPTER_TREE=/path/to/adapter-das
 bash "$ADAPTER_TREE/tests/tools/run_pristine_model_suite.sh" --preflight-only
 
 # 资源预检通过后再选择模型；脚本会沿用同一套 PYTHONPATH 和源码门禁。
@@ -26,7 +26,7 @@ bash "$ADAPTER_TREE/tests/tools/run_pristine_model_suite.sh" q3-30b-a3b
 未显式提供 `SGLANG_TREE`、`ADAPTER_TREE`，或未通过源码完整性检查时，
 入口直接退出；未通过预检的启动结果不计入模型验收。
 
-所有配方均在 **nmz26 验证容器（容器名仅作环境记录）+ 官方 sglang v0.5.21 源码（/root/sglang-v0521-src）+ 本 adapter（主线）** 实测通过（GLM-5-W4A8 在 nmz18）。四判定详情（启动/生成/语义/长文）见 [models.md](models.md)；环境变量语义见 [env-vars.md](env-vars.md)。物料脚本在 `tests/tools/_launch_*.sh`。
+早期基线配方曾在 **BW1102 / BW1101 验证容器 + 官方 sglang v0.5.21 源码（/root/sglang-v0521-src）+ 本 adapter** 实测通过。四判定详情（启动/生成/语义/长文）见 [models.md](models.md)；环境变量语义见 [env-vars.md](env-vars.md)。物料脚本在 `tests/tools/_launch_*.sh`。
 
 ## 0. 公共环境（每个配方都带）
 
@@ -69,7 +69,7 @@ python -m sglang.launch_server --model-path <Qwen3.6-27B-Channel-INT8> \
 #   归因见 models.md 2026-10-18 R-10 行，勿排期实跑。
 ```
 
-## 1.5 nmz26 现役栈速查（2026-10-18 起：镜像 sf_b075-20261018-0048）
+## 1.5 BW1102 现役栈速查（2026-10-18 起：镜像 sf_b075-20261018-0048）
 
 ```bash
 # 重建后必做两步（详见 bootstrap.md §0/§3/§5）：
@@ -91,12 +91,10 @@ python3 -m sglang.launch_server --model-path /models/glm53f --served-model-name 
   --nccl-port 30397
 ```
 
-## 1.6 nmz18 × v0.5.22 × glm53f 配方（2026-10-20 四门全绿，R-17 三绑定首演）
+## 1.6 BW1101 × v0.5.22 × glm53f 配方（2026-10-20 四门全绿，R-17 三绑定首演）
 
-容器 `g53f-v0522`（sf_b075-20261018-0048 + privileged + hyhal + 模型只读 +
-`$HOME/sglang-v0522` 公共盘树 + g53_tp4 工具盘）；adapter 在容器内
-`/root/hcu_v0522`（主仓 rel/v0.5.22 git 克隆，起服前 `git pull` + `git log -1`
-对账）。冷容器必做：三板斧种子导入 + tilelang 0.1.12 钉版（§1.5 同款）。
+验证容器 `g53f-v0522`（sf_b075-20261018-0048 + privileged + hyhal + 模型只读 +
+公共盘 `sglang-v0522` 源码树 + g53_tp4 工具盘）；adapter 对应 `release/sglang_v0.5.22` 分支（起服前确认 `git status` 与 `git log -1`）。冷容器必做：三板斧种子导入 + tilelang 0.1.12 钉版（§1.5 同款）。
 
 ```bash
 export PYTHONPATH=/root/hcu_v0522:/sglang-v0522/python
@@ -119,6 +117,47 @@ python3 -m sglang.launch_server --model-path /models/glm53f --served-model-name 
 实际 page_size=256），非 bug；权重 NFS 首载 ~49min（页缓存热后 ~13min）。
 锚定：Berlin/Tokyo 双绿、单流 10.0 tok/s（128tok×3 确定性）、c8 ~40 tok/s、
 ~5k tok 双事实检索全对。
+
+## 1.7 GLM-5.3 W4A8 P/D 配方（v0.5.22 内置 YAML）
+
+SGLang `0.5.22` + `sglang-plugin-das`（`release/sglang_v0.5.22`）+ `lightop` 下的 GLM-5.3 Channel-INT4 W4A8 部署，统一通过 `HCU_CONFIG=builtin:<yaml>` 配合官方入口 `python3 -m sglang.launch_server` 与 `--quantization compressed-tensors` 启动；不再依赖旧版 `hcu_ops`。
+
+| 硬件拓扑 | Prefill 配方 | Decode 配方 | 关键差异 |
+|---|---|---|---|
+| 超节点 BW1300（`gfx938` 4×144G，MegaMoE fabric + MNVL） | `builtin:glm53-w4a8-supernode-prefill.yaml` | `builtin:glm53-w4a8-supernode-decode.yaml` | Prefill `MEGAMOE_DCU_PEER_MEMORY=fabric`（2×4 卡 1P8）；Decode `ROCSHMEM_IPC_MNVL=1`（`NPES=32`）、`DEEPEP_ENABLE_LL_LAYERED_OPT=0`、`LIGHTOP_GFX938_DECODE_OPT=1` |
+| 标准 8 卡 RDMA 服务器（`gfx938` 8×144G） | `builtin:glm53-w4a8-8gpu-prefill.yaml` | `builtin:glm53-w4a8-8gpu-decode.yaml` | Prefill 单机 `MEGAMOE_DCU_PEER_MEMORY=ipc`（不走 `fabric`）；Decode `ROCSHMEM_IPC_MNVL=0`、`ROCSHMEM_BACKEND=gda`、`DEEPEP_ENABLE_LL_LAYERED_OPT=1`、`LIGHTOP_GFX938_DECODE_OPT=1` |
+| BW1000（`gfx936` 8×64G） | `builtin:glm53-w4a8-prefill.yaml` | `builtin:glm53-w4a8-decode.yaml` | `SGLANG_DSA_HCU_INT8_INDEX_K_CACHE=1`，不开启 `LIGHTOP_GFX938_DECODE_OPT` |
+
+启动要点（完整参数表与网卡/BLAS 环境变量约定见 [examples/glm5.3-w4a8/pd/README.md](../examples/glm5.3-w4a8/pd/README.md) 与 [env-vars.md](env-vars.md#glm-53-的镜像启动配置)）：
+
+```bash
+# 1) Prefill（以标准 8 卡 gfx938 1P8 为例；超节点改为 builtin:glm53-w4a8-supernode-prefill.yaml 与 --nnodes 2）
+export HCU_CONFIG=builtin:glm53-w4a8-8gpu-prefill.yaml
+python3 -m sglang.launch_server \
+  --model-path <MODEL_PATH> --quantization compressed-tensors --trust-remote-code \
+  --nnodes 1 --node-rank 0 --tp-size 8 --ep-size 8 --attn-cp-size 8 --moe-dense-tp-size 1 \
+  --enable-prefill-cp --cp-strategy interleave --enable-dsa-cache-layer-split \
+  --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv \
+  --page-size 64 --dtype bfloat16 --kv-cache-dtype fp8_e4m3 \
+  --moe-a2a-backend megamoe --deepep-mode auto \
+  --speculative-algorithm EAGLE --speculative-num-steps 5 --speculative-eagle-topk 1 --speculative-num-draft-tokens 6 \
+  --disable-cuda-graph --disaggregation-mode prefill --disaggregation-transfer-backend mooncake \
+  --disaggregation-bootstrap-port 18998 --disaggregation-ib-device "<IB_DEVICES>"
+
+# 2) Decode（以标准 8 卡 RDMA 1D16 2×8 为例；超节点改为 builtin:glm53-w4a8-supernode-decode.yaml 与 --nnodes 4）
+export HCU_CONFIG=builtin:glm53-w4a8-8gpu-decode.yaml
+python3 -m sglang.launch_server \
+  --model-path <MODEL_PATH> --quantization compressed-tensors --trust-remote-code \
+  --nnodes 2 --node-rank <0|1> --dist-init-addr "<DECODE_NODE0_IP>:6000" \
+  --tp-size 16 --dp-size 16 --ep-size 16 --moe-dense-tp-size 1 --enable-dp-attention --enable-dp-lm-head \
+  --moe-a2a-backend deepep --deepep-mode low_latency --moe-runner-backend deep_gemm \
+  --dsa-prefill-backend flashmla_auto --dsa-decode-backend flashmla_kv \
+  --page-size 64 --dtype bfloat16 --kv-cache-dtype fp8_e4m3 --chunked-prefill-size -1 \
+  --speculative-algorithm EAGLE --speculative-num-steps 5 --speculative-eagle-topk 1 --speculative-num-draft-tokens 6 \
+  --speculative-draft-lm-head-vp-size 8 \
+  --disaggregation-mode decode --disaggregation-transfer-backend mooncake \
+  --disaggregation-ib-device "<IB_DEVICES>"
+```
 
 ## 2. Qwen3.5 家族（VLM + GDN 线性注意力 + MoE）
 

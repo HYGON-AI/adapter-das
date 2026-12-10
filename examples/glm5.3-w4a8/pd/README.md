@@ -2,10 +2,13 @@
 
 使用官方 SGLang 0.5.22（历史节点提交 `baa9befa`）以及 HYGON adapter 和 plugin 的 `release/sglang_v0.5.22`。以下参数来自 DTK26.10 四节点配方。历史组合及其验证范围见 [adapter #67](https://github.com/HYGON-AI/adapter-das/pull/67) 和 [plugin #38](https://github.com/HYGON-AI/sglang-plugin-das/pull/38)。
 
-使用已安装 adapter 和 plugin 的镜像时，P、D 两端分别选
-`glm53-w4a8-prefill.yaml` 和 `glm53-w4a8-decode.yaml`，使用官方入口
-`python3 -m sglang.launch_server`。脚本默认使用对应的内置 YAML。指定外部配置文件的方式见
-[镜像启动配置](../../../docs/env-vars.md#glm-53-的镜像启动配置)。本目录的脚本用于源码环境复现。
+使用已安装 adapter 和 plugin 的镜像时，按硬件形态分别选用内置 YAML，并使用官方入口 `python3 -m sglang.launch_server` 启动：
+
+- **BW1000（`gfx936` 8×64G）**：`glm53-w4a8-prefill.yaml` 和 `glm53-w4a8-decode.yaml`（脚本默认选用此对配置，用于下述源码环境复现）。
+- **超节点 BW1300（`gfx938` 4×144G，MegaMoE `fabric` + MNVL）**：`glm53-w4a8-supernode-prefill.yaml` 和 `glm53-w4a8-supernode-decode.yaml`。
+- **标准 8 卡 RDMA 服务器（`gfx938` 8×144G）**：`glm53-w4a8-8gpu-prefill.yaml` 和 `glm53-w4a8-8gpu-decode.yaml`。
+
+指定内置或外部配置文件的方式见 [镜像启动配置](../../../docs/env-vars.md#glm-53-的镜像启动配置)。本目录的脚本用于 BW1000 源码环境复现。
 
 每节点 8 卡。Prefill 使用两节点 PP2/TP8/CP8/EP8 和 DeepEP normal，
 在末段运行同一 checkpoint 内的单层 NextN，并关闭 graph。
@@ -128,3 +131,16 @@ Prefill 设置 `HCU_CONFIG=builtin:glm53-fp8-prefill.yaml`，Decode 设置
 脚本的 CP8 Prefill 启用 DSA cache layer split。关闭 layer split 且 Prefill
 CP 大于 1 时，两端须设置 `SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER=1`。
 该组合的实机 Mooncake 传输、换输入 Graph 重放和真实请求精度待验证。
+
+## gfx938 纯 LightOp 配方（超节点与标准 8 卡服务器）
+
+在 `gfx938`（144G）平台上运行官方 SGLang `0.5.22` + `release/sglang_v0.5.22` adapter/plugin 时，推荐使用纯 LightOp W4A8 配方（`--quantization compressed-tensors`，禁用 `hcu_ops`，P/D 两侧均走 FP8 Index-K，不设 `SGLANG_DSA_HCU_INT8_INDEX_K_CACHE=1`）：
+
+1. **超节点（BW1300 `gfx938` 4×144G）**
+   - Prefill（`builtin:glm53-w4a8-supernode-prefill.yaml`，2×4 卡 1P8）：`--moe-a2a-backend megamoe`、`MEGAMOE_DCU_PEER_MEMORY=fabric`、`SGLANG_ENABLE_CP_V2=1`、`SGLANG_HCU_USE_LIGHTOP_ROPE=1`、`SGLANG_HCU_GLM_CT_BF16_ROUTER=1`。
+   - Decode（`builtin:glm53-w4a8-supernode-decode.yaml`，4×4 卡 1D16，`--speculative-draft-lm-head-vp-size 4`）：`ROCSHMEM_IPC_MNVL=1`（`ROCSHMEM_IPC_MNVL_NPES=32`）、`ROCSHMEM_BACKEND=gda`（`shca`）、`DEEPEP_ENABLE_LL_LAYERED_OPT=0`、`LIGHTOP_GFX938_DECODE_OPT=1` 与纯 LightOp MLA/Norm/SiLU 融合。
+
+2. **标准 8 卡 RDMA 服务器（`gfx938` 8×144G）**
+   - Prefill（`builtin:glm53-w4a8-8gpu-prefill.yaml`，单机 8 卡 1P8）：`--nnodes 1 --tp-size 8 --ep-size 8 --attn-cp-size 8 --moe-a2a-backend megamoe`，单机 MegaMoE 改用 `MEGAMOE_DCU_PEER_MEMORY=ipc`（不走 `fabric`），其余 LightOp 与 CP/尾块优化与超节点一致。
+   - Decode（`builtin:glm53-w4a8-8gpu-decode.yaml`，1D8 单机或 2×8 卡 1D16）：保持 `ROCSHMEM_IPC_MNVL=0`、`ROCSHMEM_BACKEND=gda`、`DEEPEP_ENABLE_LL_LAYERED_OPT=1`（`group_size > 8` 时启用；单机 8 卡安全无操作）与 `LIGHTOP_GFX938_DECODE_OPT=1`。配方未固定 `ROCSHMEM_GDA_PROVIDER`，使用 SHCA 网卡的 8 卡机请在部署环境显式传入 `ROCSHMEM_GDA_PROVIDER=shca`。
+   - **BLAS 调优与网卡/GID**：按实际机器传入 `NCCL_SOCKET_IFNAME`、`GLOO_SOCKET_IFNAME`、`NCCL_IB_HCA`、`MC_GID_INDEX`、`ROCSHMEM_IB_GID_INDEX` 及 `HIPBLASLT_TENSILE_LIBPATH` / `HIPBLASLT_TUNING_OVERRIDE_FILE` / `ROCBLAS_TENSILE_LIBPATH` 等站点参数。

@@ -114,11 +114,11 @@ def attention_dp_size(args):
 
 
 def validate_role(preset, role, args):
-    if role in ("prefill", "supernode-prefill"):
+    if role in ("prefill", "supernode-prefill", "8gpu-prefill"):
         if args.disaggregation_mode != "prefill":
             raise SystemExit(f"{preset} requires --disaggregation-mode prefill")
         return
-    if role in ("decode", "supernode-decode"):
+    if role in ("decode", "supernode-decode", "8gpu-decode"):
         if args.disaggregation_mode != "decode":
             raise SystemExit(f"{preset} requires --disaggregation-mode decode")
         return

@@ -22,6 +22,8 @@ PRESETS = [
     ("w4a8-decode", "--disaggregation-mode decode"),
     ("w4a8-supernode-prefill", "--disaggregation-mode prefill"),
     ("w4a8-supernode-decode", "--disaggregation-mode decode"),
+    ("w4a8-8gpu-prefill", "--disaggregation-mode prefill"),
+    ("w4a8-8gpu-decode", "--disaggregation-mode decode"),
     ("w4a8-ifb", ""),
 ]
 SITE_KEYS = set("""
@@ -111,6 +113,33 @@ def test_glm53_preset_loads_without_site_settings(launch, preset, options):
         assert env["SGLANG_GLM_INT8_NORM_QUANT"] == "1"
         assert env["SGLANG_GLM_INT8_SILU_QUANT"] == "1"
         assert env["SGLANG_HCU_USE_LIGHTOP_ROPE"] == "1"
+    elif preset == "w4a8-8gpu-prefill":
+        assert "SGLANG_DSA_HCU_INT8_INDEX_K_CACHE" not in env
+        assert env["MEGAMOE_DCU_PEER_MEMORY"] == "ipc"
+        assert env["SGLANG_HCU_MEGA_MOE_RUNTIME"] == "megamoe"
+        assert env["SGLANG_USE_LIGHTOP_W4A8_MARLIN_MOE"] == "0"
+        assert env["SGLANG_PREFILL_SKIP_INTERMEDIATE_LM_HEAD"] == "1"
+        assert env["SGLANG_GLM_DRAFT_PREFILL_TAIL_ROWS"] == "1"
+        assert env["SGLANG_DISAGG_STREAM_DSA_INDEX_K"] == "1"
+        assert env["SGLANG_DISAGG_CP0_ONLY_AUX"] == "1"
+        assert env["SGLANG_ENABLE_CP_V2"] == "1"
+        assert env["SGLANG_HCU_USE_LIGHTOP_ROPE"] == "1"
+        assert env["SGLANG_HCU_GLM_CT_BF16_ROUTER"] == "1"
+    elif preset == "w4a8-8gpu-decode":
+        assert "SGLANG_DSA_HCU_INT8_INDEX_K_CACHE" not in env
+        assert "LIGHTOP_SPARSE_MQA_GROUP6_ROWS_PER_CTA" not in env
+        assert "ROCSHMEM_IPC_MNVL_NPES" not in env
+        assert "ROCSHMEM_GDA_PROVIDER" not in env
+        assert env["LIGHTOP_GFX938_DECODE_OPT"] == "1"
+        assert env["DEEPEP_ENABLE_LL_LAYERED_OPT"] == "1"
+        assert env["ROCSHMEM_BACKEND"] == "gda"
+        assert env["ROCSHMEM_IPC_MNVL"] == "0"
+        assert env["SGLANG_USE_LIGHTOP_W4A8_MARLIN_MOE"] == "0"
+        assert env["SGLANG_LIGHTOP_MLA_KV_FUSED"] == "1"
+        assert env["SGLANG_LIGHTOP_FUSION_PHASES"] == "verify,draft_decode,draft_extend"
+        assert env["SGLANG_GLM_INT8_NORM_QUANT"] == "1"
+        assert env["SGLANG_GLM_INT8_SILU_QUANT"] == "1"
+        assert env["SGLANG_HCU_USE_LIGHTOP_ROPE"] == "1"
     elif preset in ("w4a8-prefill", "w4a8-decode"):
         assert "LIGHTOP_GFX938_DECODE_OPT" not in env
         assert env["SGLANG_DSA_HCU_INT8_INDEX_K_CACHE"] == "1"
@@ -122,6 +151,10 @@ def test_glm53_preset_loads_without_site_settings(launch, preset, options):
     ("w4a8-supernode-prefill", "", "requires --disaggregation-mode prefill"),
     ("w4a8-supernode-prefill", "--disaggregation-mode decode", "requires --disaggregation-mode prefill"),
     ("w4a8-supernode-decode", "--disaggregation-mode prefill", "requires --disaggregation-mode decode"),
+    ("w4a8-8gpu-prefill", "", "requires --disaggregation-mode prefill"),
+    ("w4a8-8gpu-prefill", "--disaggregation-mode decode", "requires --disaggregation-mode prefill"),
+    ("w4a8-8gpu-decode", "", "requires --disaggregation-mode decode"),
+    ("w4a8-8gpu-decode", "--disaggregation-mode prefill", "requires --disaggregation-mode decode"),
     ("w4a8-decode", "--disaggregation-mode prefill", "requires --disaggregation-mode decode"),
     ("w4a8-ifb", "--disaggregation-mode decode", "requires IFB mode"),
     ("fp8-ifb-cp", "--attn-cp-size 8", "requires --enable-prefill-cp"),

@@ -48,20 +48,23 @@ export HCU_CONFIG="${HCU_CONFIG:-builtin:glm53-fp8-ifb-dp.yaml}"
 | `glm53-fp8-prefill.yaml` | FP8 Prefill CP8/EP8，含 PP1 和 PP2 |
 | `glm53-fp8-ifb-dp.yaml` | FP8 IFB DP8/EP8（普通或 HiSparse），或 DCP4/attention DP2/EP8 |
 | `glm53-fp8-decode.yaml` | FP8 Decode DP8/EP8、DP16/EP16、DP32/EP32（含 HiSparse） |
+| `glm53-flash-fp8-prefill.yaml` | GLM-5.3-Flash Channel-FP8 Prefill（`glm5_next_text` / `glm5_next` / `glm5v_next`，hidden=4096, experts=288） |
+| `glm53-flash-fp8-decode.yaml` | GLM-5.3-Flash Channel-FP8 Decode（含 TileLang KDA Verify / Defer Commit 与 LightOp Decode Gather） |
+| `glm53-flash-fp8-ifb-dp.yaml` | GLM-5.3-Flash Channel-FP8 IFB DP（支持 `--dcp-size` 自动切换 `SGLANG_DSA_FUSE_TOPK`） |
 
 选用内置配方时，`--model-path` 必须指向本地权重目录。Adapter 读取目录下的
-`config.json` 核对量化类型，并检查 HCU plugin 是否启用。Prefill 和 Decode 分别要求
+`config.json` 核对量化类型，并检查 HCU plugin 是否启用。Flash-FP8（`glm53-flash-fp8-*.yaml`）识别 `model_type` 为 `glm5_next_text`、`glm5_next` 或 `glm5v_next`（嵌套 `text_config` 同等支持），且 `hidden_size=4096`、`n_routed_experts=288` 的 compressed-tensors Channel-FP8 权重。Prefill 和 Decode 分别要求
 `--disaggregation-mode prefill` 和 `--disaggregation-mode decode`。IFB 使用默认模式，
 也可显式传 `--disaggregation-mode null`。FP8 `ifb-cp` 要求 `--enable-prefill-cp` 和
 大于 1 的 CP 宽度，省略 `--attn-cp-size` 时使用 TP 宽度。该配方不支持 attention DP 或 DCP，
-包括 CP 下由 `--dp-size N` 隐式开启的 attention DP。FP8 `ifb-dp` 要求大于 1 的
+包括 CP 下由 `--dp-size N` 隐式开启的 attention DP。FP8 与 Flash-FP8 `ifb-dp` 要求大于 1 的
 `--attn-dp-size`，也支持旧写法 `--dp-size N --enable-dp-attention`（`N > 1`）。
 
 查看[镜像内置 YAML](../hcu_adapter/launch_configs)。显式 env 优先于 YAML。
-FP8 `ifb-dp` 在 `--dcp-size > 1` 时自动设置 `SGLANG_DSA_FUSE_TOPK=0`，其余情况
+FP8 与 Flash-FP8 `ifb-dp` 在 `--dcp-size > 1` 时自动设置 `SGLANG_DSA_FUSE_TOPK=0`，其余情况
 沿用原 DP 配方的值 `1`。长期定制可复制所选 YAML，
 编辑后通过 `HCU_CONFIG=/path/to/your.yaml` 指定。Adapter 按实际启动参数继续派生
-FP8 的角色设置，自定义 YAML 可覆盖派生值。SGLang 的 `--config` 提供启动参数底稿，命令行参数优先。
+FP8 与 Flash-FP8 的角色设置，自定义 YAML 可覆盖派生值。SGLang 的 `--config` 提供启动参数底稿，命令行参数优先。
 启动日志将镜像内置值和自定义文件值标为 `config`，环境覆盖标为 `explicit`。
 
 发布版的旧 `builtin:` 文件名仍可加载，启动时会提示替换名称。
@@ -159,8 +162,8 @@ TP8 INT8 的 `W8A8_SUPPORT_METHODS=2` 由 Plugin 的
 | `HCU_DSA_PRESHUFFLE` | 1 | — | DSA aiter-preshuffle 路径；=0 回 legacy page_size=1 |
 | `HCU_DSA_PAGE_SIZE` | 空 | CLI `--page-size` 等效优先 | DSA page_size 覆盖，须为 index_kpool 倍数 |
 | `HCU_SLIMQUANT` | 1 | —（方法按 checkpoint 的 quantization_config 自选，非该格式则不激活） | slimquant_w4a8 注册；=0 隔离排查用 |
-| `HCU_RMS_NORM_IMPL` | triton | —（显式选择，通用默认不变） | plain rmsnorm 档位：triton\|aiter(rmsnorm_forward 桥)\|lightop\|lightop_opt\|torch。lightop 使用公共 BF16 RMSNorm，显式 lightop_opt 使用 `lightop.op.rms_norm_opt`。其他 dtype 和 Gemma 使用 Triton；GLM-5.3 配方显式选择 lightop 以对齐原生舍入。residual 变体使用 `HCU_FUSED_ADD_RMS_IMPL`。 |
-| `HCU_FUSED_ADD_RMS_IMPL` | auto | —（lightop 档已过 parity+cuda-graph 门禁 2026-11-03，但 perf 0.76x 慢于 triton——默认保持 auto=triton） | fused_add_rmsnorm/gemma 变体后端档位：=lightop 显式启用 vendor 档（lightop.fused_add_rms_norm/gemma_fused_add_rmsnorm 原地核，fp32 累加同 triton 数值契约，一次异常即降级 triton；A/B：`tests/tools/_lightop_fused_add_ab.py`）。显式 lightop_opt 使用 `lightop.op.fused_add_rms_norm_opt`，透传后端异常。 |
+| `HCU_RMS_NORM_IMPL` | triton | —（显式选择，通用默认不变） | plain rmsnorm 档位：triton\|aiter(rmsnorm_forward 桥)\|lightop\|lightop_opt\|torch。lightop 使用公共 BF16 RMSNorm，显式 lightop_opt 使用 `lightop.op.rms_norm_opt`（输入/输出别名 `out.data_ptr() == input.data_ptr()` 时经临时缓冲拷贝回写）。其他 dtype 和 Gemma 使用 Triton；GLM-5.3 配方显式选择 lightop 以对齐原生舍入。residual 变体使用 `HCU_FUSED_ADD_RMS_IMPL`。 |
+| `HCU_FUSED_ADD_RMS_IMPL` | auto | —（lightop 档已过 parity+cuda-graph 门禁 2026-11-03，但 perf 0.76x 慢于 triton——默认保持 auto=triton） | fused_add_rmsnorm/gemma 变体后端档位：=lightop 显式启用 vendor 档（lightop.fused_add_rms_norm/gemma_fused_add_rmsnorm 原地核，fp32 累加同 triton 数值契约，一次异常即降级 triton；A/B：`tests/tools/_lightop_fused_add_ab.py`）。显式 lightop_opt 使用 `lightop.op.fused_add_rms_norm_opt`，非 Gemma、全 BF16、weight 连续且三张量同卡时命中 vendor 核并透传其异常，其余输入（如 Gemma/FP16/非连续 weight/跨卡）回退 Triton/原生。 |
 | `HCU_SILU_MUL_IMPL` | auto | —（auto=triton；lightop 档过契约+图重放压测后 auto 转正） | 及格即转正不让客户改默认值；=lightop 显式启用 vendor 档（A/B：`tests/tools/_lightop_silu_ab.py`） |
 | `SGLANG_HCU_EP_BF16` | 0 | 显式 =1 开启 | routed FP4 experts 经社区 FP8 cast 和 128×128 block 反量化转换为 BF16，供 DeepEP BF16 dispatcher；配合 `--deepep-dispatcher-output-dtype bf16`。运行时适配，不写回 `fp8.py`，仅为该方法复制 block 配置，不改变其他层的 checkpoint 配置。 |
 | `HCU_DEEPEP_BRIDGE` | 1 | —（签名探测：仅当 deep_ep 是 DTK fork 形 quant_type 且缺 use_fp8 时才打补丁） | deep_ep API 桥：sglang v0.5.21 `low_latency_dispatch(use_fp8=)` 调用形 → DTK fork（`topk_weight` 位置参 + quant_type 0=bf16/2=E4M3FNUZ/3=UE8M0 映射，权重从调用帧兜取）；=0 关闭 |

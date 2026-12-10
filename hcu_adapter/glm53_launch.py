@@ -28,6 +28,17 @@ def _channel_fp8(group):
 def checkpoint_family(path):
     with (path / "config.json").open() as stream:
         model = json.load(stream)
+    if model.get("model_type") in ("glm5_next_text", "glm5_next", "glm5v_next"):
+        text = model.get("text_config")
+        if not isinstance(text, dict):
+            text = model
+        if (text.get("hidden_size"), text.get("n_routed_experts")) != (4096, 288):
+            return None
+        quant = model.get("quantization_config") or text.get("quantization_config") or {}
+        groups = (quant.get("config_groups") or {}).values()
+        if quant.get("quant_method") == "compressed-tensors" and groups and all(_channel_fp8(group) for group in groups):
+            return "flash-fp8"
+        return None
     if (model.get("hidden_size"), model.get("num_hidden_layers"), model.get("n_routed_experts")) != (6144, 78, 256):
         return None
     quant = model.get("quantization_config") or {}
@@ -161,11 +172,19 @@ def apply_official_defaults(argv, original):
     role = None
     if preset.startswith("builtin:glm53-"):
         # The loader resolves exact legacy aliases to the canonical recipe.
-        _, expected_family, role = Path(config["path"]).stem.split("-", 2)
+        stem = Path(config["path"]).stem
+        for candidate_family in ("flash-fp8", "fp8", "w4a8"):
+            prefix = f"glm53-{candidate_family}-"
+            if stem.startswith(prefix):
+                expected_family = candidate_family
+                role = stem.removeprefix(prefix)
+                break
+        else:
+            raise SystemExit(f"{preset} has an unsupported launch family")
         if family != expected_family:
             raise SystemExit(f"{preset} requires a local GLM-5.3 {expected_family} checkpoint and HCU plugin")
         validate_role(preset, role, args)
-    elif (family == "fp8" and not preset.startswith("builtin:")
+    elif (family in ("fp8", "flash-fp8") and not preset.startswith("builtin:")
           and "SGLANG_USE_FP8_W8A8_MOE" in settings.get("env", {})):
         if args.disaggregation_mode in ("prefill", "decode"):
             role = args.disaggregation_mode

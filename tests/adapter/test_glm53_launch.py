@@ -18,6 +18,9 @@ PRESETS = [
     ("fp8-decode", "--disaggregation-mode decode"),
     ("fp8-ifb-cp", "--enable-prefill-cp --attn-cp-size 8"),
     ("fp8-ifb-dp", "--attn-dp-size 8"),
+    ("flash-fp8-prefill", "--disaggregation-mode prefill"),
+    ("flash-fp8-decode", "--disaggregation-mode decode"),
+    ("flash-fp8-ifb-dp", "--attn-dp-size 8"),
     ("w4a8-prefill", "--disaggregation-mode prefill"),
     ("w4a8-decode", "--disaggregation-mode decode"),
     ("w4a8-supernode-prefill", "--disaggregation-mode prefill"),
@@ -44,17 +47,47 @@ def launch(tmp_path, monkeypatch):
         model = tmp_path / "model"
         if local:
             model.mkdir(exist_ok=True)
-            fp8 = preset.startswith("fp8-")
-            dtype = "float" if fp8 else "int"
-            (model / "config.json").write_text(json.dumps({
-                "model_type": "glm_moe_dsa", "hidden_size": 6144,
-                "num_hidden_layers": 78, "n_routed_experts": 256,
-                "quantization_config": {"quant_method": "compressed-tensors", "config_groups": {
-                    "experts": {"targets": ["re:.*experts.*"],
+            if preset.startswith("flash-fp8-"):
+                cfg = {
+                    "model_type": "glm5_next_text",
+                    "hidden_size": 4096,
+                    "n_routed_experts": 288,
+                    "quantization_config": {
+                        "quant_method": "compressed-tensors",
+                        "config_groups": {
+                            "experts": {
+                                "targets": ["Linear"],
+                                "weights": {"num_bits": 8, "type": "float", "strategy": "channel"},
+                                "input_activations": {
+                                    "num_bits": 8,
+                                    "type": "float",
+                                    "strategy": "token",
+                                    "dynamic": True,
+                                },
+                            },
+                        },
+                    },
+                }
+            else:
+                fp8 = preset.startswith("fp8-")
+                dtype = "float" if fp8 else "int"
+                cfg = {
+                    "model_type": "glm_moe_dsa",
+                    "hidden_size": 6144,
+                    "num_hidden_layers": 78,
+                    "n_routed_experts": 256,
+                    "quantization_config": {
+                        "quant_method": "compressed-tensors",
+                        "config_groups": {
+                            "experts": {
+                                "targets": ["re:.*experts.*"],
                                 "weights": {"num_bits": 8 if fp8 else 4, "type": dtype, "strategy": "channel"},
-                                "input_activations": {"num_bits": 8, "type": dtype, "strategy": "token", "dynamic": True}},
-                }},
-            }), encoding="utf-8")
+                                "input_activations": {"num_bits": 8, "type": dtype, "strategy": "token", "dynamic": True},
+                            },
+                        },
+                    },
+                }
+            (model / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
         monkeypatch.setenv("HCU_CONFIG", str(config) if config else f"builtin:glm53-{preset}.yaml")
         monkeypatch.setattr(hcu_config, "_STATE", {"loaded": False})
         model_args = [model_flag, str(model)] if model_flag else [str(model)]
@@ -164,15 +197,23 @@ def test_glm53_preset_loads_without_site_settings(launch, preset, options):
     ("fp8-ifb-cp", "--enable-prefill-cp --attn-cp-size 8 --dcp-size 4", "does not support attention DP or DCP"),
     ("fp8-ifb-dp", "--dp-size 8", "requires --attn-dp-size"),
     ("fp8-ifb-dp", "--enable-dp-attention", "requires --attn-dp-size"),
+    ("flash-fp8-prefill", "", "requires --disaggregation-mode prefill"),
+    ("flash-fp8-decode", "--disaggregation-mode prefill", "requires --disaggregation-mode decode"),
+    ("flash-fp8-ifb-dp", "--disaggregation-mode decode", "requires IFB mode"),
+    ("flash-fp8-ifb-dp", "--dp-size 8", "requires --attn-dp-size"),
 ])
 def test_glm53_rejects_wrong_role(launch, preset, options, error):
     with pytest.raises(SystemExit, match=error):
         launch(preset, options)
 
 
-def test_glm53_requires_local_weights(launch):
-    with pytest.raises(SystemExit, match="requires a local GLM-5.3 fp8 checkpoint"):
-        launch("fp8-ifb-dp", "--attn-dp-size 8", local=False)
+@pytest.mark.parametrize("preset,options,expected_family", [
+    ("fp8-ifb-dp", "--attn-dp-size 8", "fp8"),
+    ("flash-fp8-ifb-dp", "--attn-dp-size 8", "flash-fp8"),
+])
+def test_glm53_requires_local_weights(launch, preset, options, expected_family):
+    with pytest.raises(SystemExit, match=f"requires a local GLM-5.3 {expected_family} checkpoint"):
+        launch(preset, options, local=False)
 
 
 @pytest.mark.parametrize("model_flag", ["--model", None], ids=["model-alias", "serve-positional"])
@@ -387,3 +428,75 @@ def test_custom_config_uses_launch_options_instead_of_filename(launch, tmp_path)
     expected = launch("fp8-decode", options)
     expected["HCU_CONFIG"] = str(custom)
     assert launch("fp8-decode", options, config=custom) == expected
+
+
+@pytest.mark.parametrize("model_type,nested", [
+    ("glm5_next_text", False),
+    ("glm5_next", False),
+    ("glm5v_next", True),
+])
+def test_flash_fp8_checkpoint_family_variants(tmp_path, model_type, nested):
+    quant = {
+        "quant_method": "compressed-tensors",
+        "config_groups": {
+            "linear": {
+                "targets": ["Linear"],
+                "weights": {"num_bits": 8, "type": "float", "strategy": "channel"},
+                "input_activations": {"num_bits": 8, "type": "float", "strategy": "token", "dynamic": True},
+            },
+        },
+    }
+    text = {"hidden_size": 4096, "n_routed_experts": 288}
+    cfg = {"model_type": model_type, "text_config": text, "quantization_config": quant} if nested else {
+        "model_type": model_type, **text, "quantization_config": quant,
+    }
+    model_dir = tmp_path / f"{model_type}-{nested}"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    assert glm53_launch.checkpoint_family(model_dir) == "flash-fp8"
+
+    bad = dict(cfg)
+    if nested:
+        bad["text_config"] = {"hidden_size": 6144, "n_routed_experts": 256}
+    else:
+        bad["hidden_size"] = 6144
+    (model_dir / "config.json").write_text(json.dumps(bad), encoding="utf-8")
+    assert glm53_launch.checkpoint_family(model_dir) is None
+
+
+def test_flash_fp8_prefill_and_decode_contracts(launch):
+    pd_opts = "--disaggregation-transfer-backend mooncake --disaggregation-ib-device shca_0"
+    prefill = launch("flash-fp8-prefill", f"--disaggregation-mode prefill {pd_opts}")
+    assert prefill["MC_TE_FILTERS"] == prefill["MC_ALLOWED_IBV_DEVICES"] == "shca_0"
+    assert prefill["SGLANG_KVALLOC_KERNEL"] == "1"
+    assert prefill["SGLANG_DSA_KPOOL_LIGHTOP_TOPK"] == "1"
+    assert "SGLANG_HCU_GLM53_FP8_K1_AUTO_BUILD" not in prefill
+    assert "SGLANG_HCU_SPEC_ASYNC_SCHEDULING" not in prefill
+    assert "ROCSHMEM_DISABLE_HDP_FLUSH" not in prefill
+
+    decode = launch("flash-fp8-decode", f"--disaggregation-mode decode {pd_opts}")
+    assert decode["MC_TE_FILTERS"] == decode["MC_ALLOWED_IBV_DEVICES"] == "shca_0"
+    assert decode["SGLANG_KVALLOC_KERNEL"] == "0"
+    assert decode["SGLANG_KDA_REPLAYSSM_DEFER_COMMIT"] == "1"
+    assert decode["SGLANG_KDA_USE_TILELANG_VERIFY"] == "1"
+    assert decode["SGLANG_DSA_HCU_USE_LIGHTOP_DECODE_GATHER"] == "1"
+    assert decode["SGLANG_HCU_GLM5_FLASH_DRAFT_PROBABILITIES"] == "1"
+    assert "SGLANG_HCU_SPEC_ASYNC_SCHEDULING" not in decode
+
+
+def test_flash_fp8_copied_preset_ifb_dp_dcp(launch, tmp_path, monkeypatch):
+    import yaml
+
+    builtin = Path(glm53_launch.__file__).with_name("launch_configs") / "glm53-flash-fp8-ifb-dp.yaml"
+    custom = tmp_path / "custom-flash-ifb-dp.yaml"
+    custom.write_bytes(builtin.read_bytes())
+
+    assert launch("flash-fp8-ifb-dp", "--attn-dp-size 2 --dcp-size 4", config=custom)["SGLANG_DSA_FUSE_TOPK"] == "0"
+    assert launch("flash-fp8-ifb-dp", "--attn-dp-size 8 --dcp-size 1", config=custom)["SGLANG_DSA_FUSE_TOPK"] == "1"
+
+    settings = yaml.safe_load(custom.read_text(encoding="utf-8"))
+    settings["hosts"]["sglang"]["env"]["SGLANG_DSA_FUSE_TOPK"] = "1"
+    custom.write_text(yaml.safe_dump(settings), encoding="utf-8")
+    assert launch("flash-fp8-ifb-dp", "--attn-dp-size 2 --dcp-size 4", config=custom)["SGLANG_DSA_FUSE_TOPK"] == "1"
+    monkeypatch.setenv("SGLANG_DSA_FUSE_TOPK", "0")
+    assert launch("flash-fp8-ifb-dp", "--attn-dp-size 8", config=custom)["SGLANG_DSA_FUSE_TOPK"] == "0"

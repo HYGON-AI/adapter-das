@@ -12,6 +12,20 @@ N = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(N)
 
 
+def check_quantized(x, q, scales):
+    values = x.cpu().double()
+    maximum = values.abs().amax(-1, keepdim=True).clamp_min(1e-10)
+    scaled = values * (127. / maximum)
+    rounded = scaled.sign() * (scaled.abs() + .5).floor()
+    uncertainty = 4 * torch.finfo(torch.float32).eps * 127
+    ambiguous = (scaled.abs().frac() - .5).abs() <= uncertainty
+    actual = q.cpu().double()
+    assert torch.all(ambiguous | (actual == rounded))
+    assert torch.all((actual - scaled).abs() <= .5 + uncertainty)
+    torch.testing.assert_close(scales.cpu().double(), maximum / 127., rtol=2e-7, atol=0)
+    return q.cpu()
+
+
 class NativeABI(unittest.TestCase):
     def tearDown(self):
         N.load_native.cache_clear()
@@ -35,6 +49,17 @@ class NativeABI(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "before graph capture"):
                 N.load_native()
 
+    def test_quantizer_oracle_rejects_wrong_integers_outside_half_ties(self):
+        x = torch.tensor([[[127., 0., 1., 2.5, -2.5]]])
+        q = torch.tensor([[[127, 0, 1, 2, -3]]], dtype=torch.int8)
+        scale = torch.ones(1, 1, 1)
+        check_quantized(x, q, scale)
+        for index, value in [(2, 2), (3, 4), (4, -4)]:
+            invalid = q.clone()
+            invalid[0, 0, index] = value
+            with self.subTest(index=index), self.assertRaises(AssertionError):
+                check_quantized(x, invalid, scale)
+
     @unittest.skipUnless(torch.version.hip is not None and torch.cuda.is_available(), "HIP device required")
     def test_quant_gemm_packed_and_changed_input_graph(self):
         ops = N.load_native()
@@ -57,14 +82,10 @@ class NativeABI(unittest.TestCase):
             ops.dsv41_int8_scale_packed(raw, xs, ws, y, g, 1, False, 0)
 
         def check():
-            a = x.cpu().float()
-            amax = a.abs().amax(-1, keepdim=True).clamp_min(1e-10)
-            v = a * (127 / amax)
-            expected_q = (v.sign() * (v.abs() + .5).floor()).clamp(-127, 127).to(torch.int8)
-            torch.testing.assert_close(q.cpu(), expected_q, rtol=0, atol=0)
-            torch.testing.assert_close(xs.cpu(), amax / 127, rtol=2e-7, atol=0)
-            ref = (expected_q[:, 0].int() @ w.cpu().int().t()).float().unsqueeze(1)
-            ref = (ref * xs.cpu()) * ws.cpu().t().unsqueeze(0)
+            validated_q = check_quantized(x, q, xs)
+            integers = (validated_q[:, 0].int() @ w.cpu().int().t()).unsqueeze(1)
+            torch.testing.assert_close(raw.cpu(), integers, rtol=0, atol=0)
+            ref = (integers.float() * xs.cpu()) * ws.cpu().t().unsqueeze(0)
             torch.testing.assert_close(y.cpu(), ref, rtol=2e-6, atol=2e-6)
 
         run()

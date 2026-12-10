@@ -25,6 +25,17 @@ HIP driver guard for breakable prefill graph capture
 
 路由变量：（auto）
 
+## native_extend_launch
+
+MiniMax-M3 dense extend launcher platform semantics
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| native | candidate gfx938 BF16 64/4-head extend with FP |
+| official | production Preserve the current official launch |
+
+路由变量：`0`/`1`
+
 ## mamba_state_scatter
 
 SGLang Mamba verify-state copy launch geometry

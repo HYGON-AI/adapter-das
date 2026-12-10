@@ -335,3 +335,58 @@ nmz26 既有 Python 3.12 / Torch 2.13.0 / HIP 7.2.26365 环境下，显式绑定
 `adapter-full.log`、`adapter-ops.log` 及对应中断、栈记录。生成的 HIP 构建输入
 单独归档，不纳入本批源码提交。个人 fork 保存范围仍为首批 HIP JIT 兼容修复；
 未创建上游 PR，未运行本首批整模生成、性能或精度验收。
+
+## MiniMax-M3 native extend 候选回归
+
+`tests/adapter/test_native_extend_launch.py` 验证私有 launcher/helper globals、
+合同外委托、结构漂移拒绝，以及默认关闭、config 选择、显式 env 覆盖与
+真实 HookRegistry 幂等注册。`HCU_NATIVE_EXTEND_LAUNCH=1` 仅在新进程接入；
+catalog 的 `native_extend_launch: native` 仍为 candidate。
+
+`tests/kernels/test_native_extend_attention.py` 在 gfx938 上执行真实官方
+Triton kernel，覆盖 BF16 64/4 heads、D128、FP8 KV、page64，extend 长度
+1/17/65/127、空/非空前缀与混合请求；非单位 K/V scale 和非连续 KV slot
+索引分别进入独立 Torch FP32 reductions 参考。参考必须包含官方 FP8-prefix
+路径对 Q、未归一化 P 的 QDQ，不能把遗漏量化边界的纯 FP32 attention
+当作相同数学。预热后 capture，三轮修改 Q/K/V、cache 与 indices 再 replay；
+同时确认官方平台 globals 未被改写。
+
+2026-12-10 在最新 release 基点
+`8c161ec046c886d4a977d62e874a71141a7ea0a4` 上复验，official 固定
+`baa9befa381511cd4d56f83980951e5a45fffc6d`：nmz26 / gfx938 /
+Python 3.12 / Torch 2.13.0 / HIP 7.2.26365。L0 GREEN（31 个既有 warning），
+CPU 定向 67 passed，新增 GPU 数值与变输入 Graph 4 passed。首次 GPU 参考
+遗漏 Q/P QDQ 的失败日志保留；修正参考后通过，未改运行时代码或放宽断言阈值。
+全量命令以 `-x` 在 INT8 native 量化用例停止：149 passed、1 failed、
+10 skipped、1 deselected、1 xfailed；同一最新干净上游基点定向复跑也在
+相同两个整数值上差 1。本批不改该 INT8 测试；未执行部分不算通过。
+ops triage 中 RMSNorm、BF16 GEMM 和 bridge Graph safety 通过；RoPE 探针因
+默认输入 `/public/share/GLM-5-W4A8_V2_6/config.json` 不存在而失败。后续
+kernel 子套件未完成，保留已有输出后终止本任务，因此 ops 不记为通过。
+组件通过不代表完整模型、实际 Plugin 消费链或性能验收。
+
+## 2026-12-10 MiniMax-M3 非 PD 组合提交复验
+
+组合分支从 release `8c161ec046c886d4a977d62e874a71141a7ea0a4`
+为基点，将 native extend 与 INT8 quantizer oracle、公开 RMSNorm Graph 探针
+放入同一上游候选；official 固定
+`baa9befa381511cd4d56f83980951e5a45fffc6d`。INT8 oracle 使用 FP64 判断
+半整数不确定区间，区间外仍要求精确整数，并增加错误整数负控；最终 GEMM
+浮点阈值不变。
+
+nmz26 / gfx938 / Python 3.12 / Torch 2.13.0 / HIP 7.2.26365 实际结果：
+L0 GREEN（31 个既有 warning）；CPU 定向 68 passed、3 subtests passed；
+native extend 与 INT8 packed/unpacked/变输入 Graph 合并定向为 10 passed、
+3 subtests passed；RoPE、RMSNorm output/residual 与 TopK 公开 Graph 探针三项通过。
+
+完整 kernel/adapter/vendor 命令以 `-x` 执行到 diffusion 平台导入错误停止：
+266 passed、1 failed、12 skipped、1 deselected、1 xfailed、3 subtests passed。
+同一最新干净 adapter 基点定向复现
+`test_real_diffusion_rope_helper` 的 `current_platform` ImportError。本组合不修改
+diffusion 平台模块；未执行部分不算通过。完整模型准确率与性能未在该组合
+分支重跑，plugin 的组件与历史服务结果单独记录。
+
+验证完成后同步最新 release
+`8ee781160ec2036aab3be2bb0d16442fb01a0b58`；新增 GLM-5.3 配方与本组合无
+文本冲突。同步后 L0 与 CPU 定向重新通过；设备专项涉及的 native extend、
+INT8 和 Graph 文件未被上游 merge 改动，完整门禁的基线失败边界保持上述记录。

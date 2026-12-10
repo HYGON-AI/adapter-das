@@ -231,6 +231,7 @@
 const CATALOG = {
   "hook_alias_propagation": {"var": null, "vars": {"fast": {"HCU_HOOK_ALIAS_FAST": "1"}, "stock": {"HCU_HOOK_ALIAS_FAST": "0"}}, "summary": "SGLang from-import alias propagation", "backends": {"fast": {"s": "production", "n": "CPython CPU identity scan behind the known source fingerprint; falls back to stock when unsupported"}, "stock": {"s": "validated", "n": "Official full namespace scan; rollback path"}}},
   "cuda_graph": {"var": null, "summary": "HIP stream queries for breakable prefill graphs", "backends": {"prefill-bcg-driver-truth": {"s": "candidate", "n": "Preserves graph capture; HCU_DISABLE_OPS=prefill_graph_driver keeps original binding. Model validation remains separate."}}},
+  "native_extend_launch": {"var": null, "summary": "MiniMax-M3 dense extend launcher platform semantics", "backends": {"official": {"s": "production", "n": "Preserve the current official launcher and adapter hook chain."}, "native": {"s": "candidate", "n": "gfx938 BF16 64/4-head extend with FP8 KV and page64 uses private HIP launcher globals; other inputs fall back."}}},
   "mamba_state_scatter": {"var": null, "summary": "SGLang Mamba verify-state copy launch geometry", "backends": {"triton": {"s": "candidate", "n": "gfx936/gfx938 FP32 entries >=1024; flattened grid preserves source-row mapping; gfx938 bitwise/Graph/spawn and TP2 MTP checked. Startup fallback: HCU_DISABLE_OPS=mamba_state_scatter."}}},
   "qsa_scatter": {"var": null, "summary": "QSA state and compressed-key row stores on HCU", "backends": {"triton": {"s": "candidate", "n": "No host sync; duplicate destination zero is a reserved dump slot"}}},
   "mapped_host_view": {"var": null, "summary": "DTK mapped CPU allocation exposed as a device tensor", "backends": {"dtk": {"s": "candidate", "n": "INT8/BF16/FP8 live-ID Graph replay passed on gfx936; caller retains host allocation"}}},
@@ -397,7 +398,7 @@ const CATALOG = {
   "tile_kernels.import_surface": {"var": null, "summary": "tile_kernels.import_surface", "backends": {"stub": {"s": "candidate", "n": "Pinned production imports; only separately registered numerical providers execute"}}},
   "deepinfer._C": {"var": null, "summary": "deepinfer._C", "backends": {"hip_staged": {"s": "candidate", "n": "Pinned source build; external GCC13 runtime path; no e2e qualification"}}}
 };
-const OP_DEFAULT = {cuda_graph:"prefill-bcg-driver-truth", linear_attn_gdn_verify:"auto", silu_and_mul:"triton", rms_norm:"triton", fused_add_rms_norm:"triton", allreduce:"aiter",
+const OP_DEFAULT = {native_extend_launch:"official", cuda_graph:"prefill-bcg-driver-truth", linear_attn_gdn_verify:"auto", silu_and_mul:"triton", rms_norm:"triton", fused_add_rms_norm:"triton", allreduce:"aiter",
   paged_mqa_logits:"emu", rotary_embedding:"triton", moe_gate:"triton",
   fused_moe:"triton", per_token_quant:"aiter(auto)", platform_detect:"cuda",
   flash_attention:"emu", sampling:"torch", linear_attn_gdn:"triton",
@@ -407,7 +408,7 @@ const OP_DEFAULT = {cuda_graph:"prefill-bcg-driver-truth", linear_attn_gdn_verif
 for(const [op, spec] of Object.entries(CATALOG)){
   if(!spec.backends[OP_DEFAULT[op]]) OP_DEFAULT[op] = "";
 }
-const OP_ENV = {allreduce:{custom:{HCU_TRITON_AR:"1"}, aiter:{HCU_TRITON_AR:"0",HCU_AITER_AR:"1"},
+const OP_ENV = {native_extend_launch:{official:{HCU_NATIVE_EXTEND_LAUNCH:"0"},native:{HCU_NATIVE_EXTEND_LAUNCH:"1"}},allreduce:{custom:{HCU_TRITON_AR:"1"}, aiter:{HCU_TRITON_AR:"0",HCU_AITER_AR:"1"},
                              nccl:{HCU_TRITON_AR:"0",HCU_AITER_AR:"0"}},
                 paged_mqa_logits:{emu:{HCU_MQA_EMU:"1"},
                                   triton:{HCU_MQA_LOGITS_IMPL:"triton"},

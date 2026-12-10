@@ -297,6 +297,10 @@ REGISTRY = {
                  "保留输入、scale、量化 dtype 选择、原 factory/cache 别名；"
                  "=0 跳过安装，不改写社区源码。",
     },
+    "HCU_NATIVE_EXTEND_LAUNCH": {
+        "env": "HCU_NATIVE_EXTEND_LAUNCH", "default": "0", "hosts": ("sglang",),
+        "about": "gfx938 M3 dense Triton prefill candidate: preserve model CUDA semantics and use private native HIP launch globals for BF16 64/4 heads, FP8 KV and page64; fresh process required",
+    },
     "HCU_QUANT_IMPL": {
         "env": "HCU_QUANT_IMPL", "default": "auto",
         "auto": _auto_quant_impl,

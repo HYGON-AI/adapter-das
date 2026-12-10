@@ -96,6 +96,24 @@ BACKEND_CATALOG = {
         },
     },
 
+    "native_extend_launch": {
+        "vars": {
+            "official": {"HCU_NATIVE_EXTEND_LAUNCH": "0"},
+            "native": {"HCU_NATIVE_EXTEND_LAUNCH": "1"},
+        },
+        "summary": "MiniMax-M3 dense extend launcher platform semantics",
+        "backends": {
+            "official": {
+                "status": "production",
+                "note": "Preserve the current official launcher and adapter hook chain.",
+            },
+            "native": {
+                "status": "candidate",
+                "note": "gfx938 BF16 64/4-head extend with FP8 KV and page64 uses "
+                        "private HIP launcher globals; other inputs fall back.",
+            },
+        },
+    },
     "mamba_state_scatter": {
         "var": None,
         "summary": "SGLang Mamba verify-state copy launch geometry",

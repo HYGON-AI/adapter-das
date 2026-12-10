@@ -104,21 +104,18 @@ def rope_mutate(bufs, step=1):
 run_graph_probe("rope_interleave", rope_call, rope_inputs, rope_mutate,
                 lambda r: r[0].float())
 
-# ---- 2. rmsnorm bridge (vllm._custom_ops.fused_add_rms_norm form) ----
-import sgl_kernel  # loads adapter + sitecustomize bridges
-import vllm._custom_ops as vco
+from sglang.srt.layers.layernorm import RMSNorm
 
 H = 6144
 
 
 def fused_call(x, res):
-    out = torch.empty_like(x)
-    rout = torch.empty_like(x)
-    vco.fused_add_rms_norm(out, x, rout, res, _w, 1e-6)
-    return out, rout
+    return norm(x, res)
 
 
 _w = (torch.randn(H, dtype=torch.bfloat16, device=dev) * 0.1 + 1.0)
+norm = RMSNorm(H, eps=1e-6).to(device=dev, dtype=torch.bfloat16)
+norm.weight.data.copy_(_w)
 
 
 def fused_inputs():
@@ -133,7 +130,7 @@ def fused_mutate(bufs):
 
 
 run_graph_probe("fused_add_rms_norm_bridge", fused_call, fused_inputs,
-                fused_mutate, lambda r: r[0].float())
+                fused_mutate, lambda r: torch.stack([r[0].float(), r[1].float()]))
 
 # ---- 3. dsa topk bridge (fast_topk_v2 decode-shaped) ----
 from sgl_kernel import fast_topk_v2

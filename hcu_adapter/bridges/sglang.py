@@ -214,6 +214,14 @@ def install() -> None:
             logging.getLogger("hcu.adapter").warning(
                 "HCU adapter: dsa topk v2 fusion not installed", exc_info=True
             )
+        try:
+            from hcu_adapter import native_extend_launch
+
+            native_extend_launch.install()
+        except Exception:
+            logging.getLogger("hcu.adapter").warning(
+                "HCU adapter: native extend launch bridge not installed", exc_info=True
+            )
         # tvm-ffi fp8 dtype aliasing for the DSV4 JIT MoE activation kernels
         # (silu_and_mul_{masked,contig}_post_quant): the kernels declare the
         # fp8 output as uint8; CUDA torch fp8 tensors present as uint8 through

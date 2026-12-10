@@ -13,8 +13,7 @@ import triton.language as tl
 
 
 @triton.jit
-def _indexer_topk_post(Values, Indices, Starts, Ends, Out,
-                        WIDTH: tl.constexpr, K: tl.constexpr):
+def _indexer_topk_post(Values, Indices, Starts, Ends, Out, K: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     col = tl.arange(0, K)
     start = tl.load(Starts + row)
@@ -23,8 +22,11 @@ def _indexer_topk_post(Values, Indices, Starts, Ends, Out,
     indices = tl.load(Indices + row * K + col).to(tl.int32)
     invalid = values == -float('inf')
     if end - start <= K:
-        ordered = tl.sort(tl.where(invalid, WIDTH, indices), descending=False)
-        result = tl.where(ordered == WIDTH, -1, ordered - start)
+        # Valid top-k indices are strictly below the int32 maximum on
+        # every supported width. Use that same sentinel for all contexts.
+        sentinel = 0x7FFFFFFF
+        ordered = tl.sort(tl.where(invalid, sentinel, indices), descending=False)
+        result = tl.where(ordered == sentinel, -1, ordered - start)
     else:
         result = tl.where(invalid, -1, indices - start)
     tl.store(Out + row * K + col, result)
@@ -53,6 +55,5 @@ def finish_topk(values, indices, starts, ends, k, width):
     if not _supported_device(values.device.index):
         return None
     out = torch.empty(values.shape, dtype=torch.int32, device=values.device)
-    _indexer_topk_post[(values.shape[0],)](values, indices, starts, ends, out,
-                                         width, k, num_warps=4)
+    _indexer_topk_post[(values.shape[0],)](values, indices, starts, ends, out, k, num_warps=4)
     return out

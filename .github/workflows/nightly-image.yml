@@ -18,7 +18,7 @@ name: Nightly Image
 # 资源服务器），因此固定跑在 hygon-image-build 上。
 #
 # 产物完整 tag 另以 artifact（image-tag-<image>，内容为 tag 的 tag.txt）形式留出，
-# 供下游仓库轮询本 workflow 的 build job 成功后下载（如 ciimage 的 sf_b075 转换链）。
+# 供下游任务在对应 build job 成功后读取本次推送的完整镜像引用。
 
 on:
   # 定时由外部仓库到点调 workflow_dispatch，本仓库不配置 schedule

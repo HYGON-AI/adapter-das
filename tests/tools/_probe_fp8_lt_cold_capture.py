@@ -14,7 +14,7 @@ def main():
     torch.cuda.set_device(0)
     torch.set_num_threads(4)
     from hcu_adapter.bridges.vllm_scaled_mm import install
-    from hcu_adapter.kernels.fp8_scaled_mm_cpp import _library
+    from hcu_adapter.kernels.fp8_scaled_mm_cpp import _library, try_scaled_mm
     from vllm.model_executor.kernels.linear.scaled_mm import triton as core
 
     config = VllmConfig(compilation_config=CompilationConfig(mode=0, custom_ops=["all"]))
@@ -28,6 +28,16 @@ def main():
 
     def call(x, sx):
         return core.triton_scaled_mm(x, w, sx, sw, torch.bfloat16, None)
+
+    # No legacy-stream warmup yet. Even the first qualified explicit call
+    # must leave handle creation to the legacy stream.
+    x = torch.ones((42, 1024), device="cuda", dtype=dtype)
+    sx = torch.ones((42, 1), device="cuda")
+    cold_stream = torch.cuda.Stream()
+    cold_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(cold_stream):
+        assert try_scaled_mm(x, w.T, sx, sw.contiguous()) is None
+    cold_stream.synchronize()
 
     cases = []
     capture_stream = torch.cuda.Stream()
@@ -60,8 +70,6 @@ def main():
             assert float((y.float() - expected).norm() / expected.norm()) <= .005
     # Saturate all four eager handles on the same warmed shape. Two further
     # streams must both be able to compute the GEMM via the bridge.
-    from hcu_adapter.kernels.fp8_scaled_mm_cpp import try_scaled_mm
-
     _, _, x, sx, _ = cases[0]
     sa, sb = sx.contiguous(), sw.contiguous()
     expected = call(x, sx).float()
@@ -73,17 +81,14 @@ def main():
     from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm import (
         triton_scaled_mm,
     )
-    for stream in streams[4:]:
+    for stream in streams:
         with torch.cuda.stream(stream):
             triton_scaled_mm(x, w, sx.contiguous(), sw.contiguous(), torch.bfloat16, None)
         stream.synchronize()
-    for stream in streams[:4]:
-        with torch.cuda.stream(stream):
-            assert try_scaled_mm(x, w.T, sa, sb) is not None
-        stream.synchronize()
-    # A host gate keeps the four completion events pending until both overflow
-    # calls have returned, independently of device clock rate and JIT latency.
-    gate_stream = torch.cuda.Stream()
+    # Gate the legacy stream before any explicit stream claims a handle.
+    # The four first-use calls must enqueue and return without synchronizing
+    # the legacy stream. The gate also keeps all four completion events busy.
+    gate_stream = torch.cuda.default_stream()
     gate = torch.cuda.Event()
     release = Event()
     timed_out = Event()

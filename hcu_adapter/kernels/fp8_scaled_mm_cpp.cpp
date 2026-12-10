@@ -23,7 +23,9 @@ struct Handle {
     hipblasLtHandle_t value=nullptr;
 
     Handle() {
-        check(hipblasLtCreate(&value));
+        const auto created=hipblasLtCreate(&value);
+        if(created==HIPBLAS_STATUS_ALLOC_FAILED)throw std::bad_alloc();
+        check(created);
         // The vendor initializes the device synchronizer on the legacy stream.
         const auto status=hipStreamSynchronize(nullptr);
         if(status!=hipSuccess) {
@@ -133,11 +135,16 @@ struct StreamHandle {
     bool recyclable=true;
 
     explicit StreamHandle(bool explicit_stream) {
-        if(explicit_stream)hip_check(hipEventCreateWithFlags(&completed,hipEventDisableTiming));
+        if(explicit_stream) {
+            const auto status=hipEventCreateWithFlags(&completed,hipEventDisableTiming);
+            if(status==hipErrorOutOfMemory)throw std::bad_alloc();
+            hip_check(status);
+        }
     }
     ~StreamHandle() {if(completed)hipEventDestroy(completed);}
 };
-thread_local std::map<StreamKey,StreamHandle> streams;
+thread_local std::map<StreamKey,std::unique_ptr<StreamHandle>> streams;
+thread_local std::map<int,std::vector<std::unique_ptr<StreamHandle>>> stream_reserves;
 thread_local unsigned long long use_sequence=0;
 constexpr int max_explicit_streams=4;
 
@@ -150,21 +157,40 @@ StreamKey stream_key(int device,hipStream_t stream) {
 
 auto admit_stream(const StreamKey& key) {
     const auto [device,explicit_stream,id]=key;
-    if(!explicit_stream)return streams.try_emplace(key,false).first;
+    if(!explicit_stream) {
+        // Only the first legacy-stream call can initialize handles. The
+        // vendor constructor waits on that stream to initialize its buffer.
+        if(id!=0)return streams.end();
+        auto owner=streams.try_emplace(key,std::make_unique<StreamHandle>(false)).first;
+        try {
+            auto& reserve=stream_reserves[device];
+            for(int i=0;i<max_explicit_streams;++i) {
+                reserve.push_back(std::make_unique<StreamHandle>(true));
+            }
+        } catch(const std::bad_alloc&) {
+            // Keep the primary and any spares already initialized. Explicit
+            // calls without an available spare or finished slot use Triton.
+        }
+        return owner;
+    }
 
-    int count=0;
+    auto reserved=stream_reserves.find(device);
+    if(reserved!=stream_reserves.end() && !reserved->second.empty()) {
+        auto owner=streams.try_emplace(key).first;
+        owner->second=std::move(reserved->second.back());
+        reserved->second.pop_back();
+        return owner;
+    }
     auto oldest=streams.end();
     for(auto entry=streams.lower_bound({device,true,0});
         entry!=streams.end() && std::get<0>(entry->first)==device;++entry) {
-        ++count;
-        const auto& plans=entry->second;
+        const auto& plans=*entry->second;
         if(!plans.recyclable)continue;
         const auto status=plans.last_used ? hipEventQuery(plans.completed) : hipSuccess;
         if(status==hipErrorNotReady)continue;
         hip_check(status);
-        if(oldest==streams.end() || plans.last_used<oldest->second.last_used)oldest=entry;
+        if(oldest==streams.end() || plans.last_used<oldest->second->last_used)oldest=entry;
     }
-    if(count<max_explicit_streams)return streams.try_emplace(key,true).first;
     if(oldest==streams.end())return oldest;
     // An event remains queryable after its original stream is destroyed.
     auto slot=streams.extract(oldest);
@@ -193,7 +219,7 @@ extern "C" int hcu_fp8_lt_run(int m,int n,int k,const void* a,const void* w,
             entry=cache.emplace(key,std::make_unique<State>(m,n,k)).first;
         }
         State& state=*entry->second;state.scales(sa,sw);
-        auto& slot=owner->second;
+        auto& slot=*owner->second;
         try {
             if(!state.ready) {
                 state.tune(slot.handle.value,a,w,out,stream);
@@ -228,7 +254,7 @@ extern "C" int hcu_fp8_lt_name(int device,int m,int n,int k,char* output,size_t 
         if(entry==cache.end() || !entry->second->ready)return 0;
         auto owner=streams.lower_bound({device,false,0});
         if(owner==streams.end() || std::get<0>(owner->first)!=device)return 0;
-        auto name=hipblaslt_ext::getSolutionNameFromAlgo(owner->second.handle.value,entry->second->algo);
+        auto name=hipblaslt_ext::getSolutionNameFromAlgo(owner->second->handle.value,entry->second->algo);
         if(name.size()+1>size)return -1;
         std::memcpy(output,name.c_str(),name.size()+1);return 1;
     } catch(...) {return -1;}

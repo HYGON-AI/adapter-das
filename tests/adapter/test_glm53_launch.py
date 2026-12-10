@@ -100,6 +100,8 @@ def test_glm53_preset_loads_without_site_settings(launch, preset, options):
         assert env["SGLANG_HCU_GLM_CT_BF16_ROUTER"] == "1"
     elif preset == "w4a8-supernode-decode":
         assert "SGLANG_DSA_HCU_INT8_INDEX_K_CACHE" not in env
+        assert "LIGHTOP_SPARSE_MQA_GROUP6_ROWS_PER_CTA" not in env
+        assert env["LIGHTOP_GFX938_DECODE_OPT"] == "1"
         assert env["DEEPEP_ENABLE_LL_LAYERED_OPT"] == "0"
         assert env["ROCSHMEM_IPC_MNVL"] == "1"
         assert env["ROCSHMEM_IPC_MNVL_NPES"] == "32"
@@ -110,6 +112,7 @@ def test_glm53_preset_loads_without_site_settings(launch, preset, options):
         assert env["SGLANG_GLM_INT8_SILU_QUANT"] == "1"
         assert env["SGLANG_HCU_USE_LIGHTOP_ROPE"] == "1"
     elif preset in ("w4a8-prefill", "w4a8-decode"):
+        assert "LIGHTOP_GFX938_DECODE_OPT" not in env
         assert env["SGLANG_DSA_HCU_INT8_INDEX_K_CACHE"] == "1"
         assert env["SGLANG_OPT_USE_TOPK_V2"] == "0"
 

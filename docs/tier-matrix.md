@@ -1,6 +1,6 @@
 # 算子档位矩阵（自动生成，勿手改）
 
-> 生成：`python tools/gen_tier_matrix.py`（最近 2026-12-05）；事实源 = `BACKEND_CATALOG`（hcu_adapter/infra/hcu_config.py）。
+> 生成：`python tools/gen_tier_matrix.py`（最近 2026-12-09）；事实源 = `BACKEND_CATALOG`（hcu_adapter/infra/hcu_config.py）。
 > L0 `impl-naming` 做新鲜度校验改表须随 catalog 同 commit（governance §3b）。
 > 文件命名导航规则见 governance §3b；缺档 = 该行空白——那是实现排期的直接输入。
 
@@ -635,6 +635,16 @@ SGLang diffusion FP32 算术原语，仅在可见设备均为 gfx936 时启用
 | 档位 | 状态 / 备注 |
 |---|---|
 | triton | candidate gfx936 上实测乘法与精确除法逐位对拍，倒平方根最大误差 1 ULP |
+
+路由变量：（auto）
+
+## diffusion_bf16_gemm
+
+SGLang Diffusion DTK BF16 线性投影
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| dtk | candidate gfx936 显式 opt-in，BF16 输入输出及 FP32 累加。 |
 
 路由变量：（auto）
 

@@ -146,6 +146,7 @@
   "tests/kernels/test_aot_contract_topk_moe.py",
   "tests/kernels/test_conv1d_fn_varlen.py",
   "tests/kernels/test_conv1d_update_emu.py",
+  "tests/kernels/test_diffusion_bf16_gemm_rocblas.py",
   "tests/kernels/test_dsv41_candidate_mask_oracle.py",
   "tests/kernels/test_elementwise.py",
   "tests/kernels/test_flash_mla_sparse.py",

@@ -43,6 +43,7 @@
   "tests/adapter/test_gdn_aiter.py",
   "tests/adapter/test_gdn_cutedsl_fallback.py",
   "tests/adapter/test_gdn_prefill_chunk_offsets.py",
+  "tests/adapter/test_glm4_nn_docs.py",
   "tests/adapter/test_glm_flashmla_cpu.py",
   "tests/adapter/test_hcu_ci_preflight.py",
   "tests/adapter/test_hcu_env_ar_norm.py",

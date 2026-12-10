@@ -105,6 +105,117 @@ def test_no_owner_does_not_require_a_host_admission_or_worker_config():
                                  before_dispatch=forbidden)
 
 
+def test_unselected_owner_does_not_require_host_admission():
+    def forbidden(*args):
+        pytest.fail("unselected owner must not reach host admission or callback")
+
+    api.register_post_model_load("scoped", forbidden, applies_to=lambda context: False)
+    api.dispatch_post_model_load(object(), load_dummy_weights=False, before_dispatch=forbidden)
+
+
+def test_scope_precedes_host_admission_and_callback():
+    calls = []
+    worker = object()
+
+    def selected(context):
+        assert context.worker is worker
+        calls.append("scope")
+        return True
+
+    api.register_post_model_load("scoped", lambda context: calls.append("callback"),
+                                 applies_to=selected)
+    api.dispatch_post_model_load(worker, load_dummy_weights=False,
+                                 before_dispatch=lambda: calls.append("admission"))
+    assert calls == ["scope", "admission", "callback"]
+
+
+def test_unselected_owner_does_not_bypass_another_owners_admission():
+    calls = []
+    api.register_post_model_load("scoped", lambda context: pytest.fail("unselected"),
+                                 applies_to=lambda context: False)
+    api.register_post_model_load("unscoped", lambda context: calls.append("callback"))
+    api.dispatch_post_model_load(object(), load_dummy_weights=False,
+                                 before_dispatch=lambda: calls.append("admission"))
+    assert calls == ["admission", "callback"]
+
+
+def test_scoped_registration_requires_exact_callback_and_scope_owners():
+    callback = lambda context: None
+    selected = lambda context: True
+    api.register_post_model_load("scoped", callback, applies_to=selected)
+    api.register_post_model_load("scoped", callback, applies_to=selected)
+    for replacement in (None, lambda context: True):
+        with pytest.raises(api.PostModelLoadError, match="already registered"):
+            api.register_post_model_load("scoped", callback, applies_to=replacement)
+    with pytest.raises(api.PostModelLoadError, match="already registered"):
+        api.register_post_model_load("scoped", lambda context: None, applies_to=selected)
+
+
+@pytest.mark.parametrize("result", [None, 0, 1, "true", object()])
+def test_scopes_require_an_exact_boolean_result(result):
+    api.register_post_model_load("scoped", lambda context: pytest.fail("invalid scope"),
+                                 applies_to=lambda context: result)
+    with pytest.raises(api.PostModelLoadError, match="bool"):
+        api.dispatch_post_model_load(object(), load_dummy_weights=False,
+                                     before_dispatch=lambda: pytest.fail("invalid admission"))
+    assert not api._callbacks.dispatching
+
+
+def test_scope_failure_aborts_before_admission():
+    def failed(context):
+        raise ValueError("scope failed")
+
+    api.register_post_model_load("scoped", lambda context: None, applies_to=failed)
+    with pytest.raises(api.PostModelLoadError, match="scoped.*scope failed"):
+        api.dispatch_post_model_load(object(), load_dummy_weights=False,
+                                     before_dispatch=lambda: pytest.fail("scope failure"))
+    assert not api._callbacks.dispatching
+
+
+def test_async_scopes_are_rejected_at_registration():
+    async def selected(context):
+        return True
+
+    with pytest.raises(TypeError, match="synchronous"):
+        api.register_post_model_load("scoped", lambda context: None, applies_to=selected)
+    assert not api._callbacks.callbacks
+
+
+def test_scope_cannot_recursively_dispatch():
+    def selected(context):
+        api.dispatch_post_model_load(context.worker, load_dummy_weights=False)
+        return True
+
+    api.register_post_model_load("scoped", lambda context: None, applies_to=selected)
+    with pytest.raises(api.PostModelLoadError, match="recursive"):
+        dispatch()
+    assert not api._callbacks.dispatching
+
+
+def test_scope_cannot_return_an_unawaited_coroutine():
+    async def selected():
+        return True
+
+    result = selected()
+    api.register_post_model_load("scoped", lambda context: None,
+                                 applies_to=lambda context: result)
+    with pytest.raises(api.PostModelLoadError, match="bool"):
+        dispatch()
+    assert result.cr_frame is None
+
+
+@pytest.mark.parametrize("selected", [False, True])
+def test_scope_declarations_survive_process_local_reset(selected):
+    calls = []
+    scope = lambda context: selected
+    callback = lambda context: calls.append("loaded")
+    api.register_post_model_load("scoped", callback, applies_to=scope)
+    api._callbacks.pid = -1
+    api.register_post_model_load("scoped", callback, applies_to=scope)
+    dispatch()
+    assert calls == (["loaded"] if selected else [])
+
+
 def test_shared_mutation_accepts_host_owned_operation_identifiers(monkeypatch):
     monkeypatch.setattr(api, "_mutation_guards", api._Callbacks())
     seen = []
@@ -159,11 +270,14 @@ def test_no_registration_during_dispatch():
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires actual POSIX fork")
-def test_fork_preserves_declarations_resets_dispatch_and_lock():
+@pytest.mark.parametrize("scope_mode", [None, False, True])
+def test_fork_preserves_declarations_resets_dispatch_and_lock(scope_mode):
     reader, writer = os.pipe()
     calls = []
     callback = lambda context: calls.append("called")
-    api.register_post_model_load("owner", callback)
+    scope = None if scope_mode is None else lambda context: scope_mode
+    expected = [] if scope_mode is False else ["called"]
+    api.register_post_model_load("owner", callback, applies_to=scope)
     # Deliberately fork while the parent registry lock is held.
     with api._callbacks.lock:
         api._callbacks.dispatching = True
@@ -172,10 +286,10 @@ def test_fork_preserves_declarations_resets_dispatch_and_lock():
             try:
                 os.close(reader)
                 dispatch()
-                assert calls == ["called"]
-                api.register_post_model_load("owner", callback)
+                assert calls == expected
+                api.register_post_model_load("owner", callback, applies_to=scope)
                 dispatch()
-                assert calls == ["called", "called"]
+                assert calls == expected * 2
                 os.write(writer, b"ok")
                 os._exit(0)
             except BaseException:
@@ -194,4 +308,4 @@ def test_fork_preserves_declarations_resets_dispatch_and_lock():
         waited, status = os.waitpid(pid, 0)
     assert waited == pid and os.waitstatus_to_exitcode(status) == 0
     dispatch()
-    assert calls == ["called"]
+    assert calls == expected

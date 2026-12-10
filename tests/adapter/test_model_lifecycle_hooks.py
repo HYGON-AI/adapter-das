@@ -36,6 +36,19 @@ def snapshot():
     return (dict(api._callbacks.callbacks), dict(api._mutation_guards.callbacks))
 
 
+def test_pair_cannot_replace_a_scoped_post_load_declaration():
+    values = hooks([])
+    api.register_post_model_load(
+        values["post_model_load_owner"], values["post_model_load_callback"],
+        applies_to=lambda context: False,
+    )
+    before = snapshot()
+    for method in (api.preflight_model_lifecycle_hooks, api.register_model_lifecycle_hooks):
+        with pytest.raises(api.PostModelLoadError, match="already registered"):
+            method(**values)
+        assert snapshot() == before
+
+
 def dispatch(which):
     if which == "load":
         api.dispatch_post_model_load(NS(vllm_config=object()), load_dummy_weights=False)

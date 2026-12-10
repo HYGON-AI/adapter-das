@@ -296,6 +296,16 @@ BACKEND_CATALOG = {
             "stock": {"status": "candidate", "note": "Explicit startup comparison: preserve unfused prefill and original static selector"},
         },
     },
+    "vllm_tokenizer_aliases": {
+        "var": None,
+        "summary": "Preserve upstream tokenizer selection for the Hygon DeepSeek 70B W8A8 mirror",
+        "backends": {
+            "upstream-checkpoint-aliases": {
+                "status": "candidate",
+                "note": "Transformers 5.16.1 to 5.20.x checkpoint allowlist only; no callable, Core or checkpoint rewrite; full model gates pending",
+            },
+        },
+    },
     "vllm_minimax_qknorm_abi": {
         "var": None,
         "summary": "vLLM MiniMax fused qknorm native ABI compatibility",

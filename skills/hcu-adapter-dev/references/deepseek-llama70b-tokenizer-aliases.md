@@ -1,0 +1,73 @@
+# DeepSeek 70B W8A8: tokenizer mirror identity
+
+## Ownership and scope
+
+Transformers 5.20.2 already routes `deepseek-ai/deepseek-r1-distill-llama-*`
+through `TokenizersBackend`. Its built-in Llama tokenizer reconstructs a
+Metaspace decoder, whereas this checkpoint serializes ByteLevel. The original
+allowlist misses the Hygon quantized mirror and its local directory basename.
+Unadapted `hello world\n中文` roundtrips to `helloworld` on this deployment.
+
+`bridges/vllm_tokenizer_aliases.py` adds only the exact Hygon 70B W8A8 identity
+and matching local basename to the existing upstream list. It runs from the
+vLLM general-plugin initialization before model/tokenizer construction.
+Core, Transformers files, checkpoint metadata, loader/class identities and
+original list entries remain unchanged. Transformers retains remote-code,
+revision/cache, configuration and tokenizer dispatch ownership. Do not add all
+Llama model types or replace the global `hf` provider to solve a mirror alias.
+
+The bridge is limited to supported Transformers `>=5.16.1,<5.21.0`, requires the
+audited upstream list contract, and rejects list drift before publication.
+It does not enable later dependency versions. A fresh-process
+`HCU_DISABLE_OPS=vllm_tokenizer_aliases` restores unadapted upstream routing;
+this is a diagnostic rollback, not a passing model configuration. Other models
+or a same-named checkpoint with different tokenizer assets need a new audit.
+
+## Regression and deployment gates
+
+`tests/adapter/test_tokenizer_alias_bridge.py` uses actual AutoTokenizer and
+serialized tiny tokenizers: whitespace/Unicode, exact IDs, retained callable
+identity, idempotence, unrelated Llama routing, trusted custom tokenizer,
+disabled operation and unknown-list rejection. Its independent CPU CI job
+pins Transformers 5.20.2 and tokenizers 0.23.3 without importing HCU runtime.
+
+For an actual deployment, keep the original TP2/BF16/FLASH_ATTN/E4M3/HND,
+prefix-caching, 131072 context, 16384 batch and 64 sequence contract. Verify
+HTTP tokenize/detokenize against the serialized ByteLevel backend before
+running full HumanEval 164. A tokenizer unit test is not service or model
+qualification. Historical 152/164 obtained with a modified Core does not
+validate the clean-Core branch. Source-bound measurements are recorded below;
+raw predictions and runtime receipts remain outside the repository.
+
+## Verified clean-Core run — 2026-12-10
+
+Core `3e7a4fe40edcd2d4a3a19641c27413612dd3cb0d` remains clean. nmz30/BW1100
+actual gfx938, TP2 on two physical GPUs only; original launch parameters remain
+unchanged. Target Transformers 5.20.2 / tokenizers 0.23.3 are not upgraded.
+The final branch combines the scoped mirror aliases and graph-safe dense INT8
+port with the paired Plugin; acceptance belongs to this integrated combination.
+
+Fresh HumanEval pass@1: **151/164 (92.0731707317%)**, exit 0, 164 unique
+predictions and finalized reviews, matching the preserved 0.28 baseline
+**151/164 (92.0731707317%)**. No aggregate decline or claimed improvement;
+there are four per-task regressions and four improvements. Target has 10
+max_tokens truncations versus baseline 11. Two regressions are truncations,
+one is generated Python syntax and one a nonterminating generated algorithm
+caught by the unchanged four-second scorer. Do not edit predictions or relax
+that timeout. Generation remains seed 42, batch 8, temperature 0, top_p 1,
+max_tokens 30000, request timeout 6000 seconds. Benchmark input SHA256:
+`037b7319646c84bda46d7572427cb18500acd48697976951fdd044acf63a9034`.
+
+Original service/HTTP tokenizer, prefix hit delta 1536, actual 64-way running,
+finite logprobs and 131072-token boundary all pass. Native INT8: 32 passed;
+E4M3 model-geometry suite: 101 passed; Plugin portable: 202 passed. No native
+component result is substituted for the full 164-task evaluation. Four optional
+startup environment-summary diagnostics fail identically on untouched fork base
+603274d; they remain documented rather than counted as passing.
+
+Evidence: project `run/clean-core-20261210_101600`, including raw predictions,
+reviews, commands, protocol checks and source/native hashes. This is source
+Python overlay plus installed native qualification, not a complete rebuilt-wheel
+model qualification or a speedup claim. The payload-only Adapter wheel test
+passes for both native sources. Historical modified-Core 152/164 is not this
+run's score. See the external final delivery receipt for the committed heads.

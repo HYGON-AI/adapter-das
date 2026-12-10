@@ -39,6 +39,8 @@ def startup(monkeypatch):
     monkeypatch.setattr(kill_switch, "log_state", lambda: None)
     from hcu_adapter.bridges import vllm_minimax_abi
     monkeypatch.setattr(vllm_minimax_abi, "install", lambda: False)
+    from hcu_adapter.bridges import vllm_tokenizer_aliases
+    monkeypatch.setattr(vllm_tokenizer_aliases, "install", lambda: False)
     from hcu_adapter.bridges import vllm_fp8
     monkeypatch.setattr(vllm_fp8, "install", lambda: False)
     # Required-policy CPU fixtures isolate startup admission. Scaled-MM provider

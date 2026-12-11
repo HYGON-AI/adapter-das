@@ -9,6 +9,26 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def test_topk_post_preserves_order_across_context_widths():
+    from hcu_adapter.kernels.indexer_topk_post_triton import finish_topk
+
+    device = 'cuda'
+    for width in (1024, 32772, 131072):
+        cols = torch.arange(width, device=device)
+        starts = torch.tensor([width - 97, width - 513, width - 512], device=device, dtype=torch.int32)
+        ends = torch.tensor([width, width, width - 512], device=device, dtype=torch.int32)
+        live = (cols >= starts[:, None]) & (cols < ends[:, None])
+        scores = cols.float().expand(3, -1).masked_fill(~live, -float('inf'))
+        top = scores.topk(512, dim=1)
+        valid = top.values != -float('inf')
+        sorted_pos = top.indices.masked_fill(~valid, width).sort(dim=1).values
+        expected = torch.where((ends - starts <= 512)[:, None],
+                               (sorted_pos - starts[:, None]).masked_fill(sorted_pos == width, -1),
+                               (top.indices - starts[:, None]).masked_fill(~valid, -1))
+        result = finish_topk(top.values, top.indices, starts, ends, 512, width)
+        assert torch.equal(result, expected.to(torch.int32))
+
+
 @pytest.mark.parametrize('candidate_mask', [False, True])
 def test_prefill_top512_preserves_multiblock_order(candidate_mask):
     from hcu_adapter.kernels.indexer_prefill_candidates_triton import select_masked_prefill_topk

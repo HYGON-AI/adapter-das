@@ -12,6 +12,8 @@ import torch
 
 SUPPORTED_ARCHES = frozenset({'gfx936', 'gfx938'})
 SUPPORTED_HEADS = frozenset({4, 8, 16, 64, 128})
+_PREFILL_OUTPUT_TILE_BYTES = 128 * 1024**2
+_MIN_RETRY_TILE_ROWS = 128
 
 
 def _supported_device(q):
@@ -19,6 +21,22 @@ def _supported_device(q):
         return False
     return (torch.cuda.get_device_properties(q.device).gcnArchName.split(':')[0]
             in SUPPORTED_ARCHES)
+
+
+def _prefill_tile_rows(q):
+    if q.device.type == 'cuda' and torch.cuda.get_device_properties(q.device).total_memory <= 96 * 1024**3:
+        row_bytes = q.shape[1] * q.shape[2] * q.element_size()
+        return min(q.shape[0], _PREFILL_OUTPUT_TILE_BYTES // row_bytes)
+    return q.shape[0]
+
+
+def _write_prefill_tile(q, kv, dense, lengths, columns, scale, sink, output, provider):
+    if lengths is None:
+        selectors = dense.clone()
+    else:
+        selectors = torch.where(columns[None, None, :] < lengths[:, None, None], dense, -1)
+    result, _, _ = provider(q, kv, selectors, scale, 512, sink, lengths)
+    output.copy_(result)
 
 
 def try_prefill(q, kv, indices, topk_length, scale, head_dim, nope_head_dim,
@@ -59,14 +77,23 @@ def try_prefill(q, kv, indices, topk_length, scale, head_dim, nope_head_dim,
         return False
 
     dense = indices.reshape(q.shape[0], 1, -1)
-    if topk_length is None:
-        dense = dense.clone()
-    else:
-        columns = torch.arange(dense.shape[-1], device=q.device)
-        dense = torch.where(columns[None, None, :] < topk_length[:, None, None],
-                            dense, -1)
+    columns = None if topk_length is None else torch.arange(dense.shape[-1], device=q.device)
     sink = None if attn_sink is None else attn_sink[:q.shape[1]].contiguous()
-    result, _, _ = provider(q, kv, dense, scale, 512, sink,
-                           None if topk_length is None else topk_length.contiguous())
-    output.copy_(result)
+    tile_rows = _prefill_tile_rows(q)
+    start = 0
+    while start < q.shape[0]:
+        end = min(start + tile_rows, q.shape[0])
+        rows = slice(start, end)
+        lengths = None if topk_length is None else topk_length[rows].contiguous()
+        # The vendor ABI allocates an output. Smaller independent Q tiles
+        # allow a retry without changing the batch or writing any other row.
+        try:
+            _write_prefill_tile(q[rows], kv, dense[rows], lengths, columns,
+                                scale, sink, output[rows], provider)
+        except torch.OutOfMemoryError:
+            if end - start <= _MIN_RETRY_TILE_ROWS:
+                raise
+            tile_rows = max(_MIN_RETRY_TILE_ROWS, (end - start) // 2)
+        else:
+            start = end
     return True

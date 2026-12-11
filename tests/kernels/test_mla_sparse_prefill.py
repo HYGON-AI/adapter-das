@@ -97,6 +97,42 @@ def test_cpu_preparation_contract(monkeypatch, rows, heads, lengths):
 
 
 @pytest.mark.parametrize('lengths', [False, True])
+def test_tiled_prefill_preserves_attention_and_selector_order(monkeypatch, lengths):
+    monkeypatch.setattr(kernel, '_supported_device', lambda q: True)
+    monkeypatch.setattr(kernel, '_prefill_tile_rows', lambda q: 2)
+    a = inputs(rows=5, lengths=lengths)
+    original = a['indices'].clone()
+    sizes = []
+
+    def provider(q, *args):
+        sizes.append(q.shape[0])
+        return vector_provider(q, *args)
+
+    assert kernel.try_prefill(**a, provider=provider)
+    assert sizes == [2, 2, 1]
+    assert_numerics(a['output'], reference(a))
+    assert torch.equal(a['indices'], original)
+
+
+
+def test_prefill_retries_smaller_tiles_on_vendor_oom(monkeypatch):
+    monkeypatch.setattr(kernel, '_supported_device', lambda q: True)
+    monkeypatch.setattr(kernel, '_MIN_RETRY_TILE_ROWS', 2)
+    a = inputs(rows=5)
+    sizes = []
+
+    def provider(q, *args):
+        sizes.append(q.shape[0])
+        if q.shape[0] > 2:
+            raise torch.OutOfMemoryError("provider output does not fit")
+        return vector_provider(q, *args)
+
+    assert kernel.try_prefill(**a, provider=provider)
+    assert sizes == [5, 2, 2, 1]
+    assert_numerics(a['output'], reference(a))
+
+
+@pytest.mark.parametrize('lengths', [False, True])
 def test_caller_indices_protected_from_vendor_sort(monkeypatch, lengths):
     monkeypatch.setattr(kernel, '_supported_device', lambda q: True)
     a = inputs(lengths=lengths)

@@ -49,6 +49,17 @@
     独立广播布局及残差/归一化中间 dtype 舍入。
 - 原许可声明保留；这些移植不声明 NVIDIA CUDA 输出逐位一致，当前状态为 candidate。
 
+### SGLang diffusion FA2 bridge (Apache-2.0)
+
+- Source: SGLang commit `baa9befa381511cd4d56f83980951e5a45fffc6d`,
+  `python/sglang/multimodal_gen/runtime/layers/attention/backends/flash_attn_2.py`.
+  The source file credits [FastVideo](https://github.com/hao-ai-lab/FastVideo).
+- Port lineage: `sglang-das` commit `d76d3f185d95025e63aad11ee3f65abe4b78f37e`,
+  at the same source path. Adapter main PR #187 adapted the DTK calls to the SGLang
+  FA and FA2 backend classes.
+- Local file: `hcu_adapter/bridges/sglang_diffusion_fa2.py`. The inherited
+  FastVideo attribution and Apache-2.0 SPDX identifier are preserved.
+
 ## 2. HYGON 内部仓库移植（同集团血缘，非外部第三方）
 
 > 这些来源属 HYGON 团队自有仓库，无外部许可证义务；为满足来源可追溯

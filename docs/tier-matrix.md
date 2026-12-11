@@ -618,6 +618,16 @@ triton 编译期 PDL 指令剥离（行为还原：gfx936 无 griddepcontrol）
 
 路由变量：（auto）
 
+## sglang_fused_qk_pdl
+
+Disable the SGLang fused QK PDL launch hint on HIP.
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| disabled | candidate Preserves the fused QK computation a |
+
+路由变量：（auto）
+
 ## triton_libdevice
 
 triton extra.cuda libdevice -> hip/OCML 重定向（is_cuda 语义选路修正）

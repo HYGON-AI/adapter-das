@@ -29,12 +29,10 @@ _SCORING_MODES = {
 def _compute_expert_score(x, SCORING_MODE: tl.constexpr):
     if SCORING_MODE == 0:
         return tl.sigmoid(x)
-    # Numerically stable softplus(x) = max(x, 0) + log1p(exp(-|x|)) using
-    # Kahan's exact log1p identity (zero OCML calls, exact even at x = -35..+35).
-    z = tl.exp(-tl.abs(x))
-    u = 1.0 + z
-    corr = tl.where(u == 1.0, z, (z * tl.log(u)) / (u - 1.0))
-    return tl.sqrt(tl.maximum(x, 0.0) + corr)
+    # Match Core's beta=1, threshold=20 FP32 expression, including the
+    # rounding of 1 + exp(x). Retaining sub-ULP scores changes Top-K ties.
+    softplus = tl.where(x > 20.0, x, tl.log(1.0 + tl.exp(x)))
+    return tl.sqrt(softplus)
 
 
 @triton.jit

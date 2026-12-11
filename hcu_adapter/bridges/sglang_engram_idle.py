@@ -35,6 +35,8 @@ def install():
         mechanism=registry.MECH_SEAM,
         detail="SGLang padded IDLE hashes without reading or committing request history",
     )
-    logging.getLogger("hcu.adapter").warning(
+    # install confirmation: INFO per the startup-log policy (governance §4);
+    # the hook shows up in the per-op runtime table as platform_detect
+    logging.getLogger("hcu.adapter").info(
         "HCU adapter: Engram padded-IDLE compatibility hook registered"
     )

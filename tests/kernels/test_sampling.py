@@ -70,7 +70,8 @@ def test_flashinfer_renorm_graph_replay_uses_fresh_probs_and_parameters(kind):
     probs.copy_(torch.tensor([[0.125, 0.5, 0.25, 0.125]], device="cuda"))
     parameter.fill_(1 if kind == "k" else 0.4)
     graph.replay()
-    torch.testing.assert_close(actual, torch.tensor([[0, 1, 0, 0]], device="cuda"))
+    # float expectation: assert_close also requires the kernel's float32 dtype
+    torch.testing.assert_close(actual, torch.tensor([[0.0, 1.0, 0.0, 0.0]], device="cuda"))
 
 
 @pytest.fixture(params=["cpu", "cuda"])

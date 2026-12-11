@@ -296,6 +296,16 @@ BACKEND_CATALOG = {
             "stock": {"status": "candidate", "note": "Explicit startup comparison: preserve unfused prefill and original static selector"},
         },
     },
+    "vllm_tokenizer_aliases": {
+        "var": None,
+        "summary": "Preserve upstream tokenizer selection for the Hygon DeepSeek 70B W8A8 mirror",
+        "backends": {
+            "upstream-checkpoint-aliases": {
+                "status": "candidate",
+                "note": "Transformers 5.16.1 to 5.20.x checkpoint allowlist and config-reader provenance; AutoTokenizer, Core and checkpoint unchanged; full model gates pending",
+            },
+        },
+    },
     "vllm_minimax_m3_sparse_decode": {
         "var": None, "summary": "M3 HCU one-stage sparse decode launch",
         "backends": {"native-one-stage": {"status": "candidate",

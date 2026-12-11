@@ -5,6 +5,15 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 # hcu-sglang-adapter 开发规约
 
+DeepSeek-R1-Distill-Llama-70B W8A8 的干净 Core 迁移先读
+[checkpoint 镜像别名](references/deepseek-llama70b-tokenizer-aliases.md)。
+优先扩展已有上游 checkpoint 选位，不全局替换 HF tokenizer 类，不改权重元数据。
+
+该模型的 gfx938 dense INT8 特性见
+[选择性迁移及 Graph/handle 边界](references/deepseek-llama70b-int8.md)。
+只带入已核对的 provider/调用链和回归。更新现有 PR 的主线基线时，保留上游
+已合入的 provider、生命周期和测试，不以旧模型验证结果替代合并后的运行时验收。
+
 vLLM 0.33 的 LL BF16 CuteDSL router kernel 只具备 CUDA 后端资格。旧 Core 的独立预热入口可能因 HCU 的 capability 和可导入的 CUDA 绑定包误选该 JIT。宿主兼容在 `bridges/vllm_cutedsl_router.py` 收口，只修正已核对函数的可用性，保留 cached callable aliases，不修改共享 vendor cache、全局设备能力或其他 warmup。未知/已修复接口保留 Core 原实现，真实 Qwen3 MoE FULL_AND_PIECEWISE 四门用于验收。
 
 vLLM 0.33 的 HCU Sleep 兼容逻辑位于 `bridges/vllm_sleep.py`，由 Adapter

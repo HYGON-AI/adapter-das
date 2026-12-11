@@ -137,6 +137,8 @@
   "tests/adapter/test_upstream_diff.py",
   "tests/adapter/test_upstream_source.py",
   "tests/adapter/test_vllm_mhc_bridge.py",
+  "tests/adapter/test_vllm_scaled_mm_bridge.py",
+  "tests/adapter/test_vllm_scaled_mm_failed_shapes.py",
   "tests/adapter/test_wna16_channel_moe.py",
   "tests/adapter/test_zero_fallback.py",
   "tests/kernels/test_aot_contract_activation.py",
@@ -174,6 +176,7 @@
   "tests/vendor/test_flash_attn.py"
  ],
  "gpu": {
+  "tests/adapter/test_tokenizer_alias_bridge.py": "requires pinned Transformers/tokenizers absent from the minimal CPU suite; executed without GPUs in the dedicated adapter-cpu tokenizer-aliases job",
   "tests/kernels/test_mla_native_plan_dynamic.py": "needs gfx938 and installed FlashMLA; exercises device scheduling and attention",
   "tests/adapter/test_ct_w4a8_real_loader.py": "no card: every test skips without a device",
   "tests/adapter/test_diffusion_allreduce_policy.py": "needs the host package 'sglang' (absent from the CPU job)",
@@ -225,8 +228,6 @@
   "tests/adapter/test_vllm_required_env.py": "no card: every test skips without a device",
   "tests/adapter/test_vllm_required_startup.py": "no card: every test skips without a device",
   "tests/adapter/test_vllm_runtime_abi.py": "no card: every test skips without a device",
-  "tests/adapter/test_vllm_scaled_mm_bridge.py": "no card: every test skips without a device",
-  "tests/adapter/test_vllm_scaled_mm_failed_shapes.py": "no card: every test skips without a device",
   "tests/adapter/test_vllm_sparse_indexer_bridge.py": "no card: every test skips without a device",
   "tests/kernels/hisparse/test_dfly_shape.py": "no card: every test skips without a device",
   "tests/kernels/hisparse/test_native.py": "no card: every test skips without a device",

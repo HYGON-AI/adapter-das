@@ -34,7 +34,11 @@ _EXTRA_VLLM_FILES = {"test_model_mutation.py"}
 
 # Offline mock suites under the test_vllm_ prefix that require neither a live
 # vllm package nor a CUDA device and run in the CPU contracts job.
-_OFFLINE_VLLM_CPU_FILES = {"test_vllm_mhc_bridge.py"}
+_OFFLINE_VLLM_CPU_FILES = {
+    "test_vllm_mhc_bridge.py",
+    "test_vllm_scaled_mm_bridge.py",
+    "test_vllm_scaled_mm_failed_shapes.py",
+}
 
 # CPU oracle suites that rerun themselves via _cpu_process when a host
 # is loaded in the session process.

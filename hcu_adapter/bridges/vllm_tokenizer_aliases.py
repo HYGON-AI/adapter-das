@@ -86,18 +86,27 @@ def install() -> bool:
         target="transformers.models.auto.tokenization_auto.MODEL_IDS_TO_TOKENIZERS_BACKEND",
         mechanism=registry.MECH_SEAM,
         source=__name__,
-        detail="Exact Hygon 70B W8A8 tokenizer argument and local paths, independent of config identity; local provenance retained before case folding; AutoTokenizer unchanged",
+        detail="Exact Hygon 70B W8A8 effective tokenizer directory, including cwd and subfolder, independent of config identity; local provenance retained before case folding; AutoTokenizer unchanged",
     )
     if _config_loader is None:
         @wraps(original)
         def read_config(pretrained_model_name_or_path, *args, **kwargs):
             _tokenizer_checkpoint.set(None)
             config = original(pretrained_model_name_or_path, *args, **kwargs)
+            name = str(pretrained_model_name_or_path)
+            subfolder = kwargs.get("subfolder", "")
+            if subfolder:
+                name = posixpath.join(name, subfolder)
             try:
-                local = Path(pretrained_model_name_or_path).is_dir()
+                directory = Path(pretrained_model_name_or_path)
+                local = directory.is_dir()
+                if local:
+                    directory = directory / subfolder
+                    name = str(directory.absolute())
+                    local = directory.is_dir()
             except OSError:
                 local = False
-            _tokenizer_checkpoint.set((str(pretrained_model_name_or_path), local))
+            _tokenizer_checkpoint.set((name, local))
             return config
 
         _config_loader = original, read_config

@@ -1,5 +1,24 @@
 # DeepSeek 70B W8A8: tokenizer mirror identity
 
+## Effective-directory review follow-up — 2026-12-11
+
+For an existing local tokenizer root, derive the identity from the absolute
+directory actually read, including `subfolder`, before case folding. Passing
+the target directory, changing into it and passing `.`, or passing its parent
+with `subfolder=<checkpoint-name>` must select the same ByteLevel backend,
+token IDs and whitespace/Unicode decoding. Do not infer identity from the
+parent directory or a reused config. An ordinary child of the target directory
+must retain the upstream Llama backend and batch padding behavior. A nonempty
+Hub subfolder must not inherit its parent repository's audited root identity.
+
+The original loader still receives the unmodified arguments. Only alias
+matching uses the effective directory; upstream patterns, trusted remote-code
+precedence, version bounds and ownership checks remain unchanged. Probe local
+existence before case folding and do not change the process working directory
+inside the bridge. Real offline AutoTokenizer regressions cover relative and
+absolute parents, `.`, explicit configs and ordinary local/Hub children.
+These CPU checks do not requalify model serving or full HumanEval accuracy.
+
 ## Explicit-config identity review follow-up
 
 The audited mirror aliases must match the actual tokenizer argument, not

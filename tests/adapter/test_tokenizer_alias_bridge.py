@@ -49,7 +49,7 @@ def checkpoint(tmp_path):
 
 @pytest.mark.parametrize("path_kind", [
     "absolute", "basename", "dot-relative", "trailing-slash", "trailing-dot",
-    "dot-relative-trailing-dot",
+    "dot-relative-trailing-dot", "cwd-dot",
 ])
 @pytest.mark.parametrize("text", [
     "hello world\n中文 café", "def answer():\n    return 42\n", "  two  spaces\tand\n\nlines",
@@ -63,12 +63,67 @@ def test_mirrored_bytelevel_checkpoint_preserves_ids_and_text(checkpoint, text, 
         "trailing-slash": str(checkpoint) + "/",
         "trailing-dot": str(checkpoint) + "/.",
         "dot-relative-trailing-dot": "./" + checkpoint.name + "/./",
+        "cwd-dot": ".",
     }[path_kind]
+    if path_kind == "cwd-dot":
+        monkeypatch.chdir(checkpoint)
     bridge.install()
     actual = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
     expected_ids = reference.encode(text, add_special_tokens=False)
     assert actual.encode(text, add_special_tokens=False) == expected_ids
     assert actual.decode(expected_ids) == text
+
+
+@pytest.mark.parametrize("source", ["absolute-parent", "relative-parent", "cwd-parent"])
+@pytest.mark.parametrize("explicit_config", [False, True])
+@pytest.mark.parametrize("text", [
+    "hello world\n中文 café", "def answer():\n    return 42\n", "  two  spaces\tand\n\nlines",
+])
+def test_local_subfolder_preserves_bytelevel_routing(
+    checkpoint, monkeypatch, source, explicit_config, text,
+):
+    reference = TokenizersBackend.from_pretrained(checkpoint, local_files_only=True)
+    monkeypatch.chdir(checkpoint.parent)
+    root = {
+        "absolute-parent": str(checkpoint.parent),
+        "relative-parent": "../" + checkpoint.parent.name,
+        "cwd-parent": ".",
+    }[source]
+    kwargs = {"config": LlamaConfig()} if explicit_config else {}
+    bridge.install()
+    actual = AutoTokenizer.from_pretrained(
+        root, subfolder=checkpoint.name, local_files_only=True, **kwargs,
+    )
+    expected_ids = reference.encode(text, add_special_tokens=False)
+    assert type(actual) is type(reference)
+    assert actual.encode(text, add_special_tokens=False) == expected_ids
+    assert actual.decode(expected_ids) == text
+
+
+@pytest.mark.parametrize("source", ["absolute", "cwd-dot"])
+@pytest.mark.parametrize("explicit_config", [False, True])
+def test_ordinary_subfolder_does_not_inherit_target_identity(
+    checkpoint, monkeypatch, source, explicit_config,
+):
+    child = checkpoint / "ordinary-llama"
+    shutil.copytree(checkpoint, child)
+    reference = AutoTokenizer.from_pretrained(child, local_files_only=True)
+    kwargs = ({"config": AutoConfig.from_pretrained(checkpoint, local_files_only=True)}
+              if explicit_config else {})
+    monkeypatch.chdir(checkpoint)
+    bridge.install()
+    actual = AutoTokenizer.from_pretrained(
+        str(checkpoint) if source == "absolute" else ".",
+        subfolder=child.name, local_files_only=True, **kwargs,
+    )
+    text = "hello world\n中文 café"
+    expected_ids = reference.encode(text, add_special_tokens=False)
+    assert type(actual) is type(reference)
+    assert actual.encode(text, add_special_tokens=False) == expected_ids
+    assert actual.decode(expected_ids) == reference.decode(expected_ids)
+    assert actual.padding_side == reference.padding_side
+    actual.pad_token = reference.pad_token = "!"
+    assert actual(["a", text], padding=True) == reference(["a", text], padding=True)
 
 
 @pytest.fixture
@@ -116,6 +171,23 @@ def test_exact_hygon_hub_id_preserves_bytelevel_routing(checkpoint, hub_checkpoi
     expected_ids = reference.encode(text, add_special_tokens=False)
     assert actual.encode(text, add_special_tokens=False) == expected_ids
     assert actual.decode(expected_ids) == text
+
+
+def test_ordinary_hub_subfolder_does_not_inherit_target_identity(checkpoint, hub_checkpoint):
+    cache, snapshot = hub_checkpoint
+    child = snapshot / "ordinary-llama"
+    shutil.copytree(checkpoint, child)
+    kwargs = {"cache_dir": cache, "local_files_only": True, "subfolder": child.name}
+    name = "hygon/" + checkpoint.name
+    reference = AutoTokenizer.from_pretrained(name, **kwargs)
+    bridge.install()
+    actual = AutoTokenizer.from_pretrained(name, **kwargs)
+    text = "hello world\n中文 café"
+    expected_ids = reference.encode(text, add_special_tokens=False)
+    assert type(actual) is type(reference)
+    assert actual.encode(text, add_special_tokens=False) == expected_ids
+    assert actual.decode(expected_ids) == reference.decode(expected_ids)
+    assert actual.padding_side == reference.padding_side
 
 
 def test_local_checkpoint_with_reused_config_preserves_bytelevel_routing(checkpoint):

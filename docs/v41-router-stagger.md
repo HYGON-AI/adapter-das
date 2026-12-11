@@ -53,3 +53,17 @@ Equal scores select lower expert IDs. Padding, correction/vision bias, index
 dtype, renormalization and routed scaling remain explicit provider arguments.
 The companion Plugin owns admission and exact native fallback; the provider
 does not install a process-global Core wrapper.
+
+## TRA-121 review synchronization (2026-12-11)
+
+The fused provider admits FP32 logits with `sqrtsoftplus` only. Sigmoid, BF16
+and FP16 logits use the caller's native fallback. Selection sanitizes NaN
+scores/biases and tracks already selected experts separately, ensuring six
+unique expert IDs even when all remaining candidates equal negative infinity.
+The qualified projection traversal and row domain above are unchanged.
+
+Source: `d794ff7fe0fcf3babfecd7b4797b8da98eb23860`. CPU contracts: 39 passed,
+65 device cases skipped. Ten executions of the production Triton kernel in
+CPU interpreter mode matched an independent reference for FP32 underflow,
+NaN, negative-infinite bias, vision/padding and both renormalization modes.
+Interpreter results do not establish gfx938, Graph or model qualification.

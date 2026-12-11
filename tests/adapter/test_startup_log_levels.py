@@ -75,7 +75,7 @@ PER_PROCESS = {
     "registry.py log_summary HCU adapter runtime: catalog ops on upst",
     "registry.py log_summary HCU adapter runtime: no ops installed (p",
     "_base.py __mro_entries__ HCU adapter: '%s' missing from %s -- sub",
-    "aiter_moe.py try_aiter_fused_moe HCU aiter moe: no tuned config for E=%d ",
+    "aiter_moe.py try_aiter_fused_moe HCU aiter moe: no validated ASM/moe_c co",
     "aiter_moe.py try_aiter_fused_moe HCU_FUSED_MOE_IMPL=aiter but shape %s ha",
     "ar_norm_aiter.py _install_dispatch [HCU ar+norm] fused kernel declined; usi",
     "bridges/sglang.py install HCU DeepGEMM bridge: wrapper re-import s",

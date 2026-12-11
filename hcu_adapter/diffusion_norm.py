@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
+from functools import wraps
 from importlib import import_module
 
 from . import registry
@@ -45,7 +46,7 @@ def _install_layernorm_modulate(library):
 
     upstream = "sglang.kernels.kda_kernels.layernorm_modulate_triton"
     try:
-        import_module(upstream)
+        module = import_module(upstream)
     except ModuleNotFoundError as exc:
         if exc.name and (exc.name == upstream or upstream.startswith(exc.name + ".")):
             return
@@ -58,3 +59,23 @@ def _install_layernorm_modulate(library):
         target=f"sglang::{op_name}/CUDA", mechanism=registry.MECH_SEAM,
         detail="BF16 modulation on HCU with the upstream schema and exactness gates",
     )
+    original = getattr(module, "fused_layernorm_modulate_raw", None)
+    if original is None:
+        return
+
+    from sglang.srt.plugins.hook_registry import _propagate_patch
+
+    @wraps(original)
+    def direct(x, scale, shift, eps):
+        if x.is_cuda:
+            return fused_layernorm_modulate(x, scale, shift, eps)
+        return original(x, scale, shift, eps)
+
+    registry.register(
+        "diffusion_layernorm_modulate", direct,
+        target=upstream + ".fused_layernorm_modulate_raw",
+        mechanism=registry.MECH_REBIND,
+        detail="Eager and custom-op callers use the same HCU launcher and upstream exactness gates",
+    )
+    module.fused_layernorm_modulate_raw = direct
+    _propagate_patch(original, direct, module)

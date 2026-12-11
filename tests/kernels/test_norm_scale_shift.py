@@ -103,13 +103,15 @@ gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires HCU")
 @pytest.mark.parametrize("hidden,batch,tokens,with_shift", [
     (4096, 1, 4096, False), (4096, 1, 4096, True),
     (4096, 2, 17, False), (4096, 2, 17, True),
+    (3072, 2, 17, True), (2248, 2, 17, True),
     (4, 2, 65, True), (128, 1, 129, False), (1028, 2, 65, True),
     (2240, 2, 65, False), (8188, 2, 65, True), (8192, 1, 129, False),
 ])
 @pytest.mark.parametrize("seed", [73, 74])
 def test_bf16_layernorm_modulate_matches_torch(hidden, batch, tokens, with_shift, seed):
-    if not getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").startswith("gfx936"):
-        pytest.skip("requires gfx936")
+    arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0]
+    if arch not in ("gfx936", "gfx938"):
+        pytest.skip("requires gfx936 or gfx938")
     torch.manual_seed(seed)
     x = torch.randn(batch, tokens, hidden, device="cuda", dtype=torch.bfloat16)
     packed = torch.randn(batch, 4 * hidden, device=x.device, dtype=x.dtype)

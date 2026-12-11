@@ -100,3 +100,65 @@ def test_residual_custom_op_preserves_alias_schema_fake_and_consumer():
         outputs = cached(fake,fake,None,None,None,mod,mod,'layer')
         assert len(outputs)==2
         for output in outputs: assert output.shape==fake.shape and output.dtype==fake.dtype
+
+
+@gpu
+def test_gfx938_flux2_raw_alias_uses_exact_hcu_fusion():
+    from hcu_adapter import hcu_env
+    from sglang.kernels.kda_kernels import layernorm_modulate_triton as upstream
+    from sglang.kernels.ops import diffusion as public_ops
+    from sglang.multimodal_gen.runtime.models.dits import flux_2
+
+    if hcu_env.arch_name() != "gfx938":
+        pytest.skip("requires gfx938")
+
+    diffusion_norm.install()
+    raw = upstream.fused_layernorm_modulate_raw
+    assert raw.__module__ == upstream.__name__
+    assert hasattr(raw, "__wrapped__")
+    assert flux_2.fused_layernorm_modulate_raw is raw
+    assert public_ops.fused_layernorm_modulate_raw is raw
+    norm = torch.nn.LayerNorm(4096, eps=1e-6, elementwise_affine=False).cuda()
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    for tokens in (512, 4096, 4608):
+        x = torch.randn(
+            (1, tokens, 4096), device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+        modulation = torch.randn(
+            (1, 2, 4096), device="cuda", dtype=x.dtype, generator=generator
+        ) * 0.1
+        scale, shift = modulation.split(1, dim=1)
+        reference = norm(x) * (1 + scale) + shift
+        assert torch.equal(flux_2._flux2_norm_modulate(norm, x, scale, shift), reference)
+        assert not flux_2._FLUX2_LN_MOD.disabled
+        signature = (x.dtype, x.device, 1, 4096, 1, 4096, 4096, norm.eps)
+        assert signature in flux_2._FLUX2_LN_MOD_SIGS
+
+
+@gpu
+def test_qwen_image_norm_out_uses_shared_layernorm_modulate():
+    from hcu_adapter import hcu_env
+    from sglang.kernels.kda_kernels import layernorm_modulate_triton as upstream
+    from sglang.multimodal_gen.configs.models.dits.qwenimage import QwenImageArchConfig
+    from sglang.multimodal_gen.runtime.models.dits import qwen_image
+
+    if hcu_env.arch_name() not in ("gfx936", "gfx938"):
+        pytest.skip("requires gfx936 or gfx938")
+
+    diffusion_norm.install()
+    assert qwen_image.fused_layernorm_modulate_raw is upstream.fused_layernorm_modulate_raw
+    hidden = QwenImageArchConfig().hidden_size
+    layer = qwen_image.AdaLayerNormContinuous(hidden, hidden, elementwise_affine=False, eps=1e-6)
+    layer = layer.to(device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(2, 17, hidden, device="cuda", dtype=torch.bfloat16)
+    conditioning = torch.randn(2, hidden, device=x.device, dtype=x.dtype)
+    scale, shift = layer.linear(layer.silu(conditioning)).chunk(2, dim=1)
+    reference = layer.norm(x) * (1 + scale[:, None]) + shift[:, None]
+
+    with patch.object(upstream, "_layernorm_modulate_kernel", None):
+        eager = qwen_image._qwen_norm_out(layer, x, conditioning)
+        custom_op = torch.ops.sglang.triton_fused_layernorm_modulate(x, scale, shift, layer.norm.eps)
+    assert torch.equal(eager, reference)
+    assert torch.equal(custom_op, reference)
+    signature = (x.dtype, x.device, 2, hidden, 1, scale.stride(0), shift.stride(0), layer.norm.eps)
+    assert signature in qwen_image._QWEN_NORM_OUT_SIGS

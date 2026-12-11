@@ -343,7 +343,7 @@ Diffusion BF16 LayerNorm modulation; HCU CUDA dispatch
 
 | 档位 | 状态 / 备注 |
 |---|---|
-| triton | candidate HIP D divisible by 4, up to 8192; gf |
+| triton | candidate gfx936/gfx938 full-tile 16B loads |
 | emu | candidate Torch BF16 LayerNorm and modulation  |
 
 路由变量：（auto）

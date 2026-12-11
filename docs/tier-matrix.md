@@ -1908,3 +1908,11 @@ deepinfer._C
 
 路由变量：（auto）
 
+
+## MiniMax-H3 gfx936 diffusion
+
+在 SGLang 0.5.22 的 diffusion OOT 平台入口启用 gfx936 适配。FA 保留 SGLang 的 FA 标识，packed varlen 由 DTK FA2 处理。显式 FA2 使用 DTK 的 dense 和 varlen 接口。DTK FA2 不可用或被 `vendor_fa` 关闭时，FA 走上游回退，显式 FA2 返回诊断。
+
+FP32 numerics 绑定要求所有可见 HIP 设备均为 gfx936。DiT fused QK Norm + RoPE 通过 adapter 私有 JIT staging 做 HIP 编译兼容处理。standalone RoPE 由上游通用入口处理。
+
+Sol-Attn 为显式选择的后端，需要安装 `sol-attn-das` 和 DTK FlashAttention。稀疏步用 DAS，调度中的 dense 步或层用 DTK FA2。现有 FA 选择无需额外安装 Sol-Attn DAS。

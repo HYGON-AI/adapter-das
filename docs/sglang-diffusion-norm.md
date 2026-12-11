@@ -48,6 +48,28 @@ FP8 量化及其输出接口尚未迁移，不能将此 kernel 当成完整的 F
 再用独立 Torch 运算验证各模式的精确输出；归约精度由原数值测试单独验证。
 覆盖 4096/5120 hidden、无 shift、奇数 token 及变输入 Graph replay。
 
+## BF16 LayerNorm 与 modulation 的通用入口
+
+HIP 上的 `fused_layernorm_modulate_raw` 和 `sglang::triton_fused_layernorm_modulate`
+共用 HCU launcher。Adapter 更新 SGLang 已缓存的 eager 函数别名。形状
+仍接受连续 BF16 `[B, T, D]`，D 为 4 的倍数且不超过 8192。调用方继续
+使用各自的逐元素校验和回退。
+
+gfx936 和 gfx938 上输入按 16 B 对齐且 D 为 1024 的倍数时，第一遍每次读取 8 个
+BF16，拆成两组 4 元素，分别更新原有 Welford 状态并沿用原归约顺序。
+其他宽度沿用每组 4 元素的 Triton 路径。Sana 的 D=2240 等带尾块形状
+在成对读取的试验中增加了寄存器溢出，单算子延迟上升约 4%。
+Qwen-Image 的 D=3072 已通过真实 `norm_out` 路径及 custom op 对拍。
+
+nmz15 上的 12 组算子输入与本机 PyTorch 逐元素一致。FLUX.2 Klein 9B
+BF16 与官方 FP8 权重均通过 CUDA 入口自动发现 `HcuDiffusionPlatform`，
+完成 1024×1024、4 步生成。FP8 请求的两步采样 trace 记录了 185 次
+`_layernorm_modulate_kernel` GPU 调用。本次移植覆盖 BF16 激活的
+LayerNorm 与 modulation。带 FP8 量化输出的融合是独立入口。
+
+D=4096 时，在 BW1100 上预热后交替测量两种实现，512、4096、4608 token 的
+单算子延迟降低 0.57%–1.95%，覆盖复用同一组和轮换八组缓冲区。
+
 ## Qwen-Image 2.1 的 Q/K RMSNorm 与 complex RoPE
 
 从 `sglang-hygon-plugin` 复用 HIP JIT kernel，源码见

@@ -165,6 +165,7 @@ if HAS_TRITON:
         HAS_SHIFT: tl.constexpr = True,
         POST_OP: tl.constexpr = "bf16_modulate",
         BF16_ATEN_M2: tl.constexpr = False,
+        WIDE_X_LOAD: tl.constexpr = False,
     ):
 
         tl.static_assert(
@@ -187,13 +188,28 @@ if HAS_TRITON:
         # pass 1: per-"thread" serial Welford in the 256-thread HCU element order.
         # Out-of-range rows compute garbage that is never stored.
         for i in tl.static_range(((D + THREADS * 4 - 1) // (THREADS * 4))):
-            cols = i * THREADS * 4 + lanes[:, None] * 4 + tl.arange(0, 4)[None, :]
             if (i + 1) * THREADS * 4 <= D:
-                x4 = tl.load(
-                    x_ptr + row_base[:, None, None] + cols[None, :, :],
-                    mask=row_mask[:, None, None],
-                    other=0.0,
-                ).to(tl.float32)
+                if WIDE_X_LOAD:
+                    # Load two adjacent vec4 groups together while preserving
+                    # their independent Welford states and reduction order.
+                    cols8 = (
+                        i * THREADS * 4
+                        + tl.arange(0, THREADS // 2)[:, None] * 8
+                        + tl.arange(0, 8)[None, :]
+                    )
+                    x8 = tl.load(
+                        x_ptr + row_base[:, None, None] + cols8[None, :, :],
+                        mask=row_mask[:, None, None],
+                        other=0.0,
+                    )
+                    x4 = tl.reshape(x8, (ROWS, THREADS, 4), can_reorder=False).to(tl.float32)
+                else:
+                    cols = i * THREADS * 4 + lanes[:, None] * 4 + tl.arange(0, 4)[None, :]
+                    x4 = tl.load(
+                        x_ptr + row_base[:, None, None] + cols[None, :, :],
+                        mask=row_mask[:, None, None],
+                        other=0.0,
+                    ).to(tl.float32)
                 mean, m2, cnt = _push_vec4(
                     x4, mean, m2, cnt, row_mask, ROWS, THREADS, MASKED=False,
                     BF16_ATEN_M2=BF16_ATEN_M2,
@@ -202,6 +218,7 @@ if HAS_TRITON:
                 # partial tail chunk: logical threads whose vector
                 # index i*THREADS+t reaches N/4 skip the iteration, leaving their
                 # Welford state untouched.
+                cols = i * THREADS * 4 + lanes[:, None] * 4 + tl.arange(0, 4)[None, :]
                 vec_valid = (i * THREADS + lanes < D // 4)[None, :]
                 x4 = tl.load(
                     x_ptr + row_base[:, None, None] + cols[None, :, :],
@@ -353,12 +370,18 @@ def fused_layernorm_modulate(
     ):
         output = torch.empty_like(x)
         rows = 2
+        # Pair vec4 loads only for complete 256-lane reduction tiles.
+        # Partial tiles generate additional register spills with paired loads.
+        wide_x_load = hidden % (256 * 4) == 0 and torch.cuda.get_device_properties(
+            x.device
+        ).gcnArchName.split(":", 1)[0] in ("gfx936", "gfx938")
         with torch.cuda.device(x.device):
             _layernorm_modulate_kernel[(triton.cdiv(batch * tokens, rows),)](
                 output, x, scale, shift, tokens, batch * tokens,
                 scale.stride(0) if batch > 1 else hidden, eps,
                 D=hidden, ROWS=rows, HAS_SHIFT=shift is not None,
                 POST_OP="bf16_modulate", BF16_ATEN_M2=True,
+                WIDE_X_LOAD=wide_x_load,
                 num_warps=4, enable_fp_fusion=False,
             )
         return output

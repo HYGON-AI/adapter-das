@@ -495,7 +495,7 @@ BACKEND_CATALOG = {
         "var": None,
         "summary": "Diffusion BF16 LayerNorm modulation; HCU CUDA dispatch",
         "backends": {
-            "triton": {"status": "candidate", "note": "HIP D divisible by 4, up to 8192; gfx936 width sweep"},
+            "triton": {"status": "candidate", "note": "gfx936/gfx938 full-tile 16B loads"},
             "emu": {"status": "candidate", "note": "Torch BF16 LayerNorm and modulation fallback"},
         },
     },

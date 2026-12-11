@@ -30,6 +30,10 @@ def test_activation_requires_actual_supported_hip_identity(detection, monkeypatc
     assert diffusion.platform_plugin() == diffusion._PLATFORM_CLASS
     assert not caplog.records
 
+    monkeypatch.setattr(diffusion.hcu_env, 'arch_name', lambda: 'gfx938')
+    assert diffusion.platform_plugin() == diffusion._PLATFORM_CLASS
+    assert not caplog.records
+
     monkeypatch.setattr(diffusion.hcu_env, 'arch_name', lambda: 'gfx950')
     assert diffusion.platform_plugin() is None
     [(name, level, message)] = caplog.record_tuples

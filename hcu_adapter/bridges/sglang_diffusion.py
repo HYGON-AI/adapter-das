@@ -5,7 +5,7 @@ from hcu_adapter import hcu_env
 
 _PLATFORM_CLASS = 'hcu_adapter.bridges.sglang.HcuDiffusionPlatform'
 _PLATFORM_TYPE = None
-_SUPPORTED_ARCHES = frozenset({'gfx936'})
+_SUPPORTED_ARCHES = frozenset({'gfx936', 'gfx938'})
 
 
 # anchor-baseline(②): main@5792cf6e provides diffusion OOT platforms and NonNvmlCudaPlatform.

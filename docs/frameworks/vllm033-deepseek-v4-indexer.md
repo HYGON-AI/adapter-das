@@ -1,0 +1,91 @@
+# DeepSeek-V4 Flash C4 indexer candidate
+
+The target is genuine gfx938 with the DeepSeek-V4 Flash profile: hidden4096,
+64 indexer heads, head dimension128 and top-k512, using TP8/EP and PCP1/DCP1.
+The source-overlay serving candidate has passed the scoped model gates below.
+This is not a rebuilt installed-stack qualification or old-version equivalence.
+
+The existing Plugin-published `HcuV41SparseAttnIndexer` delegates this additional
+profile to Adapter's `features/dsa/deepseek_v4_indexer.py`. That module calls
+Core's existing `vllm::rocm_aiter_sparse_attn_indexer` operator directly. Core
+retains metadata, profiling reservations, packed-cache gathering, FP8 scoring,
+top-k selection and breakable Graph ownership. The original compressor remains
+the only K writer. No model, scheduler or indexer loop is copied, and no HCU
+architecture is disguised as CDNA. The global AITER toggle stays unchanged.
+
+Core's startup registers this operator only for its admitted architectures.
+On the exact HCU profile, Adapter registers the original Core function and fake
+implementation through `direct_register_custom_op` if absent, preserving its
+mutation schema and dispatch key. Existing registrations are not overwritten;
+the global AITER registration flag and unrelated operations are not changed.
+
+Only ratio4, FP8 source-owned K with `ue8m0` scales and quantization block128
+are admitted. FP4, candidate buffers, PCP/DCP and other topologies are refused.
+Other models retain their existing branches. The existing
+`HCU_DISABLE_OPS=vllm_sparse_indexer` switch disables this additional admission;
+disabling it after construction refuses calls rather than silently switching
+implementations. Start a fresh process after changing the switch.
+
+`tests/adapter/test_deepseek_v4_indexer.py` checks profile exclusions and exact
+argument/buffer ownership with CPU tensors and an intercepted native call.
+`test_hy4_sparse_indexer.py` checks dispatch through the actual shared base.
+Neither test claims native numerical execution.
+
+For an isolated device diagnostic, extend the existing probe with:
+
+```bash
+HIP_VISIBLE_DEVICES=7 CUDA_VISIBLE_DEVICES=7 HCU_ADAPTER_HOST=none \
+VLLM_PLUGINS=hcu_adapter VLLM_USE_BREAKABLE_CUDAGRAPH=1 \
+.venv/bin/python tests/tools/_probe_vllm_sparse_indexer.py \
+  --deepseek-v4-gfx938 --model /path/to/DeepSeek-V4-Flash-Channel-INT8-w8a8 \
+  --mtp 3 --graph --output /path/to/new-evidence
+```
+
+Run only on a verified idle card, with this Adapter/Plugin/Core selected.
+The probe loads actual checkpoint configuration, constructs official metadata,
+checks eager and changing-input Graph selections against its independent CPU
+reference, and preserves failures. Its bounded component configuration is not
+the full model's serving contract. Ragged/padded decode and aligned/packed cache
+views require separate probe runs. Keep the original full-context service and
+complete isolated HumanEval164 as independent acceptance gates, with the Core
+registered-scale loading fix and Plugin's clamped INT8 experts in the same
+runtime. Do not report a model score before those gates run.
+
+On 2026-12-11, the source-overlay native MTP3/Graph probe passed on gfx938,
+including three changed-input states with unchanged caches and stable pointers.
+The padded/unequal-MTP profile also passed; the actual metadata builder flattened
+these requests and reported `requires_padding=False`, so this is not evidence
+for Core's separate padded-weight path. CPU admission/registration/dispatch
+regressions passed 40 tests. Installed-wheel and full-model gates remain separate.
+
+The candidate pure-Python Adapter wheel also passed all 40 contracts from an
+isolated installation, with every RECORD entry and source-owned payload checked.
+It is a `0.0.1+hcu.dev0` development artifact, not a release or a native rebuild.
+The paired Core/Plugin remained source overlays in that CPU-only check; installed
+startup, device execution and model accuracy are not established by this result.
+
+Calling the registered Core indexer does not establish selection of an optimized
+AITER scorer. On gfx938 the original-command prefill used Core's PyTorch FP8 MQA
+fallback. A separate 64-client long-prefix gate exhausted memory in its full
+heads-by-queries-by-keys score intermediate (15.67 GiB allocation). The paired
+Core query-tiling candidate preserves the scorer math and scheduling limits;
+its CPU footprint/numerical gate and the subsequent real-device/Graph component
+gate passed (16 CPU, 16 GPU eager, 16 GPU Graph cases). Original-command
+service/concurrency and model revalidation remain pending. Do not replace this dependency by globally enabling
+AITER or by borrowing the V4.1 SHUFFLE decode path for C4 storage.
+
+The earlier full isolated HumanEval run reported 162/164; HumanEval/145 hit the
+unchanged 30000-token limit, so the strict all-stop acceptance gate failed.
+That pre-tiling score does not qualify the new Core candidate or establish
+old-runtime equivalence. Preserve both the score and the failed strict audit.
+
+After the paired Core workspace fix, the unchanged original serving command
+completed two shared-prefix waves of 64 clients on 2026-12-11. Both waves
+reached 64 running requests; all 128 responses completed normally, with prefix
+hit deltas of 129024 and 131072 tokens. The original workspace OOM did not recur
+in these waves. The subsequent full isolated HumanEval run passed 163/164
+(pass@1 99.390244%); all 164 requests stopped normally without truncation or
+request errors. HumanEval/145 failed its code test. These results supersede
+neither the preserved earlier failures nor the unperformed old-version,
+near-maximum-context and rebuilt installed-stack gates. The tested runtime used
+source Python over the recorded installed v0.33 native binaries.

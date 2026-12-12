@@ -5,6 +5,21 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 # hcu-sglang-adapter 开发规约
 
+DeepSeek-V4-Flash Channel INT8 的 gfx938/TP8/EP/PCP1/DCP1 C4 索引器由
+`features/dsa/deepseek_v4_indexer.py` 在已有 OOT 入口准入，直接委托 Core
+原生 FP8 算子，保留压缩器写 K、cache/gather/top-k 和 breakable Graph。
+不得伪装 CDNA、全局开启 AITER、复制调度循环或改 KV 精度绕过架构准入。
+复用 `HCU_DISABLE_OPS=vllm_sparse_indexer`；其他模型仍走原分支。
+Core 未注册该算子时，仅注册原函数、fake 和 mutation schema，不改变全局 AITER 开关。
+2026-12-11 源码覆盖的 MTP3/Graph 与 ragged 输入探针通过；后者实际为官方 flattening，
+不覆盖 requires_padding=True 的路径。隔离Adapter开发wheel的40项CPU合同门通过；
+这不是安装版整模型验收。Core入口不等于AITER评分器实际命中：64并发长提示在
+Core Torch prefill评分中间张量触发OOM；Core分块候选通过组件设备/Graph门，
+原服务64并发及完整精度重验仍待，不能以组件通过替代整模型结果。
+准入边界、回归与原生探针见 `docs/frameworks/vllm033-deepseek-v4-indexer.md`。
+新增合同文件同步登记 `tests/manifests/cpu_contracts.json`：本组依赖真实
+vLLM，按无宿主 CPU job 的边界分类，分类本身不代表设备数值通过。
+
 vLLM 0.33 的 LL BF16 CuteDSL router kernel 只具备 CUDA 后端资格。旧 Core 的独立预热入口可能因 HCU 的 capability 和可导入的 CUDA 绑定包误选该 JIT。宿主兼容在 `bridges/vllm_cutedsl_router.py` 收口，只修正已核对函数的可用性，保留 cached callable aliases，不修改共享 vendor cache、全局设备能力或其他 warmup。未知/已修复接口保留 Core 原实现，真实 Qwen3 MoE FULL_AND_PIECEWISE 四门用于验收。
 
 vLLM 0.33 的 HCU Sleep 兼容逻辑位于 `bridges/vllm_sleep.py`，由 Adapter

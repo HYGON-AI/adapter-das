@@ -116,7 +116,9 @@ jobs:
       - name: Checkout (retry on fresh connections)
         # 上一步没拿到树才进来（演练开关跳过上一步时也会进来）。只能内联：仓库里的脚本要等检出
         # 之后才有。每次重试删掉 .git 重来，等于换一条新连接；单次限 3 分钟：本仓浅克隆的包
-        # 实测 3.1 MB，好连接 3 秒左右拉完，其余都留给慢连接。
+        # 实测 3.1 MB，好连接 3 秒左右拉完，其余都留给慢连接。2026-12-12 在 4 卡 runner 上演练，
+        # 连续 4 次坏连接（都是到 3 分钟才被掐掉），第 5 次慢而走完（2 分 25 秒）；所以次数给到 20，
+        # 单次不能再压短。
         if: steps.checkout.outcome != 'success'
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
@@ -134,7 +136,7 @@ jobs:
           cd "$ws"
           find . -mindepth 1 -delete
           ok=0
-          for i in $(seq 1 12); do
+          for i in $(seq 1 20); do
               rm -rf .git
               git -c advice.defaultBranchName=false init -q
               git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
@@ -147,7 +149,7 @@ jobs:
               sleep 10
           done
           if [ "$ok" != 1 ]; then
-              echo "::error::12 次换连接重试都没拉下 $GITHUB_REPOSITORY@$GITHUB_SHA，需要 runner 管理员看出口网络"
+              echo "::error::20 次换连接重试都没拉下 $GITHUB_REPOSITORY@$GITHUB_SHA，需要 runner 管理员看出口网络"
               exit 1
           fi
           git checkout --force -B "$ref" "refs/remotes/origin/$ref"
@@ -422,7 +424,9 @@ jobs:
       - name: Checkout (retry on fresh connections)
         # 上一步没拿到树才进来（演练开关跳过上一步时也会进来）。只能内联：仓库里的脚本要等检出
         # 之后才有。每次重试删掉 .git 重来，等于换一条新连接；单次限 3 分钟：本仓浅克隆的包
-        # 实测 3.1 MB，好连接 3 秒左右拉完，其余都留给慢连接。
+        # 实测 3.1 MB，好连接 3 秒左右拉完，其余都留给慢连接。2026-12-12 在 4 卡 runner 上演练，
+        # 连续 4 次坏连接（都是到 3 分钟才被掐掉），第 5 次慢而走完（2 分 25 秒）；所以次数给到 20，
+        # 单次不能再压短。
         if: steps.checkout.outcome != 'success'
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
@@ -440,7 +444,7 @@ jobs:
           cd "$ws"
           find . -mindepth 1 -delete
           ok=0
-          for i in $(seq 1 12); do
+          for i in $(seq 1 20); do
               rm -rf .git
               git -c advice.defaultBranchName=false init -q
               git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
@@ -453,7 +457,7 @@ jobs:
               sleep 10
           done
           if [ "$ok" != 1 ]; then
-              echo "::error::12 次换连接重试都没拉下 $GITHUB_REPOSITORY@$GITHUB_SHA，需要 runner 管理员看出口网络"
+              echo "::error::20 次换连接重试都没拉下 $GITHUB_REPOSITORY@$GITHUB_SHA，需要 runner 管理员看出口网络"
               exit 1
           fi
           git checkout --force -B "$ref" "refs/remotes/origin/$ref"
@@ -668,7 +672,9 @@ jobs:
       - name: Checkout (retry on fresh connections)
         # 上一步没拿到树才进来（演练开关跳过上一步时也会进来）。只能内联：仓库里的脚本要等检出
         # 之后才有。每次重试删掉 .git 重来，等于换一条新连接；单次限 3 分钟：本仓浅克隆的包
-        # 实测 3.1 MB，好连接 3 秒左右拉完，其余都留给慢连接。
+        # 实测 3.1 MB，好连接 3 秒左右拉完，其余都留给慢连接。2026-12-12 在 4 卡 runner 上演练，
+        # 连续 4 次坏连接（都是到 3 分钟才被掐掉），第 5 次慢而走完（2 分 25 秒）；所以次数给到 20，
+        # 单次不能再压短。
         if: steps.checkout.outcome != 'success'
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
@@ -686,7 +692,7 @@ jobs:
           cd "$ws"
           find . -mindepth 1 -delete
           ok=0
-          for i in $(seq 1 12); do
+          for i in $(seq 1 20); do
               rm -rf .git
               git -c advice.defaultBranchName=false init -q
               git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
@@ -699,7 +705,7 @@ jobs:
               sleep 10
           done
           if [ "$ok" != 1 ]; then
-              echo "::error::12 次换连接重试都没拉下 $GITHUB_REPOSITORY@$GITHUB_SHA，需要 runner 管理员看出口网络"
+              echo "::error::20 次换连接重试都没拉下 $GITHUB_REPOSITORY@$GITHUB_SHA，需要 runner 管理员看出口网络"
               exit 1
           fi
           git checkout --force -B "$ref" "refs/remotes/origin/$ref"

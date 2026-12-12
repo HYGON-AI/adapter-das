@@ -465,6 +465,18 @@ def _hcu_platform_class() -> type:
         _worker_selector = None
 
         @classmethod
+        def get_device_communicator_cls(cls):
+            from vllm.config import get_current_vllm_config_or_none
+            from .vllm_all2all import get_communicator_cls
+
+            config = get_current_vllm_config_or_none()
+            if config is not None:
+                selected = get_communicator_cls(config.parallel_config.all2all_backend)
+                if selected is not None:
+                    return selected
+            return super().get_device_communicator_cls()
+
+        @classmethod
         def pre_register_and_update(cls, parser=None) -> None:
             super().pre_register_and_update(parser)
             from .vllm_cli import add_config_switches

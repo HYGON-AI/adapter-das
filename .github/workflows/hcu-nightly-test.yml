@@ -115,8 +115,8 @@ jobs:
 
       - name: Checkout (retry on fresh connections)
         # 上一步没拿到树才进来（演练开关跳过上一步时也会进来）。只能内联：仓库里的脚本要等检出
-        # 之后才有。每次重试删掉 .git 重来，等于换一条新连接；单次限 3 分钟，给慢而能走完的连接
-        # 留足余量（2026-12-11 实测约 40 KB/s 的一次也走完了，本仓浅克隆约 3 MB）。
+        # 之后才有。每次重试删掉 .git 重来，等于换一条新连接；单次限 3 分钟：本仓浅克隆的包
+        # 实测 3.1 MB，好连接 3 秒左右拉完，其余都留给慢连接。
         if: steps.checkout.outcome != 'success'
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
@@ -288,7 +288,7 @@ jobs:
             rm -rf "$up"
             ok=0
             # 单次限 20 分钟：坏连接会挂到中途才断，不设限就一直挂着（好连接 15–21 秒；
-            # 2026-12-11 慢而走完的一次 6 分 44 秒）。超时按一次失败算，rm 后换连接重来
+            # 2026-12-11 慢而走完的一次约 6.5 分钟）。超时按一次失败算，rm 后换连接重来
             for i in 1 2 3; do
               if timeout 1200 git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$SGLANG_REF" "$SGLANG_REPO_URL" "$up"; then ok=1; break; fi
               echo "clone attempt $i failed"; rm -rf "$up"; sleep 30
@@ -421,8 +421,8 @@ jobs:
 
       - name: Checkout (retry on fresh connections)
         # 上一步没拿到树才进来（演练开关跳过上一步时也会进来）。只能内联：仓库里的脚本要等检出
-        # 之后才有。每次重试删掉 .git 重来，等于换一条新连接；单次限 3 分钟，给慢而能走完的连接
-        # 留足余量（2026-12-11 实测约 40 KB/s 的一次也走完了，本仓浅克隆约 3 MB）。
+        # 之后才有。每次重试删掉 .git 重来，等于换一条新连接；单次限 3 分钟：本仓浅克隆的包
+        # 实测 3.1 MB，好连接 3 秒左右拉完，其余都留给慢连接。
         if: steps.checkout.outcome != 'success'
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
@@ -667,8 +667,8 @@ jobs:
 
       - name: Checkout (retry on fresh connections)
         # 上一步没拿到树才进来（演练开关跳过上一步时也会进来）。只能内联：仓库里的脚本要等检出
-        # 之后才有。每次重试删掉 .git 重来，等于换一条新连接；单次限 3 分钟，给慢而能走完的连接
-        # 留足余量（2026-12-11 实测约 40 KB/s 的一次也走完了，本仓浅克隆约 3 MB）。
+        # 之后才有。每次重试删掉 .git 重来，等于换一条新连接；单次限 3 分钟：本仓浅克隆的包
+        # 实测 3.1 MB，好连接 3 秒左右拉完，其余都留给慢连接。
         if: steps.checkout.outcome != 'success'
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
@@ -840,7 +840,7 @@ jobs:
             rm -rf "$up"
             ok=0
             # 单次限 20 分钟：坏连接会挂到中途才断，不设限就一直挂着（好连接 15–21 秒；
-            # 2026-12-11 慢而走完的一次 6 分 44 秒）。超时按一次失败算，rm 后换连接重来
+            # 2026-12-11 慢而走完的一次约 6.5 分钟）。超时按一次失败算，rm 后换连接重来
             for i in 1 2 3; do
               if timeout 1200 git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$SGLANG_REF" "$SGLANG_REPO_URL" "$up"; then ok=1; break; fi
               echo "clone attempt $i failed"; rm -rf "$up"; sleep 30

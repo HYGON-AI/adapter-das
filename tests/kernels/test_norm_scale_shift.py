@@ -198,6 +198,10 @@ def test_post_op_rounding_and_graph(hidden, post_op, has_shift):
 @pytest.mark.parametrize("hidden", [4096, 5120])
 @pytest.mark.parametrize("tokens", [0, 1, 17, 129, 513])
 def test_triton_numerics(hidden, tokens):
+    # The Triton fast path asserted below is gated on gfx936 (_can_use_triton);
+    # other arches take _apply_parameter and cannot reach this assertion.
+    if not getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").startswith("gfx936"):
+        pytest.skip("requires gfx936: the Triton fast path is gated on it")
     torch.manual_seed(72)
     x = torch.randn(1, tokens, hidden, device="cuda", dtype=torch.bfloat16)
     scale, shift = torch.randn(1, 1, hidden, device="cuda"), torch.randn(1, 1, hidden, device="cuda")

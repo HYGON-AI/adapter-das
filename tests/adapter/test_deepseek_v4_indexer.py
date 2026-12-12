@@ -10,6 +10,7 @@ from hcu_adapter.features.dsa import deepseek_v4_indexer as owner
 
 def config():
     return NS(
+        cache_config=NS(cache_dtype='fp8_ds_mla'),
         model_config=NS(hf_config=NS(
             model_type='deepseek_v4', hidden_size=4096, index_n_heads=64,
             index_head_dim=128, index_topk=512,
@@ -71,8 +72,10 @@ def test_qualified_architecture_preserves_native_operator_owner(monkeypatch, arc
     calls = []
     monkeypatch.setattr(vllm, 'detect_hcu', lambda: NS(detected=True, architecture=architecture))
     monkeypatch.setattr(owner, 'ensure_native_operator', lambda: calls.append('registered'))
-    owner.prepare(layer(), config())
+    candidate = layer()
+    owner.prepare(candidate, config())
     assert calls == ['registered']
+    assert bool(candidate._hcu_prefill_logits_provider) == (architecture == 'gfx938')
 
 
 @pytest.mark.parametrize('field,value', [
@@ -103,9 +106,11 @@ def test_unsupported_parallelism_is_not_silently_admitted(monkeypatch, field, va
         owner.prepare(layer(), candidate)
 
 
-def test_forward_preserves_native_cache_output_and_original_limits(monkeypatch):
+@pytest.mark.parametrize('provider', ['', 'hcu_adapter.kernels.vllm_prefill_mqa_lightop.fp8_mqa_logits'])
+def test_forward_preserves_native_cache_output_and_original_limits(monkeypatch, provider):
     calls = []
     candidate = layer()
+    candidate._hcu_prefill_logits_provider = provider
     query = torch.zeros((2, 64, 128), dtype=torch.float8_e4m3fn)
     weights = torch.ones((2, 64))
     hidden = torch.empty((2, 4096))
@@ -119,7 +124,20 @@ def test_forward_preserves_native_cache_output_and_original_limits(monkeypatch):
     assert arguments[3] is query and arguments[4] is None and arguments[5] is weights
     assert arguments[10:12] == (1048576, 16384)
     assert arguments[12] is candidate.topk_indices_buffer
-    assert keywords == dict(skip_k_cache_insert=True, compress_ratio=4)
+    expected = dict(skip_k_cache_insert=True, compress_ratio=4)
+    if provider:
+        expected['prefill_logits_provider'] = provider
+    assert keywords == expected
+
+
+def test_native_prefill_refuses_a_core_without_the_provider_schema(monkeypatch):
+    from hcu_adapter.bridges import vllm
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as official
+
+    monkeypatch.setattr(vllm, 'detect_hcu', lambda: NS(detected=True, architecture='gfx938'))
+    monkeypatch.setattr(official, 'rocm_aiter_sparse_attn_indexer', lambda *args: None)
+    with pytest.raises(RuntimeError, match='explicit Core prefill_logits_provider seam'):
+        owner.prepare(layer(), config())
 
 
 def test_unexpected_second_k_write_is_refused_before_dispatch():
@@ -135,6 +153,50 @@ def test_existing_core_operator_is_not_replaced(monkeypatch):
                         raising=False)
     owner.ensure_native_operator()
     assert torch.ops.vllm.rocm_aiter_sparse_attn_indexer is existing
+
+
+@pytest.mark.parametrize('architecture', ['gfx936', 'gfx938', 'gfx950'])
+def test_prefill_scorer_is_separately_admitted_on_gfx938(monkeypatch, architecture):
+    from hcu_adapter.bridges import vllm
+
+    monkeypatch.setattr(vllm, 'detect_hcu', lambda: NS(
+        detected=True, architecture=architecture))
+    selected = owner.prefill_provider_path(config())
+    expected = 'hcu_adapter.kernels.vllm_prefill_mqa_lightop.fp8_mqa_logits'
+    assert selected == (expected if architecture == 'gfx938' else None)
+
+
+@pytest.mark.parametrize('field,value', [
+    ('tensor_parallel_size', 4), ('enable_expert_parallel', False),
+    ('prefill_context_parallel_size', 2), ('decode_context_parallel_size', 2),
+])
+def test_prefill_scorer_refuses_other_parallel_contracts(monkeypatch, field, value):
+    from hcu_adapter.bridges import vllm
+
+    monkeypatch.setattr(vllm, 'detect_hcu', lambda: NS(
+        detected=True, architecture='gfx938'))
+    settings = config()
+    setattr(settings.parallel_config, field, value)
+    assert owner.prefill_provider_path(settings) is None
+
+
+def test_prefill_scorer_respects_model_kv_and_kill_switch(monkeypatch):
+    from hcu_adapter.bridges import vllm
+
+    monkeypatch.setattr(vllm, 'detect_hcu', lambda: NS(
+        detected=True, architecture='gfx938'))
+    settings = config()
+    settings.model_config.hf_config.model_type = 'deepseek_v3'
+    assert owner.prefill_provider_path(settings) is None
+    settings = config()
+    settings.cache_config.cache_dtype = 'bfloat16'
+    assert owner.prefill_provider_path(settings) is None
+    monkeypatch.setattr(owner, 'op_disabled', lambda name: name == 'vllm_sparse_indexer')
+    assert owner.prefill_provider_path(config()) is None
+
+
+def test_prefill_scorer_does_not_require_a_model_context():
+    assert owner.prefill_provider_path(None) is None
 
 
 def test_missing_core_operator_uses_unchanged_core_implementation(monkeypatch):

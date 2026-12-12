@@ -5,6 +5,16 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 # hcu-sglang-adapter 开发规约
 
+DeepSeek V4 C4 的 gfx938 prefill 通过显式Core `prefill_logits_provider`逐次调用
+入口绑定LightOp，绑定发生在层构造时；请求执行不能依赖已退出的配置上下文。
+保留Core有序C4区间、cache/gather/top-k和Graph所有权，不重绑全局函数；
+gfx936不启用该provider，无序区间未获原生数值资格。
+nmz原参数起服及两轮64并发通过，完整HumanEval为162/164，零请求错误，
+一题30000-token截断，严格全stop审计仍失败。用户接受精度后授权提交。
+还需配套Core reduced decode工作区与profiling后常驻显存记账修复，不能声称
+两公开仓独立即可运行。完整命令、双机结果及交付边界见
+[V4最终源码验证](references/deepseek-v4-flash-int8-qualification.md)。
+
 DeepSeek-V4-Flash Channel INT8 的 BW1000 候选沿用同一 C4 Core 算子入口，
 精确准入 genuine gfx936/gfx938，保留 TP8/EP、source-owned FP8 K 和原 cache layout。
 gfx936 设备资格必须单独运行 `tests/tools/_probe_vllm_sparse_indexer.py

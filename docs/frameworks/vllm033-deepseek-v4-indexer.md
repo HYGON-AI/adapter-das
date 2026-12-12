@@ -1,5 +1,29 @@
 # DeepSeek-V4 Flash C4 indexer candidate
 
+## Final frozen-source qualification (2026-12-12)
+
+Read [the current commands, scores and dependency boundaries](../../skills/hcu-adapter-dev/references/deepseek-v4-flash-int8-qualification.md).
+The final nmz105 source-overlay run passed original-command startup, main/MTP
+Graph and two actual64-client prefix waves, then scored162/164 (98.780488%)
+on complete HumanEval: stop163, max_tokens1 (/145), request errors0. The user
+accepted the measured accuracy for submission; the strict all-stop audit
+remains failed. The historical combinations below do not qualify a different
+installed stack or replace this source-bound result.
+
+The gfx938-only native prefill provider is bound to each layer and passed
+through the explicit Core `prefill_logits_provider` invocation seam. It must
+not consult a construction-only global config during inference. Preserve the
+Core ordered-C4 interval boundary, source-owned FP8 keys, cache/top-k and
+Graph ownership. No arbitrary-unordered-interval native qualification or gfx936
+provider admission is claimed. The paired native tests retain an independent
+signed FP64 reference, output ownership and changing-input Graph checks.
+
+Replacing the prefill scorer alone did not fix the96GiB OOM: the final private
+Core also selects reduced C4 decode scratch and accounts for3.79GiB per-shard
+persistent allocations retained after Graph profiling. Those changes are not
+provided by these public repositories. The final same-source811 run uses its
+own gfx936 native path and score, documented below and in the linked report.
+
 The target is genuine gfx938 with the DeepSeek-V4 Flash profile: hidden4096,
 64 indexer heads, head dimension128 and top-k512, using TP8/EP and PCP1/DCP1.
 The source-overlay serving candidate has passed the scoped model gates below.

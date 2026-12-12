@@ -41,6 +41,24 @@ def matches(config):
     )
 
 
+def prefill_provider_path(config):
+    if config is None:
+        return None
+    from hcu_adapter.bridges.vllm import detect_hcu
+
+    detected = detect_hcu()
+    parallel = config.parallel_config
+    if (
+        not matches(config) or not detected.detected or detected.architecture != 'gfx938'
+        or parallel.tensor_parallel_size != 8 or not parallel.enable_expert_parallel
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+        or config.cache_config.cache_dtype != 'fp8_ds_mla'
+    ):
+        return None
+    return 'hcu_adapter.kernels.vllm_prefill_mqa_lightop.fp8_mqa_logits'
+
+
 def prepare(layer, config):
     from hcu_adapter.bridges.vllm import detect_hcu
 
@@ -59,6 +77,14 @@ def prepare(layer, config):
         or parallel.tensor_parallel_size != 8 or not parallel.enable_expert_parallel
     ):
         raise ValueError('DeepSeek-V4 C4 indexer requires FP8 source-owned K, TP8/EP, PCP1/DCP1 and no candidates')
+    provider = prefill_provider_path(config)
+    if provider:
+        import inspect
+        from vllm.v1.attention.ops.rocm_aiter_mla_sparse import rocm_aiter_sparse_attn_indexer
+
+        if 'prefill_logits_provider' not in inspect.signature(rocm_aiter_sparse_attn_indexer).parameters:
+            raise RuntimeError('C4 native prefill requires the explicit Core prefill_logits_provider seam')
+    layer._hcu_prefill_logits_provider = provider or ''
     ensure_native_operator()
     from vllm.logger import init_logger
 
@@ -83,10 +109,14 @@ def forward(layer, hidden_states, q_quant, k, weights):
         or hidden_states.shape[0] != q_quant.shape[0]
     ):
         raise ValueError('DeepSeek-V4 C4 indexer requires source-owned K, FP8 Q and FP32 per-head weights')
+    options = dict(skip_k_cache_insert=True, compress_ratio=4)
+    provider = getattr(layer, '_hcu_prefill_logits_provider', '')
+    if provider:
+        options['prefill_logits_provider'] = provider
     return torch.ops.vllm.rocm_aiter_sparse_attn_indexer(
         hidden_states, _encode_layer_name(layer.k_cache.prefix),
         layer.k_cache.kv_cache, q_quant, None, weights,
         layer.quant_block_size, layer.scale_fmt, layer.topk_tokens, layer.head_dim,
         layer.max_model_len, layer.max_total_seq_len, layer.topk_indices_buffer,
-        skip_k_cache_insert=True, compress_ratio=4,
+        **options,
     )

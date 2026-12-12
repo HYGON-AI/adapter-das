@@ -5,6 +5,41 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 # hcu-sglang-adapter 开发规约
 
+DeepSeek V4 C4 的 gfx938 prefill 通过显式Core `prefill_logits_provider`逐次调用
+入口绑定LightOp，绑定发生在层构造时；请求执行不能依赖已退出的配置上下文。
+保留Core有序C4区间、cache/gather/top-k和Graph所有权，不重绑全局函数；
+gfx936不启用该provider，无序区间未获原生数值资格。
+nmz原参数起服及两轮64并发通过，完整HumanEval为162/164，零请求错误，
+一题30000-token截断，严格全stop审计仍失败。用户接受精度后授权提交。
+还需配套Core reduced decode工作区与profiling后常驻显存记账修复，不能声称
+两公开仓独立即可运行。完整命令、双机结果及交付边界见
+[V4最终源码验证](references/deepseek-v4-flash-int8-qualification.md)。
+
+DeepSeek-V4-Flash Channel INT8 的 BW1000 候选沿用同一 C4 Core 算子入口，
+精确准入 genuine gfx936/gfx938，保留 TP8/EP、source-owned FP8 K 和原 cache layout。
+gfx936 设备资格必须单独运行 `tests/tools/_probe_vllm_sparse_indexer.py
+--deepseek-v4 --expected-arch gfx936 --model <checkpoint> --mtp 3 --graph`，
+并覆盖 aligned/packed 变体；架构白名单、CPU 测试和 gfx938 成绩都不能替代该门。
+2026-12-12 的 gfx936 原参数起服、main/MTP Graph、两轮实际64并发及设备门通过。
+完整 HumanEval 为161/164（98.170732%），零请求错误，/132和/145达到30000-token
+上限，严格全stop审计失败；用户接受此精度后授权提交，不等于审计转绿。
+这是配套私有Core/native的源码overlay验证，不是双仓独立安装资格。
+
+DeepSeek-V4-Flash Channel INT8 的 gfx938/TP8/EP/PCP1/DCP1 C4 索引器由
+`features/dsa/deepseek_v4_indexer.py` 在已有 OOT 入口准入，直接委托 Core
+原生 FP8 算子，保留压缩器写 K、cache/gather/top-k 和 breakable Graph。
+不得伪装 CDNA、全局开启 AITER、复制调度循环或改 KV 精度绕过架构准入。
+复用 `HCU_DISABLE_OPS=vllm_sparse_indexer`；其他模型仍走原分支。
+Core 未注册该算子时，仅注册原函数、fake 和 mutation schema，不改变全局 AITER 开关。
+2026-12-11 源码覆盖的 MTP3/Graph 与 ragged 输入探针通过；后者实际为官方 flattening，
+不覆盖 requires_padding=True 的路径。隔离Adapter开发wheel的40项CPU合同门通过；
+这不是安装版整模型验收。Core入口不等于AITER评分器实际命中：64并发长提示在
+Core Torch prefill评分中间张量触发OOM；Core分块候选通过组件设备/Graph门，
+原服务64并发及完整精度重验仍待，不能以组件通过替代整模型结果。
+准入边界、回归与原生探针见 `docs/frameworks/vllm033-deepseek-v4-indexer.md`。
+新增合同文件同步登记 `tests/manifests/cpu_contracts.json`：本组依赖真实
+vLLM，按无宿主 CPU job 的边界分类，分类本身不代表设备数值通过。
+
 vLLM 0.33 的 LL BF16 CuteDSL router kernel 只具备 CUDA 后端资格。旧 Core 的独立预热入口可能因 HCU 的 capability 和可导入的 CUDA 绑定包误选该 JIT。宿主兼容在 `bridges/vllm_cutedsl_router.py` 收口，只修正已核对函数的可用性，保留 cached callable aliases，不修改共享 vendor cache、全局设备能力或其他 warmup。未知/已修复接口保留 Core 原实现，真实 Qwen3 MoE FULL_AND_PIECEWISE 四门用于验收。
 
 vLLM 0.33 的 HCU Sleep 兼容逻辑位于 `bridges/vllm_sleep.py`，由 Adapter

@@ -176,6 +176,7 @@
  "gpu": {
   "tests/kernels/test_mla_native_plan_dynamic.py": "needs gfx938 and installed FlashMLA; exercises device scheduling and attention",
   "tests/adapter/test_ct_w4a8_real_loader.py": "no card: every test skips without a device",
+  "tests/adapter/test_deepseek_v4_indexer.py": "needs the host package 'vllm' for admission and registration contracts (absent from the CPU job); native numerics are separate",
   "tests/adapter/test_diffusion_allreduce_policy.py": "needs the host package 'sglang' (absent from the CPU job)",
   "tests/adapter/test_dsa_indexer_consumer.py": "needs the host package 'vllm' (absent from the CPU job)",
   "tests/adapter/test_hisparse_build_entry.py": "needs the installed adapter package (the CPU job has none): its installed-fallback cases report ValueError instead of SyntaxError",
@@ -289,6 +290,7 @@
   "tests/kernels/test_small_copy_jit_gpu.py": "no card: every test skips without a device",
   "tests/kernels/test_int8_scaled_mm_cpp.py": "needs gfx938 and installed hipBLASLt; exercises device algorithms and graph replay",
   "tests/kernels/test_vllm_paged_mqa_mask.py": "no card: every test skips without a device",
+  "tests/kernels/test_vllm_prefill_mqa_lightop.py": "requires gfx938 HIP, native FP8 numerical and changing-input Graph execution",
   "tests/kernels/test_w4a16_moe_deepgemm.py": "no card: every test skips without a device",
   "tests/kernels/test_w4a8_int8.py": "no card: every test skips without a device",
   "tests/kernels/test_w4a8_int8_native.py": "no card: every test skips without a device",

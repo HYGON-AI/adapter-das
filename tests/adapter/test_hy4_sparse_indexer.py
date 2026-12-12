@@ -46,6 +46,19 @@ def test_non_hy4_retains_original_rocm_path(monkeypatch):
     assert calls == [(layer, *args)]
 
 
+def test_v4_c4_routes_before_native_gfx938_rejection(monkeypatch):
+    from hcu_adapter.features.dsa import deepseek_v4_indexer
+
+    base, layer = make_layer()
+    layer._hcu_v4_c4 = True
+    calls = []
+    monkeypatch.setattr(deepseek_v4_indexer, 'forward',
+        lambda *args: calls.append(args) or 'v4-c4')
+    arguments = tuple(object() for _ in range(4))
+    assert base.forward_hip(layer, *arguments) == 'v4-c4'
+    assert calls == [(layer, *arguments)]
+
+
 def test_native_constructor_marks_hy4_without_enabling_v41(monkeypatch):
     from hcu_adapter.features.dsa import hy4_sparse_indexer as owner
     calls = []

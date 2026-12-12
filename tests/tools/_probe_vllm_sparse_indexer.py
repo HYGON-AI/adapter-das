@@ -26,8 +26,9 @@ def main():
     parser.add_argument('--graph', action='store_true')
     parser.add_argument('--mtp', type=int, choices=[1, 3, 5], default=0,
                         help='build the real official MTP config and metadata')
-    parser.add_argument('--deepseek-v4-gfx938', action='store_true',
+    parser.add_argument('--deepseek-v4', '--deepseek-v4-gfx938', dest='deepseek_v4', action='store_true',
                         help='diagnose the exact V4 Flash TP8/EP native C4 route')
+    parser.add_argument('--expected-arch', choices=('gfx936', 'gfx938'))
     parser.add_argument('--model', help='local checkpoint metadata; no model weights are loaded')
     parser.add_argument('--native-provider', action='store_true',
                         help='experimental C4 metadata orchestration over public official helpers')
@@ -38,8 +39,8 @@ def main():
     parser.add_argument('--cache-storage', choices=('dense', 'aligned', 'packed'), default='dense',
                         help='official cache views with page padding and optional interleaved layers')
     args = parser.parse_args()
-    if args.deepseek_v4_gfx938 and (not args.model or args.native_provider):
-        parser.error('gfx938 V4 requires --model and must not select the legacy --native-provider')
+    if args.deepseek_v4 and (not args.model or args.native_provider):
+        parser.error('V4 requires --model and must not select the legacy --native-provider')
     out = args.output.resolve()
     out.mkdir(exist_ok=False)
     (out / 'driver.py').write_bytes(Path(__file__).read_bytes())
@@ -76,7 +77,8 @@ def main():
         torch.set_num_threads(1)
         torch.manual_seed(330040)
         arch = torch.cuda.get_device_properties(0).gcnArchName
-        assert arch.split(':')[0] == ('gfx938' if args.deepseek_v4_gfx938 else 'gfx936')
+        expected_arch = args.expected_arch or ('gfx938' if args.deepseek_v4 else 'gfx936')
+        assert arch.split(':')[0] == expected_arch
         assert torch.cuda.mem_get_info()[0] >= 2 * 1024**3
         record['identity'] = dict(arch=arch, cdna=get_cdna_version(),
             gfx942=on_gfx942(), gfx950=on_gfx950(), rocm=current_platform.is_rocm(),
@@ -86,8 +88,8 @@ def main():
                 DeepseekV4IndexerCache, DeepseekV32IndexerMetadataBuilder, official]}}
         model = ModelConfig(model=args.model or '/model/DeepSeek-V4-Flash', dtype='bfloat16',
                             max_model_len=8192, language_model_only=True)
-        parallel = ParallelConfig(tensor_parallel_size=8 if args.deepseek_v4_gfx938 else 1,
-                                  enable_expert_parallel=args.deepseek_v4_gfx938)
+        parallel = ParallelConfig(tensor_parallel_size=8 if args.deepseek_v4 else 1,
+                                  enable_expert_parallel=args.deepseek_v4)
         speculative = (SpeculativeConfig(method='mtp', num_speculative_tokens=args.mtp,
             target_model_config=model, target_parallel_config=parallel) if args.mtp else None)
         config = VllmConfig(model_config=model,
@@ -151,7 +153,7 @@ def main():
             topk = torch.full((128, 512), -7, dtype=torch.int32, device='cuda')
             op = SparseAttnIndexer(cache_layer, 128, 'ue8m0', 512, 128,
                 maxlen, 8192, topk, skip_k_cache_insert=True, compress_ratio=4)
-            if args.deepseek_v4_gfx938:
+            if args.deepseek_v4:
                 from hcu_adapter.features.dsa import deepseek_v4_indexer as bridge
                 assert getattr(op, '_hcu_v4_c4', False)
                 assert type(op).__module__ == 'hcu_vllm_das.v41_indexer'
@@ -192,7 +194,7 @@ def main():
                 tests = [('dynamic_padded', [2,2,0], [4104,2312,0])]
             if args.empty:
                 tests = [('empty', [0,0], [0,0])]
-            if args.graph and not args.native_provider and not args.deepseek_v4_gfx938:
+            if args.graph and not args.native_provider and not args.deepseek_v4:
                 tests = tests[:1]
             for kind, query_lens, seq_lens in tests:
                 reset_workspace_manager()
@@ -345,9 +347,9 @@ def main():
                 record['padding_and_other_layers_unchanged'] = True
             status = ('PUBLIC_OOT_NATIVE_C4_CONTEXT_GRAPH_COMPONENT_PASS' if args.graph and args.native_provider
                       else 'PUBLIC_OOT_OFFICIAL_CONTEXT_EAGER_COMPONENT_PASS')
-            if args.deepseek_v4_gfx938:
-                status = ('DEEPSEEK_V4_GFX938_NATIVE_GRAPH_COMPONENT_PASS' if args.graph
-                          else 'DEEPSEEK_V4_GFX938_NATIVE_EAGER_COMPONENT_PASS')
+            if args.deepseek_v4:
+                status = (f'DEEPSEEK_V4_{expected_arch.upper()}_NATIVE_GRAPH_COMPONENT_PASS' if args.graph
+                          else f'DEEPSEEK_V4_{expected_arch.upper()}_NATIVE_EAGER_COMPONENT_PASS')
             record.update(status=status,
                 peak_allocated_bytes=torch.cuda.max_memory_allocated(),
                 remaining=['installed wheel and lifecycle integration', 'FULL engine Graph',
@@ -360,6 +362,8 @@ def main():
     print(record['status'], flush=True)
     raise SystemExit(0 if record['status'] in {'PUBLIC_OOT_OFFICIAL_CONTEXT_EAGER_COMPONENT_PASS',
         'PUBLIC_OOT_NATIVE_C4_CONTEXT_GRAPH_COMPONENT_PASS',
+        'DEEPSEEK_V4_GFX936_NATIVE_GRAPH_COMPONENT_PASS',
+        'DEEPSEEK_V4_GFX936_NATIVE_EAGER_COMPONENT_PASS',
         'DEEPSEEK_V4_GFX938_NATIVE_GRAPH_COMPONENT_PASS',
         'DEEPSEEK_V4_GFX938_NATIVE_EAGER_COMPONENT_PASS'} else 1)
 

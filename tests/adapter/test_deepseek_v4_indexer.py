@@ -55,13 +55,24 @@ def test_existing_kill_switch_disables_admission_and_active_calls(monkeypatch):
         owner.forward(layer(), None, None, None, None)
 
 
-@pytest.mark.parametrize('architecture', ['gfx936', 'gfx942'])
+@pytest.mark.parametrize('architecture', ['gfx928', 'gfx942', None])
 def test_other_architectures_are_not_spoofed(monkeypatch, architecture):
     from hcu_adapter.bridges import vllm
 
     monkeypatch.setattr(vllm, 'detect_hcu', lambda: NS(detected=True, architecture=architecture))
-    with pytest.raises(ValueError, match='genuine gfx938'):
+    with pytest.raises(ValueError, match='genuine gfx936 or gfx938'):
         owner.prepare(layer(), config())
+
+
+@pytest.mark.parametrize('architecture', ['gfx936', 'gfx938'])
+def test_qualified_architecture_preserves_native_operator_owner(monkeypatch, architecture):
+    from hcu_adapter.bridges import vllm
+
+    calls = []
+    monkeypatch.setattr(vllm, 'detect_hcu', lambda: NS(detected=True, architecture=architecture))
+    monkeypatch.setattr(owner, 'ensure_native_operator', lambda: calls.append('registered'))
+    owner.prepare(layer(), config())
+    assert calls == ['registered']
 
 
 @pytest.mark.parametrize('field,value', [

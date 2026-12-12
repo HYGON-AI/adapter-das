@@ -46,8 +46,8 @@ def prepare(layer, config):
 
     detected = detect_hcu()
     parallel = config.parallel_config
-    if not detected.detected or detected.architecture != 'gfx938':
-        raise ValueError('DeepSeek-V4 C4 indexer requires genuine gfx938')
+    if not detected.detected or detected.architecture not in ('gfx936', 'gfx938'):
+        raise ValueError('DeepSeek-V4 C4 indexer requires genuine gfx936 or gfx938')
     if (
         layer.compress_ratio != 4 or layer.use_fp4_cache
         or not layer.skip_k_cache_insert or layer.head_dim != 128
@@ -63,8 +63,9 @@ def prepare(layer, config):
     from vllm.logger import init_logger
 
     init_logger('vllm.hcu.deepseek_v4_indexer').info_once(
-        'HCU DeepSeek-V4 C4 indexer: Core native FP8 operator, '
-        'original cache/gather/top-k/Graph ownership; no AITER architecture spoofing'
+        'HCU DeepSeek-V4 C4 indexer: Core native FP8 operator on %s, '
+        'original cache/gather/top-k/Graph ownership; no AITER architecture spoofing',
+        detected.architecture,
     )
 
 

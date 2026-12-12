@@ -5,6 +5,16 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 # hcu-sglang-adapter 开发规约
 
+DeepSeek-V4-Flash Channel INT8 的 BW1000 候选沿用同一 C4 Core 算子入口，
+精确准入 genuine gfx936/gfx938，保留 TP8/EP、source-owned FP8 K 和原 cache layout。
+gfx936 设备资格必须单独运行 `tests/tools/_probe_vllm_sparse_indexer.py
+--deepseek-v4 --expected-arch gfx936 --model <checkpoint> --mtp 3 --graph`，
+并覆盖 aligned/packed 变体；架构白名单、CPU 测试和 gfx938 成绩都不能替代该门。
+2026-12-12 的 gfx936 原参数起服、main/MTP Graph、两轮实际64并发及设备门通过。
+完整 HumanEval 为161/164（98.170732%），零请求错误，/132和/145达到30000-token
+上限，严格全stop审计失败；用户接受此精度后授权提交，不等于审计转绿。
+这是配套私有Core/native的源码overlay验证，不是双仓独立安装资格。
+
 DeepSeek-V4-Flash Channel INT8 的 gfx938/TP8/EP/PCP1/DCP1 C4 索引器由
 `features/dsa/deepseek_v4_indexer.py` 在已有 OOT 入口准入，直接委托 Core
 原生 FP8 算子，保留压缩器写 K、cache/gather/top-k 和 breakable Graph。

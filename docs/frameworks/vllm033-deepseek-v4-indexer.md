@@ -89,3 +89,21 @@ request errors. HumanEval/145 failed its code test. These results supersede
 neither the preserved earlier failures nor the unperformed old-version,
 near-maximum-context and rebuilt installed-stack gates. The tested runtime used
 source Python over the recorded installed v0.33 native binaries.
+# BW1000 gfx936 candidate
+
+The exact DeepSeek-V4 Flash C4 path now admits genuine gfx936 as well as
+gfx938 without changing compression, FP8 storage, TP8/EP or Core operator
+ownership. The generic probe accepts `--deepseek-v4 --expected-arch gfx936`;
+the historical `--deepseek-v4-gfx938` remains an alias with a gfx938 default.
+CPU admission is not device qualification. On 2026-12-12 the gfx936 run used
+the final frozen nmz Python sources with paired gfx936 native libraries, not
+gfx938 binaries. MQA eager/Graph (48 cases), INT8 linear (96 cases), C4
+padding/aligned/packed Graph and expert changing-input Graph gates passed.
+The original 811 recipe, main/MTP Graph and two actual 64-client prefix waves
+passed (128/128 responses, peak64 each, prefix hits129024/131072).
+Complete HumanEval scored161/164 (98.170732%), with162 normal stops, two
+30000-token truncations (/132 and /145), and zero request errors. /32 also
+failed its generated-code test. Scoring exited0; strict all-stop audit exited1.
+The user accepted this measured accuracy for submission; the audit remains
+failed. This is source-overlay qualification with paired private Core/native
+dependencies, not rebuilt-and-installed wheel or 65536-token boundary coverage.

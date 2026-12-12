@@ -65,6 +65,16 @@
 > 这些来源属 HYGON 团队自有仓库，无外部许可证义务；为满足来源可追溯
 > 要求登记固定 commit。
 
+### sgl-kernel AOT 源码（Apache-2.0，逐字引入）
+
+- 项目：sglang（sgl-kernel 子树），Copyright SGLang Team 及原文件内版权方
+- 引入版本：上游 v0.5.22 `python/sglang/kernels/aot/{csrc,include}`
+- 本地路径：逐字引入仅加 HYGON 出处头（不改动内容）：
+  `csrc/kvcacheio/transfer.cu`
+  （上游 `python/sglang/kernels/aot/csrc/kvcacheio/transfer.cu` 逐字引入，
+  仅指向最小 `WARP_SIZE` 节选 `include/kvcacheio_utils.h`）。
+- HYGON 修改：仅文件头加出处注释；构建经 `setup_hip.py -DUSE_ROCM=1`。
+
 ### sglang-das fork（Apache-2.0，sglang 衍生）
 
 - 仓库一：<https://github.com/maxiaobetter/sglang-das>，分支

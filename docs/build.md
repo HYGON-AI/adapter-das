@@ -170,6 +170,9 @@ main 线的 nightly 由
 各自承担：main 分支 push 上传 0.0.x；发版线（sglang 0.1.x / vllm 0.2.x）在
 各自分支 push 时上传对应线路的包。镜像侧
 [nightly-image.yml](../.github/workflows/nightly-image.yml) 同样从触发分支构建
-（`workflow_dispatch` 的 ref 即分支）：main 的 Dockerfile 钉 `0.0.1`（主线），
-发版分支自带只含本线路镜像的 workflow 副本，Dockerfile 钉线路具体版本（如
-`0.1.0`）。手动触发 wheel 构建只保留 artifact，不做上传后版本改写。
+（`workflow_dispatch` 的 ref 即分支）：发版分支自带只含本线路镜像的
+workflow 副本；Dockerfile 从 `packaging/hcu-adapter/VERSION` 读取本线路版本
+（main 为 `0.0.1`，发版线为各自线版本），不再在 Dockerfile 里写死。
+镜像的 sglang 依赖、镜像 tag 和插件 pin 统一由 `ci/line_version` 标识
+（main 为 `1.0.0.dev0`，发版线为各自 sglang 版本）。
+手动触发 wheel 构建只保留 artifact，不做上传后版本改写。

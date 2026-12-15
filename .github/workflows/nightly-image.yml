@@ -56,7 +56,7 @@ jobs:
           IMAGE: ${{ inputs.image }}
         run: |
           images='[
-            {"image": "sglang", "version": "0.5.22", "dockerfile": "docker/Dockerfile.sglang"},
+            {"image": "sglang", "dockerfile": "docker/Dockerfile.sglang"},
             {"image": "vllm", "version": "0.33.0", "dockerfile": "docker/Dockerfile.vllm"}
           ]'
           selected="$(jq -c --arg image "${IMAGE:-all}" \
@@ -100,9 +100,15 @@ jobs:
           DTK_VER="${DTK_TAG//./}"                   # 2610
           OS_TAG="${BASE_IMAGE_TAG#*-}"; OS_TAG="${OS_TAG%%-*}"  # ubuntu22.04
           PY_VER="${BASE_IMAGE_TAG##*-py}"           # 3.12
+          if [ "${{ matrix.image }}" = "sglang" ]; then
+            IMAGE_VERSION="$(tr -d ' \t\r\n' < ci/line_version)"
+            [ -n "${IMAGE_VERSION}" ] || { echo "::error::ci/line_version is empty"; exit 1; }
+          else
+            IMAGE_VERSION="${{ matrix.version }}"
+          fi
           STAMP="$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)"
-          TAG="${REGISTRY}/${IMAGE_NAMESPACE}/${{ matrix.image }}:${{ matrix.version }}-${OS_TAG}-dtk${DTK_VER}-py${PY_VER}-${STAMP}"
-          LATEST_TAG="${REGISTRY}/${IMAGE_NAMESPACE}/${{ matrix.image }}:${{ matrix.version }}-latest"
+          TAG="${REGISTRY}/${IMAGE_NAMESPACE}/${{ matrix.image }}:${IMAGE_VERSION}-${OS_TAG}-dtk${DTK_VER}-py${PY_VER}-${STAMP}"
+          LATEST_TAG="${REGISTRY}/${IMAGE_NAMESPACE}/${{ matrix.image }}:${IMAGE_VERSION}-latest"
           echo "TAG=${TAG}" >> "$GITHUB_ENV"
           echo "LATEST_TAG=${LATEST_TAG}" >> "$GITHUB_ENV"
           echo "DTK_VER=${DTK_VER}" >> "$GITHUB_ENV"

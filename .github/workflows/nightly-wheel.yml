@@ -3,16 +3,16 @@
 
 name: Nightly Wheel
 
-# main 线双 dist：一次构建出 sgl-kernel（setup_hip.py 编译的 native 扩展）
+# sglang 发版线双 dist：一次构建出 sgl-kernel（setup_hip.py 编译的 native 扩展）
 # + hcu-adapter 两张 wheel，版本在构建期打成
 # +dtk<DTK>.torch<TORCH>.<时间>.g<commit6>，adapter 元数据精确互锁同戳内核，
 # 产物即最终包（不走 CIUpload REPAIR / 上传后改写）。
-# push main 直接上传 nightly 归档；workflow_dispatch 只构建并保留 artifact。
+# push release/sglang_v0.5.23 直接上传 nightly 归档；workflow_dispatch 只构建并保留 artifact。
 
 on:
   push:
     branches:
-      - main
+      - release/sglang_v0.5.23
   # 手动触发构建当前所选分支，不提供 ref 输入（无法手动指定）
   workflow_dispatch:
 

@@ -853,7 +853,7 @@ BACKEND_CATALOG = {
                               "contiguous state/snapshots; gfx936 eager/Graph reference "
                               "and Qwen3.6 TP2 MATH500/serving passed 2026-11-14"},
             "aiter_hip": {"status": "candidate",
-                          "note": "Opt-in gfx936/gfx938 GDN VERIFY, packed H8/HV24 or H16/HV48, "
+                          "note": "Opt-in gfx936/gfx938 GDN VERIFY, packed H8/HV24, H16/HV32 or H16/HV48, "
                                   "BF16 K=V=128, FP32 state/snapshots, draft4, no fixed batch ceiling. Uses "
                                   "aiter.sglang_fused_sigmoid_gating_delta_rule_update. "
                                   "Unsupported contracts use upstream Triton."},

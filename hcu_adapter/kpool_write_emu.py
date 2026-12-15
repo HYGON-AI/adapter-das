@@ -1,30 +1,13 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""gfx938-safe torch emulations for the DSA kpool index-K write kernels.
+"""Optional torch emulation of the DSA KPool cache writers.
 
-The DTK triton stock mis-compiles the int64 scalar loads inside the real
-kernels for this shape family (probe on g53-tp8 GPU4, 2026-10-15): with
-loc=[64,128,192,256] the row-signature scales land at page0, token offsets
-16/32/48/64 — every value read through `tl.load(ptr + row)` arrives exactly
-divided by four, so all writes collapse into the head of the pool and the
-index-K cache stays zero wherever the MQA emu reads it (kv_abs=0 → zero
-logits → degenerate topk → the GLM-5.3 first-token flatline). Mini-probes of
-the same load expressions compile fine; it takes the full kernel body to
-trigger, mirroring the causal_conv1d initial-state read-dead signature. All
-three entrypoints in this module read the same int64 arrays:
-kpool_softmax_rotate_write_cache (prefill pooled write), 
-kpool_decode_update_and_maybe_write_cache (decode tail + pooled write) and
-scatter_kpool_tail_updates (extend tail write), so the whole family moves to
-mathematically identical torch code behind HCU_KPOOL_WRITE_EMU (default on).
-
-The torch path keeps bit-level parity with the kernel numerics that DO work
-(evidence: RETURN_COMPRESSED output is fully healthy on gfx938 — softmax,
-hadamard and the fp8 quantize all match): bf16 round-trips before/after the
-hadamard, absmax scale (or its ceil log2 rounding), e4m3 clamp/saturate and
-the 16-wide preshuffle of `_kpool_cache_k_offsets` are reproduced exactly;
-tests/kernels/test_kpool_write_gfx938.py pins the triton path red and the
-emu green against an independent row-stepped reference.
+The native Triton writers are the default. The original apparent factor-of-four
+addressing error came from a probe using the wrong buffer layout. Keep this
+path for comparisons with the page-level buffer and its 16-wide interleave.
+The ordered mode shares the query's seven-stage FP32 transform and preserves
+both BF16 rounding points before E4M3 quantization.
 """
 
 from __future__ import annotations
@@ -62,14 +45,21 @@ def _softmax_rotate_quant(
     (q8 [N, D] e4m3, scale [N] fp32)
     """
     global _H128
-    if _H128 is None or _H128.device != slot_k.device:
-        _H128 = _hadamard128().to(slot_k.device)
+    from . import dsa_topk
+
     s = slot_score.float() + ape.float().unsqueeze(0)
     m = s.max(dim=1, keepdim=True).values
     p = torch.exp(s - m)
     x = (slot_k.float() * p).sum(dim=1) / p.sum(dim=1)
     x = x.to(torch.bfloat16).float()
-    x = (x @ _H128).to(torch.bfloat16).float()
+    if dsa_topk._ordered:
+        from .features.glm53_determinism.kpool_indexer import butterfly128
+
+        x = butterfly128(x).to(torch.bfloat16).float()
+    else:
+        if _H128 is None or _H128.device != slot_k.device:
+            _H128 = _hadamard128().to(slot_k.device)
+        x = (x @ _H128).to(torch.bfloat16).float()
     absmax = x.abs().amax(dim=1, keepdim=True).clamp_min(1e-4)
     if round_scale:
         scale = torch.exp2(torch.ceil(torch.log2(absmax / _FP8_MAX)))

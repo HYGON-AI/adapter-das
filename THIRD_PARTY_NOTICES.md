@@ -122,3 +122,10 @@
 - 本地路径：`hcu_adapter/kernels/mamba_state_scatter_triton.py`。
 - 修改：仅将 request / element-block 的 CTA 映射展平到 grid x；保留 source-row、
   step/destination/source bounds、64-bit offsets、masked read/write 与原函数参数 ABI。
+
+### SGLang TileLang mHC（Apache-2.0）
+
+- 来源为 SGLang 0.5.22 的 `python/sglang/kernels/ops/layernorm/mhc.py` 和
+  HYGON-AI/sglang-plugin-das 的 `hcu_sglang/kernels/mhc.py`（提交 `7d11ad2`）。
+- 本仓在 `sgl_kernel/mhc_tilelang.py` 中适配 Wave64 归约、线程布局和二维网格，
+  在 `hcu_adapter/sglang_tilelang_mhc.py` 中适配入口和调用参数。

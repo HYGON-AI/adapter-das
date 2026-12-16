@@ -3,12 +3,12 @@
 
 """Self-written triton paged-MQA logits (R-02 homegrown tier).
 
-Pool layout (2026-10-18 R-02 audit, final — writer census, nmz26 GPU4):
+Pool layout (2026-10-18 R-02 audit, final — writer census, Wave64 GPU):
 GLM-5.3 runs IndexerKPool (kpool=4), whose store flow NEVER calls the
 base Indexer's `_store_index_k_cache` — so fused_store (row-major) never
 fires. The pool is written by the kpool writer family
-(``kpool_softmax_rotate_write_cache`` etc., stock triton -> gfx938
-div-4 bug -> ``kpool_write_emu``, interleave via ``_TILE=16``) and
+(``kpool_softmax_rotate_write_cache`` and the extend plan, with 16-wide
+interleaving) and
 ``SetKAndS`` under the aiter-preshuffle gate the adapter forces on
 (``HCU_DSA_PRESHUFFLE=1`` default). Both lay a page out as k in the
 16-tile INTERLEAVE order + PS fp32 scales at the tail — and the prefill
@@ -33,16 +33,15 @@ arms); decode shape N=8 / 64K window 13.2x over the vec emu (0.19 vs
 The arm follows the ecosystem switch ``HCU_DSA_PRESHUFFLE`` (default on
 = interleave = GLM-5.3 production; ``=0`` selects the row-major arm for
 the legacy page_size=1 world, where fused_store/kpool=1 pools are
-row-major). HCU_MQA_LOGITS_IMPL=triton selects this tier; the (fixed)
-vec/loop emu stays the default. Gate: tests/kernels/test_mqa_triton_
+row-major). HCU_MQA_LOGITS_IMPL=triton selects this tier by default. Gate: tests/kernels/test_mqa_triton_
 gfx938.py (SetKAndS-written pools in both layouts, fixed-emu cross-check).
 """
 
 from __future__ import annotations
 
-import os
-
 import torch
+
+from . import dsa_topk, hcu_env
 
 try:
     import triton
@@ -53,6 +52,28 @@ except Exception:  # pragma: no cover - container always has triton
 
 
 if tl is not None:
+
+    @triton.jit
+    def _weighted_heads(u, q_ptr, w_ptr, i, H: tl.constexpr, D: tl.constexpr, TT: tl.constexpr):
+        # Both layouts decode the same bytes, reduce D first, visit heads in
+        # order, then multiply by the per-group FP32 scale once at the caller.
+        d = tl.arange(0, D)
+        # e4m3fn decode: sign(1) exp(4,bias7) man(3). Subnormal e=0:
+        # m/8 * 2^-6. NaN payload (e=15,m=7 -> 480 here) is never produced
+        # by the quantizer.
+        sgn = (u >> 7) & 1
+        e = (u >> 3) & 15
+        m = u & 7
+        pw = tl.where(e == 0, -6, e - 7)
+        mant = tl.where(e == 0, m, m + 8).to(tl.float32) * 0.125
+        two = ((pw + 127) << 23).to(tl.float32, bitcast=True)  # 2^pw
+        kf = tl.where(sgn == 1, -(mant * two), mant * two)
+        acc = tl.zeros((TT,), tl.float32)
+        for h in tl.static_range(H):
+            qv = tl.load(q_ptr + (i.to(tl.int64) * H + h) * D + d)
+            wh = tl.load(w_ptr + i * H + h)
+            acc += wh * tl.sum(kf * qv[None, :], axis=1)
+        return acc
 
     @triton.jit
     def _paged_mqa_logits_kernel(
@@ -80,7 +101,7 @@ if tl is not None:
         L = tl.load(lens_ptr + i)
         if p * PS + s0 >= L:
             return  # pages past this row's context: exit before any loads
-        page = tl.load(bt_ptr + i * BT_STRIDE + p)
+        page = tl.load(bt_ptr + i.to(tl.int64) * BT_STRIDE + p)
         slot = s0 + tl.arange(0, SLOT_TILE)
         d = tl.arange(0, D)
         if PRESHUFFLE:
@@ -100,21 +121,7 @@ if tl is not None:
             koff = slot[:, None] * D + d[None, :]
         base = page.to(tl.int64) * (PS * 132)
         u = tl.load(pool_ptr + base + koff).to(tl.int32)  # (SLOT_TILE, D)
-        # e4m3fn decode: sign(1) exp(4,bias7) man(3). Subnormal e=0:
-        # m/8 * 2^-6. NaN payload (e=15,m=7 -> 480 here) is never produced
-        # by the quantizer.
-        sgn = (u >> 7) & 1
-        e = (u >> 3) & 15
-        m = u & 7
-        pw = tl.where(e == 0, -6, e - 7)
-        mant = tl.where(e == 0, m, m + 8).to(tl.float32) * 0.125
-        two = ((pw + 127) << 23).to(tl.float32, bitcast=True)  # 2^pw
-        kf = tl.where(sgn == 1, -(mant * two), mant * two)
-        acc = tl.zeros((SLOT_TILE,), tl.float32)
-        for h in tl.static_range(H):
-            qv = tl.load(q_ptr + (i * H + h) * D + d)
-            wh = tl.load(w_ptr + i * H + h)
-            acc += wh * tl.sum(kf * qv[None, :], axis=1)
+        acc = _weighted_heads(u, q_ptr, w_ptr, i, H, D, SLOT_TILE)
         # fp32 scales at the page tail (both writer arms agree on this)
         sfbase = page.to(tl.int64) * (PS * 33) + PS * 32
         sf = tl.load(sf_ptr + sfbase + slot)
@@ -181,7 +188,7 @@ def triton_paged_mqa_logits(
     # arm follows the ecosystem switch: interleave under the forced
     # preshuffle gate (GLM-5.3 kpool writer family / SetKAndS), row-major
     # in the legacy HCU_DSA_PRESHUFFLE=0 world (fused_store / kpool=1)
-    preshuffle = os.environ.get("HCU_DSA_PRESHUFFLE", "1") != "0"
+    preshuffle = PS % 16 == 0 and hcu_env.enabled("HCU_DSA_PRESHUFFLE")
     grid = (N, ((T_all + PS - 1) // PS) * (PS // slot_tile))
     _paged_mqa_logits_kernel[grid](
         q_b,
@@ -191,7 +198,7 @@ def triton_paged_mqa_logits(
         bt,
         ctx,
         out,
-        T_all,
+        out_width,
         bt.stride(0),
         H=H,
         D=D,
@@ -226,7 +233,7 @@ if tl is not None:
         # the gather already deinterleaved), each row reads [ks, ke) and is
         # -inf outside, mirroring mqa_logits_emu._ragged_fp8_mqa_logits
         # exactly. The emu is ~58 aten kernels per call (fingerprinted
-        # 2026-10-24 nmz18: 38 manual_unroll + 31 vectorized + 6 Cijk bmm +
+        # 2026-10-24 Wave64 GPU: 38 manual_unroll + 31 vectorized + 6 Cijk bmm +
         # 6 reduce + arange) x 44 C4 layers/step — the biggest single
         # elementwise family in the wave6 decode trace.
         i = tl.program_id(0)
@@ -248,18 +255,7 @@ if tl is not None:
         u = tl.load(
             k_ptr + t.to(tl.int64)[:, None] * D + d[None, :], mask=tmask[:, None], other=0
         ).to(tl.int32)
-        sgn = (u >> 7) & 1
-        e = (u >> 3) & 15
-        m = u & 7
-        pw = tl.where(e == 0, -6, e - 7)
-        mant = tl.where(e == 0, m, m + 8).to(tl.float32) * 0.125
-        two = ((pw + 127) << 23).to(tl.float32, bitcast=True)
-        kf = tl.where(sgn == 1, -(mant * two), mant * two)
-        acc = tl.zeros((TT,), tl.float32)
-        for h in tl.static_range(H):
-            qv = tl.load(q_ptr + (i * H + h) * D + d)
-            wh = tl.load(w_ptr + i * H + h)
-            acc += wh * tl.sum(kf * qv[None, :], axis=1)
+        acc = _weighted_heads(u, q_ptr, w_ptr, i, H, D, TT)
         sf = tl.load(sf_ptr + t, mask=tmask, other=0.0)
         tl.store(
             out_ptr + i.to(tl.int64) * T + t,
@@ -291,7 +287,8 @@ def triton_ragged_mqa_logits(q_fp8, kv, kv_scales, weights, cu_starts, cu_ends):
     out = torch.empty((N, T), dtype=torch.float32, device=q_b.device)
     if N == 0 or T == 0:
         return out
-    TT = 256
+    # Match the 64 slots of one physical KPool page even on prefix extends.
+    TT = 64 if dsa_topk._ordered else 256
     _ragged_mqa_logits_kernel[(N, triton.cdiv(T, TT))](
         q_b,
         w,

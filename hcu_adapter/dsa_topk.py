@@ -15,6 +15,10 @@ from functools import wraps
 import torch
 
 
+# Set once by the fixed HIP bridge, after plugin ownership is resolved.
+_ordered = False
+
+
 def _topk_local_indices(score, lengths, topk, row_starts=None):
     """Per-row top-k of the [row_start, row_start+length) window.
 
@@ -35,6 +39,15 @@ def _topk_local_indices(score, lengths, topk, row_starts=None):
     )
     masked = score.masked_fill(~valid, float("-inf"))
     k = min(topk, width)
+    if _ordered:
+        # Stable selection breaks equal scores by column. Sort only the
+        # selected columns before translating to the caller's address space.
+        idx = torch.argsort(masked, descending=True, stable=True)[:, :k]
+        valid_idx = masked.gather(1, idx) != float("-inf")
+        idx = idx.masked_fill(~valid_idx, width).sort(dim=1).values
+        local = idx.to(torch.int32) - row_starts.unsqueeze(1)
+        out[:, :k] = local.masked_fill(idx == width, -1)
+        return out
     values, idx = torch.topk(masked, k, dim=-1)
     local = idx.to(torch.int32) - row_starts.unsqueeze(1)
     local = local.masked_fill(values == float("-inf"), -1)
@@ -54,6 +67,18 @@ def fast_topk_transform_fused(
     local = _topk_local_indices(score, lengths, topk, row_starts)
     safe = local.clamp(min=0).long()
     table = page_table_size_1.to(torch.int32)
+    if table.numel() == 0:
+        return torch.full_like(local, -1)
+    # A request can have zero queries even when requests == query rows.
+    # An already expanded table instead has one row per query.
+    if cu_seqlens_q is not None and table.shape[0] == cu_seqlens_q.numel() - 1:
+        # Map packed queries without duplicating a full page table per token.
+        rows = torch.arange(score.shape[0], device=score.device, dtype=cu_seqlens_q.dtype)
+        table_rows = torch.searchsorted(cu_seqlens_q[1:], rows, right=True)
+        valid = (local >= 0) & (local < table.shape[1]) & (table_rows[:, None] < table.shape[0])
+        gathered = table[table_rows.clamp_max(table.shape[0] - 1)[:, None],
+                         safe.clamp_max(table.shape[1] - 1)]
+        return torch.where(valid, gathered, -1)
     gathered = table.gather(1, safe)
     return torch.where(local < 0, local.new_full(local.shape, -1), gathered)
 
@@ -61,7 +86,7 @@ def fast_topk_transform_fused(
 def fast_topk_transform_ragged_fused(score, lengths, topk_indices_offset, topk=2048, row_starts=None):
     """Top-k + ragged-KV base offset transform (extend path)."""
     local = _topk_local_indices(score, lengths, topk, row_starts)
-    offset = topk_indices_offset.to(torch.int32).unsqueeze(1)
+    offset = topk_indices_offset.to(torch.int32).reshape(-1, 1)
     return torch.where(
         local < 0, local.new_full(local.shape, -1), local + offset
     )
@@ -85,21 +110,30 @@ def install():
 
 
 def install_ordered_short_kpool():
+    global _ordered
     if torch.version.hip is None:
         return
 
+    from hcu_adapter.sglang_tilelang_mhc import _hcu_plugin_enabled
+
+    if _hcu_plugin_enabled():
+        return
+
+    from sglang.kernels.ops.attention.dsa import kpool_topk_transform
     from sglang.srt.environ import envs
-    from sglang.srt.layers.attention.dsa.dsa_indexer_kpool import IndexerKPool
+    from sglang.srt.layers.attention.dsa import dsa_indexer_kpool
 
     from hcu_adapter import registry
+    from hcu_adapter.features.glm53_determinism import kpool_indexer, kpool_topk
 
+    IndexerKPool = dsa_indexer_kpool.IndexerKPool
     original = IndexerKPool._full_topk_for_short_sequence
     if getattr(original, "_hcu_ordered_short_kpool", False):
         return
 
     @wraps(original)
     def ordered_short_topk(self, metadata, device):
-        if envs.SGLANG_DSA_FUSE_TOPK.get() and not metadata.force_unfused_topk:
+        if envs.SGLANG_DSA_FUSE_TOPK.get() and not getattr(metadata, "force_unfused_topk", False):
             return original(self, metadata, device)
 
         # This path skips logits because every logical token fits in the
@@ -112,10 +146,23 @@ def install_ordered_short_kpool():
         return torch.where(valid, columns, -1)
 
     ordered_short_topk._hcu_ordered_short_kpool = True
-    registry.register(
-        "dsa_short_topk", ordered_short_topk,
-        target=f"{IndexerKPool.__module__}:IndexerKPool._full_topk_for_short_sequence",
-        mechanism=registry.MECH_SEAM,
-        detail="Emit the complete short kpool context in logical token order on HIP",
-    )
+    # kpool_fp8_index imports this exact symbol inside the transform on each
+    # call, even when SGLANG_DSA_FUSE_TOPK disables physical address mapping.
+    ordered = kpool_topk.fast_kpool_topk_transform_fused
+    with registry.registration_transaction():
+        registry.register(
+            "dsa_short_topk", ordered_short_topk,
+            target=f"{IndexerKPool.__module__}:IndexerKPool._full_topk_for_short_sequence",
+            mechanism=registry.MECH_SEAM,
+            detail="Emit the complete short kpool context in logical token order on HIP",
+        )
+        registry.register(
+            "dsa_kpool_topk", ordered,
+            target=f"{kpool_topk_transform.__name__}:fast_kpool_topk_transform_fused",
+            mechanism=registry.MECH_REBIND,
+            detail="Select KPool groups by unique score/position keys and emit logical order",
+        )
+        kpool_indexer.install(dsa_indexer_kpool)
     IndexerKPool._full_topk_for_short_sequence = ordered_short_topk
+    kpool_topk_transform.fast_kpool_topk_transform_fused = ordered
+    _ordered = True

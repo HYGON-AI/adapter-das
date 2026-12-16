@@ -1321,6 +1321,15 @@ def install() -> None:
                 "HCU adapter: MHC fused-stats needle not installed", exc_info=True
             )
 
+        try:
+            from hcu_adapter import sglang_tilelang_mhc
+
+            sglang_tilelang_mhc.install()
+        except Exception:
+            logging.getLogger("hcu.adapter").warning(
+                "HCU adapter: Wave64 TileLang mHC not installed", exc_info=True
+            )
+
         # DSV4.1 sparse indexer rope/norm triton gates: dsv41_sparse gates its
         # two pure-triton kernels (rope_tail_fake_quant_fp4, rmsnorm_fp32) on
         # `torch.version.cuda is not None or is_gfx95_supported()` — both False

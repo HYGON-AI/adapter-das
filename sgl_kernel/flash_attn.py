@@ -257,9 +257,9 @@ def _attend_chunked(qp, kv_src, seqlens, q_start, scale, causal, window_size,
                 # FA window: query at pos p attends kv in [p-left, p+right]
                 keep = keep & (rel >= (-left if left >= 0 else -(2**62)))
                 keep = keep & (rel <= (right if right >= 0 else 2**62))
-            scores = scores.masked_fill(~keep, float("-inf"))
             if softcap and softcap > 0.0:
                 scores = softcap * torch.tanh(scores / softcap)
+            scores = scores.masked_fill(~keep, float("-inf"))
             probs = torch.softmax(scores, dim=-1)
             probs = torch.nan_to_num(probs, nan=0.0)
             o_c = _grouped_pv(probs, v_c)
@@ -363,6 +363,24 @@ def flash_attn_with_kvcache(
             raise NotImplementedError(
                 "flash_attn (HCU emu): q_descale/sinks paths not supported"
             )
+        # DSA supplies cu_seqlens_k_new as metadata even without KV writes.
+        # Only a positive cap changes the scores in _attend_chunked.
+        if (
+            k_cache is None and k is None and v is None
+            and rotary_cos is None and rotary_sin is None
+            and cache_batch_idx is None and cache_leftpad is None
+            and attention_chunk in (None, 0)
+            and window_size is not None and tuple(window_size) == (-1, -1)
+            and (not softcap or softcap <= 0.0)
+        ):
+            from .dsa_sparse_mla_triton import try_paged
+
+            result = try_paged(
+                qv, v_cache, page_table, cache_seqlens, softmax_scale,
+                v_descale, cu_seqlens_q, max_seqlen_q, out,
+            )
+            if result is not None:
+                return result if return_softmax_lse else result[0]
         # FA3 only_qv=true (MLA absorbed decode with rope dim 0): qv is the
         # sole query; logits = qv.v (the k side is a zero slab so the shared
         # chunked scorer degenerates to it), softmax scale applies to the
@@ -419,14 +437,14 @@ def flash_attn_with_kvcache(
         maxL = max(M // bs, 1)
     else:
         cu_q = cu_seqlens_q.to(torch.int32)
-        # STATIC window length only: int(lens_q.max()) is a D2H sync and
-        # aborts CUDA-graph capture (hipErrorStreamCaptureUnsupported). The
-        # backend passes max_seqlen_q on the graph-captured paths; the
-        # tensor read stays only as an eager fallback.
+        # Without a declared bound, even M windows may contain empty and
+        # multi-query requests. Avoid reading lengths on the host in a graph.
         if max_seqlen_q is not None:
             maxL = max(int(max_seqlen_q), 1)
-        elif q.dim() == 4:
+        elif q.dim() == 4 and not only_qv:
             maxL = q.shape[1]
+        elif q.is_cuda and torch.cuda.is_current_stream_capturing():
+            maxL = max(M, 1)
         else:
             maxL = max(int((cu_q[1:] - cu_q[:-1]).max()), 1)
     lens_q = (cu_q[1:] - cu_q[:-1]).to(torch.int64)
@@ -493,6 +511,13 @@ def flash_attn_with_kvcache(
     flat_o = o_pad.reshape(-1, *o_pad.shape[2:])  # (bs*maxL, H, Dv)
     o = flat_o[cell]  # (M, H, Dv) back in caller token order
     if out is not None:
+        if only_qv:
+            from .dsa_sparse_mla_triton import _non_overlapping
+
+            if not _non_overlapping(out):
+                raise ValueError("only_qv requires non-overlapping output storage")
+            if out.shape == (M, 1, *o.shape[1:]):
+                o = o[:, None]
         out.copy_(o)
         o = out
     if return_softmax_lse:

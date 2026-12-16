@@ -555,8 +555,10 @@ def build():
                 is_v41 = _is_v41(cfg.model_config.hf_config)
                 self._hcu_hy4 = getattr(cfg.model_config.hf_config, 'model_type', None) in ('hy_v4', 'hy_v4_mtp')
                 from hcu_adapter.features.dsa import glm_sparse_indexer
+                from hcu_adapter.features.dsa import deepseek_v4_indexer
 
                 self._hcu_glm_flashmla = glm_sparse_indexer.matches(cfg)
+                self._hcu_dsv4_c4 = deepseek_v4_indexer.matches(cfg)
                 if is_v41:
                     _resolve("health")
                     if _resolve("enabled"):
@@ -607,6 +609,8 @@ def build():
                             "V41 reference indexer requires source-owned FP8 K, "
                             "ratio1/2, D128")
                 super().__init__(*args, **kwargs)
+                if self._hcu_dsv4_c4:
+                    deepseek_v4_indexer.prepare(self, cfg)
                 if self._hcu_glm_flashmla:
                     glm_sparse_indexer.prepare(self, cfg)
                 if self._hcu_hy4:
@@ -629,6 +633,10 @@ def build():
                 _resolve("health")
 
             def forward_hip(self, hidden_states, q_quant, k, weights):
+                if getattr(self, '_hcu_dsv4_c4', False):
+                    from hcu_adapter.features.dsa import deepseek_v4_indexer
+
+                    return deepseek_v4_indexer.forward(self, hidden_states, q_quant, k, weights)
                 if getattr(self, "_hcu_glm_flashmla", False):
                     from hcu_adapter.features.dsa import glm_sparse_indexer
 

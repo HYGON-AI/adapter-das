@@ -264,6 +264,9 @@ def require_runtime_healthy() -> None:
     _RUNTIME_ACTIONS.require_runtime_healthy()
     if _RUNTIME_ACTIONS.runtime_action_in_progress():
         return
+    from hcu_adapter.bridges.vllm_cutedsl_router import require_healthy as require_cutedsl_router_healthy
+
+    require_cutedsl_router_healthy()
     from hcu_adapter.bridges.vllm_mhc import require_healthy as require_mhc_healthy
     from hcu_adapter.bridges.vllm_sparse_indexer import require_healthy as require_indexer_healthy
 
@@ -462,6 +465,18 @@ def _hcu_platform_class() -> type:
         _worker_selector = None
 
         @classmethod
+        def get_device_communicator_cls(cls):
+            from vllm.config import get_current_vllm_config_or_none
+            from .vllm_all2all import get_communicator_cls
+
+            config = get_current_vllm_config_or_none()
+            if config is not None:
+                selected = get_communicator_cls(config.parallel_config.all2all_backend)
+                if selected is not None:
+                    return selected
+            return super().get_device_communicator_cls()
+
+        @classmethod
         def pre_register_and_update(cls, parser=None) -> None:
             super().pre_register_and_update(parser)
             from .vllm_cli import add_config_switches
@@ -651,6 +666,9 @@ def hcu_runtime_plugin() -> None:
         _ensure_hcu_platform_selected()
         configure_vllm_hip_runtime_path()
         _require_vllm_hip_runtime_abi()
+        from hcu_adapter.bridges.vllm_tokenizer_aliases import install as install_tokenizer_aliases
+
+        install_tokenizer_aliases()
         from hcu_adapter.bridges.vllm_fp8 import install as install_fp8_fallback
 
         install_fp8_fallback()
@@ -658,6 +676,9 @@ def hcu_runtime_plugin() -> None:
 
         install_scaled_mm()
         if Version(vllm_version).release[:2] == (0, 33):
+            from hcu_adapter.bridges.vllm_cutedsl_router import install as install_cutedsl_router
+
+            install_cutedsl_router()
             from hcu_adapter.bridges.vllm_input_quant_lightop import (
                 install as install_input_quant_lightop,
             )

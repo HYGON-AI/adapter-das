@@ -119,8 +119,9 @@ std::vector<MappedHostSpan> mapped_host_spans(const at::Tensor& tensor) {
     uint64_t buffer_id = 0;
     check_host_query(hipPointerGetAttribute(&range_start,
         HIP_POINTER_ATTRIBUTE_RANGE_START_ADDR, ptr), "registered range start");
-    check_host_query(hipPointerGetAttribute(&range_bytes,
-        HIP_POINTER_ATTRIBUTE_RANGE_SIZE, ptr), "registered range size");
+    // DTK's RANGE_SIZE attribute writes only 32 bits. Query the allocation's
+    // full size so a registered pool >= 4 GiB retains its actual extent.
+    check_host_query(hipMemPtrGetInfo(ptr, &range_bytes), "registered range size");
     check_host_query(hipPointerGetAttribute(&mapped,
         HIP_POINTER_ATTRIBUTE_MAPPED, ptr), "registered mapping");
     check_host_query(hipPointerGetAttribute(&buffer_id,
@@ -129,7 +130,10 @@ std::vector<MappedHostSpan> mapped_host_spans(const at::Tensor& tensor) {
     TORCH_CHECK(mapped != 0 && start != 0 && cursor >= start &&
                     range_bytes <= UINTPTR_MAX - start && cursor - start < range_bytes,
                 "host_cache span is not covered by mapped HIP registered ranges");
-    const size_t covered = std::min(remaining, range_bytes - (cursor - start));
+    const size_t range_remaining = range_bytes - (cursor - start);
+    // hipify rewrites std::min to ::min, whose HIP int overload narrows byte
+    // counts. Keep this comparison in size_t, including for views >= 2 GiB.
+    const size_t covered = remaining < range_remaining ? remaining : range_remaining;
 
     // hipMemGetAddressRange is NOT a substitute: DTK reports a null base for
     // external registrations. Query the alias on the guarded hot-cache device
@@ -331,11 +335,13 @@ constexpr int32_t kEntryMiss = 1 << 29;
 constexpr int32_t kEntryInvalid = 1 << 28;
 constexpr int32_t kEntrySlotMask = 0xFFFF;
 constexpr int kResidencyCounters = 5;
+constexpr int kResidencyBlockSize = 256;
 
 struct ResidencyLaunchConfig {
   int hash_size;
   size_t shared_bytes;
   bool global_hash;
+  bool global_scan;
 };
 
 ResidencyLaunchConfig residency_launch_config(int64_t device, int64_t hot_size,
@@ -358,7 +364,14 @@ ResidencyLaunchConfig residency_launch_config(int64_t device, int64_t hot_size,
               "HiSparse LRU needs ", local_bytes,
               " bytes per block, but the device allows ", available);
   const bool global_hash = total_bytes > static_cast<size_t>(available);
-  return {hash_size, global_hash ? local_bytes : total_bytes, global_hash};
+  const size_t base_bytes = global_hash ? local_bytes : total_bytes;
+  const size_t aligned_bytes = (base_bytes + alignof(int32_t) - 1) &
+                               ~(static_cast<size_t>(alignof(int32_t)) - 1);
+  const size_t scan_bytes = kResidencyBlockSize * sizeof(int32_t);
+  const bool global_scan = aligned_bytes + scan_bytes > static_cast<size_t>(available);
+  // Scan scratch must not reduce previously supported LRU capacity.
+  return {hash_size, global_scan ? base_bytes : aligned_bytes + scan_bytes,
+          global_hash, global_scan};
 }
 
 void validate_hisparse_residency_capacity(int64_t device, int64_t hot_size,
@@ -456,22 +469,48 @@ __device__ __forceinline__ void write_entry_index(
   }
 }
 
-// #69057 semantic fix, independent of wave width. A serial stable in-place
-// filter is safe because its write cursor never passes its read cursor. Keep
-// hot_indices/miss_mask unmodified: they still describe the original copy plan.
+// Block-uniform software scan, independent of hardware subgroup width.
+// The final barrier protects scratch reads before the next scan reuses it.
+__device__ __forceinline__ int block_prefix_sum(int value, int32_t* scratch,
+                                               int& total) {
+  const int tid = threadIdx.x;
+  scratch[tid] = value;
+  __syncthreads();
+  for (int offset = 1; offset < kResidencyBlockSize; offset *= 2) {
+    const int previous = tid >= offset ? scratch[tid - offset] : 0;
+    __syncthreads();
+    scratch[tid] += previous;
+    __syncthreads();
+  }
+  const int prefix = scratch[tid] - value;
+  total = scratch[kResidencyBlockSize - 1];
+  __syncthreads();
+  return prefix;
+}
+
+// #69057 stable in-place filter. Read an entire tile before writing it;
+// its write cursor cannot pass its read cursor, including across tiles.
+// Keep hot_indices/miss_mask unchanged: they describe the original copy plan.
 __device__ void pack_attention_rows(int first_row, int end_row, int top_k,
     int32_t* attention_indices, int64_t attention_row_stride,
-    int32_t* valid_counts, int64_t valid_count_stride) {
+    int32_t* valid_counts, int64_t valid_count_stride, int32_t* scan) {
   if (valid_counts == nullptr || attention_indices == nullptr) return;
+  const int tid = threadIdx.x;
   for (int row = first_row; row < end_row; ++row) {
     int32_t* values = attention_indices + static_cast<int64_t>(row) * attention_row_stride;
     int count = 0;
-    for (int i = 0; i < top_k; ++i) {
-      const int32_t value = values[i];
-      if (value >= 0) values[count++] = value;
+    for (int base = 0; base < top_k; base += kResidencyBlockSize) {
+      const int i = base + tid;
+      const int32_t value = i < top_k ? values[i] : -1;
+      int valid = 0;
+      const int prefix = block_prefix_sum(value >= 0, scan, valid);
+      if (value >= 0) values[count + prefix] = value;
+      count += valid;
+      __syncthreads();
     }
-    valid_counts[static_cast<int64_t>(row) * valid_count_stride] = count;
-    for (int i = count; i < top_k; ++i) values[i] = -1;
+    if (tid == 0) valid_counts[static_cast<int64_t>(row) * valid_count_stride] = count;
+    for (int i = count + tid; i < top_k; i += kResidencyBlockSize) values[i] = -1;
+    __syncthreads();
   }
 }
 
@@ -490,7 +529,7 @@ __device__ void pack_attention_rows(int first_row, int end_row, int top_k,
 //   s_lru_out[hot_size]      int16, compacted slots: [hits fwd | evict bwd]
 // The hash arrays may live in global memory. Counters and LRU stay in LDS.
 // Duplicate references reuse one union entry and emit exactly one copy.
-__global__ __launch_bounds__(256) void hisparse_resolve_residency_kernel(
+__global__ __launch_bounds__(kResidencyBlockSize) void hisparse_resolve_residency_kernel(
     const int32_t* __restrict__ hot_block_table,  // [max_rows, hot_blocks]
     const int32_t* __restrict__ global_indices,   // global or request-relative
     const int32_t* __restrict__ request_ids,      // [num_rows] or nullptr
@@ -520,7 +559,8 @@ __global__ __launch_bounds__(256) void hisparse_resolve_residency_kernel(
     const int32_t resident_num_blocks, const int32_t resident_block_size,
     const int32_t resident_null_block, const int64_t input_row_stride,
     const int64_t attention_row_stride, const int64_t valid_count_stride,
-    int32_t* __restrict__ global_hash_workspace) {
+    int32_t* __restrict__ global_hash_workspace,
+    int32_t* __restrict__ global_scan_workspace) {
 
 
   // The first row of each contiguous run of a request's rows leads it. FULL
@@ -598,6 +638,11 @@ __global__ __launch_bounds__(256) void hisparse_resolve_residency_kernel(
   int32_t* s_hash_vals = s_hash_keys + hash_size;
   int32_t* s_counters = global_hash_workspace == nullptr ? s_hash_vals + hash_size : local;
   int16_t* s_lru_out = reinterpret_cast<int16_t*>(s_counters + kResidencyCounters);
+  int32_t* scan = global_scan_workspace != nullptr
+      ? global_scan_workspace + static_cast<int64_t>(first_row) * kResidencyBlockSize
+      : reinterpret_cast<int32_t*>(
+          (reinterpret_cast<uintptr_t>(s_lru_out + hot_size) + alignof(int32_t) - 1) &
+          ~(static_cast<uintptr_t>(alignof(int32_t)) - 1));
 
   for (int i = tid; i < table_size; i += blockDim.x) {
     s_hash_keys[i] = kHashEmpty;
@@ -694,21 +739,20 @@ __global__ __launch_bounds__(256) void hisparse_resolve_residency_kernel(
     for (int row = first_row + tid; row < end_row; row += blockDim.x) {
       if (swap_counts != nullptr) swap_counts[row] = 0;
     }
-    if (tid == 0) pack_attention_rows(first_row, end_row, top_k,
-        attention_indices, attention_row_stride, valid_counts, valid_count_stride);
+    pack_attention_rows(first_row, end_row, top_k, attention_indices,
+                        attention_row_stride, valid_counts, valid_count_stride, scan);
     return;
   }
 
-  // Correctness-first metadata path. One thread orders the union and LRU;
-  // the hash construction above remains parallel. This trades metadata
-  // throughput for identical ordering on wave32/wave64, without masked scans.
-  // Core033 target-only ABI with #69057 stable valid-index packing semantics.
-  if (tid != 0) return;
+  // Stable block-wide partition retains the serial LRU order.
   int total_hits = 0;
   int total_evictable = 0;
-  for (int pos = 0; pos < hot_size; ++pos) {
-    const int16_t slot = row_lru[pos];
-    const int32_t cached = slot >= 0 && slot < region_stride ? row_dgi[slot] : -1;
+  for (int base = 0; base < hot_size; base += kResidencyBlockSize) {
+    const int pos = base + tid;
+    const bool active = pos < hot_size;
+    const int16_t slot = active ? row_lru[pos] : -1;
+    const int32_t cached =
+        active && slot >= 0 && slot < region_stride ? row_dgi[slot] : -1;
     bool hit = false;
     if (cached >= 0) {
       int h = hash_slot(cached, table_size);
@@ -717,76 +761,109 @@ __global__ __launch_bounds__(256) void hisparse_resolve_residency_kernel(
           const int64_t physical = get_physical_hot_row(hot_block_table,
               request_row, hot_table_stride, hot_block_size, slot);
           if (physical < 0 || physical >= hot_rows) __builtin_trap();
-          s_hash_vals[h] = kEntryHit | slot;
+          // Duplicate cached IDs choose the last LRU position, as before.
+          // Convert that position to the actual hot slot after allocation.
+          atomicMax(&s_hash_vals[h], kEntryHit | pos);
           hit = true;
           break;
         }
         h = next_slot(h, table_size);
       }
     }
-    if (hit) s_lru_out[total_hits++] = slot;
-    else s_lru_out[hot_size - 1 - total_evictable++] = slot;
+    int chunk_hits = 0;
+    const int prefix = block_prefix_sum(hit, scan, chunk_hits);
+    if (active) {
+      if (hit) s_lru_out[total_hits + prefix] = slot;
+      else s_lru_out[hot_size - 1 - total_evictable - (tid - prefix)] = slot;
+    }
+    total_hits += chunk_hits;
+    total_evictable += min(kResidencyBlockSize, hot_size - base) - chunk_hits;
   }
+  __syncthreads();
   int total_misses = 0;
   int entry_hits = 0;
   int entry_misses = 0;
-  for (int row = first_row; row < end_row; ++row) {
-    for (int i = 0; i < top_k; ++i) {
-      int32_t resident;
-      const int32_t g = translate_topk_entry(
-          global_indices[static_cast<int64_t>(row) * input_row_stride + i],
-          request_row, state_row, source_block_table, resident_block_table,
-          host_rows, source_bt_stride, source_num_reqs, source_num_blocks,
-          source_block_size, resident_bt_stride, resident_num_reqs,
-          resident_num_blocks, resident_block_size, resident_null_block, resident);
-      if (resident >= 0 || g < 0) continue;
-      int h = hash_slot(g, table_size);
+  for (int64_t base = 0; base < positions; base += kResidencyBlockSize) {
+    const int64_t position = base + tid;
+    const bool active = position < positions;
+    const int row = first_row + position / top_k;
+    const int i = position % top_k;
+    int32_t resident = -1;
+    const int32_t g = active ? translate_topk_entry(
+        global_indices[static_cast<int64_t>(row) * input_row_stride + i],
+        request_row, state_row, source_block_table, resident_block_table,
+        host_rows, source_bt_stride, source_num_reqs, source_num_blocks,
+        source_block_size, resident_bt_stride, resident_num_reqs,
+        resident_num_blocks, resident_block_size, resident_null_block, resident) : -1;
+    const bool host_ref = active && resident < 0 && g >= 0;
+    int h = 0;
+    int32_t entry = kEntryInvalid;
+    if (host_ref) {
+      h = hash_slot(g, table_size);
       while (s_hash_keys[h] != g) h = next_slot(h, table_size);
-      int32_t entry = s_hash_vals[h];
-      const bool first_miss = !(entry & (kEntryHit | kEntryMiss | kEntryInvalid));
-      if (first_miss) {
-        if (total_misses >= total_evictable) __builtin_trap();
-        const int16_t slot = s_lru_out[hot_size - 1 - total_misses];
-        int32_t physical = -1;
-        if (slot >= 0 && slot < region_stride) {
-          const int64_t p = get_physical_hot_row(hot_block_table, request_row,
-              hot_table_stride, hot_block_size, slot);
-          if (p >= 0 && p < hot_rows) physical = static_cast<int32_t>(p);
-        }
-        entry = physical < 0 ? kEntryInvalid : (kEntryMiss | slot);
-        s_hash_vals[h] = entry;
-        const int64_t compact = static_cast<int64_t>(first_row) * top_k + total_misses;
-        if (swap_host_physical_rows != nullptr) {
-          swap_host_physical_rows[compact] = g;
-          swap_device_physical_rows[compact] = physical;
-        }
-        if (physical >= 0) row_dgi[slot] = g;
-        ++total_misses;
+      entry = s_hash_vals[h];
+    }
+    const bool first_miss = host_ref &&
+        !(entry & (kEntryHit | kEntryMiss | kEntryInvalid)) && entry == position;
+    int chunk_misses = 0;
+    const int prefix = block_prefix_sum(first_miss, scan, chunk_misses);
+    if (total_misses + chunk_misses > total_evictable) __builtin_trap();
+    if (first_miss) {
+      const int miss = total_misses + prefix;
+      const int16_t slot = s_lru_out[hot_size - 1 - miss];
+      int32_t physical = -1;
+      if (slot >= 0 && slot < region_stride) {
+        const int64_t p = get_physical_hot_row(hot_block_table, request_row,
+            hot_table_stride, hot_block_size, slot);
+        if (p >= 0 && p < hot_rows) physical = static_cast<int32_t>(p);
       }
+      entry = physical < 0 ? kEntryInvalid : (kEntryMiss | slot);
+      s_hash_vals[h] = entry;
+      const int64_t compact = static_cast<int64_t>(first_row) * top_k + miss;
+      if (swap_host_physical_rows != nullptr) {
+        swap_host_physical_rows[compact] = g;
+        swap_device_physical_rows[compact] = physical;
+      }
+      if (physical >= 0) row_dgi[slot] = g;
+    }
+    // The scan barriers separated all reads of unresolved entries from writes;
+    // publish every first occurrence before duplicate references read its slot.
+    __syncthreads();
+    if (host_ref) {
+      entry = s_hash_vals[h];
+      if (entry & kEntryHit) entry = kEntryHit | row_lru[entry & kEntrySlotMask];
       write_entry_index(entry, row, i, top_k, hot_indices, attention_indices,
           attention_row_stride, miss_mask, hot_block_table, request_row,
           hot_table_stride, hot_block_size, attention_block_stride,
           first_miss, entry_hits, entry_misses);
     }
+    total_misses += chunk_misses;
+    __syncthreads();
   }
   if (swap_counts != nullptr) {
-    for (int row = first_row; row < end_row; ++row) {
+    for (int row = first_row + tid; row < end_row; row += kResidencyBlockSize) {
       swap_counts[row] = max(0, min(top_k, total_misses - (row - first_row) * top_k));
     }
   }
   if (stats != nullptr) {
-    atomicAdd(&stats[0], static_cast<unsigned long long>(entry_hits));
-    atomicAdd(&stats[1], static_cast<unsigned long long>(entry_misses));
+    int hits = 0, misses = 0;
+    block_prefix_sum(entry_hits, scan, hits);
+    block_prefix_sum(entry_misses, scan, misses);
+    if (tid == 0) {
+      atomicAdd(&stats[0], static_cast<unsigned long long>(hits));
+      atomicAdd(&stats[1], static_cast<unsigned long long>(misses));
+    }
   }
   const int remaining = total_evictable - total_misses;
-  for (int i = 0; i < hot_size; ++i) {
+  for (int i = tid; i < hot_size; i += kResidencyBlockSize) {
     if (i < remaining) row_lru[i] = s_lru_out[hot_size - 1 - total_misses - i];
     else if (i < remaining + total_misses)
       row_lru[i] = s_lru_out[hot_size - 1 - (i - remaining)];
     else row_lru[i] = s_lru_out[i - remaining - total_misses];
   }
+  __syncthreads();
   pack_attention_rows(first_row, end_row, top_k, attention_indices,
-      attention_row_stride, valid_counts, valid_count_stride);
+      attention_row_stride, valid_counts, valid_count_stride, scan);
 }
 
 // Shared-layer plan replay. Given a plan (hot_indices + miss_mask) already
@@ -1281,16 +1358,21 @@ void hisparse_resolve_residency(
     return;
   }
 
-  constexpr int kBlockSize = 256;
+  constexpr int kBlockSize = kResidencyBlockSize;
   const c10::DeviceGuard device_guard(hot_cache.device());
   const auto layout = residency_launch_config(hot_cache.get_device(), hot_size,
                                                max_union_rows);
   const size_t smem_bytes = layout.shared_bytes;
   at::Tensor global_hash;
+  at::Tensor global_scan;
   if (layout.global_hash) {
     // Uses the current stream's caching allocator, including its graph pool
     // during capture. Each launch row has a private, write-before-read slice.
     global_hash = at::empty({launch_rows, 2 * layout.hash_size},
+                            hot_cache.options().dtype(at::kInt));
+  }
+  if (layout.global_scan) {
+    global_scan = at::empty({launch_rows, kResidencyBlockSize},
                             hot_cache.options().dtype(at::kInt));
   }
   const hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
@@ -1325,7 +1407,8 @@ void hisparse_resolve_residency(
       static_cast<int32_t>(resident_block_size),
       static_cast<int32_t>(resident_null_block), global_indices.stride(0),
       attention_row_stride, valid_count_stride,
-      layout.global_hash ? global_hash.mutable_data_ptr<int32_t>() : nullptr);
+      layout.global_hash ? global_hash.mutable_data_ptr<int32_t>() : nullptr,
+      layout.global_scan ? global_scan.mutable_data_ptr<int32_t>() : nullptr);
   const hipError_t launch_error = hipGetLastError();
   TORCH_CHECK(launch_error == hipSuccess,
                   "HiSparse residency kernel launch failed: ",
@@ -1585,3 +1668,4 @@ TORCH_LIBRARY_IMPL(_C_cache_ops, CUDA, m) {
   m.impl("hisparse_gather_plan", &hisparse_gather_plan);
   m.impl("hisparse_gather_compact", &hisparse_gather_compact);
 }
+

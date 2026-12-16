@@ -205,7 +205,7 @@ def _lengths(Sk, Sq, Remap, Accepted, N: tl.constexpr, NA: tl.constexpr, NEXT: t
     tl.store(Sk + i, sk + sq - tl.where(pidx >= 0, NEXT - accepted, 0), valid)
 
 
-def compute_seqlens_k(seqlens_k, seqlens_q, remap, prev_num_accepted, *, nextn):
-    if seqlens_k.numel():
-        _lengths[(triton.cdiv(seqlens_k.numel(), 128),)](
-            seqlens_k, seqlens_q, remap, prev_num_accepted, seqlens_k.numel(), prev_num_accepted.numel(), nextn, 128)
+def compute_seqlens_k(seqlens_k, seqlens_q, remap, prev_num_accepted, n_seq, *, nextn):
+    if n_seq:
+        _lengths[(triton.cdiv(n_seq, 128),)](
+            seqlens_k, seqlens_q, remap, prev_num_accepted, n_seq, prev_num_accepted.numel(), nextn, 128)

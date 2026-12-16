@@ -32,6 +32,14 @@ import pytest
 # vLLM-Worker machinery without the test_vllm_ prefix.
 _EXTRA_VLLM_FILES = {"test_model_mutation.py"}
 
+# Offline mock suites under the test_vllm_ prefix that require neither a live
+# vllm package nor a CUDA device and run in the CPU contracts job.
+_OFFLINE_VLLM_CPU_FILES = {
+    "test_vllm_mhc_bridge.py",
+    "test_vllm_scaled_mm_bridge.py",
+    "test_vllm_scaled_mm_failed_shapes.py",
+}
+
 # CPU oracle suites that rerun themselves via _cpu_process when a host
 # is loaded in the session process.
 _CPU_RERUN_FILES = {
@@ -46,6 +54,12 @@ _CPU_RERUN_FILES = {
 
 def _is_vllm_host_file(path: str) -> bool:
     name = os.path.basename(path)
+    if (
+        name in _OFFLINE_VLLM_CPU_FILES
+        and os.environ.get("_HCU_ADAPTER_ACTIVE_HOST") in (None, "", "none")
+        and not any(mod == "sglang" or mod.startswith("sglang.") for mod in sys.modules)
+    ):
+        return False
     if name in _EXTRA_VLLM_FILES:
         return True
     if name.startswith("test_vllm_"):

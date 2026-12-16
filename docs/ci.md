@@ -1,5 +1,9 @@
 # CI 分层设计（MR 快速自动测试）
 
+vLLM 的独立 L1.5 上游精选与 L2 `vllm serve` 模型入口见
+[vLLM CI 分层](frameworks/vllm-ci-gates.md)。两层归 Adapter 管理，与 SGLang
+分别记录精确结果；observe、收集成功和 CPU 控制器通过不代表设备验收。
+
 > 触发矩阵、post-merge、HCU 资源规则和 SGLang 升级流程见
 > [ci-execution-plan.md](ci-execution-plan.md)。本文保留当前已经落地的门禁、
 > 工具入口和历史实测账，不把规划中的能力当作已接入能力。

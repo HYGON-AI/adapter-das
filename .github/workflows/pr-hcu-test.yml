@@ -98,6 +98,7 @@ jobs:
       # L1 按这个目录安装 whl，不自己拼路径：merge 的提交号由 build 算出来，
       # 让 L1 自己推等于两边各算一遍，迟早对不上
       wheel_dir: ${{ steps.stage.outputs.wheel_dir }}
+      source_tree: ${{ steps.stage.outputs.source_tree }}
       # dual = main 线（两个 dist）；single = release 线（一个 sgl-kernel 含两个包）
       whl_model: ${{ steps.build.outputs.whl_model }}
     steps:
@@ -188,6 +189,7 @@ jobs:
           cp repair/*.whl "$WHEEL_DIR"/
           ls -l "$WHEEL_DIR"
           echo "wheel_dir=$WHEEL_DIR" >> "$GITHUB_OUTPUT"
+          echo "source_tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
 
   l0:
     name: L0 structural gate
@@ -485,7 +487,7 @@ jobs:
   cleanup-label:
     name: Cleanup CI label
     if: ${{ always() && github.event_name == 'pull_request_target' && contains(fromJSON('["sglang", "vllm", "ci-sglang", "ci-vllm", "ci-hcu", "ci-all"]'), github.event.label.name) }}
-    needs: [image, build, l0, l1, vllm-lane]
+    needs: [image, build, l0, l1, vllm-lane, vllm-l15]
     runs-on: ubuntu-latest
     permissions:
       # PR labels are removed through the issues endpoint, but GITHUB_TOKEN is
@@ -657,3 +659,22 @@ jobs:
           path: vllm-lane-logs/
           if-no-files-found: ignore
           retention-days: 7
+
+  vllm-l15:
+    name: L1.5 vLLM upstream gate
+    needs: [image, l0, build]
+    if: >-
+      (github.event_name == 'workflow_dispatch' &&
+       (inputs.lane == 'vllm' || inputs.lane == 'all')) ||
+      (github.event_name == 'pull_request_target' &&
+       github.event.action == 'labeled' && github.event.pull_request.base.ref == 'main' &&
+       contains(fromJSON('["vllm", "ci-vllm", "ci-all"]'), github.event.label.name))
+    uses: ./.github/workflows/vllm-validation.yml
+    with:
+      image: ${{ needs.image.outputs.image }}
+      ref: ${{ github.event.pull_request.merge_commit_sha || (inputs.pr-number != '' && format('refs/pull/{0}/merge', inputs.pr-number)) || github.sha }}
+      suite: upstream
+      wheel-dir: ${{ needs.build.outputs.wheel_dir }}
+      source-tree: ${{ needs.build.outputs.source_tree }}
+      pip-index-url: ${{ inputs.pip_index_url || vars.PIP_INDEX_URL }}
+      pip-trusted-host: ${{ inputs.pip_trusted_host || vars.PIP_TRUSTED_HOST }}

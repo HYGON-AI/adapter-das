@@ -61,8 +61,8 @@ NVIDIA CUDA）上有的行为，HCU 上补齐到一致（影子库/
 双 dist（governance §7.4）：`sgl-kernel` native 影子内核（setup_hip.py 编译，
 缺 native 时回退 triton/torch 档）+ `hcu-adapter` 适配层（sitecustomize + 桥 +
 vllm entry-points），版本线各自独立、`==` 互锁（构建期把同一个
-`DAS_PLATFORM_TAG=dtk<DTK>.torch<TORCH>` 与 `DAS_BUILD_STAMP=<时间>.g<commit>`
-渲染成 `+dtk<DTK>.torch<TORCH>.<时间>.g<commit>` 写入两包版本，adapter 精确依赖
+`DAS_PLATFORM_TAG=dtk<DTK>.torch<TORCH>` 与 `DAS_BUILD_STAMP=<时间>.g<commit>[.<host><版本>]`
+渲染成 `+dtk<DTK>.torch<TORCH>.<时间>.g<commit>[.<host><版本>]` 写入两包版本，adapter 精确依赖
 同标签内核，无需上传后处理），`sgl_kernel/__init__` 哨兵防半装（只装内核不装
 适配层 → import 期响亮报错）。构建标签、互锁、`--no-stamp`、安装组合与排障见
 [docs/build.md](docs/build.md)。

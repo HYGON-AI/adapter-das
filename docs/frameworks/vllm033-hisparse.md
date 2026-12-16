@@ -63,10 +63,10 @@ and its four `torch_bindings.cpp` schemas. Keep the vLLM copyright and Apache
 license on the derived native source. The provider is a correctness-first HIP
 port, not blind hipify of the CUDA/PTX implementation:
 
-- Hash-union construction is block-parallel. Metadata hit/eviction/miss ordering
-  and LRU publication are deliberately serial within one block. No ballots,
-  shuffles, masked scans, `__syncwarp`, PTX, or hardware warp-size assumptions
-  remain. This sacrifices metadata throughput; no performance claim is made.
+- Hash-union construction, stable metadata ordering and LRU publication are
+  block-parallel. Software scans retain exact hit/eviction/first-miss order
+  without ballots, shuffles, `__syncwarp`, PTX or hardware warp-size assumptions.
+  The component timing evidence below is separate from model qualification.
 - Byte copies use independent **software groups of 32 threads**, not warp
   collectives. On wave64 two groups occupy a wave; on wave32 one does. Vector
   loads/stores use ordinary HIP operations; CUDA L2-only cache hints are not
@@ -85,6 +85,15 @@ port, not blind hipify of the CUDA/PTX implementation:
   coherence. Mapped interior pointers are covered by eager device tests below. Asynchronous
   source lifetime beyond the tested synchronization discipline and multi-stream
   reuse remain device validation gates.
+- Registered host range sizes are queried with `hipMemPtrGetInfo`, paired with
+  the registered range-start and mapped/buffer-identity checks. On the tested
+  DTK runtime the `RANGE_SIZE` pointer attribute writes only 32 bits, truncating
+  registrations at 4 GiB. Host byte-count intersections use `size_t` comparisons:
+  Torch hipify rewrites untyped `std::min/max` to HIP global overloads that can
+  narrow to `int`. CPU regressions execute the actual helper in source and
+  hipified forms, including an 8 GiB pool, interior views beyond 4 GiB, adjacent
+  registrations, query failure and the existing gap/alias/overflow negatives.
+  These CPU cases do not replace native numerical or changed-input Graph tests.
 - All device tensors must share the hot cache's HIP device. Row bytes are dense,
   positive and 16-byte aligned; 3D physical pages may have extra pitch but must
   not overlap. Grid/index narrowing, nonnegative block parameters, int16 slots,
@@ -95,7 +104,8 @@ port, not blind hipify of the CUDA/PTX implementation:
   Multiple independently active requests must not alias the same state region.
   Host scalar checks do not read GPU metadata back to validate this contract.
 - Include **#69057's stable valid-front attention-index packing semantics**,
-  implemented as a serial in-place filter, not its CUDA warp scan. Both the
+  implemented as a block-uniform stable in-place filter, independent of CUDA
+  warp scans. Both the
   resident-only early return and swap path pack valid indices in input order,
   fill the tail with `-1`, and recompute `valid_counts`. The physical copy plan
   (`hot_indices`, `miss_mask`, compact swaps) retains original column positions.
@@ -105,15 +115,17 @@ port, not blind hipify of the CUDA/PTX implementation:
 
 This is an explicit **candidate**, not production-ready HiSparse support.
 There are no owner parameters or migrations to newer backend abstractions.
-The Plugin must fail closed for **HiSparse+DFly**: the inspected #69057 runtime
-baseline already has `owner`-aware binding while the pinned Core033 does not.
-Compaction correctness alone does not bridge that ABI gap.
+Native compaction alone does not qualify **HiSparse+DFly**: the inspected
+#69057 runtime has an owner-aware binding absent from this four-op Core033 ABI.
+Use the separately qualified paired HY4 Plugin target/draft binding and its
+actual Core version; do not infer compatibility from operator registration or
+silently migrate to a newer owner ABI.
 
-CPU loader/schema tests, a serial host execution model of the actual native
+CPU loader/schema tests, a block-thread host execution model of the actual native
 function bodies, HIP compilation and eager GPU correctness are separate evidence.
 The host model cannot detect device races, stream/DMA lifetime bugs, hardware
-wave divergence, HIP Graph capture/replay, or model accuracy. The target-only /
-eager admission remains necessary; loading four dispatch entries does not grant
+wave divergence, HIP Graph capture/replay, or model accuracy. The standalone
+target-only lane does not inherit the paired model profile; four dispatch entries do not grant
 new architecture, DFly, Graph or full-model capabilities.
 
 State/cache ownership is a caller ABI prerequisite: active request rows must be
@@ -207,3 +219,41 @@ additionally exercise nonlinear aliases and an unaligned split inside a row.
 These component results do not qualify graph replay, concurrent registration
 mutation, full-engine HiSparse, DFly, model accuracy or throughput. All original
 registrations must remain valid for every queued use and any graph replay.
+
+## Block-parallel residency metadata
+
+Large speculative unions previously built their hash in parallel but ordered the
+LRU, eviction plan and output references on one GPU thread. On gfx936, a warmed
+4-request,6-query,TopK2048,hot-size14336 resolver took about39.2ms in Graph replay.
+Kineto omitted these long Graph resolver kernels: gaps before gather were not
+proof of an idle GPU. CUDA-event timings of the actual operator resolved that
+ambiguity.
+
+The native provider now uses block-uniform software scans for stable LRU
+partitioning, first-occurrence miss allocation and attention packing. It keeps
+the existing four dispatcher schemas, caller page-table/ownership requirements,
+oldest-first eviction order and first-reference-only copy masks. Duplicate
+cached IDs select the last slot in LRU order, as in the serial implementation.
+Scratch uses LDS when it fits and a stream-owned allocator workspace otherwise;
+this does not reduce previously admitted hot-buffer capacities or change host
+registration and DMA lifetime rules. There is no new runtime flag or backend.
+
+The native lane includes model-sized TopK2048/2176,query6 Graph cases, changing
+inputs with duplicates/holes/resident pages, permuted state rows and a near64KiB
+LDS boundary. The CPU body model uses actual block threads and barriers; it is
+still not evidence for HIP memory coherence or Graph execution.
+
+`tests/bench/bench_hisparse_residency.py` records warmed CUDA-event measurements.
+Use `--output baseline.json` with the original provider, then use
+`--reference baseline.json --min-speedup 4 --output candidate.json` with the
+candidate provider on the same hardware. An explicit staged native artifact can
+be selected with `--library`; installed qualification omits that override.
+The relative gate applies to the recorded large metadata geometries, not to
+all possible shapes or to whole-model throughput.
+
+Current gfx936 component evidence:117 installed native/Graph/registered-host
+cases and8 CPU cases passed with no skips; the model-sized Graph resolver is
+about0.61ms (about64x for that geometry). Separate installed Graph/DFly model,
+actual-swap timing, full164/C64 accuracy and reproduction commands are recorded
+in [gfx936 qualification](../validation/hy4-hisparse-block-parallel-gfx936.md).
+Those results qualify the stated workloads, not every HiSparse configuration.

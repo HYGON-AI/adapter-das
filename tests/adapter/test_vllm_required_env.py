@@ -42,7 +42,8 @@ def test_requirement_parser_consumes_the_canonical_resolver(monkeypatch, name):
 
 @pytest.mark.parametrize("name", NAMES)
 def test_registered_requirements_report_explicit_source_without_auto_probe(monkeypatch, caplog, name):
-    subset = {key: hcu_env.REGISTRY[key] for key in NAMES}
+    subset = {key: hcu_env.REGISTRY[key] for key in (*NAMES, "HCU_ADAPTER_LOG")}
+    monkeypatch.setenv("HCU_ADAPTER_LOG", "1")
     monkeypatch.setattr(hcu_env, "REGISTRY", subset)
     monkeypatch.setattr(hcu_config, "lookup", lambda key: None)
     monkeypatch.setattr(hcu_config, "summary_line", lambda: "")

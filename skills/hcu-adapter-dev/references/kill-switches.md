@@ -27,6 +27,7 @@ export HCU_DISABLE_OPS=aiter_ar,aiter_fa # 多个（逗号/空格/分号分隔�
 
 | 名字 | 拦截物 | 拦截方式 |
 |---|---|---|
+| `vllm_tokenizer_aliases` | Hygon DeepSeek 70B W8A8 的 checkpoint 镜像别名 | 新进程启动前关闭时保留 Transformers 原选择；不热移除已发布别名，关闭后本地镜像的已知 tokenizer 问题仍可能复现。 |
 | `vllm_flashmla_decode` | vLLM 0.33 V4.1 native packed decode | 启动期优先 stock；已绑定后策略变化拒绝，须新进程。gate：`tests/adapter/test_vllm_flashmla_decode.py`；不运行期撤销 |
 | `vllm_flashmla_prefill` | vLLM 0.33 V4.1 native FlashMLA prefill | 启动期跳过换绑、保留 stock；已绑定后策略变化拒绝，须新进程，不运行期撤销。gate：`tests/adapter/test_vllm_flashmla.py` |
 | `vllm_fp4_packer` | Plugin E2M1 lowering | 启动时保留原绑定；发布后改变须新进程，禁止热撤销已缓存JIT |

@@ -96,3 +96,4 @@ def test_default_glm_checkpoint_read_preserves_explicit_strategy(monkeypatch, re
     cfg.load_config.safetensors_load_strategy = requested
     glm_flashmla.configure(cfg, "gfx936")
     assert cfg.load_config.safetensors_load_strategy == expected
+

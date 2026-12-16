@@ -48,14 +48,34 @@ def configure(config, architecture):
         raise ValueError("GLM FLASHMLA_SPARSE requires fp8_ds_mla and FP8 DSA with 32x128 queries and top-k 2048")
     parallel = config.parallel_config
     if (
-        config.speculative_config is not None
-        or config.attention_config.hisparse_config is not None
+        config.attention_config.hisparse_config is not None
         or parallel.prefill_context_parallel_size != 1
         or parallel.decode_context_parallel_size != 1
         or parallel.data_parallel_size != 1
-        or parallel.enable_expert_parallel
     ):
-        raise ValueError("GLM FLASHMLA_SPARSE requires plain TP with no speculative decoding or HiSparse")
+        raise ValueError("GLM FLASHMLA_SPARSE requires PCP=1, DCP=1, DP=1 and no HiSparse")
+
+    speculative = config.speculative_config
+    if speculative is not None and (
+        getattr(speculative, "method", None) != "mtp"
+        or getattr(speculative, "num_speculative_tokens", None) != 3
+    ):
+        raise ValueError("GLM speculative candidate supports only mtp with 3 tokens")
+
+    if speculative is not None:
+        draft = speculative.draft_model_config
+        if getattr(draft.hf_config, "architectures", None) not in (
+            ["DeepseekV32MTPModel"], ["DeepSeekMTPModel"],
+        ):
+            raise ValueError("GLM packed FP8 MTP requires a supported Core DeepSeek draft")
+
+    if speculative is not None:
+        draft_backend = getattr(speculative, "attention_backend", None)
+        if draft_backend is not None and getattr(draft_backend, "name", draft_backend) != "FLASHMLA_SPARSE":
+            raise ValueError("GLM packed FP8 MTP requires draft FLASHMLA_SPARSE")
+        if draft_backend is None:
+            # MRV1 intentionally drops the target backend; use its public override.
+            speculative.attention_backend = config.attention_config.backend
 
     _require_provider()
     original = model.hf_config
@@ -64,6 +84,18 @@ def configure(config, architecture):
     model.hf_config = selected
     if model.hf_text_config is original:
         model.hf_text_config = selected
+
+    if speculative is not None:
+        # The platform V32 draft hardcodes AMD sparse MLA, whose ordinary FP8
+        # reader cannot consume the packed fp8_ds_mla writer. The generic Core
+        # MTP owner retains the tuple protocol and CLI-aware attention route.
+        draft = speculative.draft_model_config
+        original_draft = draft.hf_config
+        selected_draft = copy(original_draft)
+        selected_draft.architectures = ["DeepSeekMTPModel"]
+        draft.hf_config = selected_draft
+        if draft.hf_text_config is original_draft:
+            draft.hf_text_config = selected_draft
 
     load = config.load_config
     if load.load_format in ("auto", "safetensors") and load.safetensors_load_strategy is None:

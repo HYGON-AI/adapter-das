@@ -18,9 +18,11 @@ import test_vllm_post_model_load as helpers
 from test_vllm_bridge import _stub_runtime_owners
 
 
-@pytest.fixture(autouse=True)
-def isolated(monkeypatch):
+@pytest.fixture(autouse=True, params=sorted(helpers.bridge.SUPPORTED_HCU_ARCHES))
+def isolated(monkeypatch, request):
     _stub_runtime_owners(monkeypatch)
+    monkeypatch.setattr(helpers.bridge, "detect_hcu",
+                        lambda: helpers.bridge.HcuDetection(True, request.param, "CPU lifecycle double"))
     import torch
     assert not torch.cuda.is_initialized()
     envs.disable_envs_cache()

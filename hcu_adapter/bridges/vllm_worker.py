@@ -6,7 +6,9 @@
 from vllm.config import set_current_vllm_config
 from vllm.v1.worker.gpu_worker import Worker as OfficialWorker
 
-from hcu_adapter.bridges.vllm_mhc import check_graph_providers, prepare_weight_mutation
+from hcu_adapter.bridges.vllm_mhc import (
+    check_graph_providers, finish_weight_mutation, prepare_weight_mutation,
+)
 from hcu_adapter.bridges.vllm_model_load import dispatch_model_mutation, dispatch_post_model_load
 
 from hcu_adapter.features.dsv41.v41_fp8_indexer import check_graph_fp4_provider
@@ -28,6 +30,13 @@ def _check_optimized_owners():
 
 
 class Worker(OfficialWorker):
+    def init_device(self):
+        if self.vllm_config.model_config.enable_sleep_mode:
+            from hcu_adapter.bridges.vllm_sleep import install
+
+            install(self.vllm_config)
+        return super().init_device()
+
     def _make_model_runner(self):
         from hcu_adapter.bridges.vllm_model_runner import create_model_runner
         from hcu_adapter.features.hy4 import pcp_profile
@@ -83,7 +92,10 @@ class Worker(OfficialWorker):
             _check_optimized_owners()
             dispatch_model_mutation(self, operation="reload_weights", role="target")
             prepare_weight_mutation(self.vllm_config)
-            return super().reload_weights(*args, **kwargs)
+            try:
+                return super().reload_weights(*args, **kwargs)
+            finally:
+                finish_weight_mutation(self.vllm_config)
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
         with set_current_vllm_config(self.vllm_config):
@@ -94,3 +106,10 @@ class Worker(OfficialWorker):
             )
             prepare_weight_mutation(self.vllm_config)
             return super()._start_weight_update(is_draft=is_draft)
+
+    def finish_weight_update(self) -> None:
+        with set_current_vllm_config(self.vllm_config):
+            try:
+                return super().finish_weight_update()
+            finally:
+                finish_weight_mutation(self.vllm_config)

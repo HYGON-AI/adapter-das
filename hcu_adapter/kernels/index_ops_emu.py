@@ -89,3 +89,35 @@ def load_kv_index(kv_index_offset_len, kv_index, flatten_block_tables, *, block_
     else:
         value = offset + j
     kv_index.copy_(torch.where(valid, value, -1))
+
+
+def expand_swa_index_remap(pivots, reverse_index, out, total_k_swa):
+    """Expand SWA pivots and remap current-KV positions via reverse_index."""
+    if not pivots.shape[0]:
+        return
+    _torch_expand_swa_index(pivots, out)
+    if not reverse_index.numel():
+        return
+    current = out - total_k_swa
+    valid = (current >= 0) & (current < reverse_index.numel())
+    safe_current = current.clamp(0, reverse_index.numel() - 1).long()
+    torch.where(valid, reverse_index[safe_current] + total_k_swa, out, out=out)
+
+
+def prepare_prefill_ngram(tokens, cu_q, query_index, output, *, ngram_size, pad_token, image_sentinel):
+    """Build per-row backward n-gram windows with image barriers and zeroed CP padding."""
+    if not output.shape[0]:
+        return
+    if not tokens.numel():
+        output.zero_()
+        return
+    valid = (query_index >= 0) & (query_index < cu_q[-1])
+    safe_q = torch.where(valid, query_index, 0)
+    seq = torch.searchsorted(cu_q[1:], safe_q, right=True).clamp(max=cu_q.numel() - 2)
+    pos = safe_q + (seq + 1) * (ngram_size - 1)
+    offsets = torch.arange(ngram_size, device=tokens.device, dtype=torch.int64)
+    idx = (pos.long()[:, None] - offsets[None, :]).clamp(0, tokens.numel() - 1)
+    window = tokens[idx]
+    hit = (window == image_sentinel).cumsum(dim=1) > 0
+    row_vals = torch.where(hit, pad_token, window)
+    output.copy_(torch.where(valid[:, None], row_vals, 0))

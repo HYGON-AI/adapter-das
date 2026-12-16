@@ -4,7 +4,7 @@ packaging/build.sh builds the native sgl-kernel via setup_hip.py and exports
 DAS_PLATFORM_TAG=<dtk..>.torch.. — the compiled extension is bound to that
 DTK/torch ABI, so both wheels of one build carry <platform>[.<stamp>] as the
 local version and hcu-adapter depends on the exact tagged kernel build.
-DAS_BUILD_STAMP (<time>.g<commit>) adds the per-build suffix; without it the
+DAS_BUILD_STAMP (<time>.g<commit>[.<host><version>]) adds the per-build suffix; without it the
 platform label alone is still an exact pin. Pure-python builds made directly
 with `pip wheel` (tests/dev) have no platform tag and keep the old
 hcu.<stamp> label; without a stamp the adapter falls back to its VERSION file

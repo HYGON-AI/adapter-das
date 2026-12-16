@@ -9,7 +9,6 @@ Graph providers require fixed-capacity dispatch without CPU sync.
 """
 
 from dataclasses import dataclass
-from functools import lru_cache
 import os
 import socket
 
@@ -157,31 +156,16 @@ def get_logical_domain_size(group_or_buffer, allow_hybrid_mode=None):
     return 1, num_rdma_ranks * num_lsa_ranks
 
 
-@lru_cache(maxsize=1)
-def _qualified_mnvl_binary(path):
-    from hashlib import file_digest
-
-    try:
-        with open(path, "rb") as binary:
-            return file_digest(binary, "sha256").hexdigest() == (
-                "f09fd91b6c17bacf92a2715f702e5bab9a4bf9ca33d8c8602258b39929499738")
-    except OSError:
-        return False
-
-
 def _require_mnvl(group, hosts):
     if len(hosts) != 8 or hosts != [hosts[0]] * 4 + [hosts[-1]] * 4:
         raise NotImplementedError("Cross-host HCU EP requires two ordered nodes of four ranks")
-    from deep_ep import deep_ep_cpp
-
     flags = ("DEEP_EP_NORMAL_MNVL", "ROCSHMEM_IPC_MNVL", "ROCSHMEM_IPC_MNVL_NPES")
     enabled = tuple(map(os.environ.get, flags)) == ("1", "1", "16")
-    qualified = enabled and _qualified_mnvl_binary(deep_ep_cpp.__file__)
     admitted = [None] * group.size()
-    dist.all_gather_object(admitted, qualified, group=group)
+    dist.all_gather_object(admitted, enabled, group=group)
     if not all(admitted):
         raise NotImplementedError(
-            "Cross-host HCU EP requires the qualified DeepEP build and MNVL settings on every rank"
+            "Cross-host HCU EP requires MNVL settings on every rank"
         )
 
 
@@ -190,6 +174,7 @@ class EPBuffer:
 
     vendor_type = None
     graph_capture_enabled = False
+    external_node_rank = None
 
     @staticmethod
     def get_buffer_size_hint(group, num_max_tokens_per_rank=0, hidden=0, num_topk=0,
@@ -212,7 +197,8 @@ class EPBuffer:
         if group.size() > 8:
             raise NotImplementedError("HCU EP bridge supports at most 8 ranks")
         hosts = [None] * group.size()
-        dist.all_gather_object(hosts, socket.gethostname(), group=group)
+        node = self.external_node_rank if self.external_node_rank is not None else socket.gethostname()
+        dist.all_gather_object(hosts, node, group=group)
         if len(set(hosts)) != 1:
             _require_mnvl(group, hosts)
         self.group = group
@@ -326,7 +312,7 @@ class EngramBuffer:
     graph_capture_enabled = False
     retain_gpu_storage = False
 
-    def __init__(self, group, num_gpu_bytes, num_rdma_storage_size,
+    def __init__(self, group, num_gpu_bytes, num_rdma_storage_bytes,
                  use_cpu_rdma_storage, num_allocated_qps, qp_depth,
                  restrict_rd_atomic=False, allow_hybrid_mode=True,
                  explicitly_destroy=False):
@@ -335,7 +321,7 @@ class EngramBuffer:
         self.group = group
         self.rank_idx, self.num_ranks = group.rank(), group.size()
         self.num_gpu_bytes = num_gpu_bytes
-        self.num_rdma_storage_bytes = num_rdma_storage_size
+        self.num_rdma_storage_bytes = num_rdma_storage_bytes
         self.storages = self.sfs = None
         self.config = None
 

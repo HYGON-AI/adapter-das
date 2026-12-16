@@ -7,34 +7,115 @@ The official ops dispatcher and interface modules execute unchanged. This is
 an alternative factory package, not a fake TileLang DSL or an NPU backend.
 """
 
+from collections import OrderedDict
 import importlib.util
 from pathlib import Path
 import sys
 
-from ...infra import hcu_env
+from . import hcu_env
 from hcu_adapter.infra import registry
 from hcu_adapter.ops.deepinfer_catalog import BACKEND_CATALOG
 from hcu_adapter.ops import selector
 
 _BACKEND_PACKAGE = "deepinfer.model_executor.layers.tilelang_ops.cuda"
 _DISPATCHER = "deepinfer.model_executor.layers.tilelang_ops.ops"
-_PROVIDED = ("gather_tl", "norm_tl", "expand_swa_index_tl",
-             "fused_norm_rope_hadamard_cast_store_kvcache_tl", "load_paged_kv_cache_tl",
-             "store_kv_cache_tl", "compress_and_update_state_prefill_tl",
-             "compress_and_update_state_decode_tl", "kv_index_cat_tl", "convert_kv_index_tl",
-             "candidate_block_max_tl", "get_candidate_compact_lens_tl",
-             "restore_candidate_indices_inplace_tl", "fused_sample_tl", "random_sampling_tl",
-             "prepare_v4_decode_metadata_tl", "copy_block_tables_tl", "gather_input_ids_zos_tl",
-             "gather_engram_tokens_zos_tl", "compute_seqlens_k_zos_tl", "load_kv_index_tl",
-             "prepare_verification_metadata_tl", "expand_sampling_params_tl", "map_lookup_tl",
-             "remap_draft_topk_tl", "get_accept_result_tl", "finalize_verification_tl", "sum_smaller_probs_tl",
-             "confidence_head_fused_tl", "dflash_input_store_tl", "copy_dflash_decode_input_tl",
-             "store_mtp_info_tl", "compute_seqlens_q_by_confidence_rates_tl", "get_fused_dflash_get_input_tl",
-             "select_state_slice_tl", "load_state_to_cache_tl", "apply_token_bitmask_by_step_inplace_tl",
-             "detect_outlier_and_abort_tl", "batch_downsample_tl", "prepare_cp_mirror_tl", "replace_input_embeds_tl", "rgb_pad_to_patches_tl", "yoco_cp_boundary_fused_tl")
+_PROVIDED = (
+    "gather_tl",
+    "expand_swa_index_tl",
+    "expand_swa_index_remap_tl",
+    "fused_norm_rope_cast_store_kvcache_tl",
+    "load_paged_kv_cache_tl",
+    "store_kv_cache_tl",
+    "compress_and_update_state_prefill_tl",
+    "compress_and_update_state_decode_tl",
+    "cp_compress_plan_tl",
+    "kv_index_cat_tl",
+    "convert_kv_index_tl",
+    "candidate_block_max_tl",
+    "get_candidate_compact_lens_tl",
+    "restore_candidate_indices_inplace_tl",
+    "fused_sample_tl",
+    "random_sampling_tl",
+    "rejection_sampling_tl",
+    "sampling_config_tl",
+    "sampling_debug_config_tl",
+    "prepare_v4_decode_metadata_tl",
+    "copy_block_tables_tl",
+    "gather_input_ids_zos_tl",
+    "gather_engram_tokens_zos_tl",
+    "compute_seqlens_k_zos_tl",
+    "load_kv_index_tl",
+    "prepare_verification_input_tl",
+    "map_lookup_tl",
+    "remap_draft_topk_tl",
+    "get_accept_result_tl",
+    "finalize_sampling_tl",
+    "sum_smaller_probs_tl",
+    "confidence_head_fused_tl",
+    "dflash_input_store_tl",
+    "copy_dflash_decode_input_tl",
+    "store_mtp_info_tl",
+    "compute_seqlens_q_by_confidence_rates_tl",
+    "get_fused_dflash_get_input_tl",
+    "select_state_slice_tl",
+    "load_state_to_cache_tl",
+    "apply_token_bitmask_tl",
+    "detect_outlier_and_abort_tl",
+    "batch_downsample_tl",
+    "prepare_cp_mirror_tl",
+    "replace_input_embeds_tl",
+    "rgb_pad_to_patches_tl",
+    "prepare_image_attn_pos_id_tl",
+    "yoco_cp_boundary_fused_tl",
+    "prepare_cp_prefill_metadata_tl",
+    "prepare_cp_compressed_metadata_tl",
+    "prepare_prefill_ngram_tl",
+    "eplb_replicate_gain_tl",
+    "eplb_replicate_apply_tl",
+    "eplb_batch_greedy_score_tl",
+    "eplb_batch_greedy_place_tl",
+    "update_eplb_step_tl",
+)
 _backend = None
 _norm_backend = None
 _selected = {}
+_STAGING_BUFFERS = OrderedDict()
+_MAX_STAGING_BUFFERS = 4096
+
+
+def _unwrap_host_tensor(tensor):
+    import torch
+
+    if tensor is None:
+        return None, False
+    if tensor.is_cpu:
+        return tensor.as_subclass(torch.Tensor), True
+    return tensor, False
+
+
+def _get_staging_buffer(role, raw, device):
+    import torch
+
+    dev = torch.device(device)
+    if raw.numel() == 0:
+        return torch.empty(raw.shape, dtype=raw.dtype, device=dev)
+    key = (role, raw.data_ptr(), tuple(raw.shape), tuple(raw.stride()), raw.dtype, dev.index)
+    buf = _STAGING_BUFFERS.get(key)
+    if buf is not None:
+        _STAGING_BUFFERS.move_to_end(key)
+        return buf
+    buf = torch.empty(raw.shape, dtype=raw.dtype, device=dev)
+    _STAGING_BUFFERS[key] = buf
+    if len(_STAGING_BUFFERS) > _MAX_STAGING_BUFFERS:
+        _STAGING_BUFFERS.popitem(last=False)
+    return buf
+
+
+def _stage_h2d(role, raw, device):
+    buf = _get_staging_buffer(role, raw, device)
+    if raw.numel() > 0:
+        buf.copy_(raw, non_blocking=True)
+    return buf
 
 
 def install(backend="triton"):
@@ -55,10 +136,9 @@ def install(backend="triton"):
     spec.loader.exec_module(module)
     sys.modules[_BACKEND_PACKAGE] = module
     _backend = backend
-    _norm_backend = 'lightop' if hcu_env.lightop_ops_enabled() else backend
+    _norm_backend = "lightop" if hcu_env.lightop_ops_enabled() else backend
     for name in _PROVIDED:
-        selected = (_norm_backend if name in ('norm_tl', 'fused_norm_rope_hadamard_cast_store_kvcache_tl')
-                    else backend)
+        selected = _norm_backend if name == "fused_norm_rope_cast_store_kvcache_tl" else backend
         selected = selector.select("tilelang_ops." + name, selected)
         _selected[name] = selected
         registry.register(
@@ -68,7 +148,7 @@ def install(backend="triton"):
 
 
 def gather_tl(D, dtype, index_dtype, x_stride, threads=256):
-    _backend = _selected['gather_tl']
+    _backend = _selected["gather_tl"]
     from hcu_adapter.kernels.gather import gather
 
     def launch(x, index, out):
@@ -80,57 +160,8 @@ def gather_tl(D, dtype, index_dtype, x_stride, threads=256):
     return launch
 
 
-def norm_tl(d, dtype, return_dtype, reduce_dtype, has_residual, eps, out_scale,
-            do_fp8_cast, num_per_channels, use_tma_aligned_col_major_sf,
-            round_sf, use_packed_ue8m0, return_origin_out, xdim, shared_sf_block_m,
-            x_stride_s, y_stride_s, residual_stride_s, residual_out_stride_s,
-            y_origin_stride_s, sf_stride_s):
-    _backend = _selected['norm_tl']
-    _norm_backend = _backend
-    import torch
-    from hcu_adapter.kernels.norm import norm
-
-    if not 0 < d <= 8192 or dtype not in ("float", "bfloat16") or reduce_dtype != "float":
-        raise ValueError("Unsupported norm dimension or dtype specialization")
-    if xdim not in (2, 3):
-        raise ValueError("norm xdim must be 2 or 3")
-    if use_packed_ue8m0 and not round_sf:
-        raise ValueError("Packed UE8M0 scales require power-of-two rounding")
-    if do_fp8_cast:
-        if num_per_channels not in (32, 128) or d % num_per_channels:
-            raise NotImplementedError("HCU norm supports FP8 groups of 32 or 128 dividing D")
-        if str(return_dtype) != "float8_e4m3fn":
-            raise ValueError("Quantized norm requires float8_e4m3fn output")
-    elif num_per_channels or return_dtype != dtype:
-        raise ValueError("Unquantized norm must preserve dtype and have no quantization group")
-    if shared_sf_block_m and (not do_fp8_cast or not round_sf or num_per_channels != 32):
-        raise ValueError("Shared mega-MoE scales require rounded per-32 FP8")
-    expected_dtype = torch.float32 if dtype == "float" else torch.bfloat16
-
-    def launch(x, out, weight, residual, residual_out, sf, extra_sf, origin):
-        if x.dtype != expected_dtype or x.shape[-1] != d or (xdim == 2 and x.shape[0] != 1):
-            raise ValueError("norm factory specialization does not match its input")
-        pairs = [(x, x_stride_s), (out, y_stride_s)]
-        if has_residual:
-            pairs.extend(((residual, residual_stride_s), (residual_out, residual_out_stride_s)))
-        if return_origin_out:
-            pairs.append((origin, y_origin_stride_s))
-        if do_fp8_cast and use_packed_ue8m0 and not use_tma_aligned_col_major_sf:
-            pairs.append((sf, sf_stride_s))
-        if any(t.stride(1) != stride for t, stride in pairs):
-            raise ValueError("norm factory row strides do not match tensor arguments")
-        norm(x, out, weight, residual, residual_out, sf, extra_sf, origin,
-             backend=_norm_backend, has_residual=has_residual, eps=eps, out_scale=out_scale,
-             do_fp8_cast=do_fp8_cast, num_per_channels=num_per_channels,
-             col_packed=use_tma_aligned_col_major_sf and use_packed_ue8m0,
-             round_sf=round_sf, use_packed_ue8m0=use_packed_ue8m0,
-             return_origin_out=return_origin_out, shared_sf_block_m=shared_sf_block_m)
-
-    return launch
-
-
 def expand_swa_index_tl(width):
-    _backend = _selected['expand_swa_index_tl']
+    _backend = _selected["expand_swa_index_tl"]
     import torch
     from hcu_adapter.kernels.index_ops import expand_swa_index
 
@@ -146,19 +177,34 @@ def expand_swa_index_tl(width):
     return launch
 
 
-def fused_norm_rope_hadamard_cast_store_kvcache_tl(
+def expand_swa_index_remap_tl(width):
+    _backend = _selected["expand_swa_index_remap_tl"]
+    import torch
+    from hcu_adapter.kernels.index_ops_emu import expand_swa_index_remap
+
+    if width <= 0:
+        raise ValueError("expand_swa_index_remap width must be positive")
+
+    def launch(pivots, reverse_index, out, total_k_swa):
+        if (pivots.dtype != torch.int32 or reverse_index.dtype != torch.int32 or out.dtype != torch.int32
+                or pivots.shape[1] != 4 or out.shape != (pivots.shape[0], width)):
+            raise ValueError("expand_swa_index_remap factory specialization does not match its tensor arguments")
+        expand_swa_index_remap(pivots, reverse_index, out, total_k_swa)
+
+    return launch
+
+
+def fused_norm_rope_cast_store_kvcache_tl(
         num_heads, head_dim, *, do_norm, norm_eps, do_rope, rotary_dim, rope_offset,
-        positions_dtype, is_neox, conjugate, do_hadamard, hadamard_scale, cast_fmt,
-        num_per_channels, round_sf, sf_format, return_bf16, bf16_stage, return_quant,
-        cache_layout, block_size, small_batch):
-    _backend = _selected['fused_norm_rope_hadamard_cast_store_kvcache_tl']
+        positions_dtype, is_neox, conjugate, cast_fmt, num_per_channels, round_sf,
+        sf_format, return_bf16, bf16_stage, return_quant, cache_layout, block_size,
+        small_batch):
+    _backend = _selected["fused_norm_rope_cast_store_kvcache_tl"]
     _norm_backend = _backend
     from hcu_adapter.kernels.fused_transform import fused_transform
-    if _norm_backend == 'lightop':
+    if _norm_backend == "lightop":
         from hcu_adapter.kernels.fused_transform import fused_transform_lightop as fused_transform
 
-    if do_hadamard:
-        raise NotImplementedError("HCU fused transform: Hadamard stage is not implemented (no V4.1 caller)")
     if cast_fmt and (sf_format, round_sf) not in (("ue8m0", True), ("e4m3", False),
                                                   ("fp32", True), ("fp32", False)):
         raise ValueError("Unsupported fused transform scale format")
@@ -188,7 +234,7 @@ def fused_norm_rope_hadamard_cast_store_kvcache_tl(
 
 def load_paged_kv_cache_tl(layout, block_size, fp4_value_block_stride=0, fp4_value_stride=0,
                            fp4_scale_stride=0):
-    _backend = _selected['load_paged_kv_cache_tl']
+    _backend = _selected["load_paged_kv_cache_tl"]
     from hcu_adapter.kernels.kv_cache_emu import load_paged
 
     is_quantized = layout.quantized_dtype is not None
@@ -209,43 +255,53 @@ def load_paged_kv_cache_tl(layout, block_size, fp4_value_block_stride=0, fp4_val
 
 
 def store_kv_cache_tl(layout, block_size, fp4_value_block_stride=0, fp4_value_stride=0,
-                      fp4_scale_stride=0):
-    _backend = _selected['store_kv_cache_tl']
+                      fp4_scale_stride=0, swa_tail=False, swa_rank_order=False):
+    _backend = _selected["store_kv_cache_tl"]
     from hcu_adapter.kernels.kv_cache_emu import store_paged
 
+    if swa_rank_order and not swa_tail:
+        raise ValueError("swa_rank_order requires swa_tail")
     is_fp4 = layout.quantized_dtype == "e2m1"
     if block_size <= 0 or is_fp4 != (fp4_value_stride > 0):
         raise ValueError("Unsupported paged-cache store specialization")
     options = dict(block_size=block_size, fmt=layout.quantized_dtype,
                    group=layout.elements_per_sf, sf_format=layout.sf_format)
 
-    def launch(kv, cache_value, cache_sf, slot_mapping):
-        store_paged(kv, cache_value, cache_sf, slot_mapping, **options)
+    def launch(kv, cache_value, cache_sf, slot_mapping, swa_cu_seqlens=None, swa_row_mapping=None):
+        if (swa_cu_seqlens is not None) != swa_tail or (swa_row_mapping is not None) != swa_rank_order:
+            raise ValueError("store_kv_cache optional SWA arguments mismatch specialization")
+        store_paged(kv, cache_value, cache_sf, slot_mapping, swa_cu_seqlens, swa_row_mapping, **options)
 
     return launch
 
 
-def compress_and_update_state_prefill_tl(DIM, COMPRESS_RATIO, HAS_INDEX):
-    _backend = _selected['compress_and_update_state_prefill_tl']
+def compress_and_update_state_prefill_tl(DIM, COMPRESS_RATIO, HAS_INDEX, STAGE="both", CP_LOCAL=False):
+    _backend = _selected["compress_and_update_state_prefill_tl"]
     from hcu_adapter.kernels.compress_emu import compress_prefill
 
     if COMPRESS_RATIO not in (1, 2):
         raise ValueError("compress ratio must be 1 or 2")
+    if STAGE not in ("both", "compute", "store"):
+        raise ValueError("compress prefill STAGE must be both, compute or store")
+    if HAS_INDEX and CP_LOCAL:
+        raise ValueError("compress prefill cannot enable both HAS_INDEX and CP_LOCAL")
+    if CP_LOCAL and (STAGE != "compute" or COMPRESS_RATIO != 2):
+        raise ValueError("CP_LOCAL requires STAGE='compute' and COMPRESS_RATIO=2")
 
     def launch(score, latent, state_cache, state_block_idx, compressed_batch_mapping, cu_seqlens_q,
                cu_seqlens_k, cu_compressed_seqlens_q, mirror_cp_reverse_index, kv_compressed):
-        if score.shape[1] != DIM or (mirror_cp_reverse_index is not None) != HAS_INDEX:
+        if score.shape[1] != DIM or (mirror_cp_reverse_index is not None) != (HAS_INDEX or CP_LOCAL):
             raise ValueError("compress prefill specialization does not match its arguments")
         compress_prefill(score, latent, state_cache, state_block_idx, compressed_batch_mapping, cu_seqlens_q,
                          cu_seqlens_k, cu_compressed_seqlens_q, mirror_cp_reverse_index, kv_compressed,
-                         ratio=COMPRESS_RATIO)
+                         ratio=COMPRESS_RATIO, stage=STAGE, cp_local=CP_LOCAL)
 
     launch.pass_configs = {}
     return launch
 
 
 def compress_and_update_state_decode_tl(DIM, COMPRESS_RATIO):
-    _backend = _selected['compress_and_update_state_decode_tl']
+    _backend = _selected["compress_and_update_state_decode_tl"]
     from hcu_adapter.kernels.compress_emu import compress_decode
 
     if COMPRESS_RATIO not in (1, 2):
@@ -265,8 +321,26 @@ compress_and_update_state_prefill_tl.pass_configs = {}
 compress_and_update_state_decode_tl.pass_configs = {}
 
 
+def cp_compress_plan_tl(tail_size, batch_dtype, compress_ratio):
+    _backend = _selected["cp_compress_plan_tl"]
+    from hcu_adapter.kernels.context_parallel_rccl import cp_compress_plan
+
+    if compress_ratio <= 0 or tail_size <= 0:
+        raise ValueError("cp_compress_plan requires positive compress_ratio and tail_size")
+
+    def launch(cuq, cuk, cuc, mapping, reverse, index, local_index, batch, compressed_reverse,
+               tail_index, tail_gather, cu_tail, rank):
+        if mapping.dtype != batch_dtype or index.numel() % compress_ratio:
+            raise ValueError("cp_compress_plan specialization does not match its arguments")
+        cp_compress_plan(cuq, cuk, cuc, mapping, reverse, index, local_index, batch,
+                         compressed_reverse, tail_index, tail_gather, cu_tail, rank,
+                         tail_size=tail_size, compress_ratio=compress_ratio)
+
+    return launch
+
+
 def kv_index_cat_tl(dtype, window_size, topk_tokens, out_stride):
-    _backend = _selected['kv_index_cat_tl']
+    _backend = _selected["kv_index_cat_tl"]
     from hcu_adapter.kernels.index_ops_emu import kv_index_cat
 
     def launch(kv_index, kv_ca_index, out_swa, out_ca, total_k_swa, total_k):
@@ -278,7 +352,7 @@ def kv_index_cat_tl(dtype, window_size, topk_tokens, out_stride):
 
 
 def convert_kv_index_tl(seqlen_q, topk_tokens, max_blocks, block_size):
-    _backend = _selected['convert_kv_index_tl']
+    _backend = _selected["convert_kv_index_tl"]
     from hcu_adapter.kernels.index_ops_emu import convert_kv_index
 
     def launch(topk_idxs, context_lens, block_tables):
@@ -290,7 +364,7 @@ def convert_kv_index_tl(seqlen_q, topk_tokens, max_blocks, block_size):
 
 
 def candidate_block_max_tl(max_model_len, block_size):
-    _backend = _selected['candidate_block_max_tl']
+    _backend = _selected["candidate_block_max_tl"]
     from hcu_adapter.kernels.index_ops_emu import candidate_block_max
 
     def launch(logits, valid_lens, block_scores, valid_blocks):
@@ -302,7 +376,7 @@ def candidate_block_max_tl(max_model_len, block_size):
 
 
 def get_candidate_compact_lens_tl(topk_blocks, block_size):
-    _backend = _selected['get_candidate_compact_lens_tl']
+    _backend = _selected["get_candidate_compact_lens_tl"]
     from hcu_adapter.kernels.index_ops_emu import candidate_compact_lens
 
     def launch(candidate_blocks, valid_lens, compact_lens):
@@ -312,7 +386,7 @@ def get_candidate_compact_lens_tl(topk_blocks, block_size):
 
 
 def restore_candidate_indices_inplace_tl(topk_tokens, topk_blocks, block_size, has_offset):
-    _backend = _selected['restore_candidate_indices_inplace_tl']
+    _backend = _selected["restore_candidate_indices_inplace_tl"]
     from hcu_adapter.kernels.index_ops_emu import restore_candidate_indices
 
     def launch(compact_indices, candidate_blocks, output_idx_offset):
@@ -322,41 +396,76 @@ def restore_candidate_indices_inplace_tl(topk_tokens, topk_blocks, block_size, h
     return launch
 
 
-def fused_sample_tl(vocab_size, do_sample, do_reject_sampling):
-    _backend = _selected['fused_sample_tl']
+def fused_sample_tl(vocab_size, do_sample, do_reject_sampling, has_token_index,
+                    has_sample_position_offsets, has_outside_mass=False):
+    _backend = _selected["fused_sample_tl"]
     from hcu_adapter.kernels.sampling_emu import fused_sample
 
     if do_reject_sampling and not do_sample:
         raise ValueError("reject sampling requires sampling")
 
-    def launch(logits, temperatures, top_ps, top_ks, sample_positions, seq_seeds, is_verify, logprobs,
-               candidate_token_ids, last_nextn_token_logprobs, mtp_info_read_rows, last_next_n_token_ids,
-               accept_result_verify, draft_selected_logprobs, accept_probs, seed_offset, lse_workspace):
-        if logits.shape[1] != vocab_size:
+    def launch(logits, temperatures, top_ps, top_ks, sample_positions, sample_position_offsets,
+               sample_position_delta, seq_seeds, is_verify, logprobs, candidate_token_ids,
+               token_index, last_nextn_token_logprobs, mtp_info_read_rows, last_next_n_token_ids,
+               accept_result_verify, draft_selected_logprobs, seed_offset, lse_workspace,
+               draft_outside_mass):
+        if (logits.shape[1] != vocab_size
+                or (token_index is not None) != has_token_index
+                or (sample_position_offsets is not None) != has_sample_position_offsets
+                or (draft_outside_mass is not None) != has_outside_mass):
             raise ValueError("fused_sample specialization does not match its arguments")
-        fused_sample(logits, temperatures, top_ps, top_ks, sample_positions, seq_seeds, is_verify, logprobs,
-                     candidate_token_ids, last_nextn_token_logprobs, mtp_info_read_rows, last_next_n_token_ids,
-                     accept_result_verify, draft_selected_logprobs, accept_probs, seed_offset,
-                     do_sample=do_sample, do_reject_sampling=do_reject_sampling)
+        fused_sample(logits, temperatures, top_ps, top_ks, sample_positions, sample_position_offsets,
+                     sample_position_delta, seq_seeds, is_verify, logprobs, candidate_token_ids,
+                     token_index, last_nextn_token_logprobs, mtp_info_read_rows, last_next_n_token_ids,
+                     accept_result_verify, draft_selected_logprobs, seed_offset, lse_workspace,
+                     draft_outside_mass, do_sample=do_sample, do_reject_sampling=do_reject_sampling)
 
     return launch
 
 
-def random_sampling_tl(vocab_size, is_nextn_predict):
-    _backend = _selected['random_sampling_tl']
+def random_sampling_tl(vocab_size, is_nextn_predict, mode="seed", debug_config=None):
+    _backend = _selected["random_sampling_tl"]
     from hcu_adapter.kernels.sampling_emu import random_sampling
 
     def launch(probs, seq_seeds, sample_positions, out):
         if probs.shape[1] != vocab_size:
             raise ValueError("random_sampling specialization does not match its arguments")
-        out.copy_(random_sampling(probs, seq_seeds, sample_positions, is_nextn_predict))
+        out.copy_(random_sampling(probs, seq_seeds, sample_positions, is_nextn_predict,
+                                  mode=mode, debug_config=debug_config))
 
     return launch
 
 
+def rejection_sampling_tl(vocab_size, has_outside_mass=False, mode="seed", debug_config=None):
+    _backend = _selected["rejection_sampling_tl"]
+    from hcu_adapter.kernels.sampling_emu import rejection_sampling
+
+    def launch(probs, draft_probs, draft_token_ids, seq_seeds, sample_positions, draft_outside_mass, out):
+        if probs.shape[1] != vocab_size or (draft_outside_mass is not None) != has_outside_mass:
+            raise ValueError("rejection_sampling specialization does not match its arguments")
+        out.copy_(rejection_sampling(probs, draft_probs, draft_token_ids, seq_seeds, sample_positions,
+                                     draft_outside_mass, mode=mode, debug_config=debug_config))
+
+    return launch
+
+
+def sampling_config_tl(vocab_size, debug_config=None):
+    _backend = _selected["sampling_config_tl"]
+    from hcu_adapter.kernels.sampling_emu import sampling_config
+
+    return sampling_config(vocab_size, debug_config)
+
+
+def sampling_debug_config_tl():
+    _backend = _selected["sampling_debug_config_tl"]
+    from hcu_adapter.kernels.sampling_emu import sampling_debug_config
+
+    return sampling_debug_config()
+
+
 def prepare_v4_decode_metadata_tl(max_seqlen_q, max_num_blocks, window_size, swa_block_size, block_size,
                                   force_load_balance, ca_ratios, dense_ratios, sparse_ratios):
-    _backend = _selected['prepare_v4_decode_metadata_tl']
+    _backend = _selected["prepare_v4_decode_metadata_tl"]
     if _backend == "triton":
         from hcu_adapter.kernels.zos_metadata_triton import prepare_v4_decode_metadata
     else:
@@ -373,7 +482,7 @@ def prepare_v4_decode_metadata_tl(max_seqlen_q, max_num_blocks, window_size, swa
 
 
 def copy_block_tables_tl(max_seqlen_q, max_num_blocks, BLOCK_SIZE=1024):
-    _backend = _selected['copy_block_tables_tl']
+    _backend = _selected["copy_block_tables_tl"]
     if _backend == "triton":
         from hcu_adapter.kernels.zos_metadata_triton import copy_block_tables
     else:
@@ -387,7 +496,7 @@ def copy_block_tables_tl(max_seqlen_q, max_num_blocks, BLOCK_SIZE=1024):
 
 
 def gather_input_ids_zos_tl(max_seqlen_q):
-    _backend = _selected['gather_input_ids_zos_tl']
+    _backend = _selected["gather_input_ids_zos_tl"]
     if _backend == "triton":
         from hcu_adapter.kernels.zos_metadata_triton import gather_input_ids
     else:
@@ -401,7 +510,7 @@ def gather_input_ids_zos_tl(max_seqlen_q):
 
 
 def gather_engram_tokens_zos_tl(max_seqlen_q, max_ngram_size, engram_compressed_pad_token, image_sentinel):
-    _backend = _selected['gather_engram_tokens_zos_tl']
+    _backend = _selected["gather_engram_tokens_zos_tl"]
     if _backend == "triton":
         from hcu_adapter.kernels.zos_metadata_triton import gather_engram_tokens
     else:
@@ -415,20 +524,20 @@ def gather_engram_tokens_zos_tl(max_seqlen_q, max_ngram_size, engram_compressed_
 
 
 def compute_seqlens_k_zos_tl(nextn):
-    _backend = _selected['compute_seqlens_k_zos_tl']
+    _backend = _selected["compute_seqlens_k_zos_tl"]
     if _backend == "triton":
         from hcu_adapter.kernels.zos_metadata_triton import compute_seqlens_k
     else:
         from hcu_adapter.kernels.zos_metadata_emu import compute_seqlens_k
 
-    def launch(seqlens_k, seqlens_q, remap, prev_num_accepted_tokens):
-        compute_seqlens_k(seqlens_k, seqlens_q, remap, prev_num_accepted_tokens, nextn=nextn)
+    def launch(seqlens_k, seqlens_q, remap, prev_num_accepted_tokens, n_seq):
+        compute_seqlens_k(seqlens_k, seqlens_q, remap, prev_num_accepted_tokens, n_seq, nextn=nextn)
 
     return launch
 
 
 def load_kv_index_tl(index_length, block_size, has_block_tables):
-    _backend = _selected['load_kv_index_tl']
+    _backend = _selected["load_kv_index_tl"]
     from hcu_adapter.kernels.index_ops_emu import load_kv_index
 
     def launch(kv_index_offset_len, kv_index, flatten_block_tables):
@@ -440,27 +549,23 @@ def load_kv_index_tl(index_length, block_size, has_block_tables):
     return launch
 
 
-def prepare_verification_metadata_tl(num_steps):
-    _backend = _selected['prepare_verification_metadata_tl']
-    from hcu_adapter.kernels.verification_emu import prepare_verification_metadata
+def prepare_verification_input_tl(has_speculative, has_golden):
+    _backend = _selected["prepare_verification_input_tl"]
+    from hcu_adapter.kernels.verification_emu import prepare_verification_input
 
-    del num_steps  # the upstream kernel ignores it too
-
-    def launch(ftp, seqlen_q, row_to_req, local_step, is_verify):
-        prepare_verification_metadata(ftp, seqlen_q, row_to_req, local_step, is_verify)
+    def launch(*args):
+        if len(args) != 24:
+            raise ValueError("prepare_verification_input expects 24 positional arguments")
+        raw_so, is_host = _unwrap_host_tensor(args[22])
+        so_gpu = _stage_h2d("prepare_verification_input", raw_so, args[23].device) if is_host else raw_so
+        prepare_verification_input(*args[:22], so_gpu, args[23],
+                                   has_speculative=has_speculative, has_golden=has_golden)
 
     return launch
 
 
-def expand_sampling_params_tl():
-    _backend = _selected['expand_sampling_params_tl']
-    from hcu_adapter.kernels.verification_emu import expand_sampling_params
-
-    return expand_sampling_params
-
-
 def map_lookup_tl(force_topk, mode="by_key", value_dtype=None):
-    _backend = _selected['map_lookup_tl']
+    _backend = _selected["map_lookup_tl"]
     import torch
 
     from hcu_adapter.kernels.verification_emu import map_lookup
@@ -480,44 +585,94 @@ def map_lookup_tl(force_topk, mode="by_key", value_dtype=None):
 
 
 def remap_draft_topk_tl(force_topk, vocab_size):
-    _backend = _selected['remap_draft_topk_tl']
+    _backend = _selected["remap_draft_topk_tl"]
     from hcu_adapter.kernels.verification_emu import remap_draft_topk
 
     def launch(draft_topk_index, draft_topk_logprobs, draft_token_ids_pool, target_topk_index, read_rows,
-               aligned_logprobs, draft_local_ids, identity_rows):
+               aligned_logprobs, draft_local_ids, identity_rows, outside_mass):
         if target_topk_index.shape[1] != force_topk:
             raise ValueError("remap_draft_topk specialization does not match its arguments")
         remap_draft_topk(draft_topk_index, draft_topk_logprobs, draft_token_ids_pool, target_topk_index, read_rows,
-                         aligned_logprobs, draft_local_ids, identity_rows)
+                         aligned_logprobs, draft_local_ids, identity_rows, outside_mass)
 
     return launch
 
 
-def get_accept_result_tl(has_golden):
-    _backend = _selected['get_accept_result_tl']
+def get_accept_result_tl(num_steps=0, has_confidence=False):
+    _backend = _selected["get_accept_result_tl"]
     from hcu_adapter.kernels.verification_emu import get_accept_result
 
-    def launch(*args):
-        get_accept_result(*args, has_golden=has_golden)
+    def launch(raw_accept, golden, draft_token_ids_pool, read_rows, candidate_token_ids, is_verify,
+               ftp, row_to_req, confidence_pool, token_ids_out, accept_out, is_final_out,
+               predicted_accept_rates):
+        raw_pred, is_host = _unwrap_host_tensor(predicted_accept_rates)
+        if has_confidence and raw_pred is not None:
+            pred_gpu = _get_staging_buffer("get_accept_result", raw_pred, raw_accept.device) if is_host else raw_pred
+        else:
+            pred_gpu = None
+        get_accept_result(raw_accept, golden, draft_token_ids_pool, read_rows, candidate_token_ids,
+                          is_verify, ftp, row_to_req, confidence_pool, token_ids_out, accept_out,
+                          is_final_out, pred_gpu, num_steps=num_steps, has_confidence=has_confidence)
+        if is_host and pred_gpu is not None and raw_pred.numel() > 0:
+            raw_pred.copy_(pred_gpu, non_blocking=True)
 
     return launch
 
 
-def finalize_verification_tl(has_sum_smaller_probs, has_confidence, num_steps, num_stop_tokens):
-    _backend = _selected['finalize_verification_tl']
-    from hcu_adapter.kernels.verification_emu import finalize_verification
+def finalize_sampling_tl(has_sum_smaller_probs, has_confidence, num_steps, num_stop_tokens,
+                         has_draft_logprobs=False, topk_n=0):
+    _backend = _selected["finalize_sampling_tl"]
+    from hcu_adapter.kernels.verification_emu import finalize_sampling
+
+    # Active host output indices among args[16:30], avoiding uninitialized staging copies when flags are off.
+    active_slots = {0, 1}
+    if has_sum_smaller_probs:
+        active_slots.add(2)
+    if topk_n > 0:
+        active_slots.update((3, 4))
+    if num_steps > 0:
+        active_slots.update((5, 6, 10, 12, 13))
+        if has_sum_smaller_probs:
+            active_slots.add(7)
+        if topk_n > 0:
+            active_slots.update((8, 9))
+        if has_draft_logprobs:
+            active_slots.add(11)
 
     def launch(*args):
-        if args[14].shape[1] != num_stop_tokens:
-            raise ValueError("finalize_verification specialization does not match its arguments")
-        finalize_verification(*args, has_sum_smaller_probs=has_sum_smaller_probs, has_confidence=has_confidence,
-                              num_steps=num_steps)
+        if len(args) != 30:
+            raise ValueError("finalize_sampling expects 30 positional arguments")
+        if num_steps > 0 and has_confidence and args[13] is not None and args[13].shape[1] != num_stop_tokens:
+            raise ValueError("finalize_sampling specialization does not match its arguments")
+        device = args[0].device
+        gpu_outs = []
+        copy_pairs = []
+        for idx, host_arg in enumerate(args[16:]):
+            raw, is_host = _unwrap_host_tensor(host_arg)
+            if raw is None or idx not in active_slots:
+                gpu_outs.append(raw if not is_host else None)
+                continue
+            if is_host:
+                gpu_buf = _get_staging_buffer(f"finalize_{idx}", raw, device)
+                gpu_outs.append(gpu_buf)
+                copy_pairs.append((raw, gpu_buf))
+            else:
+                gpu_outs.append(raw)
+        finalize_sampling(*args[:16], *gpu_outs,
+                          has_sum_smaller_probs=has_sum_smaller_probs,
+                          has_confidence=has_confidence,
+                          num_steps=num_steps,
+                          has_draft_logprobs=has_draft_logprobs,
+                          topk_n=topk_n)
+        for raw, gpu_buf in copy_pairs:
+            if raw.numel() > 0:
+                raw.copy_(gpu_buf, non_blocking=True)
 
     return launch
 
 
 def sum_smaller_probs_tl(vocab_size):
-    _backend = _selected['sum_smaller_probs_tl']
+    _backend = _selected["sum_smaller_probs_tl"]
     from hcu_adapter.kernels.verification_emu import sum_smaller_probs
 
     def launch(logprobs, sample_results, output):
@@ -529,7 +684,7 @@ def sum_smaller_probs_tl(vocab_size):
 
 
 def confidence_head_fused_tl(n_embed, markov_rank, has_markov_emb):
-    _backend = _selected['confidence_head_fused_tl']
+    _backend = _selected["confidence_head_fused_tl"]
     from hcu_adapter.kernels.mtp_emu import confidence_head
 
     def launch(hidden, markov, weight, out, temperature):
@@ -543,7 +698,7 @@ def confidence_head_fused_tl(n_embed, markov_rank, has_markov_emb):
 
 
 def dflash_input_store_tl(n_embed, hc_mult):
-    _backend = _selected['dflash_input_store_tl']
+    _backend = _selected["dflash_input_store_tl"]
     from hcu_adapter.kernels.mtp_emu import dflash_input_store
 
     def launch(hidden, out):
@@ -554,48 +709,63 @@ def dflash_input_store_tl(n_embed, hc_mult):
     return launch
 
 
-def copy_dflash_decode_input_tl(has_driver_inputs):
-    _backend = _selected['copy_dflash_decode_input_tl']
+def copy_dflash_decode_input_tl(has_driver_inputs, has_emitted_stop_token):
+    _backend = _selected["copy_dflash_decode_input_tl"]
     from hcu_adapter.kernels.mtp_emu import copy_decode_input
 
     def launch(*args):
-        copy_decode_input(*args, has_driver_inputs=has_driver_inputs)
+        copy_decode_input(*args, has_driver_inputs=has_driver_inputs,
+                          has_emitted_stop_token=has_emitted_stop_token)
 
     return launch
 
 
-def store_mtp_info_tl(nextn, vocab_size, has_index, has_confidence):
-    _backend = _selected['store_mtp_info_tl']
+def store_mtp_info_tl(nextn, vocab_size, has_index, has_confidence, mask_stop=False):
+    _backend = _selected["store_mtp_info_tl"]
     from hcu_adapter.kernels.mtp_triton import store_proposals
 
-    def launch(slots, tokens, probs, index, confidence, token_pool, prob_pool, index_pool, confidence_pool):
+    def launch(slots, tokens, probs, index, confidence, token_pool, prob_pool, index_pool,
+               confidence_pool, token_ids_cpu, confidence_cpu=None, emitted_stop_token=None):
         if tokens.shape[1] != nextn or probs.shape[-1] != vocab_size:
             raise ValueError("MTP proposal-store specialization mismatch")
         if (index is not None) != has_index or (confidence is not None) != has_confidence:
             raise ValueError("MTP proposal-store optional inputs mismatch")
-        store_proposals(slots, tokens, probs, index, confidence, token_pool, prob_pool, index_pool, confidence_pool)
+        if (emitted_stop_token is not None) != mask_stop:
+            raise ValueError("MTP proposal-store emitted_stop_token mismatch")
+        store_proposals(slots, tokens, probs, index, confidence, token_pool, prob_pool,
+                        index_pool, confidence_pool, emitted_stop_token, mask_stop=mask_stop)
+        raw_tok, is_host_tok = _unwrap_host_tensor(token_ids_cpu)
+        if raw_tok is not None and raw_tok.numel() > 0:
+            raw_tok.copy_(tokens, non_blocking=is_host_tok)
+        if has_confidence and confidence_cpu is not None:
+            raw_conf, is_host_conf = _unwrap_host_tensor(confidence_cpu)
+            if raw_conf is not None and raw_conf.numel() > 0:
+                raw_conf.copy_(confidence, non_blocking=is_host_conf)
 
     return launch
 
 
 def compute_seqlens_q_by_confidence_rates_tl(nextn):
-    _backend = _selected['compute_seqlens_q_by_confidence_rates_tl']
+    _backend = _selected["compute_seqlens_q_by_confidence_rates_tl"]
     from hcu_adapter.kernels.mtp_emu import schedule_by_confidence
 
-    def launch(remap, previous, cumulative, seqlens_q, total_q):
+    def launch(remap, previous, cumulative, seqlens_q, cu_seqlens_q, seqlens_q_cpu, total_q, n_seq):
         if previous.shape[1] != nextn or cumulative.shape[1] != nextn:
             raise ValueError("MTP confidence scheduling specialization mismatch")
-        schedule_by_confidence(remap, previous, cumulative, seqlens_q, total_q)
+        schedule_by_confidence(remap, previous, cumulative, seqlens_q, cu_seqlens_q, total_q, n_seq)
+        raw_cpu, is_host = _unwrap_host_tensor(seqlens_q_cpu)
+        if raw_cpu is not None and raw_cpu.numel() > 0:
+            raw_cpu.copy_(seqlens_q, non_blocking=is_host)
 
     return launch
 
 
 def get_fused_dflash_get_input_tl(swa_block_size, padded_kv_len, has_valid_token_mask, has_gate_force_random):
-    _backend = _selected['get_fused_dflash_get_input_tl']
+    _backend = _selected["get_fused_dflash_get_input_tl"]
     from hcu_adapter.kernels.mtp_emu import dflash_get_input
 
     def launch(*args):
-        if args[9].shape[1] != padded_kv_len:
+        if len(args) != 14 or args[11].shape[1] != padded_kv_len:
             raise ValueError("DFlash KV index specialization mismatch")
         dflash_get_input(*args, swa_block_size=swa_block_size, has_valid_token_mask=has_valid_token_mask,
                          has_gate_force_random=has_gate_force_random)
@@ -604,7 +774,7 @@ def get_fused_dflash_get_input_tl(swa_block_size, padded_kv_len, has_valid_token
 
 
 def select_state_slice_tl(block_size_kvstore, block_size_inference, num_layers, feature_dim):
-    _backend = _selected['select_state_slice_tl']
+    _backend = _selected["select_state_slice_tl"]
     from hcu_adapter.kernels.state_and_constraints_emu import select_state_slice
 
     def launch(state, cache, last_hit_position):
@@ -616,7 +786,7 @@ def select_state_slice_tl(block_size_kvstore, block_size_inference, num_layers, 
 
 
 def load_state_to_cache_tl(block_size_kvstore, block_size_inference, num_layers, feature_dim, vec=None, threads=256):
-    _backend = _selected['load_state_to_cache_tl']
+    _backend = _selected["load_state_to_cache_tl"]
     from hcu_adapter.kernels.state_and_constraints_emu import load_state_to_cache
 
     def launch(state, cache, last_hit_position):
@@ -627,20 +797,24 @@ def load_state_to_cache_tl(block_size_kvstore, block_size_inference, num_layers,
     return launch
 
 
-def apply_token_bitmask_by_step_inplace_tl(vocab_size, has_ftp):
-    _backend = _selected['apply_token_bitmask_by_step_inplace_tl']
-    from hcu_adapter.kernels.state_and_constraints_triton import mask_logits
+def apply_token_bitmask_tl(vocab_size):
+    _backend = _selected["apply_token_bitmask_tl"]
+    from hcu_adapter.kernels.state_and_constraints_triton import apply_token_bitmask
 
-    def launch(logits, bitmask, indices, first, step):
-        if logits.shape[1] != vocab_size or (first is not None) != has_ftp:
+    def launch(logits, bitmask, row_mask):
+        if logits.shape[1] < vocab_size:
             raise ValueError("Token-bitmask specialization mismatch")
-        mask_logits(logits, bitmask, indices, first, step)
+        if logits.shape[0] == 0 or vocab_size == 0:
+            return
+        raw_mask, is_host = _unwrap_host_tensor(bitmask)
+        bitmask_gpu = _stage_h2d("apply_token_bitmask", raw_mask, logits.device) if is_host else raw_mask
+        apply_token_bitmask(logits, bitmask_gpu, row_mask, vocab_size)
 
     return launch
 
 
 def detect_outlier_and_abort_tl(dtype, max_abs):
-    _backend = _selected['detect_outlier_and_abort_tl']
+    _backend = _selected["detect_outlier_and_abort_tl"]
     from hcu_adapter.kernels.state_and_constraints_emu import detect_outlier
 
     def launch(data, identifier):
@@ -652,7 +826,7 @@ def detect_outlier_and_abort_tl(dtype, max_abs):
 
 
 def replace_input_embeds_tl(hidden):
-    _backend = _selected['replace_input_embeds_tl']
+    _backend = _selected["replace_input_embeds_tl"]
     from hcu_adapter.kernels.vision_emu import replace_input_embeds
 
     def launch(*args):
@@ -664,7 +838,7 @@ def replace_input_embeds_tl(hidden):
 
 
 def rgb_pad_to_patches_tl(patch_size):
-    _backend = _selected['rgb_pad_to_patches_tl']
+    _backend = _selected["rgb_pad_to_patches_tl"]
     from hcu_adapter.kernels.vision_triton import rgb_pad_to_patches
 
     def launch(*args):
@@ -676,7 +850,7 @@ def rgb_pad_to_patches_tl(patch_size):
 
 
 def batch_downsample_tl(downsample_ratio, dim, do_downsample, dtype):
-    _backend = _selected['batch_downsample_tl']
+    _backend = _selected["batch_downsample_tl"]
     from hcu_adapter.kernels.vision_emu import batch_downsample
 
     def launch(*args):
@@ -687,21 +861,140 @@ def batch_downsample_tl(downsample_ratio, dim, do_downsample, dtype):
     return launch
 
 
-def prepare_cp_mirror_tl(cp_size, compress_ratios):
-    _backend = _selected['prepare_cp_mirror_tl']
-    from hcu_adapter.kernels.context_parallel_rccl import prepare_mirror
+def prepare_image_attn_pos_id_tl():
+    _backend = _selected["prepare_image_attn_pos_id_tl"]
+    from hcu_adapter.kernels.vision_emu import prepare_image_attn_pos_id
 
-    def launch(*args):
-        prepare_mirror(*args, cp_size=cp_size, ratios=tuple(compress_ratios))
+    def launch(images_spatial_crop, cu_seqlens_vit, images_global_attn_pos_id):
+        prepare_image_attn_pos_id(images_spatial_crop, cu_seqlens_vit, images_global_attn_pos_id)
 
     return launch
 
 
-def yoco_cp_boundary_fused_tl(cp_size):
-    _backend = _selected['yoco_cp_boundary_fused_tl']
+def prepare_cp_mirror_tl(cp_size, compress_ratios, layout_compress_ratio=1):
+    _backend = _selected["prepare_cp_mirror_tl"]
+    from hcu_adapter.kernels.context_parallel_rccl import prepare_mirror
+
+    def launch(*args):
+        prepare_mirror(*args, cp_size=cp_size, ratios=tuple(compress_ratios),
+                       layout_compress_ratio=layout_compress_ratio)
+
+    return launch
+
+
+def yoco_cp_boundary_fused_tl(cp_size, layout_compress_ratio):
+    _backend = _selected["yoco_cp_boundary_fused_tl"]
     from hcu_adapter.kernels.context_parallel_rccl import yoco_boundary
 
     def launch(*args):
-        yoco_boundary(*args, cp_size=cp_size)
+        yoco_boundary(*args, cp_size=cp_size, layout_compress_ratio=layout_compress_ratio)
+
+    return launch
+
+
+def prepare_cp_prefill_metadata_tl(window_size, swa_block_size):
+    _backend = _selected["prepare_cp_prefill_metadata_tl"]
+    from hcu_adapter.kernels.context_parallel_rccl import prepare_cp_prefill_metadata
+
+    def launch(cu_q, cu_k, state_ids, seq_info, positions, swa_slots, pivots):
+        prepare_cp_prefill_metadata(cu_q, cu_k, state_ids, seq_info, positions, swa_slots, pivots,
+                                    window_size=window_size, swa_block_size=swa_block_size)
+
+    return launch
+
+
+def prepare_cp_compressed_metadata_tl(block_size, ratio):
+    _backend = _selected["prepare_cp_compressed_metadata_tl"]
+    from hcu_adapter.kernels.context_parallel_rccl import prepare_cp_compressed_metadata
+
+    def launch(cu_q, cu_k, cu_cq, seq_info, blocks, positions, slots):
+        prepare_cp_compressed_metadata(cu_q, cu_k, cu_cq, seq_info, blocks, positions, slots,
+                                       block_size=block_size, ratio=ratio)
+
+    return launch
+
+
+def prepare_prefill_ngram_tl(ngram_size, pad_token, image_sentinel):
+    _backend = _selected["prepare_prefill_ngram_tl"]
+    from hcu_adapter.kernels.index_ops_emu import prepare_prefill_ngram
+
+    def launch(tokens, cu_q, query_index, output):
+        if output.shape[1] != ngram_size:
+            raise ValueError("prepare_prefill_ngram specialization mismatch")
+        prepare_prefill_ngram(tokens, cu_q, query_index, output,
+                              ngram_size=ngram_size, pad_token=pad_token, image_sentinel=image_sentinel)
+
+    return launch
+
+
+def eplb_replicate_gain_tl(num_steps, num_layers, num_experts, step_chunks):
+    _backend = _selected["eplb_replicate_gain_tl"]
+    from hcu_adapter.kernels.eplb_emu import eplb_replicate_gain
+
+    def launch(tokens_f32, counts_f32, tie_offsets, gain_partial):
+        if (tokens_f32.shape != (num_steps, num_layers, num_experts)
+                or gain_partial.shape != (num_layers, step_chunks, num_experts)):
+            raise ValueError("eplb_replicate_gain specialization mismatch")
+        eplb_replicate_gain(tokens_f32, counts_f32, tie_offsets, gain_partial)
+
+    return launch
+
+
+def eplb_replicate_apply_tl(num_layers, num_experts, num_physical, step_chunks):
+    _backend = _selected["eplb_replicate_apply_tl"]
+    from hcu_adapter.kernels.eplb_emu import eplb_replicate_apply
+
+    def launch(gain_partial, physical_to_logical_map, logical_to_physical_map,
+               logical_count, counts_f32, round_index):
+        if (gain_partial.shape != (num_layers, step_chunks, num_experts)
+                or physical_to_logical_map.shape != (num_layers, num_physical)):
+            raise ValueError("eplb_replicate_apply specialization mismatch")
+        eplb_replicate_apply(gain_partial, physical_to_logical_map, logical_to_physical_map,
+                             logical_count, counts_f32, round_index)
+
+    return launch
+
+
+def eplb_batch_greedy_score_tl(num_layers, num_experts, num_steps, num_physical, capacity):
+    _backend = _selected["eplb_batch_greedy_score_tl"]
+    from hcu_adapter.kernels.eplb_emu import eplb_batch_greedy_score
+
+    def launch(vectors, expert_order, loads, peaks, occupancy, scores, job_index):
+        if (vectors.shape != (num_layers, num_experts, num_steps)
+                or expert_order.shape != (num_layers, num_physical)
+                or occupancy.shape[1] * capacity != num_physical):
+            raise ValueError("eplb_batch_greedy_score specialization mismatch")
+        eplb_batch_greedy_score(vectors, expert_order, loads, peaks, occupancy, scores, job_index)
+
+    return launch
+
+
+def eplb_batch_greedy_place_tl(num_layers, num_experts, num_steps, num_physical, capacity):
+    _backend = _selected["eplb_batch_greedy_place_tl"]
+    from hcu_adapter.kernels.eplb_emu import eplb_batch_greedy_place
+
+    def launch(vectors, physical_order, expert_order, loads, peaks, occupancy, scores, indices, job_index):
+        if (vectors.shape != (num_layers, num_experts, num_steps)
+                or physical_order.shape != (num_layers, num_physical)
+                or occupancy.shape[1] * capacity != num_physical):
+            raise ValueError("eplb_batch_greedy_place specialization mismatch")
+        eplb_batch_greedy_place(vectors, physical_order, expert_order, loads, peaks,
+                                occupancy, scores, indices, job_index)
+
+    return launch
+
+
+def update_eplb_step_tl(num_layers, num_experts, window_size, stat_interval, update_window):
+    _backend = _selected["update_eplb_step_tl"]
+    from hcu_adapter.kernels.eplb_emu import update_eplb_step
+
+    def launch(expert_count, expert_count_window, expert_count_window_index,
+               local_tokens_per_step, load_balance_stat_index):
+        if (expert_count.shape != (num_layers, num_experts)
+                or expert_count_window.shape != (window_size, num_layers, num_experts)
+                or local_tokens_per_step.shape != (stat_interval, num_layers)):
+            raise ValueError("update_eplb_step specialization mismatch")
+        update_eplb_step(expert_count, expert_count_window, expert_count_window_index,
+                         local_tokens_per_step, load_balance_stat_index, update_window=update_window)
 
     return launch

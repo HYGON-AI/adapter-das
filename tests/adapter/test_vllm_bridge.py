@@ -33,6 +33,7 @@ def _stub_runtime_owners(monkeypatch, calls=None, *, preserve=()):
     for name, action, label in (
         ('vllm_fp8', 'install', 'fp8'),
         ('vllm_scaled_mm', 'install', 'scaled-mm'),
+        ('vllm_cutedsl_router', 'install', 'cutedsl-router'),
         ('vllm_input_quant_lightop', 'install', 'input-fp8'),
         ('vllm_input_quant_int8_lightop', 'install', 'input-int8'),
         ('vllm_allreduce', 'prepare_runtime', 'allreduce'),
@@ -335,7 +336,7 @@ def test_runtime_plugin_runs_guards_then_extensions_once_and_keeps_reports(
         "runtime-abi",
         "fp8",
         "scaled-mm",
-        *(["input-fp8", "input-int8"] if version == "0.33.0" else []),
+        *(["cutedsl-router", "input-fp8", "input-int8"] if version == "0.33.0" else []),
         "allreduce", "mhc", "indexer", "sparse-flashmla", "prefill", "decode", "pcp", "minimax-abi", "minimax-sparse",
         "adapter-version",
         ("extensions", "0.1.0", version),

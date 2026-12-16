@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import threading
+from contextvars import ContextVar
 
 from hcu_adapter.features.dsv41.pcp_defaults import supports_native_pcp_defaults
 from hcu_adapter.infra import hcu_env
@@ -37,6 +38,7 @@ _forward_context_resolver = None
 _q_rope_provider = None
 _q_rope_binding = None
 _q_rope_failure = None
+_pending_pcp_kv = ContextVar('hcu_pending_pcp_kv', default=None)
 _forward_mqa_provider = None
 _kv_transfer_validator = None
 _automatic_defaults = False
@@ -363,6 +365,20 @@ def validate_config(cfg) -> bool:
     return True
 
 
+def _try_split_compressor(x, weight):
+    """Keep both temporary FP32 tiles local so an OOM retry can reuse their storage."""
+    import torch
+
+    try:
+        return torch.cat([
+            torch.mm(x, part.T, out_dtype=torch.float32)
+            for part in weight.chunk(2, dim=0)
+        ], dim=1)
+    except torch.OutOfMemoryError:
+        # The full projection only needs the final output, not the two tiles.
+        return None
+
+
 def build_classes():
     """Resolve and cache the owned PCP classes against the imported vLLM.
 
@@ -470,10 +486,134 @@ def build_classes():
             forward = DeepseekV4Attention.forward
             _alloc_attn_out = DeepseekV4Attention._alloc_attn_out
 
+            def _run_parallel_input_projections(self, hidden_states):
+                # PCP runs these projections serially. On gfx938 the full
+                # BF16 -> FP32 compressor GEMM falls back to scalar FMAs.
+                # Split only the output channels so both halves use MMAC.
+                x = hidden_states
+                if (self.compressor is None or self.aux_stream_list is not None
+                        or not x.is_cuda or x.dtype != torch.bfloat16
+                        or x.shape != (4096, 5120) or not x.is_contiguous()):
+                    return super()._run_parallel_input_projections(x)
+
+                # The plugin may wrap the Core projection after class creation.
+                # Let its backend selection and memory checks own the whole call.
+                if hasattr(DeepseekV4Attention._run_parallel_input_projections, "__wrapped__"):
+                    return super()._run_parallel_input_projections(x)
+
+                weight = self.compressor.fused_wkv_wgate.weight
+                if (weight.shape != (1024, 5120) or weight.dtype != x.dtype
+                        or weight.device != x.device or not weight.is_contiguous()
+                        or getattr(torch.cuda.get_device_properties(x.device),
+                                   "gcnArchName", "").split(":")[0]
+                        != "gfx938"):
+                    return super()._run_parallel_input_projections(x)
+
+                qr_kv = self._fused_wqa_wkv_gemm(x)
+                kv_score = _try_split_compressor(x, weight)
+                if kv_score is None:
+                    # Retry outside the exception handler without repeating qr_kv.
+                    kv_score = torch.mm(x, weight.T, out_dtype=torch.float32)
+                weights = None
+                if self.indexer is not None:
+                    weights, _ = self.indexer.weights_proj(x)
+                return qr_kv, kv_score, weights
+
+            def _pcp_kv_allgather_stream(self):
+                """Optional eager overlap stream supplied by the owning runner."""
+                return None
+
+            def _prepare_and_attn(self, hidden_states, qr, kv, qr_scale,
+                                  kv_score, indexer_weights, positions, attn_out):
+                prepare = super()._prepare_and_attn
+                args = (hidden_states, qr, kv, qr_scale, kv_score,
+                        indexer_weights, positions, attn_out)
+                stream = self._pcp_kv_allgather_stream()
+                if stream is None or not self.use_pcp or not kv.is_cuda:
+                    return prepare(*args)
+                metadata = _forward_context().attn_metadata
+                if not isinstance(metadata, dict):
+                    return prepare(*args)
+                swa = metadata.get(self.swa_cache_layer.prefix)
+                if (swa is None or swa.cache_slot_mapping is None
+                        or swa.cache_positions is None
+                        or self.swa_cache_layer.kv_cache.dtype != torch.uint8
+                        or torch.cuda.is_current_stream_capturing()):
+                    return prepare(*args)
+
+                from vllm.distributed import get_pcp_group
+
+                main_stream = torch.cuda.current_stream(kv.device)
+                stream.wait_stream(main_stream)
+                token = None
+                try:
+                    with torch.cuda.stream(stream):
+                        kv.record_stream(stream)
+                        group = get_pcp_group()
+                        source = kv.contiguous()
+                        communicator = getattr(group, 'device_communicator', None)
+                        pynccl = getattr(communicator, 'pynccl_comm', None)
+                        if pynccl is None or pynccl.disabled:
+                            gathered = group.all_gather(source, dim=0)
+                        else:
+                            # Keep the launch on the prefetch stream so the
+                            # process group does not add another stream wait.
+                            gathered = source.new_empty(
+                                (source.shape[0] * group.world_size, *source.shape[1:])
+                            )
+                            pynccl.all_gather(gathered, source, stream=stream)
+                    token = _pending_pcp_kv.set((self, kv, gathered, stream))
+                    result = prepare(*args)
+                    if _pending_pcp_kv.get() is not None:
+                        raise RuntimeError("Native PCP attention did not consume its KV prefetch")
+                    return result
+                finally:
+                    if token is None or _pending_pcp_kv.get() is not None:
+                        main_stream.wait_stream(stream)
+                    if token is not None:
+                        _pending_pcp_kv.reset(token)
+
+            def _insert_prefetched_packed_kv(self, q, kv, positions, swa, cache_kv):
+                # Same two packed-cache operations as Core PCP: commit all
+                # cache rows, then prepare only the rank-local query rows.
+                cache = self.swa_cache_layer.kv_cache
+                cos_sin = self.rotary_emb.cos_sin_cache
+                torch.ops._C.fused_deepseek_v4_kv_rope_insert(
+                    cache_kv, cache, swa.cache_slot_mapping, swa.cache_positions,
+                    cos_sin, swa.block_size, None, self.kv_mxfp8,
+                )
+                pad_to = (
+                    0 if self.accepts_unnormed_unroped_query
+                    and self.n_local_heads == self.padded_heads else self.padded_heads
+                )
+                out = torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
+                    q, kv, cache.view(cache.shape[0], -1), swa.slot_mapping[:0],
+                    positions, cos_sin, pad_to, self.eps, swa.block_size, False,
+                    self.kv_mxfp8, not self.accepts_unnormed_unroped_query,
+                    self.accepts_unnormed_unroped_query,
+                )
+                return q if pad_to == 0 else out
+
             def _fused_qnorm_rope_kv_insert(self, q, kv, positions, attn_metadata):
                 if _q_rope_failure is not None:
                     raise PcpAttentionError(_q_rope_failure)
                 native = super()._fused_qnorm_rope_kv_insert
+                gathered_kv = None
+                pending = _pending_pcp_kv.get()
+                if pending is not None and pending[0] is self:
+                    _, source, gathered_kv, stream = pending
+                    if source is not kv:
+                        raise RuntimeError("PCP KV prefetch does not match this insertion")
+                    current = torch.cuda.current_stream(kv.device)
+                    current.wait_stream(stream)
+                    gathered_kv.record_stream(current)
+                    _pending_pcp_kv.set(None)
+
+                    def native(q, kv, positions, metadata):
+                        swa = metadata[self.swa_cache_layer.prefix]
+                        return self._insert_prefetched_packed_kv(
+                            q, kv, positions, swa, gathered_kv,
+                        )
                 if ((self._initialize_q_rope is None and self._prepare_q_rope is None)
                         or not self.use_pcp or self.kv_mxfp8
                         or self.kv_cache_torch_dtype != torch.uint8
@@ -493,26 +633,44 @@ def build_classes():
 
                 swa = attn_metadata.get(self.swa_cache_layer.prefix)
                 cache = self.swa_cache_layer.kv_cache
-                if (swa is None or swa.num_prefill_tokens <= 0 or swa.num_decode_tokens
+                if (swa is None or swa.num_prefill_tokens < 0 or swa.num_decode_tokens
                         or swa.cache_slot_mapping is None or swa.cache_positions is None
                         or cache.dtype != torch.uint8 or cache.ndim != 3
                         or cache.shape[-1] != 584):
                     return native(q, kv, positions, attn_metadata)
 
                 cos_sin = self.rotary_emb.cos_sin_cache
-                rotate = self._prepare_q_rope(q, positions, cos_sin)
-                if rotate is None:
-                    return native(q, kv, positions, attn_metadata)
+                rotate = None
+                if swa.num_prefill_tokens:
+                    rotate = self._prepare_q_rope(q, positions, cos_sin)
+                    if rotate is None:
+                        return native(q, kv, positions, attn_metadata)
+                else:
+                    # Empty PCP8 replay ranks still receive and insert all KV.
+                    # forward_mqa zeros every output row without reading q.
+                    if (q.shape != (257, 64, 512) or not q.is_cuda
+                            or q.dtype != torch.bfloat16 or self.training
+                            or swa.cache_slot_mapping.numel() != 8 * q.shape[0]
+                            or torch.compiler.is_compiling()
+                            or torch.cuda.is_current_stream_capturing()):
+                        return native(q, kv, positions, attn_metadata)
+                    metadata = _forward_context().attn_metadata
+                    local = (metadata.get(self.swa_cache_layer.prefix)
+                             if isinstance(metadata, dict) else None)
+                    if local is None or local.num_prefill_tokens or local.num_decode_tokens:
+                        return native(q, kv, positions, attn_metadata)
 
                 from vllm.distributed import get_pcp_group
 
                 # Preserve the Core PCP KV-collective order and original RoPE table.
-                gathered_kv = get_pcp_group().all_gather(kv.contiguous(), dim=0)
+                if gathered_kv is None:
+                    gathered_kv = get_pcp_group().all_gather(kv.contiguous(), dim=0)
                 torch.ops._C.fused_deepseek_v4_kv_rope_insert(
                     gathered_kv, cache, swa.cache_slot_mapping, swa.cache_positions,
                     cos_sin, swa.block_size, None, self.kv_mxfp8,
                 )
-                rotate()
+                if rotate is not None:
+                    rotate()
                 return q
 
             def forward_mqa(self, q, kv, positions, output):
@@ -530,6 +688,17 @@ def build_classes():
                 # Collectives already ran during preparation, including on empty ranks.
                 # AMD inverse RoPE sees only initialized, actual local query rows.
                 output[count:].zero_()
+                if (count and count == output.shape[0] and not swa.num_decodes
+                        and not swa.num_decode_tokens
+                        and getattr(self, "_hcu_flashmla_prefill_storage_swap", False)):
+                    from .mla_sparse_prefill_dtk import (
+                        can_swap_prefill_output, zero_copy_output_scope,
+                    )
+                    if can_swap_prefill_output(output):
+                        # Native inverse RoPE reads this Tensor after prefill.
+                        # Keep its identity so it sees the replacement storage.
+                        with zero_copy_output_scope(output):
+                            return forward_mqa_impl(self, q, kv, positions, output)
                 if count:
                     return forward_mqa_impl(
                         self, q[:count], kv[:count], positions[:count], output[:count]

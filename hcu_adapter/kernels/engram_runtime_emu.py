@@ -52,9 +52,11 @@ def engram_hash(ngram_token_ids, multipliers, vocab_sizes, offsets, image_token_
     return result
 
 
-def engram_gate_fwd(hidden_states, kv, weight_fused, eps, clamp_value,
+def engram_gate_fwd(hidden_states, kv, weight_fused, weight_embed=None, eps=1e-5, clamp_value=0.0,
                     save_for_backward=True, image_token_mask=None, inplace=False):
     """FP32 norm/dot/gate evaluation with CUDA's signed-square-root convention."""
+    if weight_embed is not None:
+        raise NotImplementedError("HCU engram_gate_fwd requires fused weights (weight_embed must be None)")
     if inplace and save_for_backward:
         raise ValueError("Inplace Engram gate destroys inputs needed by backward")
     if hidden_states.ndim != 3:

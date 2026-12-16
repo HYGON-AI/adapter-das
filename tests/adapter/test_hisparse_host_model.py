@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compile the port's actual device function bodies as a serial host model.
+"""Compile actual device bodies as a block-thread host model with barriers.
 
-This checks C++ algorithm semantics, not HIP codegen, parallel races, DMA, memory
+This checks C++ algorithm semantics, not HIP codegen, device races, DMA, memory
 coherency, wave execution, Graphs or model accuracy. GPU tests remain separate.
 """
 from pathlib import Path
@@ -58,6 +58,9 @@ def test_native_metadata_and_gathers_on_cpu(tmp_path):
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <vector>
 using std::min; using std::max;
 #define __device__
@@ -65,14 +68,41 @@ using std::min; using std::max;
 #define __forceinline__ inline
 #define __launch_bounds__(...)
 #define __shared__
-#define __syncthreads() ((void)0)
+class BlockBarrier {
+  std::mutex mutex;
+  std::condition_variable condition;
+  unsigned arrivals=0, generation=0;
+ public:
+  void wait() {
+    std::unique_lock<std::mutex> lock(mutex);
+    const unsigned observed=generation;
+    if(++arrivals==256) {
+      arrivals=0; ++generation; condition.notify_all();
+    } else {
+      condition.wait(lock,[&]{return generation!=observed;});
+    }
+  }
+};
+BlockBarrier barrier;
+#define __syncthreads() barrier.wait()
 struct Dim { unsigned x=0,y=0,z=0; };
-Dim threadIdx,blockIdx,gridDim,blockDim;
+thread_local Dim threadIdx;
+Dim blockIdx,gridDim,blockDim;
 struct alignas(16) uint4 { unsigned x,y,z,w; };
 inline unsigned __umulhi(unsigned a,unsigned b) {return (uint64_t(a)*b)>>32;}
-template<class T,class U> T atomicAdd(T* p,U v) {T old=*p;*p+=v;return old;}
-inline int atomicCAS(int* p,int old,int value) {int before=*p;if(before==old)*p=value;return before;}
-inline int atomicMin(int* p,int value) {int old=*p;*p=std::min(old,value);return old;}
+std::mutex atomics;
+template<class T,class U> T atomicAdd(T* p,U v) {
+  std::lock_guard<std::mutex> lock(atomics);T old=*p;*p+=v;return old;
+}
+inline int atomicCAS(int* p,int old,int value) {
+  std::lock_guard<std::mutex> lock(atomics);int before=*p;if(before==old)*p=value;return before;
+}
+inline int atomicMin(int* p,int value) {
+  std::lock_guard<std::mutex> lock(atomics);int old=*p;*p=std::min(old,value);return old;
+}
+inline int atomicMax(int* p,int value) {
+  std::lock_guard<std::mutex> lock(atomics);int old=*p;*p=std::max(old,value);return old;
+}
 alignas(16) char smem_raw[300000];
 // Per-row global hash tables for the large-union path; nullptr keeps the
 // tables in shared memory.
@@ -80,21 +110,33 @@ int32_t* hash_workspace = nullptr;
 '''
     harness += namespace
     harness += r'''
+static_assert(kResidencyBlockSize==256,"host barrier must match device block size");
+template<class Fn> void launch_block(Fn fn) {
+  std::vector<std::thread> workers;
+  for(unsigned lane=0;lane<blockDim.x;++lane) workers.emplace_back([&,lane]{
+    threadIdx.x=lane;fn();
+  });
+  for(auto& worker:workers)worker.join();
+}
 void resolve(int rows,int topk,int* indices,int* dgi,int16_t* lru,int* out,
              int* mm,int* att,int* resolved,int* valid,int* swaps_h,int* swaps_d,
              int* counts,unsigned long long* stats,int* requests=nullptr,
              int* source=nullptr,int* resident=nullptr,int* state=nullptr) {
   int hot_table[]={1,2};
-  blockDim.x=1;gridDim.x=rows;threadIdx.x=0;
+  blockDim.x=256;gridDim.x=rows;threadIdx.x=0;
   for(unsigned row=0;row<unsigned(rows);++row) {
     blockIdx.x=row;
-    // Emulate the parallel initialization of all five counters.
     std::memset(smem_raw,0,sizeof(smem_raw));
+    std::vector<std::thread> workers;
+    for(unsigned lane=0;lane<blockDim.x;++lane) workers.emplace_back([&,lane]{
+    threadIdx.x=lane;
     hisparse_resolve_residency_kernel(hot_table,indices,requests,source,resident,
         resolved,valid,swaps_h,swaps_d,counts,out,att,mm,dgi,lru,stats,state,
         state?1:0,1,12,1,64,2,2,topk,4,5,4,5,
         2,source?1:0,source?2:0,source?2:0,
-        2,resident?1:0,resident?2:0,resident?2:0,0,topk,topk,1,hash_workspace);
+        2,resident?1:0,resident?2:0,resident?2:0,0,topk,topk,1,hash_workspace,nullptr);
+    });
+    for(auto& worker:workers)worker.join();
   }
 }
 int main() {
@@ -225,12 +267,14 @@ int main() {
     int out[5],mask[5],attention[5],resolved[5],valid[1],sh[5],sd[5],counts[1];
     std::fill(sh,sh+5,-77);std::fill(sd,sd+5,-77);
     unsigned long long stats[2]={0,0};
-    blockDim.x=1;gridDim.x=1;threadIdx.x=blockIdx.x=0;
+    blockDim.x=256;gridDim.x=1;threadIdx.x=blockIdx.x=0;
     std::memset(smem_raw,0,sizeof(smem_raw));
+    launch_block([&]{
     hisparse_resolve_residency_kernel(table,indices,request,source,nullptr,
         resolved,valid,sh,sd,counts,out,attention,mask,dgi,lru,stats,state,
         1,1,4*physical_block,1,1024,1,physical_block,5,64,65,64,256,
-        2,1,2,256,0,0,0,0,0,5,5,1,hash_workspace);
+        2,1,2,256,0,0,0,0,0,5,5,1,hash_workspace,nullptr);
+    });
     int want_out[]={physical_block+63,-1,physical_block,physical_block,physical_block+1};
     int want_attention[]={319,256,256,257,-1},want_resolved[]={319,-1,320,320,321};
     assert(std::equal(out,out+5,want_out));
@@ -271,16 +315,16 @@ int main() {
     }
   }
 
-  std::cout << "serial host model: resolve/replay/resident/padding/plan/compact/invalidate passed\n";
+  std::cout << "block-thread host model: resolve/replay/resident/padding/plan/compact/invalidate passed\n";
 }
 '''
     cpp = tmp_path / 'hisparse_host.cpp'
     binary = tmp_path / 'hisparse_host'
     cpp.write_text(harness, encoding='utf-8')
-    p = subprocess.run([compiler, '-std=c++17', '-O1', '-Wall', '-Wextra',
+    p = subprocess.run([compiler, '-std=c++17', '-O1', '-Wall', '-Wextra', '-pthread',
                         '-fsanitize=address,undefined', str(cpp), '-o', str(binary)],
                        capture_output=True, text=True)
     assert p.returncode == 0, p.stdout + p.stderr
-    p = subprocess.run([str(binary)], capture_output=True, text=True)
+    p = subprocess.run([str(binary)], capture_output=True, text=True, timeout=180)
     assert p.returncode == 0, p.stdout + p.stderr
     assert 'passed' in p.stdout

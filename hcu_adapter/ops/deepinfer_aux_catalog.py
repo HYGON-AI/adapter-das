@@ -70,32 +70,46 @@ BACKEND_CATALOG = {'deep_ep.BucketBuffer': {'rccl': {'status': 'candidate',
                                                              'and EPLB off intranode symm-mem shuffle'}},
  'tilelang_ops.fused_sample_tl': {'triton': {'status': 'candidate',
                                              'implementation': 'hcu_adapter.kernels.sampling_emu.fused_sample',
-                                             'limitations': 'Mirrors upstream '
-                                                            'fused_sample_ref/random_sampling_ref (torch '
-                                                            'sort/cumsum, SplitMix64); property-equivalent '
-                                                            'to the TileLang kernel, not bitwise; no '
-                                                            'performance qualification'},
+                                             'limitations': 'Torch filtering and logprobs, fixed-point sampling with Philox '
+                                                            'via Triton on device. Fused numerical and performance parity pending.'},
                                   'torch': {'status': 'candidate',
                                             'implementation': 'hcu_adapter.kernels.sampling_emu.fused_sample',
-                                            'limitations': 'Mirrors upstream '
-                                                           'fused_sample_ref/random_sampling_ref (torch '
-                                                           'sort/cumsum, SplitMix64); property-equivalent to '
-                                                           'the TileLang kernel, not bitwise; no performance '
-                                                           'qualification'}},
+                                            'limitations': 'Torch filtering and logprobs, fixed-point sampling with Philox '
+                                                           'via Triton on device. Fused numerical and performance parity pending.'}},
  'tilelang_ops.random_sampling_tl': {'triton': {'status': 'candidate',
                                                 'implementation': 'hcu_adapter.kernels.sampling_emu.random_sampling',
-                                                'limitations': 'Mirrors upstream '
-                                                               'fused_sample_ref/random_sampling_ref (torch '
-                                                               'sort/cumsum, SplitMix64); '
-                                                               'property-equivalent to the TileLang kernel, '
-                                                               'not bitwise; no performance qualification'},
+                                                'limitations': 'Fixed-point grouped sampling with Philox via Triton on device. '
+                                                               'Device parity and performance pending.'},
                                      'torch': {'status': 'candidate',
                                                'implementation': 'hcu_adapter.kernels.sampling_emu.random_sampling',
-                                               'limitations': 'Mirrors upstream '
-                                                              'fused_sample_ref/random_sampling_ref (torch '
-                                                              'sort/cumsum, SplitMix64); property-equivalent '
-                                                              'to the TileLang kernel, not bitwise; no '
-                                                              'performance qualification'}},
+                                               'limitations': 'Fixed-point grouped sampling with Philox via Triton on device. '
+                                                              'Device parity and performance pending.'}},
+ 'tilelang_ops.rejection_sampling_tl': {'triton': {'status': 'candidate',
+                                                   'implementation': 'hcu_adapter.kernels.sampling_emu.rejection_sampling',
+                                                   'limitations': 'Device-only fixed-point rejection sampling '
+                                                                  'with outside-mass binary-tree resampling; '
+                                                                  'no performance qualification'},
+                                        'torch': {'status': 'candidate',
+                                                  'implementation': 'hcu_adapter.kernels.sampling_emu.rejection_sampling',
+                                                  'limitations': 'Device-only fixed-point rejection sampling '
+                                                                 'with outside-mass binary-tree resampling; '
+                                                                 'no performance qualification'}},
+ 'tilelang_ops.sampling_config_tl': {'triton': {'status': 'candidate',
+                                                'implementation': 'hcu_adapter.kernels.sampling_emu.sampling_config',
+                                                'limitations': 'Host layout config matching upstream '
+                                                               'sampling_config_tl'},
+                                     'torch': {'status': 'candidate',
+                                               'implementation': 'hcu_adapter.kernels.sampling_emu.sampling_config',
+                                               'limitations': 'Host layout config matching upstream '
+                                                              'sampling_config_tl'}},
+ 'tilelang_ops.sampling_debug_config_tl': {'triton': {'status': 'candidate',
+                                                      'implementation': 'hcu_adapter.kernels.sampling_emu.sampling_debug_config',
+                                                      'limitations': 'Test sampling debug config matching '
+                                                                     'upstream sampling_debug_config_tl'},
+                                           'torch': {'status': 'candidate',
+                                                     'implementation': 'hcu_adapter.kernels.sampling_emu.sampling_debug_config',
+                                                     'limitations': 'Test sampling debug config matching '
+                                                                    'upstream sampling_debug_config_tl'}},
  'tilelang_ops.prepare_v4_decode_metadata_tl': {'triton': {'status': 'candidate',
                                                            'implementation': 'hcu_adapter.kernels.zos_metadata_triton.prepare_v4_decode_metadata',
                                                            'limitations': 'Fused device-only Triton '
@@ -151,31 +165,16 @@ BACKEND_CATALOG = {'deep_ep.BucketBuffer': {'rccl': {'status': 'candidate',
                                                      'implementation': 'hcu_adapter.kernels.zos_metadata_emu.compute_seqlens_k',
                                                      'limitations': 'Device-only torch reference for '
                                                                     'decode/ZOS metadata'}},
- 'tilelang_ops.prepare_verification_metadata_tl': {'triton': {'status': 'candidate',
-                                                              'implementation': 'hcu_adapter.kernels.verification_emu.prepare_verification_metadata',
-                                                              'limitations': 'Device-only torch mirror of '
-                                                                             'the upstream sampler *_ref '
-                                                                             '(scatter instead of mask '
-                                                                             'indexing); no performance '
-                                                                             'qualification'},
-                                                   'torch': {'status': 'candidate',
-                                                             'implementation': 'hcu_adapter.kernels.verification_emu.prepare_verification_metadata',
-                                                             'limitations': 'Device-only torch mirror of the '
-                                                                            'upstream sampler *_ref (scatter '
-                                                                            'instead of mask indexing); no '
-                                                                            'performance qualification'}},
- 'tilelang_ops.expand_sampling_params_tl': {'triton': {'status': 'candidate',
-                                                       'implementation': 'hcu_adapter.kernels.verification_emu.expand_sampling_params',
-                                                       'limitations': 'Device-only torch mirror of the '
-                                                                      'upstream sampler *_ref (scatter '
-                                                                      'instead of mask indexing); no '
-                                                                      'performance qualification'},
-                                            'torch': {'status': 'candidate',
-                                                      'implementation': 'hcu_adapter.kernels.verification_emu.expand_sampling_params',
-                                                      'limitations': 'Device-only torch mirror of the '
-                                                                     'upstream sampler *_ref (scatter '
-                                                                     'instead of mask indexing); no '
-                                                                     'performance qualification'}},
+ 'tilelang_ops.prepare_verification_input_tl': {'triton': {'status': 'candidate',
+                                                          'implementation': 'hcu_adapter.kernels.verification_emu.prepare_verification_input',
+                                                          'limitations': 'Device-only torch mirror of upstream '
+                                                                         'prepare_verification_input + bridge H2D '
+                                                                         'staging for so_mask'},
+                                               'torch': {'status': 'candidate',
+                                                         'implementation': 'hcu_adapter.kernels.verification_emu.prepare_verification_input',
+                                                         'limitations': 'Device-only torch mirror of upstream '
+                                                                        'prepare_verification_input + bridge H2D '
+                                                                        'staging for so_mask'}},
  'tilelang_ops.map_lookup_tl': {'triton': {'status': 'candidate',
                                            'implementation': 'hcu_adapter.kernels.verification_emu.map_lookup',
                                            'limitations': 'Device-only torch mirror of the upstream sampler '
@@ -206,18 +205,14 @@ BACKEND_CATALOG = {'deep_ep.BucketBuffer': {'rccl': {'status': 'candidate',
                                                  'limitations': 'Device-only torch mirror of the upstream '
                                                                 'sampler *_ref (scatter instead of mask '
                                                                 'indexing); no performance qualification'}},
- 'tilelang_ops.finalize_verification_tl': {'triton': {'status': 'candidate',
-                                                      'implementation': 'hcu_adapter.kernels.verification_emu.finalize_verification',
-                                                      'limitations': 'Device-only torch mirror of the '
-                                                                     'upstream sampler *_ref (scatter '
-                                                                     'instead of mask indexing); no '
-                                                                     'performance qualification'},
-                                           'torch': {'status': 'candidate',
-                                                     'implementation': 'hcu_adapter.kernels.verification_emu.finalize_verification',
-                                                     'limitations': 'Device-only torch mirror of the '
-                                                                    'upstream sampler *_ref (scatter instead '
-                                                                    'of mask indexing); no performance '
-                                                                    'qualification'}},
+ 'tilelang_ops.finalize_sampling_tl': {'triton': {'status': 'candidate',
+                                                  'implementation': 'hcu_adapter.kernels.verification_emu.finalize_sampling',
+                                                  'limitations': 'Device-only torch mirror of upstream '
+                                                                 'finalize_sampling + bridge D2H staging'},
+                                       'torch': {'status': 'candidate',
+                                                 'implementation': 'hcu_adapter.kernels.verification_emu.finalize_sampling',
+                                                 'limitations': 'Device-only torch mirror of upstream '
+                                                                'finalize_sampling + bridge D2H staging'}},
  'tilelang_ops.sum_smaller_probs_tl': {'triton': {'status': 'candidate',
                                                   'implementation': 'hcu_adapter.kernels.verification_emu.sum_smaller_probs',
                                                   'limitations': 'Device-only torch mirror of the upstream '
@@ -349,24 +344,14 @@ BACKEND_CATALOG = {'deep_ep.BucketBuffer': {'rccl': {'status': 'candidate',
                                                                   'contract; affected upstream refs and '
                                                                   'changed-input graph passed; no full '
                                                                   'feature qualification'}},
- 'tilelang_ops.apply_token_bitmask_by_step_inplace_tl': {'triton': {'status': 'candidate',
-                                                                    'implementation': 'hcu_adapter.kernels.state_and_constraints_triton.mask_logits',
-                                                                    'limitations': 'Device-only '
-                                                                                   'MTP/state/constraint '
-                                                                                   'contract; affected '
-                                                                                   'upstream refs and '
-                                                                                   'changed-input graph '
-                                                                                   'passed; no full feature '
-                                                                                   'qualification'},
-                                                         'torch': {'status': 'candidate',
-                                                                   'implementation': 'hcu_adapter.kernels.state_and_constraints_triton.mask_logits',
-                                                                   'limitations': 'Device-only '
-                                                                                  'MTP/state/constraint '
-                                                                                  'contract; affected '
-                                                                                  'upstream refs and '
-                                                                                  'changed-input graph '
-                                                                                  'passed; no full feature '
-                                                                                  'qualification'}},
+ 'tilelang_ops.apply_token_bitmask_tl': {'triton': {'status': 'candidate',
+                                                    'implementation': 'hcu_adapter.kernels.state_and_constraints_triton.apply_token_bitmask',
+                                                    'limitations': 'Triton token bitmask application + bridge '
+                                                                   'H2D staging for MappedHostMemoryTensor'},
+                                         'torch': {'status': 'candidate',
+                                                   'implementation': 'hcu_adapter.kernels.state_and_constraints_triton.apply_token_bitmask',
+                                                   'limitations': 'Triton token bitmask application + bridge '
+                                                                  'H2D staging for MappedHostMemoryTensor'}},
  'tilelang_ops.detect_outlier_and_abort_tl': {'triton': {'status': 'candidate',
                                                          'implementation': 'hcu_adapter.kernels.state_and_constraints_emu.detect_outlier',
                                                          'limitations': 'Device-only MTP/state/constraint '
@@ -427,6 +412,14 @@ BACKEND_CATALOG = {'deep_ep.BucketBuffer': {'rccl': {'status': 'candidate',
                                                                  'upstream refs and changed-input graph '
                                                                  'passed; full vision/CP model qualification '
                                                                  'pending'}},
+ 'tilelang_ops.prepare_image_attn_pos_id_tl': {'triton': {'status': 'candidate',
+                                                          'implementation': 'hcu_adapter.kernels.vision_emu.prepare_image_attn_pos_id',
+                                                          'limitations': 'Device-only ViT global pos-id '
+                                                                         'computation; no e2e qualification'},
+                                               'torch': {'status': 'candidate',
+                                                         'implementation': 'hcu_adapter.kernels.vision_emu.prepare_image_attn_pos_id',
+                                                         'limitations': 'Device-only ViT global pos-id '
+                                                                        'computation; no e2e qualification'}},
  'tilelang_ops.yoco_cp_boundary_fused_tl': {'triton': {'status': 'candidate',
                                                        'implementation': 'hcu_adapter.kernels.context_parallel_rccl.yoco_boundary',
                                                        'limitations': 'Device-only vision/CP metadata '
@@ -440,4 +433,70 @@ BACKEND_CATALOG = {'deep_ep.BucketBuffer': {'rccl': {'status': 'candidate',
                                                                      'contract; upstream refs and '
                                                                      'changed-input graph passed; full '
                                                                      'vision/CP model qualification '
-                                                                     'pending'}}}
+                                                                     'pending'}},
+ 'tilelang_ops.prepare_cp_prefill_metadata_tl': {'triton': {'status': 'candidate',
+                                                              'implementation': 'hcu_adapter.kernels.context_parallel_rccl.prepare_cp_prefill_metadata',
+                                                              'limitations': 'Device-only CP prefill metadata '
+                                                                             'expansion; no e2e qualification'},
+                                                   'torch': {'status': 'candidate',
+                                                             'implementation': 'hcu_adapter.kernels.context_parallel_rccl.prepare_cp_prefill_metadata',
+                                                             'limitations': 'Device-only CP prefill metadata '
+                                                                            'expansion; no e2e qualification'}},
+ 'tilelang_ops.prepare_cp_compressed_metadata_tl': {'triton': {'status': 'candidate',
+                                                                 'implementation': 'hcu_adapter.kernels.context_parallel_rccl.prepare_cp_compressed_metadata',
+                                                                 'limitations': 'Device-only CP compressed '
+                                                                                'metadata expansion; no e2e '
+                                                                                'qualification'},
+                                                      'torch': {'status': 'candidate',
+                                                                'implementation': 'hcu_adapter.kernels.context_parallel_rccl.prepare_cp_compressed_metadata',
+                                                                'limitations': 'Device-only CP compressed '
+                                                                               'metadata expansion; no e2e '
+                                                                               'qualification'}},
+ 'tilelang_ops.prepare_prefill_ngram_tl': {'triton': {'status': 'candidate',
+                                                      'implementation': 'hcu_adapter.kernels.index_ops_emu.prepare_prefill_ngram',
+                                                      'limitations': 'Device-only prefill Engram n-gram '
+                                                                     'window builder; no e2e qualification'},
+                                           'torch': {'status': 'candidate',
+                                                     'implementation': 'hcu_adapter.kernels.index_ops_emu.prepare_prefill_ngram',
+                                                     'limitations': 'Device-only prefill Engram n-gram '
+                                                                    'window builder; no e2e qualification'}},
+ 'tilelang_ops.eplb_replicate_gain_tl': {'triton': {'status': 'candidate',
+                                                    'implementation': 'hcu_adapter.kernels.eplb_emu.eplb_replicate_gain',
+                                                    'limitations': 'Device-only EPLB replication gain; '
+                                                                   'no e2e qualification'},
+                                         'torch': {'status': 'candidate',
+                                                   'implementation': 'hcu_adapter.kernels.eplb_emu.eplb_replicate_gain',
+                                                   'limitations': 'Device-only EPLB replication gain; '
+                                                                  'no e2e qualification'}},
+ 'tilelang_ops.eplb_replicate_apply_tl': {'triton': {'status': 'candidate',
+                                                     'implementation': 'hcu_adapter.kernels.eplb_emu.eplb_replicate_apply',
+                                                     'limitations': 'Device-only EPLB replication apply; '
+                                                                    'no e2e qualification'},
+                                          'torch': {'status': 'candidate',
+                                                    'implementation': 'hcu_adapter.kernels.eplb_emu.eplb_replicate_apply',
+                                                    'limitations': 'Device-only EPLB replication apply; '
+                                                                   'no e2e qualification'}},
+ 'tilelang_ops.eplb_batch_greedy_score_tl': {'triton': {'status': 'candidate',
+                                                        'implementation': 'hcu_adapter.kernels.eplb_emu.eplb_batch_greedy_score',
+                                                        'limitations': 'Device-only EPLB greedy rank scoring; '
+                                                                       'no e2e qualification'},
+                                             'torch': {'status': 'candidate',
+                                                       'implementation': 'hcu_adapter.kernels.eplb_emu.eplb_batch_greedy_score',
+                                                       'limitations': 'Device-only EPLB greedy rank scoring; '
+                                                                      'no e2e qualification'}},
+ 'tilelang_ops.eplb_batch_greedy_place_tl': {'triton': {'status': 'candidate',
+                                                        'implementation': 'hcu_adapter.kernels.eplb_emu.eplb_batch_greedy_place',
+                                                        'limitations': 'Device-only EPLB greedy placement; '
+                                                                       'no e2e qualification'},
+                                             'torch': {'status': 'candidate',
+                                                       'implementation': 'hcu_adapter.kernels.eplb_emu.eplb_batch_greedy_place',
+                                                       'limitations': 'Device-only EPLB greedy placement; '
+                                                                      'no e2e qualification'}},
+ 'tilelang_ops.update_eplb_step_tl': {'triton': {'status': 'candidate',
+                                                 'implementation': 'hcu_adapter.kernels.eplb_emu.update_eplb_step',
+                                                 'limitations': 'Device-only graph-safe EPLB step stat update; '
+                                                                'no e2e qualification'},
+                                      'torch': {'status': 'candidate',
+                                                'implementation': 'hcu_adapter.kernels.eplb_emu.update_eplb_step',
+                                                'limitations': 'Device-only graph-safe EPLB step stat update; '
+                                                               'no e2e qualification'}}}

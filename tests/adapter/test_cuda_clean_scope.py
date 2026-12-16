@@ -13,6 +13,7 @@ conftest reruns it in the clean CPU interpreter or scopes it to the vllm lane.
 import ast
 import importlib.util
 from pathlib import Path
+from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 
@@ -86,3 +87,21 @@ def test_clean_rerun_files_exist_and_rerun_themselves():
         if not imported & {"rerun", "rerun_if_host_loaded"}:
             broken.append(f"{name}: no clean rerun from _cpu_process")
     assert not broken, "\n".join(broken)
+
+
+def test_scaled_mm_cpu_contracts_preserve_loaded_host_scoping(monkeypatch):
+    conftest = _conftest()
+    monkeypatch.setattr(conftest, "sys", SimpleNamespace(modules={}))
+    monkeypatch.setenv("_HCU_ADAPTER_ACTIVE_HOST", "none")
+    names = ("test_vllm_scaled_mm_bridge.py", "test_vllm_scaled_mm_failed_shapes.py")
+    for name in names:
+        assert not conftest._is_vllm_host_file(str(HERE / name))
+
+    monkeypatch.setenv("_HCU_ADAPTER_ACTIVE_HOST", "sglang")
+    for name in names:
+        assert conftest._is_vllm_host_file(str(HERE / name))
+
+    monkeypatch.setenv("_HCU_ADAPTER_ACTIVE_HOST", "none")
+    conftest.sys.modules["sglang"] = object()
+    for name in names:
+        assert conftest._is_vllm_host_file(str(HERE / name))

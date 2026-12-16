@@ -76,7 +76,7 @@ def _resolve_reference(indices, hot_table, dgi, lru, *, host_rows, requests,
         if state < 0:
             first = end
             continue
-        refs, keys = [], []
+        refs, keys, key_set = [], [], set()
         for row in range(first, end):
             for col, token in enumerate(indices[row]):
                 g, resident_row = token, -1
@@ -96,13 +96,16 @@ def _resolve_reference(indices, hot_table, dgi, lru, *, host_rows, requests,
                     hot[row][col] = resident_row
                 elif g >= 0:
                     refs.append((row, col, g))
-                    if g not in keys:
+                    if g not in key_set:
+                        key_set.add(g)
                         keys.append(g)
         if keys:
-            hit_slots = [slot for slot in lru[state] if dgi[state][slot] in keys]
-            evict = [slot for slot in lru[state] if slot not in hit_slots]
+            hit_slots = [slot for slot in lru[state] if dgi[state][slot] in key_set]
+            hit_set = set(hit_slots)
+            evict = [slot for slot in lru[state] if slot not in hit_set]
             slots = {dgi[state][slot]: slot for slot in hit_slots}
             missing = [g for g in keys if g not in slots]
+            missing_set = set(missing)
             assert len(missing) <= len(evict)
             swaps = []
             for g, slot in zip(missing, evict):
@@ -115,7 +118,7 @@ def _resolve_reference(indices, hot_table, dgi, lru, *, host_rows, requests,
                 slot = slots[g]
                 physical = hot_table[req][slot // block_size] * block_size + slot % block_size
                 hot[row][col] = physical
-                if g in missing and g not in seen:
+                if g in missing_set and g not in seen:
                     mask[row][col] = 1
                     stats[1] += 1
                 else:
@@ -155,6 +158,9 @@ def _case(name):
         config.update(indices=[[-1, 0, 1, 2]], states=[-1])
     elif name == 'global_indices':
         config.update(indices=[[-1, 12, 14, 14]], requests=None, states=None, source=None)
+    elif name == 'duplicate_cached':
+        config.update(indices=[[-1, 14, 14, 11]], requests=None, states=None, source=None,
+                      dgi=[[10, 11, 14, 14]], lru=[[2, 0, 3, 1]])
     return config
 
 
@@ -238,10 +244,103 @@ def _run_resolve(native, name, width, *, rewrite=False):
 
 
 @pytest.mark.parametrize('name', ['holes_eviction', 'multi_request', 'resident_only',
-                                  'mixed_resident', 'padding', 'global_indices'])
+                                  'mixed_resident', 'padding', 'global_indices',
+                                  'duplicate_cached'])
 @pytest.mark.parametrize('width', [16, 528])
 def test_resolve_state_and_compact_reference(native, name, width):
     _run_resolve(native, name, width)
+
+
+@pytest.mark.parametrize('topk,hot_size,queries,mixed', [
+    (2048, 14336, 6, False), (2048, 14336, 6, True),
+    (2176, 15232, 6, False), (2176, 15232, 6, True),
+    (32, 32752, 2, False),
+])
+def test_large_residency_changed_input_graph(native, topk, hot_size, queries, mixed):
+    """Exact large union/LRU order, partial tiles and near-limit LDS capacity."""
+    block, width, per_request = 64, 16, 65536
+    hot_blocks = (hot_size + block - 1) // block
+    source_cpu = [list(range(1 + req * 1024, 1 + (req + 1) * 1024))
+                  for req in range(3)]
+    hot_table_cpu = [list(range(1 + req * hot_blocks, 1 + (req + 1) * hot_blocks))
+                     for req in range(2)] + [[0] * hot_blocks]
+    states_cpu = [1, 0, -1]
+    requests_cpu = [req for req in (1, 0, 2) for _ in range(queries)]
+    dgi_cpu = [[0] * hot_size for _ in range(2)]
+    lru_cpu = [list(range(23, hot_size)) + list(range(23)) for _ in range(2)]
+    for req in range(2):
+        dgi_cpu[states_cpu[req]] = [block + req * per_request + i for i in range(hot_size)]
+        dgi_cpu[states_cpu[req]][-2] = dgi_cpu[states_cpu[req]][5]
+    resident_cpu = None
+    if mixed:
+        resident_cpu = [[0] * 1024 for _ in range(2)]
+        for req in range(2):
+            resident_cpu[states_cpu[req]][:2] = [
+                1 + 2 * hot_blocks + req * 2 + page for page in range(2)]
+    owner, host = _pinned(block + 3 * per_request, width, 3)
+    hot = torch.full((1 + 2 * hot_blocks + 4, block, width), 85,
+                     dtype=torch.uint8, device='cuda')
+    initial_hot = hot.clone()
+    table, source, states, requests = map(_gpu, [hot_table_cpu, source_cpu,
+                                               states_cpu, requests_cpu])
+    resident = None if resident_cpu is None else _gpu(resident_cpu)
+    dgi, lru = _gpu(dgi_cpu), _gpu(lru_cpu, torch.int16)
+    rows = len(requests_cpu)
+    logical = torch.empty((rows, topk), dtype=torch.int32, device='cuda')
+    outputs = {k: torch.empty_like(logical) for k in ('hot', 'mask', 'resolved', 'sh', 'sd')}
+    attention_storage = torch.full((rows, topk + 3), -99, dtype=torch.int32, device='cuda')
+    attention = attention_storage[:, :topk]
+    count_storage = torch.full((rows * 2,), -99, dtype=torch.int32, device='cuda')
+    counts, swaps = count_storage[::2], torch.empty(rows, dtype=torch.int32, device='cuda')
+    stats = torch.zeros(2, dtype=torch.uint64, device='cuda')
+
+    def values_for(step):
+        return [[-1 if (i + step * 7) % 113 == 0 else
+                 (40000 + (i + q * 17 + step * 41) % 4096 if i % 3 == 0 else
+                  (i + q * 97 + step * 31) % min(4096, hot_size))
+                 for i in range(topk)] for q in range(rows)]
+
+    def launch():
+        native.hisparse_resolve_residency(
+            host, hot, table, logical, outputs['hot'], dgi, lru, states,
+            hot_size, min(hot_size, topk * queries), outputs['mask'], stats,
+            attention, block, requests, source, block, outputs['resolved'], counts,
+            outputs['sh'], outputs['sd'], swaps, resident, block if mixed else 0, 0)
+
+    logical.copy_(_gpu(values_for(0)))
+    launch()  # Warm the provider before capture, then reset logical state.
+    torch.cuda.synchronize()
+    dgi.copy_(_gpu(dgi_cpu))
+    lru.copy_(_gpu(lru_cpu, torch.int16))
+    stats.zero_()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch()
+    stats_cpu = [0, 0]
+    for step in range(3):
+        values = values_for(step)
+        logical.copy_(_gpu(values))
+        for value in outputs.values():
+            value.fill_(-77)
+        attention.fill_(-77)
+        counts.fill_(-77)
+        swaps.fill_(-77)
+        expected = _resolve_reference(
+            values, hot_table_cpu, dgi_cpu, lru_cpu, host_rows=host.shape[0],
+            requests=requests_cpu, states=states_cpu, source=source_cpu,
+            resident=resident_cpu, block_size=block, attention_stride=block, stats=stats_cpu)
+        graph.replay()
+        torch.cuda.synchronize()
+        for key, value in outputs.items():
+            _equal(value, expected[key])
+        for value, expected_value in [(attention, expected['attention']),
+                                      (counts, expected['counts']), (swaps, expected['swaps']),
+                                      (dgi, dgi_cpu), (lru, lru_cpu), (stats, stats_cpu)]:
+            _equal(value, expected_value)
+        torch.testing.assert_close(hot, initial_hot, rtol=0, atol=0)
+        assert bool((attention_storage[:, topk:] == -99).all())
+        assert bool((count_storage[1::2] == -99).all())
+    assert owner.numel() >= host.numel()
 
 
 def test_rewrite_invalidates_cached_row_and_recopies_new_bytes(native):

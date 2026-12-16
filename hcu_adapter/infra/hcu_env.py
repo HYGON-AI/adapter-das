@@ -186,6 +186,11 @@ REGISTRY = {
         "hosts": ("vllm",),
         "about": "vLLM 0.33 V4.1 FlashMLA prefill: default native; explicit stock falls back; startup only; kill switch wins",
     },
+    "HCU_MLA_PREFILL_ZERO_COPY": {
+        "env": "HCU_MLA_PREFILL_ZERO_COPY", "default": "1",
+        "hosts": ("vllm",),
+        "about": "vLLM 0.33 V4.1 FlashMLA prefill 零拷贝输出置换：默认开启（1）；显式 0 回退为 copy_。",
+    },
     "HCU_VLLM_FP4_INDEXER_IMPL": {
         "env": "HCU_VLLM_FP4_INDEXER_IMPL", "default": "lightop",
         "hosts": ("vllm",),

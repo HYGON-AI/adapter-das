@@ -7,7 +7,7 @@ import importlib
 import sys
 import types
 
-from ...infra import hcu_env
+from . import hcu_env
 from hcu_adapter.infra import registry
 from hcu_adapter.ops import selector
 
@@ -156,13 +156,6 @@ def install(grouped_gemm_backend="torch"):
 
     from hcu_adapter.kernels.mla_attention_emu import fused_decode
     if hcu_env.native_flashmla_enabled():
-        from lightop.version import git_hash as lightop_commit
-        from flash_mla.version import git_hash as flash_commit
-        import flash_mla.cuda as native_mla
-
-        if (lightop_commit != 'b2f8c9d' or flash_commit != '1287a01'
-                or not hasattr(native_mla, 'sparse_prefill_fwd_fp32')):
-            raise RuntimeError('Native FlashMLA requires the pinned LightOp and optional FP32 API')
         from hcu_adapter.kernels.mla_attention_dtk import fused_prefill, fused_decode
 
     fused = flash_mla.fused_norm_rope_attn_rope_cast

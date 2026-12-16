@@ -10,7 +10,7 @@ operators raise at call time, naming the actual unresolved production symbol.
 import sys
 import types
 
-from ...infra import hcu_env
+from . import hcu_env
 from hcu_adapter.infra import registry
 
 _MODULES = {
@@ -18,6 +18,7 @@ _MODULES = {
     "config": (),
     "utils": ("dtype_to_str",),
     "quant": ("per_token_cast", "per_token_cast_and_cast_back", "batched_transpose_weight_sf",
+              "norm_forward", "norm_forward_and_per_token_cast",
               "swiglu_forward", "swiglu_forward_and_per_token_cast"),
     "transform": ("apply_rotary",),
     "torch": ("cast", "cast_back"),
@@ -31,7 +32,7 @@ _MODULES = {
     "mhc.pre_split_mixes_kernel": ("mhc_pre_split_mixes_fwd",),
     "mhc.sinkhorn_kernel": ("mhc_sinkhorn_fwd",),
     "mhc.post_kernel": ("mhc_post_fwd",),
-    "mhc.norm_fn_kernel": ("mhc_fn_normw_merge_fwd", "mhc_reduce_partials_and_rmsnorm_fwd"),
+    "mhc.norm_fn_kernel": ("mhc_fn_normw_merge_fwd", "mhc_reduce_partials_and_rmsnorm_fwd", "default_n_splits"),
     "mhc.pre_big_fuse_kernel": ("mhc_pre_big_fuse_fwd",),
 }
 _installed = False
@@ -57,11 +58,6 @@ def install():
     if _installed:
         return
     native = hcu_env.lightop_ops_enabled()
-    if native:
-        from lightop.version import git_hash
-
-        if git_hash != 'b2f8c9d':
-            raise RuntimeError('HCU_LIGHTOP_OPS requires the explicitly qualified LightOp b2f8c9d build')
     if any(name == "tile_kernels" or name.startswith("tile_kernels.") for name in sys.modules):
         raise RuntimeError("Install the HCU tile_kernels surface before importing the vendor package")
     for suffix, symbols in _MODULES.items():
@@ -103,9 +99,22 @@ def install():
     sys.modules["tile_kernels.quant"].per_token_cast = per_token_cast
     registry.register("tile_kernels.quant.per_token_cast", per_token_cast.__module__ + '.per_token_cast',
                       "tile_kernels.quant.per_token_cast", "seam")
+    from hcu_adapter.ops import selector
+    norm_forward = selector.provider("tile_kernels.quant.norm_forward", "triton")
+    norm_forward_and_per_token_cast = selector.provider("tile_kernels.quant.norm_forward_and_per_token_cast", "triton")
     from hcu_adapter.kernels.quant_emu import per_token_cast_and_cast_back, swiglu_forward, swiglu_forward_and_per_token_cast
     if native:
         from hcu_adapter.kernels.swiglu_lightop import swiglu_forward, swiglu_forward_and_per_token_cast
+
+    sys.modules["tile_kernels.quant"].norm_forward = norm_forward
+    registry.register("tile_kernels.quant.norm_forward",
+                      norm_forward.__module__ + ".norm_forward",
+                      "tile_kernels.quant.norm_forward", "seam")
+
+    sys.modules["tile_kernels.quant"].norm_forward_and_per_token_cast = norm_forward_and_per_token_cast
+    registry.register("tile_kernels.quant.norm_forward_and_per_token_cast",
+                      norm_forward_and_per_token_cast.__module__ + ".norm_forward_and_per_token_cast",
+                      "tile_kernels.quant.norm_forward_and_per_token_cast", "seam")
 
     sys.modules["tile_kernels.quant"].swiglu_forward = swiglu_forward
     registry.register("tile_kernels.quant.swiglu_forward", swiglu_forward.__module__ + '.swiglu_forward',
@@ -160,7 +169,7 @@ def install():
         "mhc.pre_split_mixes_kernel": ("mhc_pre_split_mixes_fwd",),
         "mhc.sinkhorn_kernel": ("mhc_sinkhorn_fwd",),
         "mhc.post_kernel": ("mhc_post_fwd",),
-        "mhc.norm_fn_kernel": ("mhc_fn_normw_merge_fwd", "mhc_reduce_partials_and_rmsnorm_fwd"),
+        "mhc.norm_fn_kernel": ("mhc_fn_normw_merge_fwd", "mhc_reduce_partials_and_rmsnorm_fwd", "default_n_splits"),
         "mhc.pre_big_fuse_kernel": ("mhc_pre_big_fuse_fwd",),
     }
     for suffix, symbols in mhc_symbols.items():

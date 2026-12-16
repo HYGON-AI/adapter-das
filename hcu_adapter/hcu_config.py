@@ -284,11 +284,44 @@ BACKEND_CATALOG = {
         },
     },
     "dsa_short_topk": {
+        "var": "HCU_DSA_ORDERED_SHORT_TOPK",
         "vars": {"ordered": {"HCU_DSA_ORDERED_SHORT_TOPK": "1"}},
-        "summary": "Logical-order DSA kpool short prefill selection",
+        "summary": "Deterministic KPool indexing and logical-order DSA selection",
         "backends": {
             "ordered": {"status": "candidate",
-                        "note": "Emit all valid short-context indices in sequence order on HIP, opt-in"},
+                        "note": "Earlier ties, logical output order"},
+        },
+    },
+    "dsa_kpool_topk": {
+        "var": "HCU_DSA_ORDERED_SHORT_TOPK",
+        "vars": {"ordered": {"HCU_DSA_ORDERED_SHORT_TOPK": "1"}},
+        "summary": "Deterministic KPool group selection and token mapping",
+        "backends": {
+            "ordered": {"status": "candidate", "note": "IEEE-754 bit order, then position"},
+        },
+    },
+    "mhc_pre": {
+        "var": "HCU_TILELANG_MHC",
+        "vars": {"wave64": {"HCU_TILELANG_MHC": "1"}},
+        "summary": "SGLang TileLang mHC pre with fixed split-K",
+        "backends": {
+            "wave64": {"status": "candidate", "note": "TileLang or fixed paths on HIP"},
+        },
+    },
+    "mhc_post": {
+        "var": "HCU_TILELANG_MHC",
+        "vars": {"wave64": {"HCU_TILELANG_MHC": "1"}},
+        "summary": "SGLang TileLang mHC post",
+        "backends": {
+            "wave64": {"status": "candidate", "note": "TileLang or fixed paths on HIP"},
+        },
+    },
+    "hc_split_sinkhorn": {
+        "var": "HCU_TILELANG_MHC",
+        "vars": {"wave64": {"HCU_TILELANG_MHC": "1"}},
+        "summary": "SGLang TileLang mHC split and Sinkhorn",
+        "backends": {
+            "wave64": {"status": "candidate", "note": "TileLang or fixed paths on HIP"},
         },
     },
     "glm_mhc_stats": {

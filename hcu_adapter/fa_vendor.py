@@ -282,7 +282,7 @@ def _install_triton_decode(_sk_fa, registry):
     _emu_kvcache = _sk_fa.flash_attn_with_kvcache
     _emu_varlen = _sk_fa.flash_attn_varlen_func
     _names = (
-        "q,k_cache,v_cache,k,v,rotary_cos,rotary_sin,cache_seqlens,"
+        "q,k_cache,v_cache,k,v,qv,rotary_cos,rotary_sin,cache_seqlens,"
         "cache_batch_idx,cache_leftpad,page_table,cu_seqlens_q,"
         "cu_seqlens_k_new,max_seqlen_q,rotary_seqlens,q_descale,"
         "k_descale,v_descale,softmax_scale,causal,window_size,"
@@ -295,6 +295,8 @@ def _install_triton_decode(_sk_fa, registry):
         p = dict(zip(_names, args))
         p.update(kw)
         q = p.get("q")
+        if p.get("only_qv") or (q is None and p.get("qv") is not None):
+            return _emu_kvcache(**p)
         # Prefill graph capture feeds the varlen mode through this facade
         # (3D q + cu_seqlens_q, k/v dense, page_table/cache_seqlens/k_cache
         # all None): reroute to the varlen face where the triton kernel is
@@ -467,6 +469,21 @@ def _install_triton_decode(_sk_fa, registry):
             num_splits=0, pack_gqa=None, only_qv=False, sm_margin=0,
             return_softmax_lse=False, sinks=None, out=None,
         ):
+            if only_qv or (q is None and qv is not None):
+                # Keep the complete FA3 contract, including descales and
+                # unsupported options which must reach the fallback guards.
+                return _emu_kvcache(
+                    q, k_cache, v_cache, k=k, v=v, qv=qv, only_qv=only_qv,
+                    rotary_cos=rotary_cos, rotary_sin=rotary_sin,
+                    cache_seqlens=cache_seqlens, cache_batch_idx=cache_batch_idx,
+                    cache_leftpad=cache_leftpad, page_table=page_table,
+                    cu_seqlens_q=cu_seqlens_q, cu_seqlens_k_new=cu_seqlens_k_new,
+                    max_seqlen_q=max_seqlen_q, q_descale=q_descale, k_descale=k_descale,
+                    v_descale=v_descale, softmax_scale=softmax_scale, causal=causal,
+                    window_size=window_size, attention_chunk=attention_chunk,
+                    softcap=softcap, sinks=sinks, return_softmax_lse=return_softmax_lse,
+                    out=out,
+                )
             return flash_attn_with_kvcache(
                 q=q, k_cache=k_cache, v_cache=v_cache,
                 page_table=page_table, cache_seqlens=cache_seqlens,

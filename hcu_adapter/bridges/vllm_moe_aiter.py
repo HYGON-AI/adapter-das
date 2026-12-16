@@ -152,11 +152,20 @@ class HcuUnquantizedAiterCompatibility:
     def __init__(self, architecture: str):
         self.architecture = architecture
 
+    def consumes_expert_mask(self, moe_config):
+        from . import vllm_m3_aiter as m3
+        # Only M3's raw public aiter.moe bridge normalizes canonical IDs.
+        # Other AITER consumers keep their original mask contract.
+        return not m3.matches(moe_config)
+
     def supports_config(self, moe_config):
         from vllm import envs
         from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
         m = moe_config
+        from . import vllm_m3_aiter as m3
+        if m3.matches(m):
+            return m3.support(m)
         if not _is_hcu_architecture(self.architecture):
             return False, "unquantized HCU AITER requires a supported HCU platform"
         if m.moe_backend != "aiter" and not (
@@ -222,6 +231,9 @@ class HcuUnquantizedAiterCompatibility:
         if not supported:
             raise ValueError(reason)
         self._validate_raw_weights(w13_weight, w2_weight)
+        from . import vllm_m3_aiter as m3
+        if m3.matches(moe_config):
+            return m3.convert(w13_weight, w2_weight)
         return w13_weight, w2_weight
 
     @staticmethod
@@ -229,6 +241,12 @@ class HcuUnquantizedAiterCompatibility:
         # Called only when the official selected expert is constructed, also
         # for preprocessed weights. Partial publication is latched, not retried.
         _PUBLICATION.run_once("vllm-aiter-moe-publication", _publish_operator)
+        from vllm.config import get_current_vllm_config_or_none
+        current = get_current_vllm_config_or_none()
+        hf = getattr(getattr(current, "model_config", None), "hf_config", None)
+        from . import vllm_m3_aiter as m3
+        if m3.scoped() or getattr(hf, "model_type", None) == "minimax_m3_vl":
+            m3.prepare()
 
     def apply(
         self,
@@ -258,6 +276,10 @@ class HcuUnquantizedAiterCompatibility:
         supported, reason = self.supports_config(moe_config)
         if not supported:
             raise ValueError(reason)
+        from . import vllm_m3_aiter as m3
+        if m3.matches(moe_config):
+            return m3.apply(moe_config, output, hidden_states, w1, w2,
+                            topk_weights, topk_ids, expert_map, global_num_experts)
         self._validate_raw_weights(w1, w2)
         if (
             expert_map is not None

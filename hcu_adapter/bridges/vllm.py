@@ -489,6 +489,8 @@ def _hcu_platform_class() -> type:
             if version is not None and Version(version).release[:2] == (0, 33):
                 from hcu_adapter.features.dsa.glm_flashmla import configure as configure_glm_flashmla
 
+                from hcu_adapter.bridges.vllm_m3_aiter import configure as configure_m3_aiter
+                configure_m3_aiter(vllm_config)
                 configure_glm_flashmla(vllm_config, detect_hcu().architecture)
             _configure_indexer_kv_dtype(vllm_config)
             # Core validates the effective config and chooses its default worker.

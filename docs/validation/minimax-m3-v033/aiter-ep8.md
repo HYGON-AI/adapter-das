@@ -1,0 +1,68 @@
+# MiniMax-M3 BF16：AITER TP8/EP8 文本验收
+
+2026-12-16，单机 8 × gfx938，服务就绪，八个 rank 完成 Graph 捕获，算术探针
+`17 × 23` 正常结束并返回 `391`。HumanEval **161/164，Pass@1 98.17%**。
+
+## 适用环境与前置条件
+
+- Adapter 基线 `b9902a695` 加本次 M3 bridge，Plugin `5582233a6`（#591）；
+  使用源码覆盖和 gfx938 native，测试前后源码指纹一致。AITER `0.1.8`（`719082`），
+  PyTorch `2.13.0`（`a917fe`），DTK 26.10。
+- OpenDAS Core `6d95a597b8` **另有本地专家映射策略补丁**，并非未修改的 Core。
+  在 `vllm/model_executor/layers/fused_moe/experts/rocm_aiter_moe.py` 的
+  `AiterUnquantizedExperts.__init__` 中，`compatibility.prepare()` 后的等价逻辑如下。
+  该 Core 改动不在 Adapter PR 中。未提供等价接口的 Core 不在支持范围内。
+
+```python
+policy = getattr(compatibility, "consumes_expert_mask", None)
+if policy is not None:
+    self.consumes_expert_mask = policy(self.moe_config)
+```
+
+## 启动命令
+
+```bash
+export VLLM_PLUGINS=hcu_adapter
+export NCCL_GRAPH_MIXING_SUPPORT=1
+export VLLM_KV_CACHE_LAYOUT=HND
+export VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT=0
+export HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export CUDA_VISIBLE_DEVICES="$HIP_VISIBLE_DEVICES"
+
+vllm serve /llm-models-2/MiniMax/MiniMax-M3 \
+  --trust-remote-code \
+  --tensor-parallel-size 8 \
+  --enable-expert-parallel \
+  --distributed-executor-backend mp \
+  --attention-backend FLASH_ATTN \
+  --moe-backend aiter \
+  --all2all-backend allgather_reducescatter \
+  --kv-cache-dtype bfloat16 \
+  --block-size 128 \
+  --enable-prefix-caching \
+  --enable-auto-tool-choice \
+  --tool-call-parser minimax_m3 \
+  --reasoning-parser minimax_m3 \
+  --no-async-scheduling \
+  --max-model-len 32768 \
+  --max-num-batched-tokens 16384 \
+  --max-num-seqs 64 \
+  --host 127.0.0.1 --port 18203 --served-model-name default_model
+```
+
+## 精度口径与失败题
+
+HumanEval 全量 164 题，单次采样，batch 8、seed 42、temperature 0、top_p 1、
+max_tokens 30000。使用模型默认思考模板，仅评分最终 `message.content`，提取首个
+代码块或使用完整正文。EvalScope 1.15.1 `check_correctness`，每题独立离线容器，
+执行超时 4 秒。未重采样、未剔除失败题。
+
+| 题号 | 结束原因 | 输出 token | 结果 |
+| --- | --- | ---: | --- |
+| 93 | stop | 2665 | 单测失败 |
+| 132 | length | 30000 | 无最终答案，计为失败 |
+| 145 | stop | 15484 | 单测失败 |
+
+164 题均有评分记录。第 132 题导致严格评测队列返回非零，不能视为全绿。
+历史 [Core Triton 结果](README.md) 为 163/164，软件组合不同，不能作为同条件对照。
+本次不验证多模态、工具调用正确率、长上下文或性能提升。

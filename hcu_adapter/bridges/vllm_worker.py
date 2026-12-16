@@ -48,6 +48,9 @@ class Worker(OfficialWorker):
         return super().initialize_from_config(local_config)
 
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
+        # Spawn workers do not inherit the controller's process-local scope.
+        from hcu_adapter.bridges.vllm_m3_aiter import configure as configure_m3_aiter
+        configure_m3_aiter(self.vllm_config)
         with set_current_vllm_config(self.vllm_config):
             _check_optimized_owners()
         super().load_model(load_dummy_weights=load_dummy_weights)

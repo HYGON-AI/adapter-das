@@ -12,6 +12,10 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ## 黄金法则（历史 bug 换来的，违反必踩坑）
 
+迁移或排查 vLLM 0.33 MiniMax-M3 BF16 AITER EP 时，先读
+[M3 的专家映射、路由和整模验收](references/minimax-m3-aiter-ep.md)。
+检查 Core 实际交给专家层的是全局到本地的编号表，不能把 0/1 mask 当作编号。
+
 当前 SGLang 迭代（2026-11-03 用户要求）：社区源码文件不改写；
 以功能和精度为验收标准，性能不设门槛；每日追新推迟到其余优化完成后。
 历史磁盘 text/JIT 补丁逐项迁移，不能把运行时写回源码称为“零修改”。

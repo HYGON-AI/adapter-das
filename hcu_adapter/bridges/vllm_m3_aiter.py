@@ -1,55 +1,140 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
 """M3 W16A16 candidate using the 028 public aiter.moe API, raw Triton layout."""
+
 import logging
 import os
+from weakref import WeakValueDictionary
+
 import torch
 
 _OP = None
 _SCOPE_PID = None
 _SCOPE_M3 = False
+_CHECKED_MAPS = WeakValueDictionary()
+
+
+def _is_m3(config):
+    hf = getattr(getattr(config, "model_config", None), "hf_config", None)
+    return (
+        getattr(hf, "model_type", None) == "minimax_m3_vl"
+        and getattr(hf, "architectures", None) == ["MiniMaxM3SparseForConditionalGeneration"]
+    )
+
 
 def configure(config):
     global _SCOPE_PID, _SCOPE_M3
-    hf = getattr(getattr(config, "model_config", None), "hf_config", None)
     _SCOPE_PID = os.getpid()
-    _SCOPE_M3 = (getattr(hf, "model_type", None) == "minimax_m3_vl"
-                 and getattr(hf, "architectures", None) == ["MiniMaxM3SparseForConditionalGeneration"])
+    _SCOPE_M3 = _is_m3(config)
+
 
 def scoped():
+    from vllm.config import get_current_vllm_config_or_none
+
+    # Only forward execution outside a config context needs the worker fallback.
+    current = get_current_vllm_config_or_none()
+    if current is not None:
+        return _is_m3(current)
     return _SCOPE_PID == os.getpid() and _SCOPE_M3
 
 
 def matches(m):
     return str(getattr(m.activation, "value", m.activation)) == "swigluoai_uninterleave"
 
+
 def support(m):
-    from vllm.config import get_current_vllm_config_or_none
-    c = get_current_vllm_config_or_none()
-    hf = getattr(getattr(c, "model_config", None), "hf_config", None)
-    if not scoped() and getattr(hf, "model_type", None) != "minimax_m3_vl":
+    if not scoped():
         return False, "M3 AITER candidate is model-scoped"
-    if (m.moe_backend != "aiter" or m.in_dtype != torch.bfloat16
-            or m.swiglu_alpha != 1.702 or m.swiglu_beta != 1.0
-            or m.swiglu_limit != 7.0 or m.has_bias or m.is_lora_enabled):
-        return False, "M3 AITER candidate requires BF16 OAI alpha=1.702 beta=1 limit=7 without bias/LoRA"
-    q = m.moe_parallel_config
-    if q.enable_eplb or q.dp_size != 1 or q.pcp_size != 1:
-        return False, "M3 AITER candidate excludes EPLB/DP/PCP"
-    if (m.hidden_dim_unpadded != m.hidden_dim
-            or m.intermediate_size_per_partition_unpadded != m.intermediate_size_per_partition
-            or m.tp_shard_with_padding or m.aiter_fmoe_shared_expert_enabled):
-        return False, "M3 AITER requires unpadded independent experts"
+    if (
+        m.moe_backend != "aiter" or m.in_dtype != torch.bfloat16
+        or m.swiglu_alpha != 1.702 or m.swiglu_beta != 1.0 or m.swiglu_limit != 7.0
+        or m.activation_situ_beta is not None or m.activation_situ_linear_beta is not None
+    ):
+        return False, "M3 requires explicit AITER and BF16 OAI alpha=1.702 beta=1 limit=7"
     return True, None
+
+
+def _canonical_map(mapping, global_experts, local_experts):
+    """Check the static EP assignment before capture, not once per token."""
+    if mapping is None:
+        raise ValueError("M3 AITER EP requires an explicit expert map")
+    if (
+        mapping.ndim != 1 or mapping.dtype not in (torch.int32, torch.int64)
+        or mapping.numel() not in (global_experts, global_experts + 1)
+    ):
+        raise ValueError("M3 AITER requires an integer expert map of size E or E+1")
+
+    # EP is static (EPLB is rejected). Keep no tensor alive across model loads.
+    # A replacement map, or a version change on a normal tensor, needs a new check.
+    if mapping.is_cuda:
+        version = None if mapping.is_inference() else mapping._version
+        key = (os.getpid(), id(mapping), version, global_experts, local_experts)
+        if _CHECKED_MAPS.get(key) is mapping:
+            return mapping[:global_experts]
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("M3 AITER expert map must be validated before Graph capture")
+
+    # Ignore the optional padding sentinel. A 0/1 ownership mask can have
+    # either length too, but cannot cover every local slot exactly once in EP.
+    table = mapping[:global_experts]
+    slots = sorted(slot for slot in table.tolist() if slot != -1)
+    if slots != list(range(local_experts)):
+        raise ValueError(
+            "M3 AITER requires a canonical global-to-local expert map, not an expert mask: "
+            "each local slot must occur once and nonlocal entries must be -1"
+        )
+    if mapping.is_cuda:
+        _CHECKED_MAPS[key] = mapping
+    return table
+
+
+def validate_loaded_expert_maps(worker):
+    """Verify Core's effective policy and the map exposed by each EP layer."""
+    config = worker.vllm_config
+    if (
+        not _is_m3(config)
+        or config.kernel_config.moe_backend != "aiter"
+        or not config.parallel_config.enable_expert_parallel
+    ):
+        return
+
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        AiterUnquantizedExperts,
+    )
+
+    for layer in worker.model_runner.get_model().modules():
+        if not isinstance(layer, RoutedExperts):
+            continue
+        m = layer.moe_config
+        if not matches(m) or m.moe_parallel_config.ep_size <= 1:
+            continue
+        kernel = getattr(layer.quant_method, "moe_kernel", None)
+        experts = getattr(kernel, "fused_experts", None)
+        if not isinstance(experts, AiterUnquantizedExperts):
+            continue
+        if getattr(experts, "consumes_expert_mask", None) is not False:
+            raise RuntimeError(
+                "M3 AITER EP requires Core to honor consumes_expert_mask=False "
+                "on AiterUnquantizedExperts"
+            )
+        _canonical_map(layer.expert_map, m.num_experts, m.num_local_experts)
+
 
 def convert(w1, w2):
     # Core stores [all gates, all ups]; vendor OAI consumes alternating lanes.
     e, twice_n, k = w1.shape
-    return w1.reshape(e, 2, twice_n // 2, k).transpose(1, 2).contiguous().reshape_as(w1), w2
+    interleaved = w1.reshape(e, 2, twice_n // 2, k).transpose(1, 2).contiguous()
+    return interleaved.reshape_as(w1), w2.contiguous()
+
 
 def prepare():
     global _OP
     if _OP is not None:
         return
     from aiter.moe import aiter_moe, get_aiter_moe_config
+
     @torch.library.custom_op("hcu_adapter::m3_aiter_moe", mutates_args=(), device_types="cuda")
     def execute(x: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor,
                 weights: torch.Tensor, ids: torch.Tensor, expert_map: torch.Tensor | None,
@@ -57,15 +142,7 @@ def prepare():
         valid = ids >= 0
         local_ids = ids
         if expert_map is not None:
-            if expert_map.ndim != 1:
-                raise ValueError("M3 AITER expert map must be one-dimensional")
-            mapping = expert_map
-            if mapping.numel() == global_experts + 1:
-                # Core may append a padding sentinel to the canonical map.
-                # Local slot zero is valid; never reinterpret it as a mask.
-                mapping = mapping[:-1]
-            elif mapping.numel() != global_experts:
-                raise ValueError("M3 AITER global/local expert-map size mismatch")
+            mapping = _canonical_map(expert_map, global_experts, w1.shape[0])
             valid = valid & (ids < mapping.numel())
             local_ids = mapping[ids.clamp(0, mapping.numel() - 1).long()]
         elif global_experts not in (-1, w1.shape[0]):
@@ -92,17 +169,27 @@ def prepare():
             global_num_experts=global_experts, expert_map=expert_map,
             use_weight_shuffle=False, output_dtype=x.dtype,
             gemm1_alpha=1.702, gemm1_limit=7.0)
+
     @execute.register_fake
     def fake(x, w1, w2, weights, ids, expert_map, global_experts):
         return torch.empty_like(x)
+
     _OP = execute
     logging.getLogger("hcu.adapter").info("M3 AITER candidate: aiter.moe raw Triton solution, OAI alpha=1.702 beta=1 limit=7")
+
 
 def apply(m, output, x, w1, w2, weights, ids, expert_map, global_experts):
     if _OP is None:
         raise RuntimeError("M3 AITER op not prepared")
     if x.dtype != torch.bfloat16 or w1.dtype != x.dtype or w2.dtype != x.dtype:
         raise ValueError("M3 AITER input/weight dtype mismatch")
-    result = _OP(x, w1, w2, weights.float(), ids.int(), expert_map, global_experts)
+    if m.moe_parallel_config.ep_size > 1:
+        if expert_map is None or global_experts != m.num_experts:
+            raise ValueError("M3 AITER EP requires an explicit expert map and global expert count")
+    if expert_map is not None and expert_map.device != x.device:
+        raise ValueError("M3 AITER expert map must be on the input device")
+    if ids.dtype not in (torch.int32, torch.int64) or not weights.is_floating_point():
+        raise ValueError("M3 AITER requires integer expert IDs and floating-point weights")
+    result = _OP(x, w1, w2, weights.float(), ids, expert_map, global_experts)
     output.copy_(result)
     return output

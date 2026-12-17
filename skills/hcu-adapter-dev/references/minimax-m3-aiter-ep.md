@@ -8,14 +8,18 @@
   `consumes_expert_mask(moe_config)`，且 `RoutedExperts.expert_map` 遵守此决定。
   实测 Core 在 `6d95a597b8` 上另有这个接口补丁。**缺少该接口时不要部署本方案**；
   只安装 Adapter 不能保证拿到正确映射。配套使用 Plugin #591 的 BF16 128-token 页支持。
-- 控制进程及 spawn worker 都要识别 `minimax_m3_vl`，使用 BF16、OAI SwiGLU
+- 控制进程及 spawn worker 都要识别 `minimax_m3_vl` 和唯一架构
+  `MiniMaxM3SparseForConditionalGeneration`。当前模型配置优先于进程缓存。
+  使用 BF16、OAI SwiGLU
   (`alpha=1.702, beta=1, limit=7`) 和独立、未填充的专家。把 W13 的两段 gate/up
   转成逐通道交错布局，不能再次做 ASM shuffle。不要把该布局用于其他模型。
 
 ## 路由异常排查
 
 1. EP 必须收到长度 E 的 global-to-local 编号表；E+1 仅移除末尾的 padding sentinel。
-   本地编号 0 有效，负值表示非本地。缺表时不要按 rank 猜测，也不要把 0/1 mask 当作表。
+   本地编号从 0 开始且每个编号只出现一次，非本地填 `-1`。加载后会检查 Core 实际采用的
+   `consumes_expert_mask=False` 和编号表。缺表、重复编号或传入 0/1 mask 时会报错。
+   静态映射在 Graph 捕获前完成校验，替换映射后需重新预热。
 2. 同一 token 的每个无效 top-k 槽用 `local_experts + lane` 作为独立虚拟 ID，权重归零。
    传给 vendor 的 map 为本地 identity 后接 top-k 个 `-1`。全无效行输入清零。
    不能统一改成专家 0：排序时重复 ID 会覆盖有效路由，零权重也不能消除未写入的值。

@@ -58,14 +58,16 @@ class Worker(OfficialWorker):
 
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         # Spawn workers do not inherit the controller's process-local scope.
-        from hcu_adapter.bridges.vllm_m3_aiter import configure as configure_m3_aiter
-        configure_m3_aiter(self.vllm_config)
+        from hcu_adapter.bridges import vllm_m3_aiter
+
+        vllm_m3_aiter.configure(self.vllm_config)
         with set_current_vllm_config(self.vllm_config):
             _check_optimized_owners()
         super().load_model(load_dummy_weights=load_dummy_weights)
         with set_current_vllm_config(self.vllm_config):
             _check_optimized_owners()
             dispatch_post_model_load(self, load_dummy_weights=load_dummy_weights)
+            vllm_m3_aiter.validate_loaded_expert_maps(self)
             from hcu_adapter.bridges.vllm_flashmla_decode import qualify_after_model_load
 
             qualify_after_model_load(self.vllm_config, self.device)

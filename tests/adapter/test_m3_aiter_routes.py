@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
 import importlib.util
 from pathlib import Path
 import sys
@@ -91,3 +94,230 @@ def test_ep_without_canonical_map_fails_closed(bridge):
             torch.ones(1, 2), torch.tensor([[0, 1]], dtype=torch.int32), None, 4,
         )
     assert not calls
+
+
+@pytest.mark.parametrize("mapping", [
+    [0, 1, 0, 1], [0, 1, 0, 1, 0],  # Core mask, with and without sentinel
+    [-1, 0, -1, 0], [-1, 0, -1, -1], [-1, 0, -1, 2], [-2, 0, -1, 1],
+    [-1, 0, 1], [[-1, 0, -1, 1]], [-1., 0., -1., 1.],
+])
+def test_invalid_ep_map_never_reaches_vendor(bridge, mapping):
+    module, calls = bridge
+    with pytest.raises(ValueError, match="expert map"):
+        module._OP(
+            torch.ones(1, 4), torch.ones(2, 8, 4), torch.ones(2, 4, 4),
+            torch.ones(1, 2), torch.tensor([[0, 1]]), torch.tensor(mapping), 4,
+        )
+    assert not calls
+
+
+@pytest.mark.parametrize("inference", [False, True])
+def test_capture_only_reuses_prevalidated_maps(bridge, monkeypatch, inference):
+    module, _ = bridge
+    # Simulate the device cache contract without requiring a GPU.
+    class DeviceMap(torch.Tensor):
+        is_cuda = True
+
+    with torch.inference_mode(inference):
+        mapping = torch.tensor([-1, 0, -1, 1]).as_subclass(DeviceMap)
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+        module._canonical_map(mapping, 4, 2)
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        module._canonical_map(mapping, 4, 2)
+        with pytest.raises(RuntimeError, match="before Graph capture"):
+            module._canonical_map(mapping.clone(), 4, 2)
+        if not inference:
+            mapping[0] = 0
+            with pytest.raises(RuntimeError, match="before Graph capture"):
+                module._canonical_map(mapping, 4, 2)
+
+
+@pytest.mark.parametrize("stride", [1, 8], ids=["linear", "round_robin"])
+def test_ep8_preserves_local_ids_across_ranks(bridge, stride):
+    module, calls = bridge
+    for rank in range(8):
+        start = rank * 4 if stride == 1 else rank
+        owned = start + torch.arange(4) * stride
+        mapping = torch.full((32,), -1, dtype=torch.int32)
+        mapping[owned] = torch.arange(4, dtype=torch.int32)
+        routes = torch.tensor([[start, (start + 5) % 32, start + 3 * stride, 32]])
+        module._OP(
+            torch.ones(1, 4), torch.ones(4, 8, 4), torch.ones(4, 4, 4),
+            torch.ones(1, 4), routes, mapping, 32,
+        )
+        _, weights, ids, _ = calls[-1]
+        assert ids.tolist() == [[0, 5, 3, 7]]
+        assert weights.tolist() == [[1, 0, 1, 0]]
+
+
+@pytest.fixture
+def candidate(bridge, monkeypatch):
+    from hcu_adapter import bridges
+    from hcu_adapter.bridges import vllm_moe_aiter as provider
+
+    m3, calls = bridge
+    monkeypatch.setattr(bridges, "vllm_m3_aiter", m3, raising=False)
+    monkeypatch.setattr(provider, "_OP_STATE", "ready")
+    hf = SimpleNamespace(
+        model_type="minimax_m3_vl", architectures=["MiniMaxM3SparseForConditionalGeneration"],
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=hf),
+        kernel_config=SimpleNamespace(moe_backend="aiter"),
+        parallel_config=SimpleNamespace(enable_expert_parallel=True),
+    )
+    m3.configure(config)
+    envs = SimpleNamespace(VLLM_MOE_SKIP_PADDING=False, VLLM_ROCM_USE_AITER=False)
+    context = SimpleNamespace(current=config)
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(envs=envs))
+    monkeypatch.setitem(sys.modules, "vllm.config", SimpleNamespace(
+        get_current_vllm_config_or_none=lambda: context.current,
+    ))
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.layers.fused_moe.activation",
+                        SimpleNamespace(MoEActivation=SimpleNamespace(SILU="silu", GELU="gelu")))
+    m = SimpleNamespace(
+        activation="swigluoai_uninterleave", in_dtype=torch.bfloat16, moe_backend="aiter",
+        swiglu_alpha=1.702, swiglu_beta=1., swiglu_limit=7., activation_situ_beta=None,
+        activation_situ_linear_beta=None, has_bias=False, is_lora_enabled=False,
+        apply_router_weight_on_input=False, aiter_fmoe_shared_expert_enabled=False,
+        hidden_dim=4, hidden_dim_unpadded=4, intermediate_size_per_partition=4,
+        intermediate_size_per_partition_unpadded=4, intermediate_pad=None,
+        tp_shard_with_padding=False, num_local_experts=2, num_experts=4, experts_per_token=2,
+        moe_parallel_config=SimpleNamespace(
+            use_ep=True, ep_size=2, enable_eplb=False, dp_size=1, pcp_size=1,
+        ),
+    )
+    return SimpleNamespace(
+        provider=provider.HcuUnquantizedAiterCompatibility("gfx938"), config=config,
+        moe=m, m3=m3, envs=envs, context=context, calls=calls,
+    )
+
+
+def test_loaded_ep_checks_core_policy_and_actual_map(candidate, monkeypatch):
+    class RoutedExperts:
+        pass
+
+    class AiterUnquantizedExperts:
+        pass
+
+    path = "vllm.model_executor.layers.fused_moe"
+    monkeypatch.setitem(sys.modules, path, SimpleNamespace(RoutedExperts=RoutedExperts))
+    monkeypatch.setitem(sys.modules, path + ".experts.rocm_aiter_moe",
+                        SimpleNamespace(AiterUnquantizedExperts=AiterUnquantizedExperts))
+    layer = RoutedExperts()
+    experts = AiterUnquantizedExperts()
+    layer.moe_config = candidate.moe
+    layer.quant_method = SimpleNamespace(moe_kernel=SimpleNamespace(fused_experts=experts))
+    layer.expert_map = torch.tensor([-1, 0, -1, 1])
+    model = SimpleNamespace(modules=lambda: [object(), layer])
+    worker = SimpleNamespace(vllm_config=candidate.config,
+                             model_runner=SimpleNamespace(get_model=lambda: model))
+    validate = candidate.m3.validate_loaded_expert_maps
+    with pytest.raises(RuntimeError, match="consumes_expert_mask=False"):
+        validate(worker)
+    experts.consumes_expert_mask = True
+    with pytest.raises(RuntimeError, match="consumes_expert_mask=False"):
+        validate(worker)
+    experts.consumes_expert_mask = False
+    validate(worker)
+    layer.expert_map = torch.tensor([0, 1, 0, 1, 0])
+    with pytest.raises(ValueError, match="expert mask"):
+        validate(worker)
+
+
+@pytest.mark.parametrize("field", ["model_type", "architectures"])
+def test_live_model_takes_precedence_over_worker_scope(candidate, field):
+    c = candidate
+    assert c.provider.supports_config(c.moe) == (True, None)
+    assert not c.provider.consumes_expert_mask(c.moe)
+    setattr(c.config.model_config.hf_config, field, "other")
+    assert not c.provider.supports_config(c.moe)[0]
+    assert c.provider.consumes_expert_mask(c.moe)
+    c.context.current = None
+    assert c.provider.supports_config(c.moe) == (True, None)
+
+
+@pytest.mark.parametrize("owner,field,value", [
+    ("provider", "architecture", "gfx942"), ("envs", "VLLM_MOE_SKIP_PADDING", True),
+    ("moe", "apply_router_weight_on_input", True), ("moe", "intermediate_pad", 1),
+    ("moe", "is_lora_enabled", True), ("moe", "activation_situ_beta", 1.),
+    ("moe", "in_dtype", torch.float16), ("moe", "moe_backend", "auto"),
+    ("parallel", "enable_eplb", True), ("parallel", "dp_size", 2),
+])
+def test_m3_uses_common_admission_guards(candidate, owner, field, value):
+    candidate.parallel = candidate.moe.moe_parallel_config
+    setattr(getattr(candidate, owner), field, value)
+    supported, reason = candidate.provider.supports_config(candidate.moe)
+    assert not supported and reason
+
+
+@pytest.fixture
+def inputs(candidate):
+    x = torch.ones(1, 4, dtype=torch.bfloat16)
+    return dict(
+        moe_config=candidate.moe,
+        quant_config=SimpleNamespace(
+            w1_scale=None, w2_scale=None, w1_bias=None, w2_bias=None,
+            gemm1_alpha=1.702, gemm1_beta=1., gemm1_clamp_limit=7.,
+        ),
+        output=torch.empty_like(x), hidden_states=x,
+        w1=torch.arange(64, dtype=x.dtype).reshape(2, 8, 4),
+        w2=torch.ones(2, 4, 4, dtype=x.dtype),
+        topk_weights=torch.ones(1, 2), topk_ids=torch.tensor([[1, 0]]),
+        activation=candidate.moe.activation, global_num_experts=4,
+        expert_map=torch.tensor([-1, 0, -1, 1]), a1q_scale=None, a2_scale=None,
+        workspace13=None, workspace2=None, expert_tokens_meta=None,
+        apply_router_weight_on_input=False,
+    )
+
+
+def test_m3_raw_conversion_and_apply(candidate, inputs):
+    provider = candidate.provider
+    first, second = provider.convert_weights(
+        candidate.moe, inputs["w1"], inputs["w2"].transpose(1, 2),
+    )
+    assert first.is_contiguous() and second.is_contiguous()
+    assert torch.equal(first[:, 0::2], inputs["w1"][:, :4])
+    assert torch.equal(first[:, 1::2], inputs["w1"][:, 4:])
+    inputs.update(w1=first, w2=second)
+    assert provider.apply(**inputs) is inputs["output"]
+    assert candidate.calls[-1][1].tolist() == [[1, 0]]
+    with pytest.raises(ValueError, match="BF16"):
+        provider.convert_weights(candidate.moe, first.half(), second.half())
+
+
+@pytest.mark.parametrize("change,exception", [
+    ({"apply_router_weight_on_input": True}, NotImplementedError),
+    ({"activation": "silu"}, NotImplementedError),
+    ({"a1q_scale": torch.ones(1)}, NotImplementedError),
+    ({"expert_tokens_meta": object()}, NotImplementedError),
+    ({"expert_map": None, "global_num_experts": -1}, ValueError),
+    ({"global_num_experts": 5}, ValueError),
+    ({"topk_ids": torch.ones(1, 2)}, ValueError),
+    ({"topk_ids": torch.zeros(1, 1, dtype=torch.int32)}, ValueError),
+    ({"w2": torch.ones(2, 4, 3, dtype=torch.bfloat16)}, ValueError),
+    ({"output": torch.ones(1, 4)}, ValueError),
+])
+def test_m3_rejects_invalid_apply_before_dispatch(candidate, inputs, change, exception):
+    inputs.update(change)
+    with pytest.raises(exception):
+        candidate.provider.apply(**inputs)
+    assert not candidate.calls
+
+
+@pytest.mark.parametrize("field,value", [
+    ("w1_bias", torch.ones(1)), ("w2_scale", torch.ones(1)),
+    ("gemm1_alpha", 2.), ("gemm1_beta", 0.), ("gemm1_clamp_limit", 6.),
+])
+def test_m3_refuses_unsupported_quant_config(candidate, inputs, field, value):
+    setattr(inputs["quant_config"], field, value)
+    with pytest.raises(NotImplementedError):
+        candidate.provider.apply(**inputs)
+    assert not candidate.calls
+
+
+def test_m3_rejects_shuffled_weights_at_apply(candidate, inputs):
+    inputs["w1"].is_shuffled = True
+    with pytest.raises(ValueError, match="raw weight layout"):
+        candidate.provider.apply(**inputs)
+    assert not candidate.calls

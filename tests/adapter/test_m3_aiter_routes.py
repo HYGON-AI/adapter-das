@@ -309,7 +309,7 @@ def test_loaded_ep_checks_core_policy_and_actual_map(candidate, monkeypatch):
 
 
 @pytest.fixture
-def m3_worker(candidate, monkeypatch):
+def m3_worker(candidate, monkeypatch, request):
     """Run the Adapter Worker with two device-map doubles and a minimal Core."""
     class RoutedExperts(torch.nn.Module):
         pass
@@ -394,6 +394,8 @@ def m3_worker(candidate, monkeypatch):
             layer.quant_method = SimpleNamespace(moe_kernel=kernel)
             layer.expert_map = torch.tensor([-1, 0, -1, 1]).as_subclass(DeviceMap)
     worker.model_runner = SimpleNamespace(get_model=lambda: SimpleNamespace(modules=lambda: layers))
+    if getattr(request, "param", None) == "other":
+        worker.vllm_config.model_config.hf_config.model_type = "other"
     worker.load_model()
     return worker, layers
 
@@ -543,16 +545,44 @@ def test_mp_full_reload_can_collectively_leave_ep(worker_pair):
     assert run("reload_weights") == [None, None]
 
 
-@pytest.mark.parametrize("failure", ["policy_rank_0", "policy_rank_1", "invalid_map"])
-def test_mp_reenter_ep_commits_together_after_full_reload(worker_pair, failure):
+@pytest.mark.parametrize("m3_worker", ["other"], indirect=True)
+def test_non_m3_weight_updates_do_not_join_reload_votes(worker_pair, monkeypatch):
+    _, _, _, run = worker_pair
+    monkeypatch.setattr(torch.distributed, "all_reduce",
+                        lambda *args, **kwargs: pytest.fail("unexpected weight update vote"))
+    assert run("reload_weights") == [None, None]
+    assert run("_start_weight_update") == [None, None]
+    assert run("update_weights", {}) == [None, None]
+    assert run("finish_weight_update") == [None, None]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("enable_expert_parallel", False), ("data_parallel_size", 2),
+    ("prefill_context_parallel_size", 2), ("moe_backend", "triton"),
+])
+def test_ep_reload_group_excludes_unrelated_topologies(candidate, field, value):
+    config = candidate.config
+    config.model_config.hf_config.model_type = "other"
+    assert candidate.m3.can_reload_ep(config)
+    target = config.kernel_config if field == "moe_backend" else config.parallel_config
+    setattr(target, field, value)
+    assert not candidate.m3.can_reload_ep(config)
+
+
+@pytest.mark.parametrize("m3_worker", ["other", "m3"], indirect=True, ids=["first", "return"])
+@pytest.mark.parametrize("failure", ["policy_rank_0", "policy_rank_1", "invalid_map",
+                                     "load_rank_0", "load_rank_1"])
+def test_mp_enter_ep_commits_together_after_full_reload(worker_pair, failure, monkeypatch):
     peer, worker, layers, run = worker_pair
     ranks = (peer, worker)
     worker.vllm_config.parallel_config.enable_fault_tolerance = False
     peer.vllm_config = deepcopy(worker.vllm_config)
     configs = [rank.vllm_config.model_config.hf_config for rank in ranks]
-    for hf in configs:
-        hf.model_type = "other"
-    assert run("load_model") == [None, None]
+    if worker._m3_ep_loaded:
+        for hf in configs:
+            hf.model_type = "other"
+        assert run("load_model") == [None, None]
+    assert not any(rank._m3_ep_loaded for rank in ranks)
     engines = [rank.weight_transfer_engine for rank in ranks]
     for hf in configs:
         hf.model_type = "minimax_m3_vl"
@@ -563,6 +593,20 @@ def test_mp_reenter_ep_commits_together_after_full_reload(worker_pair, failure):
         assert first is None and "expert mask" in str(last)
         with torch.inference_mode():
             layers[-1].expert_map.copy_(layers[0].expert_map)
+    elif failure.startswith("load_rank"):
+        core = type(worker).__base__
+        original = core.load_model
+
+        def fail_one(rank, **kwargs):
+            if failure == f"load_rank_{rank.rank}":
+                raise OSError("checkpoint read failed")
+            return original(rank, **kwargs)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(core, "load_model", fail_one)
+            first, last = run("load_model")
+        assert first is None
+        assert "checkpoint read failed" in str(last) or "another rank" in str(last)
     else:
         architectures = configs[0 if failure == "policy_rank_0" else 1].architectures
         architectures.append("AlternateArchitecture")

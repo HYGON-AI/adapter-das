@@ -45,6 +45,8 @@ def _transfer_stage(worker):
 
 
 class Worker(OfficialWorker):
+    # Full reloads can enter M3 even when the startup model was unrelated.
+    _m3_coordinate_reloads = False
     # Membership survives a full load of a different model. Otherwise a
     # failed return to M3 can leave only some ranks voting on the next RPC.
     _m3_ep_participant = False
@@ -55,7 +57,12 @@ class Worker(OfficialWorker):
     def _m3_update_stage(self):
         from hcu_adapter.bridges import vllm_m3_aiter
 
-        return vllm_m3_aiter.UpdateStage(self.vllm_config, enabled=self._m3_ep_participant)
+        # Ordinary weight RPCs on a non-M3 worker keep their original path.
+        # A failed first entry still needs ordered replies until recovery.
+        coordinated = self._m3_ep_participant or (
+            self._m3_coordinate_reloads and self._m3_update_incomplete
+        )
+        return vllm_m3_aiter.UpdateStage(self.vllm_config, enabled=coordinated)
 
     def _require_m3_ready(self):
         if self._m3_update_incomplete:
@@ -111,13 +118,14 @@ class Worker(OfficialWorker):
         # Startup already fails as a unit. Every subsequent full load, even
         # on a healthy model, must commit on all workers before resuming.
         guarded = vllm_m3_aiter.requires_ep_maps(self.vllm_config)
-        self._m3_update_incomplete = self._m3_ep_participant or guarded
-        if self._m3_ep_participant:
+        self._m3_update_incomplete = self._m3_coordinate_reloads or guarded
+        if self._m3_coordinate_reloads:
             # A failed full load cannot be completed by an old transfer RPC.
             self._m3_transfer_failed = True
             with self._m3_update_stage() as cleanup:
                 cleanup.check_reload_policy(guarded)
-                self._discard_m3_transfer()
+                if self._m3_ep_participant or guarded:
+                    self._discard_m3_transfer()
             if not cleanup.succeeded:
                 return
         with self._m3_update_stage() as load:
@@ -134,6 +142,9 @@ class Worker(OfficialWorker):
                 qualify_after_model_load(self.vllm_config, self.device)
         if load.succeeded:
             self._m3_ep_participant = self._m3_ep_participant or guarded
+            self._m3_coordinate_reloads = (
+                self._m3_ep_participant or vllm_m3_aiter.can_reload_ep(self.vllm_config)
+            )
             self._m3_ep_loaded = guarded
             self._m3_update_incomplete = False
             self._m3_transfer_failed = False

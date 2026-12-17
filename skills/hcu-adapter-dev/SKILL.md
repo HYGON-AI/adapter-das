@@ -545,6 +545,15 @@ capture decorator and Core top-k/metadata, and reject foreign consumers. Check
 actual paged-provider signatures: the official Triton launcher has no vendor
 cache_layout keyword. Test native prefill, ragged MTP and changed-input Graph.
 
+### vLLM 0.33 strict preload
+
+See [stock Core and HCU IPC](../../docs/frameworks/vllm033-strict-preload.md).
+Keep the CLI spawn entry and the public unquantized OOT in Adapter. The
+optional Plugin owns the producer, loader, fingerprint, PLE transfer and
+engine-local scratch. Test the installed Core directly, including the original
+draft-routing helper and child plugin discovery. A patched Core from an older
+qualification cannot validate this route.
+
 ### GLM SlimQuant MTP packed-KV draft routing
 
 For gfx936/gfx938 GLM DSA with FLASHMLA_SPARSE and fp8_ds_mla, select the existing Core DeepSeekMTPModel on a private draft HF configuration copy. The platform DeepseekV32MTPModel uses an AMD-specific sparse reader that does not consume the packed 656-byte KV record (512 FP8 NoPE bytes, 16 scale bytes, 128 BF16 RoPE bytes). Preserving only MRV1 tuple recognition does not qualify the cache layout. Do not rewrite the tuple method, global registry or original shared HF config. Unknown draft architectures must fail before target config mutation. Main/draft cache and indexer metadata remain Core-owned.

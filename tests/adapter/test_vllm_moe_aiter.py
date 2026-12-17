@@ -147,12 +147,22 @@ def test_vendor_refusal_precedes_conversion(monkeypatch, architecture):
 
 
 @pytest.mark.parametrize("backend", ("aiter", "auto"))
-def test_core_keeps_explicit_refusal_and_auto_fallback(monkeypatch, backend):
+@pytest.mark.parametrize("experts", [None, 128, 256])
+def test_core_keeps_explicit_refusal_and_auto_fallback(monkeypatch, backend, experts):
+    from vllm._aiter_ops import rocm_aiter_ops
     from vllm.model_executor.layers.fused_moe.oracle import unquantized as oracle
 
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
-    monkeypatch.setattr(bridge, "_raw_layout_support", lambda *args: (False, "no raw route"))
+    if experts is None:
+        reason = "no raw route"
+        monkeypatch.setattr(bridge, "_raw_layout_support", lambda *args: (False, reason))
+        moe = config(moe_backend=backend)
+    else:
+        reason = "expert_mask"
+        monkeypatch.setattr(rocm_aiter_ops, "is_fused_moe_enabled", lambda: False)
+        monkeypatch.setattr(bridge, "_IPC_METHOD", None)
+        moe = replace(ep4_config(experts), moe_backend=backend)
     provider = HcuUnquantizedAiterCompatibility("gfx938")
 
     class VendorExperts:
@@ -172,10 +182,10 @@ def test_core_keeps_explicit_refusal_and_auto_fallback(monkeypatch, backend):
     ])
     monkeypatch.setattr(oracle.rocm_aiter_ops, "is_rdna_aiter_enabled", lambda: False)
     if backend == "aiter":
-        with pytest.raises(ValueError, match="no raw route"):
-            oracle.select_unquantized_moe_backend(config(moe_backend=backend))
+        with pytest.raises(ValueError, match=reason):
+            oracle.select_unquantized_moe_backend(moe)
     else:
-        assert oracle.select_unquantized_moe_backend(config(moe_backend=backend)) == (
+        assert oracle.select_unquantized_moe_backend(moe) == (
             choices.TRITON, RemainingExperts
         )
 
@@ -213,3 +223,182 @@ def test_padding_policy_preserves_non_hcu_platform(monkeypatch, architecture):
     monkeypatch.delenv("VLLM_MOE_SKIP_PADDING", raising=False)
     bridge.configure_padding_policy("aiter")
     assert envs.VLLM_MOE_SKIP_PADDING
+
+
+def ep4_config(experts):
+    hidden, intermediate = {128: (4096, 1536), 256: (3072, 1024)}[experts]
+    parallel = replace(
+        FusedMoEParallelConfig.make_no_parallel(), use_ep=True, ep_size=4,
+        tp_size=1, dp_size=1, pcp_size=1, sp_size=1,
+    )
+    return config(
+        num_experts=experts, num_logical_experts=experts,
+        num_local_experts=experts // parallel.ep_size,
+        hidden_dim=hidden, intermediate_size=intermediate, experts_per_token=8,
+        moe_parallel_config=parallel,
+    )
+
+
+@pytest.fixture
+def ep4_method(monkeypatch):
+    from hcu_adapter.infra import registry
+    from vllm.model_executor import custom_op
+
+    monkeypatch.setattr(custom_op, "op_registry_oot", custom_op.op_registry_oot.copy())
+    monkeypatch.setattr(bridge, "_IPC_METHOD", None)
+    monkeypatch.setattr(registry, "register", lambda **kwargs: None)
+    bridge.install_ipc_method()
+    bridge.install_ipc_method()
+    return bridge._IPC_METHOD
+
+
+@pytest.mark.parametrize("experts", [128, 256])
+def test_ep4_geometry_and_ipc_admission(monkeypatch, ep4_method, experts):
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    monkeypatch.setattr(rocm_aiter_ops, "is_fused_moe_enabled", lambda: False)
+    moe = ep4_config(experts)
+    hidden, intermediate = moe.hidden_dim, moe.intermediate_size_per_partition
+    parallel = moe.moe_parallel_config
+    provider = HcuUnquantizedAiterCompatibility("gfx938")
+    assert provider.supports_pre_processed_weights_for_config(moe)
+    assert provider.supports_config(moe) == (True, None)
+    assert provider.requires_expert_mask(experts, hidden, intermediate, 8, parallel)
+    assert not provider.requires_expert_mask(experts, hidden, intermediate, 7, parallel)
+    assert not provider.requires_expert_mask(experts, hidden, intermediate // 2, 8, parallel)
+    assert not provider.supports_pre_processed_weights_for_config(
+        replace(moe, num_local_experts=moe.num_local_experts - 1)
+    )
+    assert not HcuUnquantizedAiterCompatibility("gfx936").supports_config(moe)[0]
+    assert not provider.supports_pre_processed_weights_for_config(config())
+
+
+@pytest.mark.parametrize("experts", [128, 256])
+def test_ep4_core_mask_without_plugin(monkeypatch, experts):
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    monkeypatch.setattr(rocm_aiter_ops, "is_fused_moe_enabled", lambda: True)
+    monkeypatch.setattr(bridge, "_IPC_METHOD", None)
+    provider = HcuUnquantizedAiterCompatibility("gfx938")
+    assert provider.supports_config(ep4_config(experts)) == (True, None)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_non_ep_oot_preserves_custom_op_switch_and_stats(monkeypatch, ep4_method, enabled):
+    from types import SimpleNamespace
+    from vllm.model_executor import custom_op
+    from vllm.model_executor.layers.fused_moe import unquantized_fused_moe_method as core
+
+    original = core.UnquantizedFusedMoEMethod
+    name = "unquantized_fused_moe"
+    settings = SimpleNamespace(
+        custom_ops=["none", "+" + name] if enabled else ["all", "-" + name],
+        enabled_custom_ops=set(), disabled_custom_ops=set(),
+    )
+    monkeypatch.setattr(custom_op, "get_cached_compilation_config", lambda: settings)
+    monkeypatch.setattr(
+        core, "select_unquantized_moe_backend",
+        lambda **kwargs: (core.UnquantizedMoeBackend.TRITON, object),
+    )
+    method = original(config(moe_backend="triton"))
+    assert type(method) is ep4_method
+    assert method.enabled() is enabled
+    assert method.name == original.name == name
+    assert settings.enabled_custom_ops == ({name} if enabled else set())
+    assert settings.disabled_custom_ops == (set() if enabled else {name})
+
+
+def test_oot_preprocessed_admission_is_config_specific(monkeypatch, ep4_method):
+    from vllm.model_executor.layers.fused_moe import unquantized_fused_moe_method as core
+
+    target = ep4_config(128)
+    provider = HcuUnquantizedAiterCompatibility("gfx938")
+    monkeypatch.setattr(core.CustomOp, "dispatch_forward", lambda self, **kwargs: None)
+    monkeypatch.setattr(
+        core, "select_unquantized_moe_backend",
+        lambda **kwargs: (core.UnquantizedMoeBackend.AITER, object),
+    )
+    monkeypatch.setattr(
+        core.current_platform, "get_unquantized_aiter_moe_compatibility",
+        lambda: provider,
+    )
+    method = core.UnquantizedFusedMoEMethod
+    assert method(target).supports_pre_processed_weights
+    assert not method(config()).supports_pre_processed_weights
+
+
+def test_core_accepts_legacy_preprocessed_capability(monkeypatch):
+    from types import SimpleNamespace
+    from vllm.model_executor.layers.fused_moe import unquantized_fused_moe_method as core
+
+    monkeypatch.setattr(core.CustomOp, "dispatch_forward", lambda self, **kwargs: None)
+    monkeypatch.setattr(
+        core, "select_unquantized_moe_backend",
+        lambda **kwargs: (core.UnquantizedMoeBackend.AITER, object),
+    )
+    monkeypatch.setattr(
+        core.current_platform, "get_unquantized_aiter_moe_compatibility",
+        lambda: SimpleNamespace(supports_pre_processed_weights=False),
+    )
+    assert not core.UnquantizedFusedMoEMethod(config()).supports_pre_processed_weights
+
+
+@pytest.mark.parametrize("experts", [128, 256])
+def test_ep_mask_matches_core_placement(experts):
+    from types import SimpleNamespace
+
+    layer = torch.nn.Module()
+    placement = torch.full((experts,), -1, dtype=torch.int32)
+    placement[1::4] = torch.arange(experts // 4, dtype=torch.int32)
+    layer.register_buffer("_expert_map", placement)
+    layer.register_buffer("expert_mask", None, persistent=False)
+    bridge._install_expert_mask(layer, SimpleNamespace(num_logical_experts=experts))
+    assert layer.expert_mask.dtype == torch.int32
+    assert layer.expert_mask.shape == (experts + 1,)
+    assert torch.equal(layer.expert_mask[:-1], (placement >= 0).int())
+    assert layer.expert_mask[-1] == 0
+    assert dict(layer.named_buffers())["expert_mask"] is layer.expert_mask
+    assert "expert_mask" not in layer.state_dict()
+
+
+def test_preload_refuses_wrapped_foreign_owner(monkeypatch):
+    from functools import wraps
+    from hcu_adapter.bridges import vllm_preload as preload
+    from vllm.model_executor.model_loader.weight_cache import daemon
+
+    original = daemon._run_daemon
+
+    @wraps(original)
+    def wrapper(*args, **kwargs):
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(daemon, "_run_daemon", wrapper)
+    with pytest.raises(RuntimeError, match="Foreign"):
+        preload.register_provider(daemon.WeightCacheDaemon)
+    assert daemon._run_daemon is wrapper
+
+
+def test_existing_mask_must_match_core_abi():
+    from types import SimpleNamespace
+
+    moe = SimpleNamespace(num_logical_experts=128)
+    layer = torch.nn.Module()
+    layer.register_buffer("_expert_map", torch.arange(128, dtype=torch.int32))
+    original = torch.ones(129, dtype=torch.int32)
+    original[-1] = 0
+    layer.register_buffer("expert_mask", original, persistent=False)
+    bridge._install_expert_mask(layer, moe)
+    assert layer.expert_mask is original
+    layer.expert_mask = original[:-1]
+    with pytest.raises(ValueError, match="Core expert mask"):
+        bridge._install_expert_mask(layer, moe)
+
+
+def test_ep4_rejects_stale_mask_provider(monkeypatch, ep4_method):
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor import custom_op
+
+    monkeypatch.setattr(rocm_aiter_ops, "is_fused_moe_enabled", lambda: False)
+    monkeypatch.delitem(custom_op.op_registry_oot, "UnquantizedFusedMoEMethod")
+    ok, reason = HcuUnquantizedAiterCompatibility("gfx938").supports_config(ep4_config(128))
+    assert not ok and "expert_mask" in reason

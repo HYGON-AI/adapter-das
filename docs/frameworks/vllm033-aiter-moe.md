@@ -17,11 +17,16 @@ Admission additionally requires the installed vendor's
 `aiter.fused_moe_router.feasible_layouts(FusedMoeProblem(...))` to include `raw`
 for the actual architecture, dtype, activation and local expert geometry.
 The Adapter retains BF16/FP16, gated SiLU/GELU, ordinary TP partitions with
-supported dimensions, no extra padding, expert bias, LoRA, EP/EPLB/DP/PCP,
+supported dimensions, no extra padding, expert bias, LoRA, EPLB/DP/PCP,
 router-weight-on-input or fused shared experts. Unsupported explicit selection
 fails before conversion; automatic selection retains official fallback. Separate
-ordinary shared experts remain with the official runner. Preprocessed runtime
-weights are refused because their format provenance is not yet qualified.
+ordinary shared experts remain with the official runner. The gfx938 EP4 exception admits
+top-8 routing with (experts, hidden, intermediate) of (128, 4096, 1536) or
+(256, 3072, 1024). It requires Core mask generation or a registered
+das_hcu_aiter_ep4 method. Without either, explicit AITER reports the
+missing expert_mask and auto continues backend selection. Only the
+paired method admits preprocessed weights for the validated EP4 shapes.
+See [strict preload](vllm033-strict-preload.md) for IPC activation.
 
 Weights remain canonical raw across postprocessing. Official shuffle(16,16) and
 vendor asm_shuffle are distinct permutations; relabeling one as the other is

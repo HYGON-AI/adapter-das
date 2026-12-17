@@ -143,6 +143,63 @@ def test_real_worker_guards_before_mutation_or_delegates(monkeypatch, version, o
             assert value._weight_update_is_draft is (operation == "draft")
 
 
+@pytest.mark.parametrize("draft", [False, True])
+@pytest.mark.parametrize("failure", [None, "start", "receive", "drain", "validate", "finish"])
+def test_worker_weight_session(monkeypatch, draft, failure):
+    """Hooks stay bound to the selected model even after Core resets the engine."""
+    monkeypatch.setenv("HCU_VLLM_MHC", "stock")
+    events = []
+    value = worker(monkeypatch, 1, events)
+    engine = value.weight_transfer_engine
+    target, speculative = engine.model, torch.nn.Module()
+    selected = speculative if draft else target
+    value.get_draft_model = lambda: speculative
+    value._set_draft_weight_update_target = lambda: setattr(engine, "model", speculative)
+
+    def event(name):
+        events.append(name)
+        if name == failure:
+            raise RuntimeError(f"failed {name}")
+
+    def hook(action):
+        if action == "start":
+            assert engine.model is selected
+        event(action)
+
+    def reset():
+        events.append("reset")
+        engine.model = target
+
+    selected._hcu_ple_weight_update = hook
+    if draft:
+        target._hcu_ple_weight_update = lambda action: pytest.fail("called target for draft")
+    engine.reset_weight_update_target = reset
+    engine.update_weights = lambda info: event("receive")
+    engine.drain_pending = lambda: event("drain")
+    engine.finish_weight_update = lambda: event("finish")
+
+    def transfer():
+        invoke(value, "draft" if draft else "target")
+        value.update_weights({})
+        value.update_weights({})
+        value.finish_weight_update()
+
+    if failure:
+        with pytest.raises(RuntimeError, match=f"failed {failure}"):
+            transfer()
+        assert events.count("abort") == events.count("reset") == 1
+        assert "end" not in events and not value._weight_update_active
+        assert engine.model is target
+        failure = None
+        events.clear()
+    transfer()
+    assert events == [
+        "engine-start", "start", "receive", "receive", "drain", "validate",
+        "finish", "reset", *([] if draft else ["reset-lora"]), "end",
+    ]
+    assert engine.model is target and not value._weight_update_active
+
+
 def test_guard_owners_order_conflict_and_non_none_result():
     calls = []
     first = lambda context: calls.append("a")

@@ -32,7 +32,7 @@ def _is_hcu_architecture(architecture):
 
 @lru_cache(maxsize=1024)
 def _raw_layout_support(
-    pid, architecture, dtype, experts, hidden, intermediate, topk, activation
+    pid, architecture, dtype, experts, hidden, intermediate, topk, activation, global_experts=None
 ):
     """Query vendor layout feasibility once per process/config, never execute.
 
@@ -48,11 +48,11 @@ def _raw_layout_support(
     ):
         return False, "HCU AITER raw-layout capability API unavailable"
     problem = router.FusedMoeProblem(
-        arch=architecture, M=1, topk=topk, E=experts,
+        arch=architecture, M=1, topk=topk, E=global_experts or experts,
         model_dim=hidden, inter_dim=intermediate, dtype=dtype,
         q_dtype_a="none", q_dtype_w="none", quant_kind="none",
         quant_type="no", g1u1=True, activation=activation,
-        weight_layout="raw", local_E=experts,
+        weight_layout="raw", local_E=experts, is_ep=global_experts is not None,
     )
     try:
         layouts = router.feasible_layouts(problem)
@@ -119,6 +119,7 @@ def _publish_operator() -> None:
         w2: torch.Tensor,
         weights: torch.Tensor,
         ids: torch.Tensor,
+        expert_mask: torch.Tensor | None,
         activation: int,
     ) -> torch.Tensor:
         from aiter import ActivationType, QuantType
@@ -130,6 +131,7 @@ def _publish_operator() -> None:
             w2,
             weights,
             ids,
+            expert_mask=expert_mask,
             activation=ActivationType(activation),
             quant_type=QuantType(0),
             dtype=hidden.dtype,
@@ -137,7 +139,7 @@ def _publish_operator() -> None:
         )
 
     @execute.register_fake
-    def fake(hidden, w1, w2, weights, ids, activation):
+    def fake(hidden, w1, w2, weights, ids, expert_mask, activation):
         return torch.empty_like(hidden)
 
     _OP = execute
@@ -157,6 +159,32 @@ class HcuUnquantizedAiterCompatibility:
         # Only M3's raw public aiter.moe bridge normalizes canonical IDs.
         # Other AITER consumers keep their original mask contract.
         return not (m3.matches(moe_config) and moe_config.moe_backend == "aiter" and m3.scoped())
+
+    def requires_expert_mask(self, num_experts, hidden_size, intermediate_size, topk, parallel):
+        return (
+            self.architecture == "gfx938"
+            and (num_experts, hidden_size, intermediate_size) in (
+                (128, 4096, 1536),
+                (256, 3072, 1024),
+            )
+            and topk == 8
+            and parallel.use_ep
+            and parallel.ep_size == 4
+            and parallel.dp_size == parallel.pcp_size == parallel.sp_size == 1
+            and not parallel.enable_eplb
+        )
+
+    def supports_pre_processed_weights_for_config(self, moe):
+        from . import vllm_m3_aiter as m3
+
+        # M3 interleaves W13 during loading and requires canonical expert IDs.
+        if m3.matches(moe):
+            return False
+        parallel = moe.moe_parallel_config
+        return self.requires_expert_mask(
+            moe.num_logical_experts, moe.hidden_dim,
+            moe.intermediate_size_per_partition, moe.experts_per_token, parallel,
+        ) and moe.num_local_experts == moe.num_logical_experts // parallel.ep_size
 
     def supports_config(self, moe_config):
         from vllm import envs
@@ -183,10 +211,17 @@ class HcuUnquantizedAiterCompatibility:
         if getattr(m, "apply_router_weight_on_input", False):
             return False, "HCU AITER router-weight-on-input is unsupported"
         p = m.moe_parallel_config
-        if p.use_ep and not is_m3:
-            return False, "HCU AITER EP is only supported for MiniMax-M3"
         if p.enable_eplb or p.dp_size != 1 or p.pcp_size != 1:
             return False, "HCU AITER EPLB/DP/PCP is not validated"
+        if p.use_ep and not is_m3:
+            if not self.supports_pre_processed_weights_for_config(m):
+                return False, "HCU AITER EP requires a validated EP4 or MiniMax-M3 profile"
+            # Core builds the mask for gated activations only when its global
+            # AITER gate is active. Explicit backend selection bypasses that gate.
+            from vllm._aiter_ops import rocm_aiter_ops
+
+            if not rocm_aiter_ops.is_fused_moe_enabled() and not _has_ep4_method():
+                return False, "HCU AITER EP4 requires expert_mask from Core or das_hcu_aiter_ep4"
         if m.aiter_fmoe_shared_expert_enabled:
             return False, "HCU AITER shared expert fusion is not validated"
         if (
@@ -219,6 +254,7 @@ class HcuUnquantizedAiterCompatibility:
             "bf16" if m.in_dtype == torch.bfloat16 else "fp16",
             m.num_local_experts, m.hidden_dim, n, m.experts_per_token,
             "silu" if m.activation == MoEActivation.SILU else "gelu",
+            m.num_logical_experts + 1 if p.use_ep else None,
         )
 
     @staticmethod
@@ -311,13 +347,20 @@ class HcuUnquantizedAiterCompatibility:
             ):
                 raise NotImplementedError("unsupported M3 AITER SwiGLU parameters")
         elif (
-            expert_map is not None
-            or global_num_experts not in (-1, w1.shape[0])
+            moe_config.moe_parallel_config.use_ep != (expert_map is not None)
+            or global_num_experts not in (-1, moe_config.num_logical_experts)
             or quant_config.gemm1_alpha is not None
             or quant_config.gemm1_beta is not None
             or quant_config.gemm1_clamp_limit not in (None, 0.0)
         ):
             raise NotImplementedError("unsupported HCU unquantized AITER apply ABI")
+        if not is_m3 and expert_map is not None and (
+            expert_map.shape != (moe_config.num_logical_experts + 1,)
+            or expert_map.dtype != torch.int32
+            or expert_map.device != hidden_states.device
+            or not expert_map.is_contiguous()
+        ):
+            raise ValueError("Invalid HCU AITER expert mask")
         if hidden_states.dtype != w1.dtype or w2.dtype != w1.dtype:
             raise ValueError("HCU AITER input/weight dtype mismatch")
         if (
@@ -350,6 +393,107 @@ class HcuUnquantizedAiterCompatibility:
             w2,
             topk_weights.to(torch.float32),
             topk_ids.to(torch.int32),
+            expert_map,
             0 if activation == MoEActivation.SILU else 1,
         )
         output.copy_(result)
+
+
+_IPC_METHOD = None
+
+
+def _install_expert_mask(layer, moe):
+    """Build the mask once from the actual Core placement, before IPC export."""
+    mapping = layer._expert_map
+    if layer.expert_mask is not None:
+        mask = layer.expert_mask
+        if (mapping is None or mask.shape != (moe.num_logical_experts + 1,)
+                or mask.dtype != torch.int32 or not mask.is_contiguous()
+                or mask.device != mapping.device):
+            raise ValueError("Unexpected Core expert mask for HCU EP4")
+        return
+    if (mapping is None or mapping.shape != (moe.num_logical_experts,)
+            or mapping.dtype != torch.int32):
+        raise ValueError("Unexpected Core expert placement for HCU EP4")
+    # AITER reserves one additional invalid routing slot. Meta construction
+    # keeps the shape until the loader maps the producer's registered buffer.
+    mask = mapping.new_zeros(moe.num_logical_experts + 1)
+    mask[:-1].copy_(mapping >= 0)
+    layer.expert_mask = mask
+
+
+def _ipc_method(core):
+    class HcuUnquantizedFusedMoEMethod(core.UnquantizedFusedMoEMethod):
+        def __init__(self, moe):
+            super().__init__(moe)
+            self._hcu_ep_mask = False
+            if self.unquantized_backend != core.UnquantizedMoeBackend.AITER:
+                return
+            provider = core.current_platform.get_unquantized_aiter_moe_compatibility()
+            if not isinstance(provider, HcuUnquantizedAiterCompatibility):
+                return
+            if provider.supports_pre_processed_weights_for_config(self.moe):
+                supported, reason = provider.supports_config(self.moe)
+                if not supported:
+                    raise ValueError(reason)
+                self.supports_pre_processed_weights = True
+                self._hcu_ep_mask = True
+
+        def create_weights(self, layer, *args, **kwargs):
+            super().create_weights(layer, *args, **kwargs)
+            if self._hcu_ep_mask:
+                _install_expert_mask(layer, self.moe)
+
+    return HcuUnquantizedFusedMoEMethod
+
+
+def _has_ep4_method():
+    if _IPC_METHOD is None:
+        return False
+    from vllm.model_executor.custom_op import maybe_get_oot_by_class
+    from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
+        UnquantizedFusedMoEMethod as original,
+    )
+
+    return maybe_get_oot_by_class(original) is _IPC_METHOD and _IPC_METHOD.name == original.name
+
+
+def check_ipc_method():
+    if not _has_ep4_method():
+        raise RuntimeError("HCU unquantized MoE OOT owner changed")
+
+
+def check_ipc_slot():
+    """Refuse an existing OOT owner before the companion changes any binding."""
+    from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
+        UnquantizedFusedMoEMethod as original,
+    )
+
+    if _IPC_METHOD is not None:
+        check_ipc_method()
+    elif type(original.__new__(original)) is not original:
+        raise RuntimeError("Unquantized MoE already has an OOT owner")
+
+
+def install_ipc_method():
+    """Use the official class registry, including already imported aliases."""
+    global _IPC_METHOD
+    from vllm.model_executor.layers.fused_moe import unquantized_fused_moe_method as core
+    from hcu_adapter.infra import registry
+
+    check_ipc_slot()
+    if _IPC_METHOD is not None:
+        return
+    original = core.UnquantizedFusedMoEMethod
+    replacement = _ipc_method(core)
+    original.register_oot(replacement)
+    # The OOT registry indexes by class name, but CustomOp.enabled() and
+    # compilation statistics use the public operator name.
+    replacement.name = original.name
+    _IPC_METHOD = replacement
+    check_ipc_method()
+    registry.register(
+        op="vllm_aiter_ep_ipc", impl="native", mechanism=registry.MECH_SEAM,
+        target="vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method.UnquantizedFusedMoEMethod",
+        source=__name__, detail="HCU EP4 expert masks and raw IPC admission",
+    )

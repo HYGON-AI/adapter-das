@@ -107,11 +107,58 @@ class Worker(OfficialWorker):
                 role="draft" if is_draft else "target",
             )
             prepare_weight_mutation(self.vllm_config)
-            return super()._start_weight_update(is_draft=is_draft)
+            super()._start_weight_update(is_draft=is_draft)
+            # Core has selected the target (possibly draft) and set up reload.
+            # Keep its bound hook: Core resets engine.model on errors and finish.
+            model = getattr(self.weight_transfer_engine, "model", None)
+            hook = getattr(model, "_hcu_ple_weight_update", None)
+            self._ple_update = hook
+            if hook is not None:
+                try:
+                    hook("start")
+                except BaseException:
+                    self._abort_ple_update()
+                    raise
+
+    def _abort_ple_update(self):
+        hook, self._ple_update = self._ple_update, None
+        try:
+            hook("abort")
+        finally:
+            # Core already resets the target on receive errors, but not on
+            # errors before finish or while finalizing layerwise reload.
+            if self._weight_update_active:
+                self._weight_update_active = False
+                self.weight_transfer_engine.reset_weight_update_target()
+                if self._weight_update_is_draft:
+                    from vllm.model_executor.layers.quantization.online.lm_head import (
+                        restore_quantized_lm_heads,
+                    )
+                    if (draft := self.get_draft_model()) is not None:
+                        restore_quantized_lm_heads(draft, refresh=False)
+
+    def update_weights(self, update_info: dict | list[dict]) -> None:
+        try:
+            return super().update_weights(update_info)
+        except BaseException:
+            if getattr(self, "_ple_update", None) is not None:
+                self._abort_ple_update()
+            raise
 
     def finish_weight_update(self) -> None:
         with set_current_vllm_config(self.vllm_config):
+            hook = getattr(self, "_ple_update", None)
             try:
-                return super().finish_weight_update()
+                if hook is not None:
+                    self.weight_transfer_engine.drain_pending()
+                    hook("validate")
+                super().finish_weight_update()
+                if hook is not None:
+                    hook("end")
+                    self._ple_update = None
+            except BaseException:
+                if hook is not None:
+                    self._abort_ple_update()
+                raise
             finally:
                 finish_weight_mutation(self.vllm_config)

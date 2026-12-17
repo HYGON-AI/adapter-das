@@ -262,6 +262,13 @@ BACKEND_CATALOG = {
             "triton": {"status": "candidate", "note": "Opt-in existing official vLLM Triton page64/D128 H32/H64 launcher; zero-masked independent FP32 output. Explicit ops config; Torch fallback for CPU/unsupported strides or heads. HCU model and changing-input Graph gates required."},
         },
     },
+    "vllm_aiter_ep_ipc": {
+        "var": None,
+        "summary": "vLLM 0.33 HCU AITER EP4 masks and raw IPC admission",
+        "backends": {
+            "native": {"status": "candidate", "note": "gfx938 EP4 via das_hcu_aiter_ep4. Strict IPC is optional. Device requalification pending."},
+        },
+    },
     "vllm_sparse_indexer": {
         "var": "HCU_VLLM_SPARSE_INDEXER_IMPL",
         "summary": "vLLM 0.33 C4 sparse indexer through public OOT and official helpers",

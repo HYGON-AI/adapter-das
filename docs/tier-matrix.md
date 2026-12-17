@@ -247,6 +247,16 @@ vLLM/plugin non-MX FP8 paged MQA with FP32 page-tail scales
 
 路由变量：（auto）
 
+## vllm_aiter_ep_ipc
+
+vLLM 0.33 HCU AITER EP4 masks and raw IPC admission
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| native | candidate gfx938 EP4 via das_hcu_aiter_ep4. St |
+
+路由变量：（auto）
+
 ## vllm_sparse_indexer
 
 vLLM 0.33 C4 sparse indexer through public OOT and official helpers

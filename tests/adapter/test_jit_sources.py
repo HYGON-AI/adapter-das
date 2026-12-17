@@ -874,3 +874,32 @@ def test_gpu_original_quant_compilation_and_variable_graph_replay(group_size, ba
         torch.testing.assert_close(dequant, want, atol=magnitude * .02, rtol=.13)
         assert torch.nn.functional.cosine_similarity(dequant, want, dim=0) >= .9999
         assert torch.nn.functional.cosine_similarity(dequant, groups.flatten(), dim=0) >= .999
+
+
+def test_cached_bundle_rechecks_transform_approval(tmp_path, monkeypatch):
+    from hcu_adapter.infra import registry
+
+    root = tmp_path / "jit"
+    root.mkdir()
+    _synthetic(root)
+    cache = tmp_path / "cache"
+    bundle, manifest = bridge.prepare(root, cache)
+    assert bridge.prepare(root, cache)[0] == bundle
+    args, kwargs = manifest["records"][0]
+    revoked = (args[0], kwargs["detail"])
+    monkeypatch.setattr(
+        registry, "TEXT_PATCH_ALLOWLIST", set(registry.TEXT_PATCH_ALLOWLIST) - {revoked}
+    )
+    with pytest.raises(RuntimeError, match="unreviewed compiler transformation"):
+        bridge.prepare(root, cache)
+    with pytest.raises(RuntimeError, match="unreviewed compiler transformation"):
+        bridge.prepare(root, tmp_path / "cold")
+
+
+def test_qwen4_transform_catalog_is_complete():
+    from hcu_adapter.features.jit import jit_qwen4
+    from hcu_adapter.infra import registry
+
+    for pairs in jit_qwen4._PATCHES.values():
+        for needle, _ in pairs:
+            assert ("rms_norm", needle.splitlines()[0]) in registry.TEXT_PATCH_ALLOWLIST

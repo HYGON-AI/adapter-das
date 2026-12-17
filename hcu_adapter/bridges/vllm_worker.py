@@ -108,6 +108,7 @@ class Worker(OfficialWorker):
         self._m3_update_incomplete = self._m3_ep_loaded or guarded
         if self._m3_ep_loaded:
             with vllm_m3_aiter.UpdateStage(self.vllm_config, enabled=True) as cleanup:
+                cleanup.check_reload_policy(guarded)
                 self._discard_m3_transfer()
             if not cleanup.succeeded:
                 return

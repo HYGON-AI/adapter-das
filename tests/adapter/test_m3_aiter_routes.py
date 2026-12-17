@@ -422,17 +422,19 @@ def worker_pair(m3_worker, monkeypatch):
 
     def reduce_votes():
         assert len(votes) == 2
-        result = min(vote.item() for vote in votes)
-        for vote in votes:
+        (op,) = {op for op, _ in votes}
+        reduce = min if op == torch.distributed.ReduceOp.MIN else sum
+        result = reduce(vote.item() for _, vote in votes)
+        for _, vote in votes:
             vote.fill_(result)
         votes.clear()
 
     barrier = Barrier(2, action=reduce_votes, timeout=5)
 
     def all_reduce(tensor, *, op, group):
-        assert group is cpu and op == torch.distributed.ReduceOp.MIN
+        assert group is cpu and op in (torch.distributed.ReduceOp.MIN, torch.distributed.ReduceOp.SUM)
         assert tensor.device.type == "cpu" and not tensor.is_inference()
-        votes.append(tensor)
+        votes.append((op, tensor))
         barrier.wait()
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
@@ -508,6 +510,37 @@ def test_mp_recovery_retires_interrupted_transfer_on_every_rank(worker_pair, fai
     assert run("_start_weight_update") == [None, None]
     assert run("update_weights", {}) == [None, None]
     assert run("finish_weight_update") == [None, None]
+
+
+@pytest.mark.parametrize("changed_rank", [0, 1])
+def test_mp_full_recovery_agrees_on_ep_before_cleanup(worker_pair, changed_rank):
+    peer, worker, _, run = worker_pair
+    ranks = (peer, worker)
+    worker.vllm_config.parallel_config.enable_fault_tolerance = False
+    peer.vllm_config = deepcopy(worker.vllm_config)
+    assert run("_start_weight_update") == [None, None]
+    assert run("update_weights", {"fail_rank": changed_rank})[-1] is not None
+    engines = [rank.weight_transfer_engine for rank in ranks]
+    architectures = ranks[changed_rank].vllm_config.model_config.hf_config.architectures
+    architectures.append("AlternateArchitecture")
+    first, last = run("load_model")
+    assert first is None and "disagree" in str(last)
+    for rank, engine in zip(ranks, engines):
+        assert rank._m3_ep_loaded and rank.weight_transfer_engine is engine
+        with pytest.raises(RuntimeError, match="update incomplete"):
+            rank.execute_model(None)
+    architectures.pop()
+    assert run("load_model") == [None, None]
+    assert run("reload_weights") == [None, None]
+    assert peer.execute_model(None) == worker.execute_model(None) == "dispatched"
+
+
+def test_mp_full_reload_can_collectively_leave_ep(worker_pair):
+    peer, worker, _, run = worker_pair
+    worker.vllm_config.model_config.hf_config.model_type = "other"
+    assert run("load_model") == [None, None]
+    assert not peer._m3_ep_loaded and not worker._m3_ep_loaded
+    assert run("reload_weights") == [None, None]
 
 
 def test_full_load_aborts_old_hook_before_replacing_engine(m3_worker):

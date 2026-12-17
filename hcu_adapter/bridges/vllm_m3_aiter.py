@@ -198,6 +198,20 @@ class UpdateStage:
     def __enter__(self):
         return self
 
+    def check_reload_policy(self, guarded):
+        """Agree on participation in future votes before retiring any engine."""
+        group = self.group
+        if group is None:
+            return
+        with torch.inference_mode(False):
+            count = torch.tensor([int(guarded)], device="cpu", dtype=torch.int32)
+            torch.distributed.all_reduce(
+                count, op=torch.distributed.ReduceOp.SUM, group=group.cpu_group,
+            )
+        if count.item() not in (0, group.world_size):
+            raise RuntimeError("Workers disagree on M3 AITER EP for full reload. "
+                               "Restore consistent model configuration on all ranks.")
+
     def __exit__(self, exc_type, error, traceback):
         group = self.group
         if group is None:

@@ -3,6 +3,8 @@
 
 """Thin official Worker subclass; runner/loader bodies remain upstream-owned."""
 
+from contextlib import contextmanager
+
 from vllm.config import set_current_vllm_config
 from vllm.v1.worker.gpu_worker import Worker as OfficialWorker
 
@@ -29,9 +31,25 @@ def _check_optimized_owners():
             require_extension_healthy(capability)
 
 
+@contextmanager
+def _transfer_stage(worker):
+    from hcu_adapter.bridges import vllm_m3_aiter
+
+    stage = vllm_m3_aiter.UpdateStage(worker.vllm_config, enabled=worker._m3_ep_loaded)
+    try:
+        with stage:
+            yield stage
+    finally:
+        # Core can leave a session active on the peers of a failed receiver.
+        # Do not let them receive another chunk or finalize a partial update.
+        if worker._m3_update_incomplete and not stage.succeeded:
+            worker._m3_transfer_failed = True
+
+
 class Worker(OfficialWorker):
     _m3_ep_loaded = False
     _m3_update_incomplete = False
+    _m3_transfer_failed = False
 
     def _require_m3_ready(self):
         if self._m3_update_incomplete:
@@ -66,14 +84,34 @@ class Worker(OfficialWorker):
         local_config = localize_kv_cache_config(self.vllm_config, kv_cache_config)
         return super().initialize_from_config(local_config)
 
+    def _discard_m3_transfer(self):
+        # Core creates a new engine on full load but its session flags belong
+        # to the Worker. Never let the old target or hook survive that swap.
+        engine = self.weight_transfer_engine
+        if getattr(self, "_ple_update", None) is not None:
+            self._abort_ple_update()
+        elif self._weight_update_active:
+            engine.reset_weight_update_target()
+        self._weight_update_active = False
+        self._weight_update_is_draft = False
+        if engine is not None:
+            engine.shutdown()
+            self.weight_transfer_engine = None
+
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         # Spawn workers do not inherit the controller's process-local scope.
         from hcu_adapter.bridges import vllm_m3_aiter
 
         # Startup already fails as a unit. Every subsequent full load, even
         # on a healthy model, must commit on all workers before resuming.
-        self._m3_update_incomplete = vllm_m3_aiter.requires_ep_maps(self.vllm_config)
-        with vllm_m3_aiter.update_stage(self.vllm_config, enabled=self._m3_ep_loaded):
+        guarded = vllm_m3_aiter.requires_ep_maps(self.vllm_config)
+        self._m3_update_incomplete = self._m3_ep_loaded or guarded
+        if self._m3_ep_loaded:
+            with vllm_m3_aiter.UpdateStage(self.vllm_config, enabled=True) as cleanup:
+                self._discard_m3_transfer()
+            if not cleanup.succeeded:
+                return
+        with vllm_m3_aiter.UpdateStage(self.vllm_config, enabled=self._m3_ep_loaded) as load:
             vllm_m3_aiter.configure(self.vllm_config)
             with set_current_vllm_config(self.vllm_config):
                 _check_optimized_owners()
@@ -85,8 +123,10 @@ class Worker(OfficialWorker):
                 from hcu_adapter.bridges.vllm_flashmla_decode import qualify_after_model_load
 
                 qualify_after_model_load(self.vllm_config, self.device)
-        self._m3_ep_loaded = self._m3_update_incomplete
-        self._m3_update_incomplete = False
+        if load.succeeded:
+            self._m3_ep_loaded = guarded
+            self._m3_update_incomplete = False
+            self._m3_transfer_failed = False
 
     def _check_graph_dispatch(self) -> None:
         # A failed RPC can leave this worker alive with partially updated weights.
@@ -111,7 +151,7 @@ class Worker(OfficialWorker):
         from hcu_adapter.bridges import vllm_m3_aiter
 
         guarded = not is_draft and vllm_m3_aiter.requires_ep_maps(self.vllm_config)
-        with vllm_m3_aiter.update_stage(self.vllm_config, enabled=guarded):
+        with vllm_m3_aiter.UpdateStage(self.vllm_config, enabled=self._m3_ep_loaded) as preflight:
             self._require_m3_ready()
             if guarded and operation == "start_weight_update":
                 # Core performs these checks before touching the target. A
@@ -124,37 +164,42 @@ class Worker(OfficialWorker):
             _check_optimized_owners()
             dispatch_model_mutation(self, operation=operation, role="draft" if is_draft else "target")
             prepare_weight_mutation(self.vllm_config)
-        self._m3_update_incomplete = guarded
+        if preflight.succeeded:
+            self._m3_update_incomplete = guarded
+        return preflight.succeeded
 
     def reload_weights(self, *args, **kwargs) -> None:
         from hcu_adapter.bridges import vllm_m3_aiter
 
         with set_current_vllm_config(self.vllm_config):
-            self._prepare_weight_mutation("reload_weights")
-            with vllm_m3_aiter.update_stage(self.vllm_config, enabled=self._m3_update_incomplete):
+            if not self._prepare_weight_mutation("reload_weights"):
+                return
+            with vllm_m3_aiter.UpdateStage(self.vllm_config, enabled=self._m3_ep_loaded) as reload:
                 try:
                     result = super().reload_weights(*args, **kwargs)
                 finally:
                     finish_weight_mutation(self.vllm_config)
                 vllm_m3_aiter.validate_loaded_expert_maps(self)
-            self._m3_update_incomplete = False
-            return result
+            if reload.succeeded:
+                self._m3_update_incomplete = False
+                return result
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
         with set_current_vllm_config(self.vllm_config):
-            self._prepare_weight_mutation("start_weight_update", is_draft=is_draft)
-            super()._start_weight_update(is_draft=is_draft)
-            # Core has selected the target (possibly draft) and set up reload.
-            # Keep its bound hook: Core resets engine.model on errors and finish.
-            model = getattr(self.weight_transfer_engine, "model", None)
-            hook = getattr(model, "_hcu_ple_weight_update", None)
-            self._ple_update = hook
-            if hook is not None:
-                try:
-                    hook("start")
-                except BaseException:
-                    self._abort_ple_update()
-                    raise
+            if not self._prepare_weight_mutation("start_weight_update", is_draft=is_draft):
+                return
+            with _transfer_stage(self):
+                super()._start_weight_update(is_draft=is_draft)
+                # Keep the bound hook: Core resets engine.model on errors and finish.
+                model = getattr(self.weight_transfer_engine, "model", None)
+                hook = getattr(model, "_hcu_ple_weight_update", None)
+                self._ple_update = hook
+                if hook is not None:
+                    try:
+                        hook("start")
+                    except BaseException:
+                        self._abort_ple_update()
+                        raise
 
     def _abort_ple_update(self):
         hook, self._ple_update = self._ple_update, None
@@ -174,20 +219,22 @@ class Worker(OfficialWorker):
                         restore_quantized_lm_heads(draft, refresh=False)
 
     def update_weights(self, update_info: dict | list[dict]) -> None:
-        try:
-            return super().update_weights(update_info)
-        except BaseException:
-            if getattr(self, "_ple_update", None) is not None:
-                self._abort_ple_update()
-            raise
+        with _transfer_stage(self):
+            if self._m3_transfer_failed:
+                self._require_m3_ready()
+            try:
+                return super().update_weights(update_info)
+            except BaseException:
+                if getattr(self, "_ple_update", None) is not None:
+                    self._abort_ple_update()
+                raise
 
     def finish_weight_update(self) -> None:
         from hcu_adapter.bridges import vllm_m3_aiter
 
-        with (
-            vllm_m3_aiter.update_stage(self.vllm_config, enabled=self._m3_update_incomplete),
-            set_current_vllm_config(self.vllm_config),
-        ):
+        with _transfer_stage(self) as finish, set_current_vllm_config(self.vllm_config):
+            if self._m3_transfer_failed:
+                self._require_m3_ready()
             hook = getattr(self, "_ple_update", None)
             is_draft = getattr(self, "_weight_update_is_draft", False)
             try:
@@ -206,5 +253,5 @@ class Worker(OfficialWorker):
                 finish_weight_mutation(self.vllm_config)
             if not is_draft:
                 vllm_m3_aiter.validate_loaded_expert_maps(self)
-        if not is_draft:
+        if finish.succeeded and not is_draft:
             self._m3_update_incomplete = False

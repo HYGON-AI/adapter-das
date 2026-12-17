@@ -6,7 +6,7 @@ from contextlib import nullcontext
 import importlib.util
 from pathlib import Path
 import sys
-from threading import Barrier
+from threading import Barrier, local
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -208,7 +208,8 @@ def candidate(bridge, monkeypatch):
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=hf),
         kernel_config=SimpleNamespace(moe_backend="aiter"),
-        parallel_config=SimpleNamespace(enable_expert_parallel=True, world_size=1),
+        parallel_config=SimpleNamespace(enable_expert_parallel=True, world_size=1,
+                                        distributed_executor_backend="mp", enable_fault_tolerance=True),
     )
     m3.configure(config)
     envs = SimpleNamespace(VLLM_MOE_SKIP_PADDING=False, VLLM_ROCM_USE_AITER=False)
@@ -228,7 +229,7 @@ def candidate(bridge, monkeypatch):
         intermediate_size_per_partition_unpadded=4, intermediate_pad=None,
         tp_shard_with_padding=False, num_local_experts=2, num_experts=4, experts_per_token=2,
         moe_parallel_config=SimpleNamespace(
-            use_ep=True, ep_size=2, enable_eplb=False, dp_size=1, pcp_size=1,
+            use_ep=True, ep_size=2, ep_rank=1, enable_eplb=False, dp_size=1, pcp_size=1,
         ),
     )
     return SimpleNamespace(
@@ -251,6 +252,7 @@ def test_loaded_ep_checks_core_policy_and_actual_map(candidate, monkeypatch):
     layer = RoutedExperts()
     experts = AiterUnquantizedExperts()
     layer.moe_config = candidate.moe
+    layer.expert_placement_strategy = "round_robin"
     layer.quant_method = SimpleNamespace(moe_kernel=SimpleNamespace(fused_experts=experts))
     layer.expert_map = torch.tensor([-1, 0, -1, 1])
     model = SimpleNamespace(modules=lambda: [object(), layer])
@@ -282,7 +284,6 @@ def m3_worker(candidate, monkeypatch):
         is_cuda = True
 
     class CoreWorker:
-        weight_transfer_engine = SimpleNamespace(model=None)
         _weight_update_active = False
 
         def _check_weight_transfer_engine(self):
@@ -290,7 +291,9 @@ def m3_worker(candidate, monkeypatch):
                 raise RuntimeError("Weight transfer not configured")
 
         def load_model(self, **kwargs):
-            pass
+            self.weight_transfer_engine = SimpleNamespace(
+                model=None, reset_weight_update_target=lambda: None, shutdown=lambda: None,
+            )
 
         def reload_weights(self, **kwargs):
             return 17
@@ -298,6 +301,14 @@ def m3_worker(candidate, monkeypatch):
         def _start_weight_update(self, is_draft):
             self._weight_update_active = True
             self._weight_update_is_draft = is_draft
+
+        def update_weights(self, info):
+            if not self._weight_update_active:
+                raise RuntimeError("No active session")
+            if self.rank == info.get("fail_rank"):
+                self._weight_update_active = False
+                self.weight_transfer_engine.reset_weight_update_target()
+                raise ValueError("Receive failed")
 
         def finish_weight_update(self):
             self._weight_update_active = False
@@ -341,6 +352,7 @@ def m3_worker(candidate, monkeypatch):
     with torch.inference_mode():
         for layer in layers:
             layer.moe_config = candidate.moe
+            layer.expert_placement_strategy = "round_robin"
             kernel = SimpleNamespace(fused_experts=AiterUnquantizedExperts())
             layer.quant_method = SimpleNamespace(moe_kernel=kernel)
             layer.expert_map = torch.tensor([-1, 0, -1, 1]).as_subclass(DeviceMap)
@@ -354,6 +366,7 @@ def worker_pair(m3_worker, monkeypatch):
     """Run two Worker calls against a blocking CPU MIN with a bounded wait."""
     worker, layers = m3_worker
     peer = type(worker)()
+    peer.rank, worker.rank = 0, 1
     peer.device = worker.device
     peer.vllm_config = worker.vllm_config
     peer.vllm_config.parallel_config.world_size = 2
@@ -361,9 +374,13 @@ def worker_pair(m3_worker, monkeypatch):
     peer.load_model()
 
     cpu = object()
-    world = SimpleNamespace(world_size=2, cpu_group=cpu)
+    thread = local()
+
+    def world():
+        return SimpleNamespace(world_size=2, cpu_group=cpu, rank_in_group=thread.rank)
+
     monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state",
-                        SimpleNamespace(get_world_group=lambda: world))
+                        SimpleNamespace(get_world_group=world))
     votes = []
 
     def reduce_votes():
@@ -383,12 +400,137 @@ def worker_pair(m3_worker, monkeypatch):
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
 
-    def run(method):
+    def run(method, *args):
+        def invoke(rank):
+            thread.rank = rank.rank
+            return getattr(rank, method)(*args)
+
         with ThreadPoolExecutor(2) as pool:
-            calls = [pool.submit(getattr(rank, method)) for rank in (peer, worker)]
+            calls = [pool.submit(invoke, rank) for rank in (peer, worker)]
             return [call.exception() for call in calls]
 
     return peer, worker, layers, run
+
+
+@pytest.mark.parametrize("fail_rank", [0, 1, None])
+def test_mp_error_drains_every_reply_before_retry(worker_pair, fail_rank):
+    peer, worker, _, run = worker_pair
+    worker.vllm_config.parallel_config.enable_fault_tolerance = False
+    queues = [[], []]
+
+    def rpc(method, *args):
+        # Core v0.33 MP stops at the first failure in rank-ordered FIFOs.
+        for queue, error in zip(queues, run(method, *args)):
+            queue.append(error)
+        for queue in queues:
+            error = queue.pop(0)
+            if error is not None:
+                raise error
+
+    for rank in (peer, worker):
+        if fail_rank is None or rank.rank == fail_rank:
+            rank.weight_transfer_engine = None
+    with pytest.raises(RuntimeError, match="not configured|another rank"):
+        rpc("_start_weight_update")
+    assert queues == [[], []]
+    assert not peer._weight_update_active and not worker._weight_update_active
+    assert peer.execute_model(None) == worker.execute_model(None) == "dispatched"
+    rpc("load_model")
+    rpc("_start_weight_update")
+    rpc("update_weights", {})
+    rpc("finish_weight_update")
+    assert queues == [[], []]
+    assert peer.execute_model(None) == worker.execute_model(None) == "dispatched"
+
+
+@pytest.mark.parametrize("fail_rank", [0, 1])
+def test_mp_recovery_retires_interrupted_transfer_on_every_rank(worker_pair, fail_rank):
+    peer, worker, _, run = worker_pair
+    worker.vllm_config.parallel_config.enable_fault_tolerance = False
+    events = []
+    for rank in (peer, worker):
+        engine = rank.weight_transfer_engine
+        engine.reset_weight_update_target = lambda r=rank.rank: events.append((r, "reset"))
+        engine.shutdown = lambda r=rank.rank: events.append((r, "shutdown"))
+    assert run("_start_weight_update") == [None, None]
+    first, last = run("update_weights", {"fail_rank": fail_rank})
+    assert first is None and isinstance(last, (ValueError, RuntimeError))
+    assert worker._m3_update_incomplete and peer._m3_update_incomplete
+    # No more receives or commits on the peer that is still active in Core.
+    assert "update incomplete" in str(run("update_weights", {})[-1])
+    assert "update incomplete" in str(run("finish_weight_update")[-1])
+    assert (peer if fail_rank == 1 else worker)._weight_update_active
+    assert run("load_model") == [None, None]
+    for rank in (peer, worker):
+        assert not rank._weight_update_active and not rank._weight_update_is_draft
+        assert rank._ple_update is None
+        assert [e for r, e in events if r == rank.rank] == ["reset", "shutdown"]
+        assert rank.execute_model(None) == "dispatched"
+    first, last = run("update_weights", {})
+    assert first is None and "No active session" in str(last)
+    assert run("_start_weight_update") == [None, None]
+    assert run("update_weights", {}) == [None, None]
+    assert run("finish_weight_update") == [None, None]
+
+
+def test_full_load_aborts_old_hook_before_replacing_engine(m3_worker):
+    worker, _ = m3_worker
+    events = []
+    engine = worker.weight_transfer_engine
+    engine.model = SimpleNamespace(_hcu_ple_weight_update=events.append)
+    engine.reset_weight_update_target = lambda: events.append("reset")
+    engine.shutdown = lambda: events.append("shutdown")
+    worker._start_weight_update()
+    worker.load_model()
+    assert events == ["start", "abort", "reset", "shutdown"]
+    assert worker.weight_transfer_engine is not engine
+    assert worker._ple_update is None and not worker._weight_update_active
+
+
+def test_mp_cleanup_failure_keeps_all_ranks_blocked(worker_pair):
+    peer, worker, _, run = worker_pair
+    worker.vllm_config.parallel_config.enable_fault_tolerance = False
+
+    def refuse():
+        raise RuntimeError("old transfer still running")
+
+    peer.weight_transfer_engine.shutdown = refuse
+    first, last = run("load_model")
+    assert first is None and "another rank" in str(last)
+    assert worker._m3_update_incomplete and peer._m3_update_incomplete
+    peer.weight_transfer_engine.shutdown = lambda: None
+    assert run("load_model") == [None, None]
+
+
+@pytest.mark.parametrize("strategy", ["linear", "round_robin"])
+@pytest.mark.parametrize("experts", [256, 259])
+def test_ep8_checks_actual_owner_and_local_slot_order(bridge, strategy, experts):
+    m3, _ = bridge
+    for rank in range(8):
+        if strategy == "linear":
+            owned = torch.tensor_split(torch.arange(experts), 8)[rank]
+        else:
+            owned = torch.arange(rank, experts, 8)
+        table = torch.full((experts + 1,), -1, dtype=torch.int32)
+        table[owned] = torch.arange(len(owned), dtype=table.dtype)
+        m3._canonical_map(table, experts, len(owned), placement=(rank, 8, strategy))
+        with pytest.raises(ValueError, match="placement"):
+            m3._canonical_map(table, experts, len(owned), placement=((rank + 1) % 8, 8, strategy))
+        table[owned[:2]] = torch.tensor([1, 0], dtype=table.dtype)
+        with pytest.raises(ValueError, match="placement"):
+            m3._canonical_map(table, experts, len(owned), placement=(rank, 8, strategy))
+
+
+def test_mp_wrong_owner_is_not_published(worker_pair, candidate):
+    peer, worker, layers, run = worker_pair
+    worker.vllm_config.parallel_config.enable_fault_tolerance = False
+    snapshot = candidate.m3._LAYER_MAPS[layers[0]]
+    with torch.inference_mode():
+        layers[0].expert_map.copy_(torch.tensor([0, -1, 1, -1]))
+    first, last = run("reload_weights")
+    assert first is None and "placement" in str(last)
+    assert snapshot.tolist() == [-1, 0, -1, 1]
+    assert worker._m3_update_incomplete and peer._m3_update_incomplete
 
 
 @pytest.mark.parametrize("method", ["load_model", "reload_weights", "finish_weight_update"])
@@ -487,8 +629,10 @@ def test_invalid_late_layer_preserves_all_maps_and_blocks_dispatch(
         worker._start_weight_update()
         with pytest.raises(RuntimeError, match="update incomplete"):
             worker.execute_model(None)
+    for layer in layers:
+        layer.expert_placement_strategy = "linear"
     with torch.inference_mode():
-        layers[0].expert_map.copy_(torch.tensor([0, -1, 1, -1]))
+        layers[0].expert_map.copy_(torch.tensor([-1, -1, 0, 1]))
         layers[1].expert_map.copy_(torch.tensor([0, 1, 0, 1]))
     with pytest.raises(ValueError, match="expert mask"):
         (worker.finish_weight_update if transfer else worker.reload_weights)()
@@ -501,7 +645,7 @@ def test_invalid_late_layer_preserves_all_maps_and_blocks_dispatch(
         layers[1].expert_map.copy_(layers[0].expert_map)
     worker.load_model()
     assert worker.execute_model(None) == "dispatched"
-    assert all(table.tolist() == [0, -1, 1, -1] for table in maps)
+    assert all(table.tolist() == [-1, -1, 0, 1] for table in maps)
     assert worker.reload_weights() == 17
 
 
@@ -524,14 +668,15 @@ def test_publication_error_cannot_resume_graph_dispatch(candidate, m3_worker, mo
 def test_draft_update_leaves_target_maps_untouched(candidate, m3_worker):
     worker, layers = m3_worker
     snapshot = candidate.m3._LAYER_MAPS[layers[0]]
+    layers[0].expert_placement_strategy = "linear"
     with torch.inference_mode():
-        layers[0].expert_map.copy_(torch.tensor([0, -1, 1, -1]))
+        layers[0].expert_map.copy_(torch.tensor([-1, -1, 0, 1]))
     worker._start_weight_update(is_draft=True)
     worker.finish_weight_update()
     assert snapshot.tolist() == [-1, 0, -1, 1]
     worker._start_weight_update()
     worker.finish_weight_update()
-    assert snapshot.tolist() == [0, -1, 1, -1]
+    assert snapshot.tolist() == [-1, -1, 0, 1]
     assert worker.execute_model(None) == "dispatched"
 
 

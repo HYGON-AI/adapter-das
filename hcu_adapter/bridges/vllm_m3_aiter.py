@@ -3,7 +3,6 @@
 
 """M3 W16A16 candidate using the 028 public aiter.moe API, raw Triton layout."""
 
-from contextlib import contextmanager
 import logging
 import os
 from weakref import WeakKeyDictionary, ref
@@ -82,7 +81,25 @@ def _publish_map(mapping, key, version, layer, table, snapshot):
     return table
 
 
-def _canonical_map(mapping, global_experts, local_experts, *, layer=None, pending=None):
+def _check_placement(entries, rank, size, strategy):
+    """Check both ownership and slot order against Core's effective placement."""
+    if not 0 <= rank < size:
+        raise ValueError("M3 AITER EP rank is outside its expert group")
+    if strategy == "linear":
+        count, extra = divmod(len(entries), size)
+        start = rank * count + min(rank, extra)
+        owned = range(start, start + count + (rank < extra))
+    elif strategy == "round_robin":
+        owned = range(rank, len(entries), size)
+    else:
+        raise ValueError(f"Unsupported M3 AITER expert placement: {strategy}")
+    actual = [(expert, slot) for expert, slot in enumerate(entries) if slot != -1]
+    if actual != [(expert, slot) for slot, expert in enumerate(owned)]:
+        raise ValueError(f"M3 AITER expert map disagrees with {strategy} placement on EP rank {rank}")
+
+
+def _canonical_map(mapping, global_experts, local_experts, *, layer=None, pending=None,
+                   placement=None):
     """Check the static EP assignment before capture, not once per token."""
     if mapping is None:
         raise ValueError("M3 AITER EP requires an explicit expert map")
@@ -110,12 +127,15 @@ def _canonical_map(mapping, global_experts, local_experts, *, layer=None, pendin
 
     # Ignore the optional padding sentinel. A 0/1 ownership mask can have
     # either length too, but cannot cover every local slot exactly once in EP.
-    slots = sorted(slot for slot in table.tolist() if slot != -1)
+    entries = table.tolist()
+    slots = sorted(slot for slot in entries if slot != -1)
     if slots != list(range(local_experts)):
         raise ValueError(
             "M3 AITER requires a canonical global-to-local expert map, not an expert mask: "
             "each local slot must occur once and nonlocal entries must be -1"
         )
+    if placement is not None:
+        _check_placement(entries, *placement)
     if mapping.is_cuda:
         snapshot = _LAYER_MAPS.get(layer) if layer is not None else None
         if snapshot is None and cached is not None:
@@ -139,35 +159,57 @@ def requires_ep_maps(config):
     )
 
 
-@contextmanager
-def update_stage(config, *, enabled):
-    """Require all workers in the update RPC to succeed before proceeding."""
-    if not enabled or config.parallel_config.world_size == 1:
-        yield
-        return
+class UpdateStage:
+    """Vote on an all-worker update RPC. Only commit if succeeded is true."""
 
-    from vllm.distributed.parallel_state import get_world_group
+    def __init__(self, config, *, enabled):
+        self.succeeded = False
+        self.group = None
+        if not enabled or config.parallel_config.world_size == 1:
+            return
+        from vllm.distributed.parallel_state import get_world_group
 
-    # The supported M3 AITER topology has DP=PCP=1. Never wait on a rank
-    # belonging to a different executor, which may not receive this RPC.
-    group = get_world_group()
-    if group.world_size != config.parallel_config.world_size or group.cpu_group is None:
-        raise RuntimeError("M3 AITER EP update requires the executor's CPU group")
+        # M3 AITER has DP=PCP=1. Never wait on a different executor's ranks.
+        parallel = config.parallel_config
+        group = get_world_group()
+        if group.world_size != parallel.world_size or group.cpu_group is None:
+            raise RuntimeError("M3 AITER EP update requires the executor's CPU group")
+        self.group = group
+        self.ordered_replies = (
+            parallel.distributed_executor_backend == "mp" and not parallel.enable_fault_tolerance
+        )
 
-    succeeded = False
-    try:
-        yield
-        succeeded = True
-    finally:
-        # A local exception must also vote. Use the CPU group even after a
-        # failed device copy, and keep the original error on the failing rank.
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, error, traceback):
+        group = self.group
+        if group is None:
+            self.succeeded = exc_type is None
+            return False
+        rank = group.rank_in_group
+        # The minimum identifies a failing worker without serializing errors.
         with torch.inference_mode(False):
-            vote = torch.tensor([int(succeeded)], device="cpu", dtype=torch.int32)
+            vote = torch.tensor([rank if exc_type else group.world_size],
+                                device="cpu", dtype=torch.int32)
             torch.distributed.all_reduce(
                 vote, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group,
             )
-        if succeeded and not vote.item():
-            raise RuntimeError("M3 AITER EP weight update failed on another rank")
+        failed_rank = vote.item()
+        self.succeeded = failed_rank == group.world_size
+        if self.succeeded:
+            return False
+        # v0.33 MP reads all-worker responses in rank order and stops at the
+        # first error. Report failure on the final queue so no stale reply is
+        # consumed by the next RPC. Every rank still rejects the same stage.
+        if self.ordered_replies and rank != group.world_size - 1:
+            if isinstance(error, Exception):
+                logging.getLogger(__name__).exception("M3 weight update failed on rank %d", rank)
+                return True
+            return False
+        if exc_type is None:
+            raise RuntimeError(f"M3 AITER EP weight update failed on another rank ({failed_rank})")
+        return False
 
 
 def validate_loaded_expert_maps(worker):
@@ -198,8 +240,10 @@ def validate_loaded_expert_maps(worker):
                 "M3 AITER EP requires Core to honor consumes_expert_mask=False "
                 "on AiterUnquantizedExperts"
             )
+        parallel = m.moe_parallel_config
+        placement = (parallel.ep_rank, parallel.ep_size, layer.expert_placement_strategy)
         _canonical_map(layer.expert_map, m.num_experts, m.num_local_experts,
-                       layer=layer, pending=pending)
+                       layer=layer, pending=pending, placement=placement)
     for update in pending:
         _publish_map(*update)
 

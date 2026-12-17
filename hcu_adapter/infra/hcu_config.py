@@ -933,6 +933,8 @@ BACKEND_CATALOG = {
         "var": "HCU_LINEAR_ATTN_GDN_VERIFY",
         "summary": "SGLang GDN MTP target verification",
         "backends": {
+            "aiter_hip": {"status": "experimental",
+                          "note": "Opt-in packed H8/HV24 or H16/HV48 BF16 draft4 on gfx936/gfx938"},
             "auto": {"status": "production",
                      "note": "default policy: qualified DTK2610 stack, BF16 packed "
                              "H8/HV24, FP32 state/snapshots, gfx936/gfx938, no fixed batch ceiling, draft4 -> AITER; "

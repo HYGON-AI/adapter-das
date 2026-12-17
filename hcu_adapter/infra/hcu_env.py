@@ -647,8 +647,8 @@ REGISTRY = {
     "HCU_LINEAR_ATTN_GDN_VERIFY": {
         "env": "HCU_LINEAR_ATTN_GDN_VERIFY", "default": "auto",
         "about": "GDN target_verify: auto=qualified gfx936/DTK2610 build and packed "
-                 "BF16 H8/HV24 N<=18/draft4 with FP32 state/snapshots -> AITER; "
-                 "others upstream. triton=upstream rollback, aiter=manual provider. "
+                 "BF16 H8/HV24 draft4 with FP32 state/snapshots -> AITER; "
+                 "others upstream. triton=upstream rollback, aiter=manual provider, aiter_hip=native HIP draft4. "
                  "Independent of prefill/packed decode; startup/capture policy",
     },
     "HCU_DSA_PRESHUFFLE": {

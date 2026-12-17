@@ -48,6 +48,67 @@ _BOUND = {}
 # JIT entries below govern transformations of adapter-owned compiler inputs.
 # They do not authorize writing to the community source tree.
 TEXT_PATCH_ALLOWLIST = {
+    # elementwise/grouped_gemma_rmsnorm.cuh + hc_combine*.cuh + rmsnorm.cuh:
+    # the whole elementwise JIT family structured-binds fp32x2_t (HIP float2,
+    # anonymous union) — same ABI fact as rope.cuh / dot_product.cuh above,
+    # rewritten to .x/.y member reads. grouped_gemma aborts scheduler init
+    # before weights load; hc_combine aborts decode CUDA-graph capture.
+    (
+        "rms_norm",
+        "      const auto [x, y] = cast<fp32x2_t>(input_vec[j][i]);",
+    ),
+    (
+        "rms_norm",
+        "      const auto [ix, iy] = cast<fp32x2_t>(input_vec[j][i]);",
+    ),
+    (
+        "rms_norm",
+        "      const auto [wx, wy] = cast<fp32x2_t>(weight_vec[j][i]);",
+    ),
+    (
+        "rms_norm",
+        "        const auto [nx, ny] = cast<fp32x2_t>(n_vec[j][i]);",
+    ),
+    (
+        "rms_norm",
+        "      const auto [rx, ry] = cast<fp32x2_t>(r_vec[i]);",
+    ),
+    (
+        "rms_norm",
+        "    const auto [rx, ry] = cast<fp32x2_t>(residual_values[i]);",
+    ),
+    (
+        "rms_norm",
+        "    const auto [x, y] = cast<fp32x2_t>(combined[i]);",
+    ),
+    (
+        "rms_norm",
+        "      const auto [x, y] = cast<fp32x2_t>(combined[i]);",
+    ),
+    (
+        "rms_norm",
+        "    const auto [x, y] = cast<fp32x2_t>(input_first[j]);",
+    ),
+    (
+        "rms_norm",
+        "    const auto [x, y] = cast<fp32x2_t>(input_second[j]);",
+    ),
+    (
+        "rms_norm",
+        "    const auto [ix, iy] = cast<fp32x2_t>(input_first[j]);",
+    ),
+    (
+        "rms_norm",
+        "    const auto [ix, iy] = cast<fp32x2_t>(input_second[j]);",
+    ),
+    (
+        "rms_norm",
+        "    const auto [x, y] = cast<fp32x2_t>(input_vec[j]);",
+    ),
+    (
+        "rms_norm",
+        "    const auto [ix, iy] = cast<fp32x2_t>(input_vec[j]);",
+    ),
     ("per_token_quant", "#include <sgl_kernel/atomic.cuh>"),
     ("per_token_quant", "static_cast<DST_DTYPE>(value)"),
     ("per_token_quant", "math::FP8_E4M3_MAX"),

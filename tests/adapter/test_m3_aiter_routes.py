@@ -12,6 +12,7 @@ import torch
 
 @pytest.fixture
 def bridge(monkeypatch):
+    monkeypatch.delenv("HCU_DISABLE_OPS", raising=False)
     source = Path(__file__).resolve().parents[2] / "hcu_adapter/bridges/vllm_m3_aiter.py"
     specification = importlib.util.spec_from_file_location("m3_routes_under_test", source)
     module = importlib.util.module_from_spec(specification)
@@ -317,7 +318,67 @@ def test_m3_refuses_unsupported_quant_config(candidate, inputs, field, value):
 
 
 def test_m3_rejects_shuffled_weights_at_apply(candidate, inputs):
-    inputs["w1"].is_shuffled = True
+    class ShuffledWeight(torch.Tensor):
+        is_shuffled = True
+
+    inputs["w1"] = inputs["w1"].as_subclass(ShuffledWeight)
     with pytest.raises(ValueError, match="raw weight layout"):
         candidate.provider.apply(**inputs)
     assert not candidate.calls
+
+
+def test_m3_disable_rejects_startup_conversion_and_publication(candidate, inputs, monkeypatch):
+    from hcu_adapter.infra.kill_switch import SWITCHES
+
+    c = candidate
+    assert c.m3.OP == "vllm_minimax_m3_aiter" and c.m3.OP in SWITCHES
+    monkeypatch.setenv("HCU_DISABLE_OPS", "aiter_ar, VLLM_MINIMAX_M3_AITER")
+    monkeypatch.setattr(c.m3, "_OP", None)
+    monkeypatch.setattr(c.m3, "convert", lambda *_: pytest.fail("W13 interleaved"))
+    with pytest.raises(RuntimeError, match="--moe-backend triton"):
+        c.m3.configure(c.config)
+    supported, reason = c.provider.supports_config(c.moe)
+    assert not supported and "vllm_minimax_m3_aiter" in reason
+    with pytest.raises(ValueError, match="--moe-backend triton"):
+        c.provider.convert_weights(c.moe, inputs["w1"], inputs["w2"])
+    with pytest.raises(RuntimeError, match="--moe-backend triton"):
+        c.m3.prepare()
+    assert c.m3._OP is None and not c.calls
+    c.context.current = None
+    assert not c.m3.scoped()
+
+
+def test_m3_disable_is_independent_of_sparse_decode_and_other_aiter(candidate, monkeypatch):
+    from hcu_adapter.bridges import vllm_moe_aiter as provider
+
+    c = candidate
+    monkeypatch.setenv("HCU_DISABLE_OPS", "vllm_minimax_m3_sparse_decode")
+    c.m3.configure(c.config)
+    assert c.provider.supports_config(c.moe) == (True, None)
+    monkeypatch.setenv("HCU_DISABLE_OPS", c.m3.OP)
+    c.config.kernel_config.moe_backend = "triton"
+    c.m3.configure(c.config)
+    c.config.model_config.hf_config.model_type = "other"
+    c.config.kernel_config.moe_backend = "aiter"
+    c.m3.configure(c.config)
+    assert not c.m3.scoped()
+    assert c.provider.consumes_expert_mask(c.moe)
+
+    # The non-M3 EP4 path still needs the Core mask with an extra sentinel.
+    monkeypatch.setitem(sys.modules, "vllm._aiter_ops", SimpleNamespace(
+        rocm_aiter_ops=SimpleNamespace(is_fused_moe_enabled=lambda: True),
+    ))
+    queries = []
+    monkeypatch.setattr(provider, "_raw_layout_support",
+                        lambda *args: queries.append(args) or (True, None))
+    c.moe.moe_parallel_config.ep_size = 4
+    c.moe.moe_parallel_config.sp_size = 1
+    ep4 = SimpleNamespace(**(vars(c.moe) | dict(
+        activation="silu", swiglu_alpha=None, swiglu_beta=None, swiglu_limit=None,
+        num_experts=128, num_logical_experts=128, num_local_experts=32, experts_per_token=8,
+        hidden_dim=4096, hidden_dim_unpadded=4096, intermediate_size_per_partition=1536,
+        intermediate_size_per_partition_unpadded=1536,
+    )))
+    assert c.provider.consumes_expert_mask(ep4)
+    assert c.provider.supports_config(ep4) == (True, None)
+    assert queries[0][-1] == 129

@@ -9,6 +9,10 @@ from weakref import WeakValueDictionary
 
 import torch
 
+from hcu_adapter.infra.kill_switch import op_disabled
+
+OP = "vllm_minimax_m3_aiter"
+_DISABLED = f"M3 AITER MoE disabled by HCU_DISABLE_OPS={OP}. Restart with --moe-backend triton."
 _OP = None
 _SCOPE_PID = None
 _SCOPE_M3 = False
@@ -26,7 +30,12 @@ def _is_m3(config):
 def configure(config):
     global _SCOPE_PID, _SCOPE_M3
     _SCOPE_PID = os.getpid()
-    _SCOPE_M3 = _is_m3(config)
+    _SCOPE_M3 = False
+    if _is_m3(config):
+        # Both the controller and spawn workers run this before loading weights.
+        if config.kernel_config.moe_backend == "aiter" and op_disabled(OP):
+            raise RuntimeError(_DISABLED)
+        _SCOPE_M3 = True
 
 
 def scoped():
@@ -46,6 +55,8 @@ def matches(m):
 def support(m):
     if not scoped():
         return False, "M3 AITER candidate is model-scoped"
+    if op_disabled(OP):
+        return False, _DISABLED
     if (
         m.moe_backend != "aiter" or m.in_dtype != torch.bfloat16
         or m.swiglu_alpha != 1.702 or m.swiglu_beta != 1.0 or m.swiglu_limit != 7.0
@@ -131,6 +142,8 @@ def convert(w1, w2):
 
 def prepare():
     global _OP
+    if op_disabled(OP):
+        raise RuntimeError(_DISABLED)
     if _OP is not None:
         return
     from aiter.moe import aiter_moe, get_aiter_moe_config

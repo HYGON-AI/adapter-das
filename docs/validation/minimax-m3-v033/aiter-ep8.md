@@ -19,6 +19,14 @@ if policy is not None:
     self.consumes_expert_mask = policy(self.moe_config)
 ```
 
+## 隔离 M3 AITER MoE
+
+部署 EP8 前确认 Core 构建已包含上面的接口，单独安装 Adapter 无法补齐它。
+需要隔离 MoE 时，在启动前设置 `HCU_DISABLE_OPS=vllm_minimax_m3_aiter`，
+将下方命令改为 `--moe-backend triton`，重启控制进程和全部 worker。
+禁用后仍显式指定 `aiter` 会在 W13 交错前报错。已装载的权重和已捕获的 Graph
+不支持热切换。该开关独立于 `vllm_minimax_m3_sparse_decode` 和其他模型的 EP4 掩码路径。
+
 ## 启动命令
 
 ```bash

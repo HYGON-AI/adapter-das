@@ -543,6 +543,48 @@ def test_mp_full_reload_can_collectively_leave_ep(worker_pair):
     assert run("reload_weights") == [None, None]
 
 
+@pytest.mark.parametrize("failure", ["policy_rank_0", "policy_rank_1", "invalid_map"])
+def test_mp_reenter_ep_commits_together_after_full_reload(worker_pair, failure):
+    peer, worker, layers, run = worker_pair
+    ranks = (peer, worker)
+    worker.vllm_config.parallel_config.enable_fault_tolerance = False
+    peer.vllm_config = deepcopy(worker.vllm_config)
+    configs = [rank.vllm_config.model_config.hf_config for rank in ranks]
+    for hf in configs:
+        hf.model_type = "other"
+    assert run("load_model") == [None, None]
+    engines = [rank.weight_transfer_engine for rank in ranks]
+    for hf in configs:
+        hf.model_type = "minimax_m3_vl"
+    if failure == "invalid_map":
+        with torch.inference_mode():
+            layers[-1].expert_map.copy_(torch.tensor([0, 1, 0, 1]))
+        first, last = run("load_model")
+        assert first is None and "expert mask" in str(last)
+        with torch.inference_mode():
+            layers[-1].expert_map.copy_(layers[0].expert_map)
+    else:
+        architectures = configs[0 if failure == "policy_rank_0" else 1].architectures
+        architectures.append("AlternateArchitecture")
+        first, last = run("load_model")
+        assert first is None and "disagree" in str(last)
+        assert all(rank.weight_transfer_engine is engine for rank, engine in zip(ranks, engines))
+        architectures.pop()
+
+    for rank in ranks:
+        assert not rank._m3_ep_loaded
+        with pytest.raises(RuntimeError, match="update incomplete"):
+            rank.execute_model(None)
+    for method, args in (("reload_weights", ()), ("update_weights", ({},)),
+                         ("finish_weight_update", ())):
+        first, last = run(method, *args)
+        assert first is None and "update incomplete" in str(last)
+    assert run("load_model") == [None, None]
+    assert all(rank._m3_ep_loaded for rank in ranks)
+    assert run("reload_weights") == [None, None]
+    assert peer.execute_model(None) == worker.execute_model(None) == "dispatched"
+
+
 def test_full_load_aborts_old_hook_before_replacing_engine(m3_worker):
     worker, _ = m3_worker
     events = []

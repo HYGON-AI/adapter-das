@@ -154,13 +154,39 @@ _DIFFUSION_PATCHES = (
 )
 
 
+# SGLang 1.0 already handles HIP shuffles and device selection. Both the
+# warp and half-warp paths still unpack float2, an anonymous union on HIP.
+_DIFFUSION_V1_PATCHES = _DIFFUSION_PATCHES[:2] + (
+    (
+        "const auto [x0, x1] = cast<fp32x2_t>(vec[j]);",
+        "const auto xy = cast<fp32x2_t>(vec[j]);\n"
+        "        const auto x0 = xy.x, x1 = xy.y;",
+        1,
+    ),
+    (
+        "\n        const auto [w0, w1] = cast<fp32x2_t>(weight_vec[j]);",
+        "\n        const auto weights = cast<fp32x2_t>(weight_vec[j]);\n"
+        "        const auto w0 = weights.x, w1 = weights.y;",
+        1,
+    ),
+)
+
+
 def _apply_diffusion(csrc, register):
     path = csrc / _DIFFUSION_SOURCE
     if not path.exists():
         return 0
     original = path.read_text(encoding="utf-8")
+    patches = _DIFFUSION_PATCHES
+    if original.count("device.set_options<kDLGPU>();") == 3 and all(
+        s in original for s in (
+            "shfl_idx32(kActiveMask, partner_bits, partner_lane)",
+            "shfl_idx32(kActiveMask, elems[i], partner_lane)",
+        )
+    ):
+        patches = _DIFFUSION_V1_PATCHES
     if not all(
-        original.count(needle) == count for needle, _, count in _DIFFUSION_PATCHES
+        original.count(needle) == count for needle, _, count in patches
     ):
         return 0
 
@@ -168,7 +194,7 @@ def _apply_diffusion(csrc, register):
     from hcu_adapter.infra.registry import MECH_TEXT
 
     text = original
-    for needle, replacement, _ in _DIFFUSION_PATCHES:
+    for needle, replacement, _ in patches:
         text = text.replace(needle, replacement)
     atomic_write(path, text)
     register(
@@ -176,9 +202,9 @@ def _apply_diffusion(csrc, register):
         "diffusion-qknorm-hipcc-portability",
         target=f"text:sglang/kernels/jit/csrc/{_DIFFUSION_SOURCE}",
         mechanism=MECH_TEXT,
-        detail=_DIFFUSION_PATCHES[0][0],
+        detail=patches[0][0],
     )
-    return sum(count for _, _, count in _DIFFUSION_PATCHES)
+    return sum(count for _, _, count in patches)
 
 
 # shim appended to rope.cuh: mask-form syncwarp for HIP; identity on CUDA

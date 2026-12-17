@@ -124,6 +124,35 @@ def test_diffusion_qknorm_rope_hip_portability_is_staged(tmp_path):
     assert any(relative_path in record["target"] for _, record in manifest["records"])
 
 
+def test_diffusion_qknorm_rope_v1_keeps_native_hip_shuffles(tmp_path):
+    from hcu_adapter.features.jit import jit_rope
+
+    root = tmp_path / "community" / "jit"
+    root.mkdir(parents=True)
+    _synthetic(root)
+    relative = "csrc/diffusion/qknorm_rope.cuh"
+    source = root / relative
+    source.parent.mkdir()
+    original = """
+      const auto [x0, x1] = cast<fp32x2_t>(input_vec[j]);
+      const auto [w0, w1] = cast<fp32x2_t>(weight_vec[j]);
+        const auto [x0, x1] = cast<fp32x2_t>(vec[j]);
+        const auto [w0, w1] = cast<fp32x2_t>(weight_vec[j]);
+    shfl_idx32(kActiveMask, partner_bits, partner_lane);
+    shfl_idx32(kActiveMask, elems[i], partner_lane);
+    """ + "device.set_options<kDLGPU>();\n" * 3
+    source.write_text(original)
+    bundle, manifest = bridge.prepare(root, tmp_path / "cache")
+    staged = (bundle / relative).read_text()
+    assert source.read_text() == original
+    assert "const auto [" not in staged
+    assert staged.count("x0 = xy.x, x1 = xy.y") == 2
+    assert staged.count("w0 = weights.x, w1 = weights.y") == 2
+    assert staged.count("shfl_idx32(") == 2
+    assert staged.count("device.set_options<kDLGPU>();") == 3
+    assert any(relative in record["target"] for _, record in manifest["records"])
+
+
 def test_dsv4_q_rope_takes_the_order_triton_emits_on_hcu(tmp_path):
     """kBatchedRopeOrder: the batched Triton kernel it replaces rounds both products."""
     from hcu_adapter.features.jit import jit_dpskmeta

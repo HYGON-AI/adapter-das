@@ -23,8 +23,9 @@ if policy is not None:
 
 部署 EP8 前确认 Core 构建已包含上面的接口，单独安装 Adapter 无法补齐它。
 静态 EP 在加载时保存已校验的专家编号表副本。原地改写 Core 的推理张量不会直接改变
-已捕获的路由。重新加载权重或完成目标模型的权重更新后，Adapter 会重新校验映射，
-并将有效编号复制到原设备地址。映射布局发生变化时需要重新加载模型并捕获 Graph。
+已捕获的路由。重新加载权重或完成目标模型的权重更新后，Adapter 会先校验所有层，
+全部通过后再将编号复制到原设备地址。更新期间和失败后，Worker 拒绝 Eager 和 Graph
+推理。更新失败时请完整重新加载模型或重启 Worker，重新捕获 Graph 后再恢复服务。
 
 需要隔离 MoE 时，在启动前设置 `HCU_DISABLE_OPS=vllm_minimax_m3_aiter`，
 将下方命令改为 `--moe-backend triton`，重启控制进程和全部 worker。

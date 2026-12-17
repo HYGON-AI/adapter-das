@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
+from contextlib import nullcontext
 import importlib.util
 from pathlib import Path
 import sys
@@ -264,6 +265,139 @@ def test_loaded_ep_checks_core_policy_and_actual_map(candidate, monkeypatch):
     layer.expert_map = torch.tensor([0, 1, 0, 1, 0])
     with pytest.raises(ValueError, match="expert mask"):
         validate(worker)
+
+
+@pytest.fixture
+def m3_worker(candidate, monkeypatch):
+    """Run the Adapter Worker with two device-map doubles and a minimal Core."""
+    class RoutedExperts(torch.nn.Module):
+        pass
+
+    class AiterUnquantizedExperts:
+        consumes_expert_mask = False
+
+    class DeviceMap(torch.Tensor):
+        is_cuda = True
+
+    class CoreWorker:
+        weight_transfer_engine = SimpleNamespace(model=None)
+
+        def load_model(self, **kwargs):
+            pass
+
+        def reload_weights(self, **kwargs):
+            return 17
+
+        def _start_weight_update(self, is_draft):
+            self._weight_update_is_draft = is_draft
+
+        def finish_weight_update(self):
+            pass
+
+        def execute_model(self, _):
+            return "dispatched"
+
+        sample_tokens = execute_model
+
+        def execute_dummy_batch(self):
+            pass
+
+    def stub(name, **attrs):
+        monkeypatch.setitem(sys.modules, name, SimpleNamespace(**attrs))
+
+    def noop(*args, **kwargs):
+        pass
+
+    path = "vllm.model_executor.layers.fused_moe"
+    stub(path, RoutedExperts=RoutedExperts)
+    stub(path + ".experts.rocm_aiter_moe", AiterUnquantizedExperts=AiterUnquantizedExperts)
+    stub("vllm.v1.worker.gpu_worker", Worker=CoreWorker)
+    stub("hcu_adapter.bridges.vllm_mhc", check_graph_providers=noop,
+         prepare_weight_mutation=noop, finish_weight_mutation=noop)
+    stub("hcu_adapter.bridges.vllm_model_load", dispatch_model_mutation=noop,
+         dispatch_post_model_load=noop)
+    stub("hcu_adapter.features.dsv41.v41_fp8_indexer", check_graph_fp4_provider=noop)
+    stub("hcu_adapter.bridges.vllm_flashmla_decode", qualify_after_model_load=noop)
+    monkeypatch.setattr(sys.modules["vllm.config"], "set_current_vllm_config", nullcontext, raising=False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    source = Path(candidate.m3.__file__).with_name("vllm_worker.py")
+    spec = importlib.util.spec_from_file_location("m3_worker_under_test", source)
+    worker_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(worker_module)
+    worker_module._check_optimized_owners = noop
+    worker = worker_module.Worker()
+    worker.device = "cpu"
+    worker.vllm_config = candidate.config
+    worker.vllm_config.model_config.enforce_eager = False
+    layers = [RoutedExperts(), RoutedExperts()]
+    with torch.inference_mode():
+        for layer in layers:
+            layer.moe_config = candidate.moe
+            kernel = SimpleNamespace(fused_experts=AiterUnquantizedExperts())
+            layer.quant_method = SimpleNamespace(moe_kernel=kernel)
+            layer.expert_map = torch.tensor([-1, 0, -1, 1]).as_subclass(DeviceMap)
+    worker.model_runner = SimpleNamespace(get_model=lambda: SimpleNamespace(modules=lambda: layers))
+    worker.load_model()
+    return worker, layers
+
+
+@pytest.mark.parametrize("transfer", [False, True])
+@pytest.mark.parametrize("eager", [False, True])
+def test_invalid_late_layer_preserves_all_maps_and_blocks_dispatch(
+        candidate, m3_worker, transfer, eager):
+    worker, layers = m3_worker
+    worker.vllm_config.model_config.enforce_eager = eager
+    maps = [candidate.m3._LAYER_MAPS[layer] for layer in layers]
+    if transfer:
+        worker._start_weight_update()
+        with pytest.raises(RuntimeError, match="update incomplete"):
+            worker.execute_model(None)
+    with torch.inference_mode():
+        layers[0].expert_map.copy_(torch.tensor([0, -1, 1, -1]))
+        layers[1].expert_map.copy_(torch.tensor([0, 1, 0, 1]))
+    with pytest.raises(ValueError, match="expert mask"):
+        (worker.finish_weight_update if transfer else worker.reload_weights)()
+    assert all(table.tolist() == [-1, 0, -1, 1] for table in maps)
+    for dispatch in (lambda: worker.execute_model(None), lambda: worker.sample_tokens(None),
+                     worker.execute_dummy_batch, worker.reload_weights):
+        with pytest.raises(RuntimeError, match="update incomplete"):
+            dispatch()
+    with torch.inference_mode():
+        layers[1].expert_map.copy_(layers[0].expert_map)
+    worker.load_model()
+    assert worker.execute_model(None) == "dispatched"
+    assert all(table.tolist() == [0, -1, 1, -1] for table in maps)
+    assert worker.reload_weights() == 17
+
+
+def test_publication_error_cannot_resume_graph_dispatch(candidate, m3_worker, monkeypatch):
+    worker, layers = m3_worker
+    publish = candidate.m3._publish_map
+
+    def fail_second(mapping, key, version, layer, table, snapshot):
+        if layer is layers[1]:
+            raise RuntimeError("device copy failed")
+        return publish(mapping, key, version, layer, table, snapshot)
+
+    monkeypatch.setattr(candidate.m3, "_publish_map", fail_second)
+    with pytest.raises(RuntimeError, match="device copy failed"):
+        worker.reload_weights()
+    with pytest.raises(RuntimeError, match="update incomplete"):
+        worker.execute_model(None)
+
+
+def test_draft_update_leaves_target_maps_untouched(candidate, m3_worker):
+    worker, layers = m3_worker
+    snapshot = candidate.m3._LAYER_MAPS[layers[0]]
+    with torch.inference_mode():
+        layers[0].expert_map.copy_(torch.tensor([0, -1, 1, -1]))
+    worker._start_weight_update(is_draft=True)
+    worker.finish_weight_update()
+    assert snapshot.tolist() == [-1, 0, -1, 1]
+    worker._start_weight_update()
+    worker.finish_weight_update()
+    assert snapshot.tolist() == [0, -1, 1, -1]
+    assert worker.execute_model(None) == "dispatched"
 
 
 @pytest.mark.parametrize("field", ["model_type", "architectures"])

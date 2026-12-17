@@ -30,6 +30,15 @@ def _check_optimized_owners():
 
 
 class Worker(OfficialWorker):
+    _m3_update_incomplete = False
+
+    def _require_m3_ready(self):
+        if self._m3_update_incomplete:
+            raise RuntimeError(
+                "M3 AITER EP weight update incomplete. Finish the active update "
+                "or reload the full model after a failure."
+            )
+
     def init_device(self):
         if self.vllm_config.model_config.enable_sleep_mode:
             from hcu_adapter.bridges.vllm_sleep import install
@@ -63,6 +72,7 @@ class Worker(OfficialWorker):
         vllm_m3_aiter.configure(self.vllm_config)
         with set_current_vllm_config(self.vllm_config):
             _check_optimized_owners()
+        self._m3_update_incomplete = vllm_m3_aiter.requires_ep_maps(self.vllm_config)
         super().load_model(load_dummy_weights=load_dummy_weights)
         with set_current_vllm_config(self.vllm_config):
             _check_optimized_owners()
@@ -71,8 +81,11 @@ class Worker(OfficialWorker):
             from hcu_adapter.bridges.vllm_flashmla_decode import qualify_after_model_load
 
             qualify_after_model_load(self.vllm_config, self.device)
+        self._m3_update_incomplete = False
 
     def _check_graph_dispatch(self) -> None:
+        # A failed RPC can leave this worker alive with partially updated weights.
+        self._require_m3_ready()
         if not self.vllm_config.model_config.enforce_eager:
             check_graph_providers()
             check_graph_fp4_provider()
@@ -92,18 +105,24 @@ class Worker(OfficialWorker):
     def reload_weights(self, *args, **kwargs) -> None:
         from hcu_adapter.bridges import vllm_m3_aiter
 
+        self._require_m3_ready()
         with set_current_vllm_config(self.vllm_config):
             _check_optimized_owners()
             dispatch_model_mutation(self, operation="reload_weights", role="target")
             prepare_weight_mutation(self.vllm_config)
+            self._m3_update_incomplete = vllm_m3_aiter.requires_ep_maps(self.vllm_config)
             try:
                 result = super().reload_weights(*args, **kwargs)
-                vllm_m3_aiter.validate_loaded_expert_maps(self)
-                return result
             finally:
                 finish_weight_mutation(self.vllm_config)
+            vllm_m3_aiter.validate_loaded_expert_maps(self)
+            self._m3_update_incomplete = False
+            return result
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
+        from hcu_adapter.bridges import vllm_m3_aiter
+
+        self._require_m3_ready()
         with set_current_vllm_config(self.vllm_config):
             _check_optimized_owners()
             dispatch_model_mutation(
@@ -111,6 +130,9 @@ class Worker(OfficialWorker):
                 role="draft" if is_draft else "target",
             )
             prepare_weight_mutation(self.vllm_config)
+            self._m3_update_incomplete = (
+                not is_draft and vllm_m3_aiter.requires_ep_maps(self.vllm_config)
+            )
             super()._start_weight_update(is_draft=is_draft)
             # Core has selected the target (possibly draft) and set up reload.
             # Keep its bound hook: Core resets engine.model on errors and finish.
@@ -171,3 +193,4 @@ class Worker(OfficialWorker):
                 finish_weight_mutation(self.vllm_config)
             if not is_draft:
                 vllm_m3_aiter.validate_loaded_expert_maps(self)
+                self._m3_update_incomplete = False

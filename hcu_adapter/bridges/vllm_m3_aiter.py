@@ -68,7 +68,20 @@ def support(m):
     return True, None
 
 
-def _canonical_map(mapping, global_experts, local_experts, *, layer=None):
+def _publish_map(mapping, key, version, layer, table, snapshot):
+    if snapshot is not None:
+        # Captured Graphs must keep their original device addresses.
+        with torch.inference_mode():
+            snapshot.copy_(table)
+        table = snapshot
+    if layer is not None:
+        _LAYER_MAPS[layer] = table
+    owner = ref(mapping, lambda _: _CHECKED_MAPS.pop(key, None))
+    _CHECKED_MAPS[key] = (owner, version, table)
+    return table
+
+
+def _canonical_map(mapping, global_experts, local_experts, *, layer=None, pending=None):
     """Check the static EP assignment before capture, not once per token."""
     if mapping is None:
         raise ValueError("M3 AITER EP requires an explicit expert map")
@@ -103,8 +116,6 @@ def _canonical_map(mapping, global_experts, local_experts, *, layer=None):
             "each local slot must occur once and nonlocal entries must be -1"
         )
     if mapping.is_cuda:
-        # Revalidate at every layer load, including replacement of the source
-        # tensor. Keep the original device address used by captured Graphs.
         snapshot = _LAYER_MAPS.get(layer) if layer is not None else None
         if snapshot is None and cached is not None:
             snapshot = cached[2]
@@ -112,24 +123,24 @@ def _canonical_map(mapping, global_experts, local_experts, *, layer=None):
             if (snapshot.shape != table.shape or snapshot.dtype != table.dtype
                     or snapshot.device != table.device):
                 raise RuntimeError("M3 AITER expert map layout changed; recapture the Graph")
-            with torch.inference_mode():
-                snapshot.copy_(table)
-            table = snapshot
-        if layer is not None:
-            _LAYER_MAPS[layer] = table
-        owner = ref(mapping, lambda _: _CHECKED_MAPS.pop(key, None))
-        _CHECKED_MAPS[key] = (owner, version, table)
+        update = (mapping, key, version, layer, table, snapshot)
+        if pending is None:
+            return _publish_map(*update)
+        pending.append(update)
     return table
+
+
+def requires_ep_maps(config):
+    return (
+        _is_m3(config)
+        and config.kernel_config.moe_backend == "aiter"
+        and config.parallel_config.enable_expert_parallel
+    )
 
 
 def validate_loaded_expert_maps(worker):
     """Verify Core's effective policy and the map exposed by each EP layer."""
-    config = worker.vllm_config
-    if (
-        not _is_m3(config)
-        or config.kernel_config.moe_backend != "aiter"
-        or not config.parallel_config.enable_expert_parallel
-    ):
+    if not requires_ep_maps(worker.vllm_config):
         return
 
     from vllm.model_executor.layers.fused_moe import RoutedExperts
@@ -137,6 +148,9 @@ def validate_loaded_expert_maps(worker):
         AiterUnquantizedExperts,
     )
 
+    # A later layer can reject an update. Do not change any cached table or
+    # Graph-visible storage until every policy, layout and assignment passes.
+    pending = []
     for layer in worker.model_runner.get_model().modules():
         if not isinstance(layer, RoutedExperts):
             continue
@@ -152,7 +166,10 @@ def validate_loaded_expert_maps(worker):
                 "M3 AITER EP requires Core to honor consumes_expert_mask=False "
                 "on AiterUnquantizedExperts"
             )
-        _canonical_map(layer.expert_map, m.num_experts, m.num_local_experts, layer=layer)
+        _canonical_map(layer.expert_map, m.num_experts, m.num_local_experts,
+                       layer=layer, pending=pending)
+    for update in pending:
+        _publish_map(*update)
 
 
 def convert(w1, w2):

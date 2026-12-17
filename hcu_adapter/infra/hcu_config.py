@@ -52,8 +52,9 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 from pathlib import Path
+
+from ..ops.deepinfer_catalog import BACKEND_CATALOG as _DEEPINFER_CATALOG
 
 
 class HcuConfigError(RuntimeError):
@@ -367,11 +368,52 @@ BACKEND_CATALOG = {
             "triton": {"status": "candidate", "note": "Legacy byte-addressed Triton path retained in kvcacheio_triton.py"},
         },
     },
+    "dsa_short_topk": {
+        "var": "HCU_DSA_ORDERED_SHORT_TOPK",
+        "vars": {"ordered": {"HCU_DSA_ORDERED_SHORT_TOPK": "1"}},
+        "summary": "Deterministic KPool indexing and logical-order DSA selection",
+        "backends": {
+            "ordered": {"status": "candidate",
+                        "note": "Earlier ties, logical output order"},
+        },
+    },
+    "dsa_kpool_topk": {
+        "var": "HCU_DSA_ORDERED_SHORT_TOPK",
+        "vars": {"ordered": {"HCU_DSA_ORDERED_SHORT_TOPK": "1"}},
+        "summary": "Deterministic KPool group selection and token mapping",
+        "backends": {
+            "ordered": {"status": "candidate", "note": "IEEE-754 bit order, then position"},
+        },
+    },
+    "mhc_pre": {
+        "var": "HCU_TILELANG_MHC",
+        "vars": {"wave64": {"HCU_TILELANG_MHC": "1"}},
+        "summary": "SGLang TileLang mHC pre with fixed split-K",
+        "backends": {
+            "wave64": {"status": "candidate", "note": "TileLang or fixed paths on HIP"},
+        },
+    },
+    "mhc_post": {
+        "var": "HCU_TILELANG_MHC",
+        "vars": {"wave64": {"HCU_TILELANG_MHC": "1"}},
+        "summary": "SGLang TileLang mHC post",
+        "backends": {
+            "wave64": {"status": "candidate", "note": "TileLang or fixed paths on HIP"},
+        },
+    },
+    "hc_split_sinkhorn": {
+        "var": "HCU_TILELANG_MHC",
+        "vars": {"wave64": {"HCU_TILELANG_MHC": "1"}},
+        "summary": "SGLang TileLang mHC split and Sinkhorn",
+        "backends": {
+            "wave64": {"status": "candidate", "note": "TileLang or fixed paths on HIP"},
+        },
+    },
     "sglang_mla_sparse": {
         "var": None,
         "summary": "SGLang BF16 NoPE sparse MLA interface",
         "backends": {
-            "emu": {"status": "candidate", "note": "Default Torch compatibility implementation"},
+            "emu": {"status": "candidate", "note": "Explicit Torch compatibility implementation"},
             "dtk": {"status": "candidate", "note": "Opt-in H1-64 D512 topk2048-2112 native FlashMLA; unsupported shapes retain emulation; full model validation pending"},
         },
     },
@@ -1098,8 +1140,6 @@ BACKEND_CATALOG = {
     },
 }
 
-from ..ops.deepinfer_catalog import BACKEND_CATALOG as _DEEPINFER_CATALOG
-
 for _op, _providers in _DEEPINFER_CATALOG.items():
     if _op in BACKEND_CATALOG:
         raise RuntimeError("Duplicate catalog operator: " + _op)
@@ -1150,8 +1190,19 @@ def _validate(doc, path):
     if "runtime" in doc:
         raise HcuConfigError("Move DeepInfer runtime settings into hosts.deepinfer")
     hosts = doc.get("hosts", {})
-    if not isinstance(hosts, dict) or set(hosts) - {"deepinfer"}:
-        raise HcuConfigError("Only hosts.deepinfer runtime settings are currently supported")
+    if not isinstance(hosts, dict) or set(hosts) - {"deepinfer", "sglang"}:
+        raise HcuConfigError("Only hosts.deepinfer and hosts.sglang are supported")
+    if "sglang" in hosts:
+        from .glm53_launch import LAUNCH_KEYS
+
+        options = hosts["sglang"]
+        if not isinstance(options, dict) or set(options) != {"env"}:
+            raise HcuConfigError("Expected hosts.sglang.env")
+        env = options["env"]
+        if not isinstance(env, dict) or set(env) - LAUNCH_KEYS:
+            raise HcuConfigError("Unknown SGLang launch environment setting")
+        if any(not isinstance(v, (str, int)) or isinstance(v, bool) for v in env.values()):
+            raise HcuConfigError("hosts.sglang.env values must be strings or integers")
     if "deepinfer" in hosts:
         options = hosts["deepinfer"]
         allowed = {"artifacts", "physical_device_count", "allow_cuda_graph", "tilelang_backend", "grouped_gemm_backend"}

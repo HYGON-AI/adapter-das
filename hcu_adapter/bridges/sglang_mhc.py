@@ -14,6 +14,9 @@ from hcu_adapter.infra import hcu_env
 
 
 def install(_he=None) -> None:
+    from hcu_adapter.features.glm53_determinism import sglang_tilelang_mhc
+
+    sglang_tilelang_mhc.install()
     # 13. GLM-5.3-Flash MHC hyper-connection emu (2026-10-16): official
     #     v0.5.21 gates the fused mix/combine fast kernels only on shape and
     #     is_cuda — both hold on HIP — so every layer boundary (2x45 calls

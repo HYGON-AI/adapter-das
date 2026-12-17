@@ -1,6 +1,7 @@
 {
  "schema_version": 1,
  "cpu": [
+  "tests/adapter/test_aiter_mhc_tilelang.py",
   "tests/adapter/test_aiter_moe_bridge.py",
   "tests/adapter/test_ar_norm_install.py",
   "tests/adapter/test_bootstrap.py",
@@ -29,6 +30,8 @@
   "tests/adapter/test_deepep_w4a16.py",
   "tests/adapter/test_deepgemm_env.py",
   "tests/adapter/test_dist_bc.py",
+  "tests/adapter/test_dsa_ordered_kpool.py",
+  "tests/adapter/test_dsa_sparse_mla_triton.py",
   "tests/adapter/test_dsv41_compression_runner.py",
   "tests/adapter/test_dsv41_int8_hip.py",
   "tests/adapter/test_dsv41_registration_ordering.py",
@@ -44,6 +47,8 @@
   "tests/adapter/test_gdn_aiter.py",
   "tests/adapter/test_gdn_cutedsl_fallback.py",
   "tests/adapter/test_gdn_prefill_chunk_offsets.py",
+  "tests/adapter/test_glm53_determinism.py",
+  "tests/adapter/test_glm53_launch.py",
   "tests/adapter/test_hcu_ci_preflight.py",
   "tests/adapter/test_hcu_env_ar_norm.py",
   "tests/adapter/test_hicache_mla_aot.py",
@@ -123,6 +128,7 @@
   "tests/adapter/test_sglang_dsv4_compat.py",
   "tests/adapter/test_sglang_leaf_publication.py",
   "tests/adapter/test_sglang_spawn_device.py",
+  "tests/adapter/test_sglang_tilelang_mhc.py",
   "tests/adapter/test_sitecustomize_sequence.py",
   "tests/adapter/test_slimquant_shim.py",
   "tests/adapter/test_small_copy_jit.py",

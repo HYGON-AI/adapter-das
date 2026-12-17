@@ -5,13 +5,12 @@
 
 import ctypes
 from functools import lru_cache
+from pathlib import Path
 
 
 @lru_cache(maxsize=1)
 def _runtime():
     # Use the runtime already loaded by torch, rather than a second DTK install.
-    from pathlib import Path
-
     for line in Path('/proc/self/maps').read_text().splitlines():
         path = line.split()[-1]
         if path.startswith('/') and any(
@@ -43,6 +42,18 @@ def _runtime():
 def _check(status, operation):
     if status != 0:
         raise RuntimeError(f'{operation} failed with HIP error {status}')
+
+
+@lru_cache(maxsize=1)
+def runtime_identity():
+    """Return the mapped HIP library's real basename and runtime API version."""
+    runtime = _runtime()
+    query = runtime.hipRuntimeGetVersion
+    query.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    query.restype = ctypes.c_int
+    version = ctypes.c_int()
+    _check(query(ctypes.byref(version)), "hipRuntimeGetVersion")
+    return Path(runtime._name).resolve().name, version.value
 
 
 def device_attribute(attribute, device=None):

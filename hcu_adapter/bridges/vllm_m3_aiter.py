@@ -3,6 +3,7 @@
 
 """M3 W16A16 candidate using the 028 public aiter.moe API, raw Triton layout."""
 
+from contextlib import contextmanager
 import logging
 import os
 from weakref import WeakKeyDictionary, ref
@@ -136,6 +137,37 @@ def requires_ep_maps(config):
         and config.kernel_config.moe_backend == "aiter"
         and config.parallel_config.enable_expert_parallel
     )
+
+
+@contextmanager
+def update_stage(config, *, enabled):
+    """Require all workers in the update RPC to succeed before proceeding."""
+    if not enabled or config.parallel_config.world_size == 1:
+        yield
+        return
+
+    from vllm.distributed.parallel_state import get_world_group
+
+    # The supported M3 AITER topology has DP=PCP=1. Never wait on a rank
+    # belonging to a different executor, which may not receive this RPC.
+    group = get_world_group()
+    if group.world_size != config.parallel_config.world_size or group.cpu_group is None:
+        raise RuntimeError("M3 AITER EP update requires the executor's CPU group")
+
+    succeeded = False
+    try:
+        yield
+        succeeded = True
+    finally:
+        # A local exception must also vote. Use the CPU group even after a
+        # failed device copy, and keep the original error on the failing rank.
+        with torch.inference_mode(False):
+            vote = torch.tensor([int(succeeded)], device="cpu", dtype=torch.int32)
+            torch.distributed.all_reduce(
+                vote, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group,
+            )
+        if succeeded and not vote.item():
+            raise RuntimeError("M3 AITER EP weight update failed on another rank")
 
 
 def validate_loaded_expert_maps(worker):

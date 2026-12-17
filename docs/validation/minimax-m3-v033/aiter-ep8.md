@@ -24,8 +24,13 @@ if policy is not None:
 部署 EP8 前确认 Core 构建已包含上面的接口，单独安装 Adapter 无法补齐它。
 静态 EP 在加载时保存已校验的专家编号表副本。原地改写 Core 的推理张量不会直接改变
 已捕获的路由。重新加载权重或完成目标模型的权重更新后，Adapter 会先校验所有层，
-全部通过后再将编号复制到原设备地址。更新期间和失败后，Worker 拒绝 Eager 和 Graph
-推理。更新失败时请完整重新加载模型或重启 Worker，重新捕获 Graph 后再恢复服务。
+全部通过后再将编号复制到原设备地址。
+
+TP8/EP8 的目标权重更新通过 vLLM 现有的 CPU 通信组确认各 rank 的检查结果。
+请通过同一执行器向所有 rank 发起更新。若未配置权重传输引擎等前置检查失败，
+各 rank 均保留原状态。权重开始变更后，所有 rank 都成功完成并校验通过才恢复
+Eager 和 Graph 推理。任一 rank 更新失败时，请在所有 rank 上完整重新加载模型
+或重启全部 Worker，重新捕获 Graph 后再恢复服务。正常推理不增加同步操作。
 
 需要隔离 MoE 时，在启动前设置 `HCU_DISABLE_OPS=vllm_minimax_m3_aiter`，
 将下方命令改为 `--moe-backend triton`，重启控制进程和全部 worker。

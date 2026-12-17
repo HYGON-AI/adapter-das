@@ -30,6 +30,7 @@ def _check_optimized_owners():
 
 
 class Worker(OfficialWorker):
+    _m3_ep_loaded = False
     _m3_update_incomplete = False
 
     def _require_m3_ready(self):
@@ -69,18 +70,22 @@ class Worker(OfficialWorker):
         # Spawn workers do not inherit the controller's process-local scope.
         from hcu_adapter.bridges import vllm_m3_aiter
 
-        vllm_m3_aiter.configure(self.vllm_config)
-        with set_current_vllm_config(self.vllm_config):
-            _check_optimized_owners()
+        # Startup already fails as a unit. Every subsequent full load, even
+        # on a healthy model, must commit on all workers before resuming.
         self._m3_update_incomplete = vllm_m3_aiter.requires_ep_maps(self.vllm_config)
-        super().load_model(load_dummy_weights=load_dummy_weights)
-        with set_current_vllm_config(self.vllm_config):
-            _check_optimized_owners()
-            dispatch_post_model_load(self, load_dummy_weights=load_dummy_weights)
-            vllm_m3_aiter.validate_loaded_expert_maps(self)
-            from hcu_adapter.bridges.vllm_flashmla_decode import qualify_after_model_load
+        with vllm_m3_aiter.update_stage(self.vllm_config, enabled=self._m3_ep_loaded):
+            vllm_m3_aiter.configure(self.vllm_config)
+            with set_current_vllm_config(self.vllm_config):
+                _check_optimized_owners()
+            super().load_model(load_dummy_weights=load_dummy_weights)
+            with set_current_vllm_config(self.vllm_config):
+                _check_optimized_owners()
+                dispatch_post_model_load(self, load_dummy_weights=load_dummy_weights)
+                vllm_m3_aiter.validate_loaded_expert_maps(self)
+                from hcu_adapter.bridges.vllm_flashmla_decode import qualify_after_model_load
 
-            qualify_after_model_load(self.vllm_config, self.device)
+                qualify_after_model_load(self.vllm_config, self.device)
+        self._m3_ep_loaded = self._m3_update_incomplete
         self._m3_update_incomplete = False
 
     def _check_graph_dispatch(self) -> None:
@@ -102,37 +107,42 @@ class Worker(OfficialWorker):
         self._check_graph_dispatch()
         super().execute_dummy_batch()
 
+    def _prepare_weight_mutation(self, operation, *, is_draft=False):
+        from hcu_adapter.bridges import vllm_m3_aiter
+
+        guarded = not is_draft and vllm_m3_aiter.requires_ep_maps(self.vllm_config)
+        with vllm_m3_aiter.update_stage(self.vllm_config, enabled=guarded):
+            self._require_m3_ready()
+            if guarded and operation == "start_weight_update":
+                # Core performs these checks before touching the target. A
+                # rejected request must leave the previous model usable.
+                self._check_weight_transfer_engine()
+                if self._weight_update_active:
+                    raise RuntimeError(
+                        "A weight update is already active. Call finish_weight_update first."
+                    )
+            _check_optimized_owners()
+            dispatch_model_mutation(self, operation=operation, role="draft" if is_draft else "target")
+            prepare_weight_mutation(self.vllm_config)
+        self._m3_update_incomplete = guarded
+
     def reload_weights(self, *args, **kwargs) -> None:
         from hcu_adapter.bridges import vllm_m3_aiter
 
-        self._require_m3_ready()
         with set_current_vllm_config(self.vllm_config):
-            _check_optimized_owners()
-            dispatch_model_mutation(self, operation="reload_weights", role="target")
-            prepare_weight_mutation(self.vllm_config)
-            self._m3_update_incomplete = vllm_m3_aiter.requires_ep_maps(self.vllm_config)
-            try:
-                result = super().reload_weights(*args, **kwargs)
-            finally:
-                finish_weight_mutation(self.vllm_config)
-            vllm_m3_aiter.validate_loaded_expert_maps(self)
+            self._prepare_weight_mutation("reload_weights")
+            with vllm_m3_aiter.update_stage(self.vllm_config, enabled=self._m3_update_incomplete):
+                try:
+                    result = super().reload_weights(*args, **kwargs)
+                finally:
+                    finish_weight_mutation(self.vllm_config)
+                vllm_m3_aiter.validate_loaded_expert_maps(self)
             self._m3_update_incomplete = False
             return result
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
-        from hcu_adapter.bridges import vllm_m3_aiter
-
-        self._require_m3_ready()
         with set_current_vllm_config(self.vllm_config):
-            _check_optimized_owners()
-            dispatch_model_mutation(
-                self, operation="start_weight_update",
-                role="draft" if is_draft else "target",
-            )
-            prepare_weight_mutation(self.vllm_config)
-            self._m3_update_incomplete = (
-                not is_draft and vllm_m3_aiter.requires_ep_maps(self.vllm_config)
-            )
+            self._prepare_weight_mutation("start_weight_update", is_draft=is_draft)
             super()._start_weight_update(is_draft=is_draft)
             # Core has selected the target (possibly draft) and set up reload.
             # Keep its bound hook: Core resets engine.model on errors and finish.
@@ -174,7 +184,10 @@ class Worker(OfficialWorker):
     def finish_weight_update(self) -> None:
         from hcu_adapter.bridges import vllm_m3_aiter
 
-        with set_current_vllm_config(self.vllm_config):
+        with (
+            vllm_m3_aiter.update_stage(self.vllm_config, enabled=self._m3_update_incomplete),
+            set_current_vllm_config(self.vllm_config),
+        ):
             hook = getattr(self, "_ple_update", None)
             is_draft = getattr(self, "_weight_update_is_draft", False)
             try:
@@ -193,4 +206,5 @@ class Worker(OfficialWorker):
                 finish_weight_mutation(self.vllm_config)
             if not is_draft:
                 vllm_m3_aiter.validate_loaded_expert_maps(self)
-                self._m3_update_incomplete = False
+        if not is_draft:
+            self._m3_update_incomplete = False

@@ -1,10 +1,12 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import importlib.util
 from pathlib import Path
 import sys
+from threading import Barrier
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -206,7 +208,7 @@ def candidate(bridge, monkeypatch):
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=hf),
         kernel_config=SimpleNamespace(moe_backend="aiter"),
-        parallel_config=SimpleNamespace(enable_expert_parallel=True),
+        parallel_config=SimpleNamespace(enable_expert_parallel=True, world_size=1),
     )
     m3.configure(config)
     envs = SimpleNamespace(VLLM_MOE_SKIP_PADDING=False, VLLM_ROCM_USE_AITER=False)
@@ -281,6 +283,11 @@ def m3_worker(candidate, monkeypatch):
 
     class CoreWorker:
         weight_transfer_engine = SimpleNamespace(model=None)
+        _weight_update_active = False
+
+        def _check_weight_transfer_engine(self):
+            if self.weight_transfer_engine is None:
+                raise RuntimeError("Weight transfer not configured")
 
         def load_model(self, **kwargs):
             pass
@@ -289,10 +296,11 @@ def m3_worker(candidate, monkeypatch):
             return 17
 
         def _start_weight_update(self, is_draft):
+            self._weight_update_active = True
             self._weight_update_is_draft = is_draft
 
         def finish_weight_update(self):
-            pass
+            self._weight_update_active = False
 
         def execute_model(self, _):
             return "dispatched"
@@ -339,6 +347,133 @@ def m3_worker(candidate, monkeypatch):
     worker.model_runner = SimpleNamespace(get_model=lambda: SimpleNamespace(modules=lambda: layers))
     worker.load_model()
     return worker, layers
+
+
+@pytest.fixture
+def worker_pair(m3_worker, monkeypatch):
+    """Run two Worker calls against a blocking CPU MIN with a bounded wait."""
+    worker, layers = m3_worker
+    peer = type(worker)()
+    peer.device = worker.device
+    peer.vllm_config = worker.vllm_config
+    peer.vllm_config.parallel_config.world_size = 2
+    peer.model_runner = SimpleNamespace(get_model=lambda: SimpleNamespace(modules=lambda: []))
+    peer.load_model()
+
+    cpu = object()
+    world = SimpleNamespace(world_size=2, cpu_group=cpu)
+    monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state",
+                        SimpleNamespace(get_world_group=lambda: world))
+    votes = []
+
+    def reduce_votes():
+        assert len(votes) == 2
+        result = min(vote.item() for vote in votes)
+        for vote in votes:
+            vote.fill_(result)
+        votes.clear()
+
+    barrier = Barrier(2, action=reduce_votes, timeout=5)
+
+    def all_reduce(tensor, *, op, group):
+        assert group is cpu and op == torch.distributed.ReduceOp.MIN
+        assert tensor.device.type == "cpu" and not tensor.is_inference()
+        votes.append(tensor)
+        barrier.wait()
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+
+    def run(method):
+        with ThreadPoolExecutor(2) as pool:
+            calls = [pool.submit(getattr(rank, method)) for rank in (peer, worker)]
+            return [call.exception() for call in calls]
+
+    return peer, worker, layers, run
+
+
+@pytest.mark.parametrize("method", ["load_model", "reload_weights", "finish_weight_update"])
+def test_one_bad_rank_blocks_all_workers_until_joint_recovery(worker_pair, method):
+    peer, worker, layers, run = worker_pair
+    if method == "finish_weight_update":
+        assert run("_start_weight_update") == [None, None]
+    with torch.inference_mode():
+        layers[-1].expert_map.copy_(torch.tensor([0, 1, 0, 1]))
+    remote, local = run(method)
+    assert isinstance(local, ValueError) and "expert mask" in str(local)
+    assert isinstance(remote, RuntimeError) and "another rank" in str(remote)
+    assert all(run("load_model"))  # The invalid layer also prevents partial recovery.
+    for rank in (peer, worker):
+        with pytest.raises(RuntimeError, match="update incomplete"):
+            rank.execute_model(None)
+    with torch.inference_mode():
+        layers[-1].expert_map.copy_(layers[0].expert_map)
+    assert run("load_model") == [None, None]
+    assert run("reload_weights") == [None, None]
+    assert peer.execute_model(None) == worker.execute_model(None) == "dispatched"
+
+
+def test_reload_exception_on_one_rank_stops_all_workers(worker_pair, monkeypatch):
+    peer, worker, _, run = worker_pair
+
+    def reload(self):
+        if self is worker:
+            raise OSError("loader failed")
+
+    monkeypatch.setattr(type(worker).__base__, "reload_weights", reload)
+    remote, local = run("reload_weights")
+    assert isinstance(local, OSError) and "another rank" in str(remote)
+    for rank in (peer, worker):
+        with pytest.raises(RuntimeError, match="update incomplete"):
+            rank.execute_dummy_batch()
+
+
+def test_failed_final_vote_cannot_resume_dispatch(worker_pair, monkeypatch):
+    peer, worker, _, run = worker_pair
+    vote = torch.distributed.all_reduce
+
+    def fail_commit(tensor, **kwargs):
+        if worker._m3_update_incomplete or peer._m3_update_incomplete:
+            raise RuntimeError("CPU group unavailable")
+        vote(tensor, **kwargs)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", fail_commit)
+    assert all("CPU group unavailable" in str(error) for error in run("reload_weights"))
+    for rank in (peer, worker):
+        with pytest.raises(RuntimeError, match="update incomplete"):
+            rank.execute_model(None)
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_transfer_preflight_rejection_keeps_all_workers_ready(worker_pair, active):
+    peer, worker, _, run = worker_pair
+    if active:
+        worker._weight_update_active = True
+    else:
+        worker.weight_transfer_engine = None
+    remote, local = run("_start_weight_update")
+    assert "another rank" in str(remote)
+    assert ("already active" if active else "not configured") in str(local)
+    assert not peer._weight_update_active
+    assert worker._weight_update_active is active
+    assert peer.execute_model(None) == worker.execute_model(None) == "dispatched"
+    worker._weight_update_active = False
+    worker.weight_transfer_engine = peer.weight_transfer_engine
+    assert run("_start_weight_update") == [None, None]
+    assert run("finish_weight_update") == [None, None]
+    assert run("reload_weights") == [None, None]
+
+
+def test_failure_after_transfer_preflight_still_blocks_dispatch(m3_worker, monkeypatch):
+    worker, _ = m3_worker
+
+    def fail(self, is_draft):
+        raise RuntimeError("partial engine setup")
+
+    monkeypatch.setattr(type(worker).__base__, "_start_weight_update", fail)
+    with pytest.raises(RuntimeError, match="partial engine setup"):
+        worker._start_weight_update()
+    with pytest.raises(RuntimeError, match="update incomplete"):
+        worker.execute_model(None)
 
 
 @pytest.mark.parametrize("transfer", [False, True])

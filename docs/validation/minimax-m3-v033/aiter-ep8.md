@@ -22,6 +22,10 @@ if policy is not None:
 ## 隔离 M3 AITER MoE
 
 部署 EP8 前确认 Core 构建已包含上面的接口，单独安装 Adapter 无法补齐它。
+静态 EP 在加载时保存已校验的专家编号表副本。原地改写 Core 的推理张量不会直接改变
+已捕获的路由。重新加载权重或完成目标模型的权重更新后，Adapter 会重新校验映射，
+并将有效编号复制到原设备地址。映射布局发生变化时需要重新加载模型并捕获 Graph。
+
 需要隔离 MoE 时，在启动前设置 `HCU_DISABLE_OPS=vllm_minimax_m3_aiter`，
 将下方命令改为 `--moe-backend triton`，重启控制进程和全部 worker。
 禁用后仍显式指定 `aiter` 会在 W13 交错前报错。已装载的权重和已捕获的 Graph

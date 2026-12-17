@@ -90,12 +90,16 @@ class Worker(OfficialWorker):
         super().execute_dummy_batch()
 
     def reload_weights(self, *args, **kwargs) -> None:
+        from hcu_adapter.bridges import vllm_m3_aiter
+
         with set_current_vllm_config(self.vllm_config):
             _check_optimized_owners()
             dispatch_model_mutation(self, operation="reload_weights", role="target")
             prepare_weight_mutation(self.vllm_config)
             try:
-                return super().reload_weights(*args, **kwargs)
+                result = super().reload_weights(*args, **kwargs)
+                vllm_m3_aiter.validate_loaded_expert_maps(self)
+                return result
             finally:
                 finish_weight_mutation(self.vllm_config)
 
@@ -146,8 +150,11 @@ class Worker(OfficialWorker):
             raise
 
     def finish_weight_update(self) -> None:
+        from hcu_adapter.bridges import vllm_m3_aiter
+
         with set_current_vllm_config(self.vllm_config):
             hook = getattr(self, "_ple_update", None)
+            is_draft = getattr(self, "_weight_update_is_draft", False)
             try:
                 if hook is not None:
                     self.weight_transfer_engine.drain_pending()
@@ -162,3 +169,5 @@ class Worker(OfficialWorker):
                 raise
             finally:
                 finish_weight_mutation(self.vllm_config)
+            if not is_draft:
+                vllm_m3_aiter.validate_loaded_expert_maps(self)

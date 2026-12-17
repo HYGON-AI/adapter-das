@@ -133,6 +133,46 @@ def test_capture_only_reuses_prevalidated_maps(bridge, monkeypatch, inference):
                 module._canonical_map(mapping, 4, 2)
 
 
+def test_inference_map_is_isolated_and_revalidated_at_reload(bridge, monkeypatch):
+    module, calls = bridge
+
+    class DeviceMap(torch.Tensor):
+        is_cuda = True
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    with torch.inference_mode():
+        layer = torch.nn.Module()
+        mapping = torch.tensor([-1, 0, -1, 1], dtype=torch.int32).as_subclass(DeviceMap)
+        snapshot = module._canonical_map(mapping, 4, 2, layer=layer)
+        assert snapshot.data_ptr() != mapping.data_ptr()
+        mapping.copy_(torch.tensor([0, 1, 0, 1]))
+        with monkeypatch.context() as capture:
+            capture.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+            module._OP(
+                torch.ones(1, 4), torch.ones(2, 8, 4), torch.ones(2, 4, 4),
+                torch.ones(1, 2), torch.tensor([[0, 3]]), mapping, 4,
+            )
+        assert calls[-1][1].tolist() == [[0., 1.]]
+        assert calls[-1][2].tolist() == [[2, 1]]
+        with pytest.raises(ValueError, match="expert mask"):
+            module._canonical_map(mapping, 4, 2, layer=layer)
+        assert snapshot.tolist() == [-1, 0, -1, 1]
+        mapping.copy_(torch.tensor([0, -1, 1, -1]))
+        refreshed = module._canonical_map(mapping, 4, 2, layer=layer)
+        assert refreshed.data_ptr() == snapshot.data_ptr()
+        assert snapshot.tolist() == [0, -1, 1, -1]
+        del mapping
+        assert not module._CHECKED_MAPS
+        replacement = torch.tensor([-1, 1, -1, 0], dtype=torch.int32).as_subclass(DeviceMap)
+        module._canonical_map(replacement, 4, 2, layer=layer)
+        assert module._canonical_map(replacement, 4, 2).data_ptr() == snapshot.data_ptr()
+        assert snapshot.tolist() == [-1, 1, -1, 0]
+        with pytest.raises(RuntimeError, match="layout changed"):
+            module._canonical_map(replacement.long(), 4, 2, layer=layer)
+        del layer, replacement
+        assert not module._CHECKED_MAPS and not module._LAYER_MAPS
+
+
 @pytest.mark.parametrize("stride", [1, 8], ids=["linear", "round_robin"])
 def test_ep8_preserves_local_ids_across_ranks(bridge, stride):
     module, calls = bridge

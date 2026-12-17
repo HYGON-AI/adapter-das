@@ -5,7 +5,7 @@
 
 import logging
 import os
-from weakref import WeakValueDictionary
+from weakref import WeakKeyDictionary, ref
 
 import torch
 
@@ -16,7 +16,9 @@ _DISABLED = f"M3 AITER MoE disabled by HCU_DISABLE_OPS={OP}. Restart with --moe-
 _OP = None
 _SCOPE_PID = None
 _SCOPE_M3 = False
-_CHECKED_MAPS = WeakValueDictionary()
+_CHECKED_MAPS = {}
+# A layer can outlive its original Core buffer when weights are reloaded.
+_LAYER_MAPS = WeakKeyDictionary()
 
 
 def _is_m3(config):
@@ -66,7 +68,7 @@ def support(m):
     return True, None
 
 
-def _canonical_map(mapping, global_experts, local_experts):
+def _canonical_map(mapping, global_experts, local_experts, *, layer=None):
     """Check the static EP assignment before capture, not once per token."""
     if mapping is None:
         raise ValueError("M3 AITER EP requires an explicit expert map")
@@ -76,19 +78,24 @@ def _canonical_map(mapping, global_experts, local_experts):
     ):
         raise ValueError("M3 AITER requires an integer expert map of size E or E+1")
 
-    # EP is static (EPLB is rejected). Keep no tensor alive across model loads.
-    # A replacement map, or a version change on a normal tensor, needs a new check.
+    # Inference tensors have no version counter. Never let an in-place write to
+    # Core's buffer change the table read by eager execution or a captured Graph.
     if mapping.is_cuda:
         version = None if mapping.is_inference() else mapping._version
-        key = (os.getpid(), id(mapping), version, global_experts, local_experts)
-        if _CHECKED_MAPS.get(key) is mapping:
-            return mapping[:global_experts]
+        key = (os.getpid(), id(mapping), global_experts, local_experts)
+        cached = _CHECKED_MAPS.get(key)
+        if cached is not None and cached[0]() is not mapping:
+            cached = None
+        if cached is not None and layer is None and cached[1] == version:
+            return cached[2]
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("M3 AITER expert map must be validated before Graph capture")
+        table = mapping[:global_experts].detach().clone()
+    else:
+        table = mapping[:global_experts]
 
     # Ignore the optional padding sentinel. A 0/1 ownership mask can have
     # either length too, but cannot cover every local slot exactly once in EP.
-    table = mapping[:global_experts]
     slots = sorted(slot for slot in table.tolist() if slot != -1)
     if slots != list(range(local_experts)):
         raise ValueError(
@@ -96,7 +103,22 @@ def _canonical_map(mapping, global_experts, local_experts):
             "each local slot must occur once and nonlocal entries must be -1"
         )
     if mapping.is_cuda:
-        _CHECKED_MAPS[key] = mapping
+        # Revalidate at every layer load, including replacement of the source
+        # tensor. Keep the original device address used by captured Graphs.
+        snapshot = _LAYER_MAPS.get(layer) if layer is not None else None
+        if snapshot is None and cached is not None:
+            snapshot = cached[2]
+        if snapshot is not None:
+            if (snapshot.shape != table.shape or snapshot.dtype != table.dtype
+                    or snapshot.device != table.device):
+                raise RuntimeError("M3 AITER expert map layout changed; recapture the Graph")
+            with torch.inference_mode():
+                snapshot.copy_(table)
+            table = snapshot
+        if layer is not None:
+            _LAYER_MAPS[layer] = table
+        owner = ref(mapping, lambda _: _CHECKED_MAPS.pop(key, None))
+        _CHECKED_MAPS[key] = (owner, version, table)
     return table
 
 
@@ -130,7 +152,7 @@ def validate_loaded_expert_maps(worker):
                 "M3 AITER EP requires Core to honor consumes_expert_mask=False "
                 "on AiterUnquantizedExperts"
             )
-        _canonical_map(layer.expert_map, m.num_experts, m.num_local_experts)
+        _canonical_map(layer.expert_map, m.num_experts, m.num_local_experts, layer=layer)
 
 
 def convert(w1, w2):

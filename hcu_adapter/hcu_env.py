@@ -403,12 +403,12 @@ REGISTRY = {
     },
     "HCU_FA_IMPL": {
         "env": "HCU_FA_IMPL", "default": "auto",
-        "about": "fa3 注意力面档位：auto=emu（宽窗；缺 vendor 轮自动全 emu）"
+        "about": "fa3 注意力面档位：auto=宽窗模拟，稀疏 MQA 另受 HCU_DSA_SPARSE_TRITON 控制"
                  "|triton=分页 decode/宽窗 + ragged varlen 预填充走自研 "
                  "triton 核（paged_attn_triton.py / fa_varlen_triton.py，"
                  "契约超界面回 emu）|vendor=decode/verify 短窗走 DTK "
                  "flash_attn wheel（gfx936 wheel paged 短窗存在词汤级数值"
-                 "问题，2026-10-12 bw7 实测，待 DTK 修）|emu=恒 torch 模拟。"
+                 "问题，2026-10-12 实测，待 DTK 修）|emu=PyTorch 模拟（稀疏 force 除外）。"
                  "**2026-10-19 serving A/B（glm53f tp4）**：≤8k ctx 质量+"
                  "性能平价（锚点/解码 8.27 tok/s 完全一致/prefill ±10%）；"
                  "首 boot 揪出 ops 重绑丢 q_v 面包参（only_qv+qv→emu 断言"
@@ -417,7 +417,7 @@ REGISTRY = {
                  "q 行分块（22.02GiB@8192 面），q 行子分块（c59135b，peak "
                  "6.80GiB）修后 11k 三连绿+LONGCTX-6k 28.4→3.1s（~9×）+锚"
                  "点与 auto 臂逐字一致、解码 8.27 tok/s 不变；档位守 "
-                 "candidate——glm53f 的 q_v paged 面恒落 emu，翻默认对本模型"
+                 "candidate——当时 glm53f 的 q_v paged 面走 emu，翻默认对本模型"
                  "无感，待行使 triton 核的模型过 serving A/B 再晋级",
     },
     "HCU_LINEAR_ATTN_GDN": {
@@ -574,7 +574,7 @@ REGISTRY = {
     },
     "HCU_DSA_ORDERED_SHORT_TOPK": {
         "env": "HCU_DSA_ORDERED_SHORT_TOPK", "default": "0",
-        "about": "Emit the full unfused DSA kpool prefill shortlist in logical token order.",
+        "about": "Use fixed KPool projections and stable logical-order DSA selection on HIP.",
     },
     "HCU_GLM53_FIXED_MHC_STATS": {
         "env": "HCU_GLM53_FIXED_MHC_STATS", "default": "0",
@@ -636,6 +636,16 @@ REGISTRY = {
                  "转录。=0 走官方内核（注：glm5_next 实际不消费这两个内核，"
                  "该开关是无效操作，留作其他 mHC 模型用）",
     },
+    "HCU_DSA_SPARSE_TRITON": {
+        "env": "HCU_DSA_SPARSE_TRITON", "default": "1",
+        "about": "HIP 上单 KV 头 DSA 稀疏 MQA 使用固定分块 Triton 核。"
+                 "默认让位于 hcu 插件和 HCU_FA_IMPL=emu，0 回退 PyTorch，force 跳过让位判断",
+    },
+    "HCU_TILELANG_MHC": {
+        "env": "HCU_TILELANG_MHC", "default": "1",
+        "about": "HIP 上为 SGLang 的 TileLang mHC 路径适配 Wave64。"
+                 "仅适配显式启用的前后处理或 fixed 模式，默认让位于 hcu 插件，0 关闭，force 跳过上述判断",
+    },
     "HCU_MHC_UNFUSE": {
         "env": "HCU_MHC_UNFUSE", "default": "1",
         "about": "强制 SGLANG_OPT_FUSE_MHC_POST_PRE=false（HIP 上）：跨层融合"
@@ -644,8 +654,7 @@ REGISTRY = {
                  "triton fused mhc_post_pre，实测（HCU_DUMP_MHC dump 对拍）其"
                  "FFN 段 h_post 与 _mhc_pre_torch 参考在相同输入下 z 偏移"
                  "+0.5~+5——每层污染残差流，即 GLM-5.3-Flash 词汤主病灶。"
-                 "关融合后走 hc_post+hc_ffn_pre 纯 torch 链（HCU 上 aiter 需 "
-                 "gfx950、tilelang 被 not is_hip 挡）。=0 恢复融合快路",
+                 "关融合后分开调用 hc_post 和 hc_ffn_pre，各自按后端开关分发。=0 恢复融合快路",
     },
     # debug dumps (see skills/hcu-adapter-dev/references/precision-triage.md)
     "HCU_DUMP_LAYERS": {"env": "HCU_DUMP_LAYERS", "default": "0",

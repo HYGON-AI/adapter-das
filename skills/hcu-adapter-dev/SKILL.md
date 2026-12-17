@@ -522,7 +522,10 @@ Large speculative unions must not serialize the full LRU and output plan on one
 GPU thread. Preserve exact oldest-first eviction, first-reference copy masks,
 duplicate cached-ID ordering and stable valid-front packing with block-uniform
 scans independent of subgroup width. Keep previously admitted LDS capacities;
-scan scratch that cannot fit uses a stream-owned device allocation. Reconcile
+scan scratch that cannot fit uses a stream-owned device allocation. Include the 4 x 2051
+QSA / 8256-slot changed-input Graph case. Benchmark scattered and sequential
+selections at BS8 and BS64 on the same card; report the resolver, transfers and
+model throughput separately. Reconcile
 Kineto Graph gaps with CUDA-event timings: a long resolver can be missing from
 the visible kernel table. Use the relative benchmark and changed-input Graph
 regressions in `tests/kernels/hisparse` before model performance/accuracy gates.

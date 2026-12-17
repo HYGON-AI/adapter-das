@@ -335,7 +335,7 @@ constexpr int32_t kEntryMiss = 1 << 29;
 constexpr int32_t kEntryInvalid = 1 << 28;
 constexpr int32_t kEntrySlotMask = 0xFFFF;
 constexpr int kResidencyCounters = 5;
-constexpr int kResidencyBlockSize = 256;
+constexpr int kResidencyBlockSize = 512;
 
 struct ResidencyLaunchConfig {
   int hash_size;

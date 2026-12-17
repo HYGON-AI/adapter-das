@@ -254,6 +254,14 @@ def test_resolve_state_and_compact_reference(native, name, width):
 @pytest.mark.parametrize('topk,hot_size,queries,mixed', [
     (2048, 14336, 6, False), (2048, 14336, 6, True),
     (2176, 15232, 6, False), (2176, 15232, 6, True),
+    (2051, 8256, 4, False),  # Qwen4 QSA, MTP3, partial tiles in both scans
+    # On 64 KiB LDS, 20 B of counters + 2 B/slot + the local hash (if any)
+    # leave exactly 2048 B for the scan. One more slot costs 4 B after
+    # alignment: the 256-thread scan still fits, the 512-thread scan spills.
+    pytest.param(1536, 7154, 4, False, id='local-hash-lds-exact'),  # 8 * (6144 + 1) B hash
+    pytest.param(1536, 7155, 4, False, id='local-hash-lds-spill'),
+    pytest.param(2051, 31734, 4, False, id='global-hash-lds-exact'),
+    pytest.param(2051, 31735, 4, False, id='global-hash-lds-spill'),
     (32, 32752, 2, False),
 ])
 def test_large_residency_changed_input_graph(native, topk, hot_size, queries, mixed):

@@ -76,7 +76,7 @@ class BlockBarrier {
   void wait() {
     std::unique_lock<std::mutex> lock(mutex);
     const unsigned observed=generation;
-    if(++arrivals==256) {
+    if(++arrivals==512) {
       arrivals=0; ++generation; condition.notify_all();
     } else {
       condition.wait(lock,[&]{return generation!=observed;});
@@ -110,7 +110,7 @@ int32_t* hash_workspace = nullptr;
 '''
     harness += namespace
     harness += r'''
-static_assert(kResidencyBlockSize==256,"host barrier must match device block size");
+static_assert(kResidencyBlockSize==512,"host barrier must match device block size");
 template<class Fn> void launch_block(Fn fn) {
   std::vector<std::thread> workers;
   for(unsigned lane=0;lane<blockDim.x;++lane) workers.emplace_back([&,lane]{
@@ -123,7 +123,7 @@ void resolve(int rows,int topk,int* indices,int* dgi,int16_t* lru,int* out,
              int* counts,unsigned long long* stats,int* requests=nullptr,
              int* source=nullptr,int* resident=nullptr,int* state=nullptr) {
   int hot_table[]={1,2};
-  blockDim.x=256;gridDim.x=rows;threadIdx.x=0;
+  blockDim.x=kResidencyBlockSize;gridDim.x=rows;threadIdx.x=0;
   for(unsigned row=0;row<unsigned(rows);++row) {
     blockIdx.x=row;
     std::memset(smem_raw,0,sizeof(smem_raw));
@@ -267,7 +267,7 @@ int main() {
     int out[5],mask[5],attention[5],resolved[5],valid[1],sh[5],sd[5],counts[1];
     std::fill(sh,sh+5,-77);std::fill(sd,sd+5,-77);
     unsigned long long stats[2]={0,0};
-    blockDim.x=256;gridDim.x=1;threadIdx.x=blockIdx.x=0;
+    blockDim.x=kResidencyBlockSize;gridDim.x=1;threadIdx.x=blockIdx.x=0;
     std::memset(smem_raw,0,sizeof(smem_raw));
     launch_block([&]{
     hisparse_resolve_residency_kernel(table,indices,request,source,nullptr,

@@ -295,6 +295,10 @@ REGISTRY = {
                  "专用，会打 DEGRADED 汇总）",
     },
     # serve-time AOT requirement (bridges/sglang_native_ops_gate.py)
+    "HCU_USE_INSTALLED_NATIVE": {
+        "env": "HCU_USE_INSTALLED_NATIVE", "default": "0",
+        "about": "源码调试：仅在源码目录没有 native_ops 时使用当前 Python 环境的同 ABI 扩展",
+    },
     "HCU_REQUIRE_NATIVE": {
         "env": "HCU_REQUIRE_NATIVE", "default": "1",
         "about": "serve 硬门：无 native sgl_kernel 算子注册时 ModelRunner 启动"

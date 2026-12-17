@@ -117,7 +117,13 @@ def _canonical_map(mapping, global_experts, local_experts, *, layer=None, pendin
         cached = _CHECKED_MAPS.get(key)
         if cached is not None and cached[0]() is not mapping:
             cached = None
-        if cached is not None and layer is None and cached[1] == version:
+        if layer is None:
+            # Forward has no placement information. Only the load/update path
+            # may publish a new snapshot, even if all local slots are present.
+            if cached is None or cached[1] != version:
+                raise RuntimeError(
+                    "M3 AITER expert map must be validated before Graph capture or eager execution"
+                )
             return cached[2]
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("M3 AITER expert map must be validated before Graph capture")
@@ -137,7 +143,7 @@ def _canonical_map(mapping, global_experts, local_experts, *, layer=None, pendin
     if placement is not None:
         _check_placement(entries, *placement)
     if mapping.is_cuda:
-        snapshot = _LAYER_MAPS.get(layer) if layer is not None else None
+        snapshot = _LAYER_MAPS.get(layer)
         if snapshot is None and cached is not None:
             snapshot = cached[2]
         if snapshot is not None:
@@ -157,6 +163,16 @@ def requires_ep_maps(config):
         and config.kernel_config.moe_backend == "aiter"
         and config.parallel_config.enable_expert_parallel
     )
+
+
+def check_ep_config(config, *, expected):
+    # Core's update_config can replace model_config without replacing the model.
+    if requires_ep_maps(config) != expected:
+        raise RuntimeError(
+            "M3 AITER EP configuration disagrees with the loaded model. "
+            "Restore the original configuration. If the update already started, "
+            "reload the full model on all workers."
+        )
 
 
 class UpdateStage:
@@ -212,9 +228,14 @@ class UpdateStage:
         return False
 
 
-def validate_loaded_expert_maps(worker):
+def validate_loaded_expert_maps(worker, *, expected=None):
     """Verify Core's effective policy and the map exposed by each EP layer."""
-    if not requires_ep_maps(worker.vllm_config):
+    # Only a full load may change ownership. A reload or transfer must still
+    # match the existing model when it commits, even after a config override.
+    if expected is None:
+        expected = worker._m3_ep_loaded
+    check_ep_config(worker.vllm_config, expected=expected)
+    if not expected:
         return
 
     from vllm.model_executor.layers.fused_moe import RoutedExperts

@@ -3,6 +3,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from copy import deepcopy
 import importlib.util
 from pathlib import Path
 import sys
@@ -123,9 +124,10 @@ def test_capture_only_reuses_prevalidated_maps(bridge, monkeypatch, inference):
         is_cuda = True
 
     with torch.inference_mode(inference):
+        layer = torch.nn.Module()
         mapping = torch.tensor([-1, 0, -1, 1]).as_subclass(DeviceMap)
         monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-        module._canonical_map(mapping, 4, 2)
+        module._canonical_map(mapping, 4, 2, layer=layer, placement=(1, 2, "round_robin"))
         monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
         module._canonical_map(mapping, 4, 2)
         with pytest.raises(RuntimeError, match="before Graph capture"):
@@ -134,6 +136,41 @@ def test_capture_only_reuses_prevalidated_maps(bridge, monkeypatch, inference):
             mapping[0] = 0
             with pytest.raises(RuntimeError, match="before Graph capture"):
                 module._canonical_map(mapping, 4, 2)
+
+
+@pytest.mark.parametrize("replace", [False, True], ids=["in_place", "replacement"])
+def test_eager_cannot_publish_unvalidated_device_routes(bridge, monkeypatch, replace):
+    module, calls = bridge
+
+    class DeviceMap(torch.Tensor):
+        is_cuda = True
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    layer = torch.nn.Module()
+    mapping = torch.tensor([-1, 0, -1, 1]).as_subclass(DeviceMap)
+
+    def validate():
+        return module._canonical_map(mapping, 4, 2, layer=layer, placement=(1, 2, "round_robin"))
+
+    def forward():
+        module._OP(
+            torch.ones(1, 4), torch.ones(2, 8, 4), torch.ones(2, 4, 4),
+            torch.ones(1, 2), torch.tensor([[1, 3]]), mapping, 4,
+        )
+
+    snapshot = validate()
+    if replace:
+        mapping = mapping.clone()
+    mapping.copy_(torch.tensor([-1, 1, -1, 0]))
+    with pytest.raises(RuntimeError, match="must be validated"):
+        forward()
+    with pytest.raises(ValueError, match="placement"):
+        validate()
+    assert not calls and snapshot.tolist() == [-1, 0, -1, 1]
+    mapping.copy_(snapshot)
+    assert validate().data_ptr() == snapshot.data_ptr()
+    forward()
+    assert calls[-1][2].tolist() == [[0, 1]]
 
 
 def test_inference_map_is_isolated_and_revalidated_at_reload(bridge, monkeypatch):
@@ -256,7 +293,7 @@ def test_loaded_ep_checks_core_policy_and_actual_map(candidate, monkeypatch):
     layer.quant_method = SimpleNamespace(moe_kernel=SimpleNamespace(fused_experts=experts))
     layer.expert_map = torch.tensor([-1, 0, -1, 1])
     model = SimpleNamespace(modules=lambda: [object(), layer])
-    worker = SimpleNamespace(vllm_config=candidate.config,
+    worker = SimpleNamespace(vllm_config=candidate.config, _m3_ep_loaded=True,
                              model_runner=SimpleNamespace(get_model=lambda: model))
     validate = candidate.m3.validate_loaded_expert_maps
     with pytest.raises(RuntimeError, match="consumes_expert_mask=False"):
@@ -551,6 +588,60 @@ def test_one_bad_rank_blocks_all_workers_until_joint_recovery(worker_pair, metho
         layers[-1].expert_map.copy_(layers[0].expert_map)
     assert run("load_model") == [None, None]
     assert run("reload_weights") == [None, None]
+    assert peer.execute_model(None) == worker.execute_model(None) == "dispatched"
+
+
+@pytest.mark.parametrize("method", ["reload_weights", "_start_weight_update"])
+def test_config_override_on_one_rank_rejects_target_before_writes(worker_pair, monkeypatch, method):
+    peer, worker, _, run = worker_pair
+    peer.vllm_config = deepcopy(worker.vllm_config)
+    architectures = peer.vllm_config.model_config.hf_config.architectures
+    architectures.append("AlternateArchitecture")
+    writes = []
+    core = type(worker).__base__
+    original = getattr(core, method)
+
+    def mutate(self, *args, **kwargs):
+        writes.append(self.rank)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(core, method, mutate)
+    local, remote = run(method)
+    assert "loaded model" in str(local) and "another rank" in str(remote)
+    assert not writes
+    assert all(rank._m3_ep_loaded and not rank._m3_update_incomplete for rank in (peer, worker))
+    architectures.pop()
+    assert peer.execute_model(None) == worker.execute_model(None) == "dispatched"
+    assert run(method) == [None, None]
+    assert sorted(writes) == [0, 1]
+    if method == "_start_weight_update":
+        assert run("finish_weight_update") == [None, None]
+
+
+@pytest.mark.parametrize("transfer", [False, True])
+def test_config_change_after_writes_requires_full_recovery(worker_pair, monkeypatch, transfer):
+    peer, worker, _, run = worker_pair
+    worker.vllm_config = deepcopy(peer.vllm_config)
+    hf = worker.vllm_config.model_config.hf_config
+    original = hf.model_type
+    if transfer:
+        assert run("_start_weight_update") == [None, None]
+        assert run("update_weights", {}) == [None, None]
+        hf.model_type = "other"
+        remote, local = run("finish_weight_update")
+    else:
+        def reload(self):
+            if self is worker:
+                hf.model_type = "other"
+
+        monkeypatch.setattr(type(worker).__base__, "reload_weights", reload)
+        remote, local = run("reload_weights")
+    assert "loaded model" in str(local) and "another rank" in str(remote)
+    hf.model_type = original
+    for rank in (peer, worker):
+        with pytest.raises(RuntimeError, match="update incomplete"):
+            rank.execute_model(None)
+    assert run("load_model") == [None, None]
     assert peer.execute_model(None) == worker.execute_model(None) == "dispatched"
 
 

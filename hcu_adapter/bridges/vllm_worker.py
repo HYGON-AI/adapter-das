@@ -119,7 +119,7 @@ class Worker(OfficialWorker):
             with set_current_vllm_config(self.vllm_config):
                 _check_optimized_owners()
                 dispatch_post_model_load(self, load_dummy_weights=load_dummy_weights)
-                vllm_m3_aiter.validate_loaded_expert_maps(self)
+                vllm_m3_aiter.validate_loaded_expert_maps(self, expected=guarded)
                 from hcu_adapter.bridges.vllm_flashmla_decode import qualify_after_model_load
 
                 qualify_after_model_load(self.vllm_config, self.device)
@@ -150,9 +150,11 @@ class Worker(OfficialWorker):
     def _prepare_weight_mutation(self, operation, *, is_draft=False):
         from hcu_adapter.bridges import vllm_m3_aiter
 
-        guarded = not is_draft and vllm_m3_aiter.requires_ep_maps(self.vllm_config)
+        guarded = not is_draft and self._m3_ep_loaded
         with vllm_m3_aiter.UpdateStage(self.vllm_config, enabled=self._m3_ep_loaded) as preflight:
             self._require_m3_ready()
+            if not is_draft:
+                vllm_m3_aiter.check_ep_config(self.vllm_config, expected=self._m3_ep_loaded)
             if guarded and operation == "start_weight_update":
                 # Core performs these checks before touching the target. A
                 # rejected request must leave the previous model usable.

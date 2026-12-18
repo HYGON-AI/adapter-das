@@ -208,6 +208,7 @@
 /*==PURE-BEGIN*/
 // ---- BACKEND_CATALOG snapshot (hcu_config.py, 2026-10-14). default = first prod entry.
 const CATALOG = {
+  "sglang_qwen4_parsers": {"var": null, "summary": "Qwen4 reasoning and tool parsing on legacy SGLang", "backends": {"qwen4-compat": {"s": "candidate", "n": "Qwen4 auto and delimiter retention"}}},
   "small_copy": {"var": null, "summary": "Upstream batched buffer copy with dynamic tuple arguments", "backends": {"standard-jit": {"s": "candidate", "n": "HCU FastJIT tuple-cache corruption reproduced across batch sizes; retain upstream kernel with standard Triton JIT"}}},
   "vllm_sparse_flashmla": {"var": null, "summary": "Core D576 sparse FlashMLA with DTK vendor ABI and attention sinks", "backends": {"native": {"s": "candidate", "n": "Explicit FLASHMLA_SPARSE; native metadata/PCP/cache; eager HY4 PCP bounds Q/output workspace locally while keeping global KV gather capacity; DCP excluded; whole-model qualification pending"}}},
   "vllm_pcp_q_rope": {"var": null, "summary": "vLLM V4.1 PCP prefill Q-only RoPE", "backends": {"stock": {"s": "candidate", "n": "Default: upstream fused query preparation"}, "hcu": {"s": "candidate", "n": "Opt-in eager gfx938 PCP prefill, in-place GPT-J RoPE; GPU validation pending"}}},

@@ -336,6 +336,9 @@ def m3_worker(candidate, monkeypatch, request):
         def save_sharded_state(self, path, pattern=None, max_size=None):
             return self.model_runner.model.state_dict()
 
+        def save_tensorized_model(self, tensorizer_config):
+            self.tensorizer_config = tensorizer_config
+
         def reload_weights(self, **kwargs):
             return 17
 
@@ -930,7 +933,8 @@ def test_failed_draft_transfer_blocks_all_workers_until_reload(worker_pair, fail
     first, last = run("update_weights", {"fail_rank": failed})
     assert first is None and isinstance(last, (ValueError, RuntimeError))
     for method, args in (("update_weights", ({},)), ("finish_weight_update", ()),
-                         ("save_sharded_state", ("unused",))):
+                         ("save_sharded_state", ("unused",)),
+                         ("save_tensorized_model", ({},))):
         first, last = run(method, *args)
         assert first is None and "update incomplete" in str(last)
     for rank in (peer, worker):
@@ -959,6 +963,25 @@ def test_mp_export_error_leaves_inference_and_next_rpc_usable(worker_pair, monke
     assert first is None and "sharded export failed on another rank" in str(last)
     assert peer.execute_model(None) == worker.execute_model(None) == "dispatched"
     assert run("reload_weights") == [None, None]
+
+
+@pytest.mark.parametrize("m3_worker", ["tp", "ep"], indirect=True)
+@pytest.mark.parametrize("failed", [0, 1])
+def test_tensorizer_requires_complete_weights_on_all_ranks(worker_pair, failed):
+    peer, worker, _, run = worker_pair
+    worker.vllm_config.parallel_config.enable_fault_tolerance = False
+    config = {"tensorizer_uri": "weights-%02d"}
+    assert run("_start_weight_update") == [None, None]
+    first, last = run("save_tensorized_model", config)
+    assert first is None and "update incomplete" in str(last)
+    first, last = run("update_weights", {"fail_rank": failed})
+    assert first is None and last is not None
+    first, last = run("save_tensorized_model", config)
+    assert first is None and "update incomplete" in str(last)
+    assert all(not hasattr(rank, "tensorizer_config") for rank in (peer, worker))
+    assert run("load_model") == [None, None]
+    assert run("save_tensorized_model", config) == [None, None]
+    assert all(rank.tensorizer_config == config for rank in (peer, worker))
 
 
 def test_unsupported_draft_does_not_block_inference(worker_pair):

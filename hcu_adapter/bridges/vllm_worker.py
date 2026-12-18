@@ -165,6 +165,12 @@ class Worker(OfficialWorker):
             with logical_sharded_state(self.model_runner.get_model()):
                 return super().save_sharded_state(path, pattern=pattern, max_size=max_size)
 
+    def save_tensorized_model(self, tensorizer_config) -> None:
+        # Tensorizer saves the live module directly, bypassing save_sharded_state.
+        with self._m3_update_stage("tensorized export"):
+            self._require_m3_ready()
+            return super().save_tensorized_model(tensorizer_config)
+
     def _check_graph_dispatch(self) -> None:
         # A failed RPC can leave this worker alive with partially updated weights.
         self._require_m3_ready()

@@ -16,6 +16,11 @@
    ```
 
 裁决顺序：**显式 env > 配置文件（hcu_adapter.yaml）> 自动规则 > 默认值**
+
+SGLang cookbook 兼容：未通过环境或配置文件指定 `HCU_W4A16_MOE_IMPL` 时，
+`SGLANG_USE_MARLIN_W4A16_MOE=1` 为兼容的 W4A16 专家启用 `moe_c`。
+未设置或为 `0` 时保持原路径。`CompressedTensorsWNA16TritonMoE` 仍负责加载和调度；
+设置 `HCU_ADAPTER_LOG=1` 后查看 `Marlin GEMM1+2` 确认实际计算路径。
 （hcu_env.resolve 实现；配置文件机制见 [config.md](config.md)）。注册表在
 `hcu_adapter/infra/hcu_env.py`（新增变量必须同时登记本手册）。算子后端的
 正式选择走配置文件；运行时每算子实际谁在跑，看启动日志 `HCU adapter runtime:`

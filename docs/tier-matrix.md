@@ -660,11 +660,11 @@ DeepSeek-V3 fused QKV-A GEMM 最小延迟路径 (deepseek_v2 prepare_qkv_latent 
 
 ## triton_pdl
 
-triton 编译期 PDL 指令剥离（行为还原：gfx936 无 griddepcontrol）
+在缺少 griddepcontrol 的 HCU 上关闭 Triton PDL
 
 | 档位 | 状态 / 备注 |
 |---|---|
-| strip | production make_amdgcn 输出剔除 griddepcontrol.* 两行 |
+| strip | production 前端将 grid_dependency_* 降为空操作，make_amd |
 
 路由变量：（auto）
 
@@ -760,6 +760,7 @@ SGLang GDN MTP target verification
 |---|---|
 | triton | production explicit upstream rollback; also aut |
 | aiter | validated vendor verify bridge in gdn_aiter.py |
+| aiter_hip | experimental Opt-in packed H8/HV24 or H16/HV48 BF |
 | auto | production default policy: qualified DTK2610 st |
 
 路由变量：`HCU_LINEAR_ATTN_GDN_VERIFY`

@@ -828,12 +828,10 @@ BACKEND_CATALOG = {
     },
     "triton_pdl": {
         "var": None,
-        "summary": "triton 编译期 PDL 指令剥离（行为还原：gfx936 无 "
-                   "griddepcontrol）",
+        "summary": "在缺少 griddepcontrol 的 HCU 上关闭 Triton PDL",
         "backends": {
             "strip": {"status": "production",
-                      "note": "make_amdgcn 输出剔除 griddepcontrol.* 两行，"
-                              "语义=PDL 关"},
+                      "note": "前端将 grid_dependency_* 降为空操作，make_amdgcn 后端剔除 griddepcontrol 指令"},
         },
     },
     "triton_libdevice": {
@@ -975,6 +973,8 @@ BACKEND_CATALOG = {
         "var": "HCU_LINEAR_ATTN_GDN_VERIFY",
         "summary": "SGLang GDN MTP target verification",
         "backends": {
+            "aiter_hip": {"status": "experimental",
+                          "note": "Opt-in packed H8/HV24 or H16/HV48 BF16 draft4 on gfx936/gfx938"},
             "auto": {"status": "production",
                      "note": "default policy: qualified DTK2610 stack, BF16 packed "
                              "H8/HV24, FP32 state/snapshots, gfx936/gfx938, no fixed batch ceiling, draft4 -> AITER; "

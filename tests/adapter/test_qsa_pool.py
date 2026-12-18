@@ -70,6 +70,7 @@ def test_lds_guard_trims_the_64_wide_two_stage_tiles(fake_module, monkeypatch, a
 
     qsa_pool.install()
 
+    assert sys.modules[f"{QSA}.qsa_indexer"].HAS_TILELANG is False
     # a small batch keeps the tile width and loses a stage; a wider one keeps the stages
     assert sparse_attn._get_best_config(33) == (64, 8, 1)
     assert sparse_attn._get_best_config(64) == (64, 8, 1)

@@ -27,7 +27,7 @@ _LOCK = threading.RLock()
 _TRANSFORMS = (
     "jit_rope", "jit_store_cache", "jit_ptgq", "jit_dpskmeta",
     "jit_quant_fp8", "jit_warp", "jit_concat_mla", "jit_dot_product",
-    "jit_mamba_conv",
+    "jit_mamba_conv", "jit_qwen4",
 )
 _MARKER = "_hcu_jit_input_binding"
 _DISPATCH = "_hcu_jit_input_dispatch"
@@ -106,8 +106,17 @@ def _verify(bundle, expected):
             raise RuntimeError("content mismatch")
         if any(p.is_symlink() for p in bundle.rglob("*")):
             raise RuntimeError("symbolic bundle asset")
+        from ...infra import hcu_config, registry
+
+        for args, kwargs in manifest["records"]:
+            op, detail = args[0], kwargs["detail"]
+            if (op not in hcu_config.BACKEND_CATALOG
+                    or (op, detail) not in registry.TEXT_PATCH_ALLOWLIST):
+                raise RuntimeError(
+                    f"unreviewed compiler transformation: op={op!r} detail={str(detail)[:80]!r}"
+                )
         return manifest
-    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+    except (OSError, ValueError, KeyError, IndexError, TypeError, RuntimeError) as exc:
         raise RuntimeError(f"jit_sources: invalid compiler bundle {bundle}: {exc}") from exc
 
 
@@ -155,13 +164,6 @@ def prepare(root, cache_root=None):
             target.write_bytes(data)
         for module in modules:
             module._apply(stage, record)
-        # Check allowlists/ops before publishing or binding a compiler entry.
-        from ...infra import registry
-        from ...infra import hcu_config
-        for args, kwargs in records:
-            if (args[0] not in hcu_config.BACKEND_CATALOG
-                    or (args[0], kwargs["detail"]) not in registry.TEXT_PATCH_ALLOWLIST):
-                raise RuntimeError("jit_sources: unreviewed compiler transformation")
         forwarders = {}
         for name, lines in jit_compat._FORWARDS.items():
             target = stage / "cuda-headers" / name

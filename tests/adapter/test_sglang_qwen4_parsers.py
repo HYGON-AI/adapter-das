@@ -3,8 +3,10 @@
 
 import importlib.util
 import json
+import runpy
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
@@ -135,6 +137,90 @@ def test_only_keep_qwen4_delimiters(reason, tools, skip):
             chat._patch_reasoning_skip_special_tokens(request)
 
 
+@pytest.fixture(scope="module")
+def detector_cls():
+    if importlib.util.find_spec("sglang") is not None:
+        from hcu_adapter.bridges._sglang.qwen4_tools import Qwen4Detector
+
+        return Qwen4Detector
+
+    # Run the detector itself in CPU CI, which has no SGLang installation.
+    class Base:
+        def __init__(self):
+            self._buffer = ""
+            self.current_tool_id = -1
+            self.prev_tool_call_arr = []
+            self.streamed_args_for_tool = []
+
+    def result(normal_text="", calls=None):
+        return NS(normal_text=normal_text, calls=calls or [])
+
+    modules = {
+        "sglang.srt.function_call.base_format_detector": NS(BaseFormatDetector=Base),
+        "sglang.srt.function_call.core_types": NS(
+            StreamingParseResult=result, ToolCallItem=NS
+        ),
+    }
+    with patch.dict(sys.modules, modules):
+        path = Path(bridge.__file__).parent / "_sglang" / "qwen4_tools.py"
+        return runpy.run_path(str(path))["Qwen4Detector"]
+
+
+def _lookup(count):
+    return (
+        "<tool_call>\n<function=lookup>\n"
+        f"<parameter=count>\n{count}\n</parameter>\n"
+        "</function>\n</tool_call>"
+    )
+
+
+_MIXED = [
+    ("A" + _lookup(1) + "C", "AC", [1]),
+    ("A" + _lookup(1) + "B" + _lookup(2) + "C", "ABC", [1, 2]),
+    ("前 " + _lookup(1) + " 中 " + _lookup(2) + " 后", "前  中  后", [1, 2]),
+    (_lookup(1) + "\n" + _lookup(2) + "\n", "", [1, 2]),
+    (
+        _lookup(1).replace("\n", "\r\n") + _lookup(2) + "Done<tool_",
+        "Done<tool_",
+        [1, 2],
+    ),
+    ("literal <tool_call> tag " + _lookup(1) + "!", "literal <tool_call> tag !", [1]),
+    (_lookup(1) + "ok<tool_call>\n<function=lookup>\n", "ok", [1]),
+]
+
+
+def _check_mixed(results, content, counts):
+    assert "".join(r.normal_text for r in results) == content
+    calls = [c for r in results for c in r.calls]
+    assert [(c.tool_index, c.name, json.loads(c.parameters)) for c in calls] == [
+        (i, "lookup", {"count": count}) for i, count in enumerate(counts)
+    ]
+
+
+@pytest.mark.parametrize("text,content,counts", _MIXED)
+def test_mixed_non_stream(detector_cls, text, content, counts):
+    _check_mixed([detector_cls().detect_and_parse(text, [])], content, counts)
+
+
+@pytest.mark.parametrize("text,content,counts", _MIXED)
+def test_mixed_stream(detector_cls, text, content, counts):
+    # Match upstream's whole, character-wise, fixed-size and every single cut.
+    chunks = [
+        [text[i : i + n] for i in range(0, len(text), n)]
+        for n in (len(text), 1, 2, 3, 7)
+    ]
+    chunks.extend([text[:i], text[i:]] for i in range(1, len(text)))
+    for pieces in chunks:
+        detector = detector_cls()
+        events = [detector.parse_streaming_increment(part, []) for part in pieces]
+        events.append(detector.finish([]))
+        _check_mixed(events, content, counts)
+        assert detector.streamed_args_for_tool == [
+            json.dumps({"count": n}) for n in counts
+        ]
+        assert [c["arguments"]["count"] for c in detector.prev_tool_call_arr] == counts
+
+
 def _exercise_host(import_first):
     if not import_first:
         bridge.install()
@@ -245,6 +331,25 @@ def _exercise_host(import_first):
     events = [stream.parse_stream_chunk(c) for c in xml] + [stream.parse_stream_end()]
     assert not any(text for text, _ in events)
     assert [item for _, chunk in events for item in chunk] == calls
+
+    mixed = "A" + _lookup(1) + "B" + _lookup(2) + "C"
+    content, calls = FunctionCallParser(tools, "qwen4").parse_non_stream(mixed)
+    assert content == "ABC"
+    assert [json.loads(c.parameters)["count"] for c in calls] == [1, 2]
+    for chunks in ([mixed], list(mixed), ["A" + _lookup(1), "B" + _lookup(2), "C"]):
+        stream = FunctionCallParser(tools, "qwen4")
+        events = [stream.parse_stream_chunk(c) for c in chunks] + [
+            stream.parse_stream_end()
+        ]
+        assert "".join(text for text, _ in events) == content
+        assert [c for _, batch in events for c in batch] == calls
+    stream = FunctionCallParser(tools, "qwen4")
+    if hasattr(stream, "parse_stream_segments"):
+        assert stream.parse_stream_segments(mixed) == [
+            ("A", [calls[0]]),
+            ("B", [calls[1]]),
+            ("C", []),
+        ]
 
 
 @pytest.mark.skipif(importlib.util.find_spec("sglang") is None, reason="needs SGLang")

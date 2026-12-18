@@ -63,7 +63,7 @@ SERVICE_STATE = {
 # PER_PROCESS: activation notice, summaries gated at their call site, failures,
 # refusals, fallbacks and explicit debug probes. Never marked as routine state.
 PER_PROCESS = {
-    "bridges/_sglang/qwen4_tools.py finish Qwen4 stream ended inside an incomplete ",
+    "bridges/_sglang/qwen4_tools.py _call Qwen4 stream ended inside an incomplete ",
     "bridges/vllm_sleep.py _sleep HCU sleep retains the policy of already ",
     "_base.py __mro_entries__ HCU adapter: '%s' missing from %s -- sub",
     "bridges/sglang_aiter_ar.py install HCU adapter: aiter custom all-reduce ref",

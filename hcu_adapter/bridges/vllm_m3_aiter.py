@@ -5,6 +5,7 @@
 
 import logging
 import os
+from contextlib import contextmanager
 from weakref import WeakKeyDictionary, ref
 
 import torch
@@ -169,12 +170,12 @@ def can_reload_ep(config):
     )
 
 
+def uses_m3_aiter(config):
+    return _is_m3(config) and config.kernel_config.moe_backend == "aiter"
+
+
 def requires_ep_maps(config):
-    return (
-        _is_m3(config)
-        and config.kernel_config.moe_backend == "aiter"
-        and config.parallel_config.enable_expert_parallel
-    )
+    return uses_m3_aiter(config) and config.parallel_config.enable_expert_parallel
 
 
 def check_ep_config(config, *, expected):
@@ -190,7 +191,8 @@ def check_ep_config(config, *, expected):
 class UpdateStage:
     """Vote on an all-worker update RPC. Only commit if succeeded is true."""
 
-    def __init__(self, config, *, enabled):
+    def __init__(self, config, *, enabled, operation="weight update"):
+        self.operation = operation
         self.succeeded = False
         self.group = None
         if not enabled or config.parallel_config.world_size == 1:
@@ -246,12 +248,27 @@ class UpdateStage:
         # consumed by the next RPC. Every rank still rejects the same stage.
         if self.ordered_replies and rank != group.world_size - 1:
             if isinstance(error, Exception):
-                logging.getLogger(__name__).exception("M3 weight update failed on rank %d", rank)
+                logging.getLogger(__name__).exception("M3 %s failed on rank %d", self.operation, rank)
                 return True
             return False
         if exc_type is None:
-            raise RuntimeError(f"M3 AITER EP weight update failed on another rank ({failed_rank})")
+            raise RuntimeError(f"M3 AITER EP {self.operation} failed on another rank ({failed_rank})")
         return False
+
+
+def _aiter_layers(model):
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        AiterUnquantizedExperts,
+    )
+
+    for layer in model.modules():
+        if not isinstance(layer, RoutedExperts) or not matches(layer.moe_config):
+            continue
+        kernel = getattr(layer.quant_method, "moe_kernel", None)
+        experts = getattr(kernel, "fused_experts", None)
+        if isinstance(experts, AiterUnquantizedExperts):
+            yield layer, experts
 
 
 def validate_loaded_expert_maps(worker, *, expected=None):
@@ -264,23 +281,12 @@ def validate_loaded_expert_maps(worker, *, expected=None):
     if not expected:
         return
 
-    from vllm.model_executor.layers.fused_moe import RoutedExperts
-    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
-        AiterUnquantizedExperts,
-    )
-
     # A later layer can reject an update. Do not change any cached table or
     # Graph-visible storage until every policy, layout and assignment passes.
     pending = []
-    for layer in worker.model_runner.get_model().modules():
-        if not isinstance(layer, RoutedExperts):
-            continue
+    for layer, experts in _aiter_layers(worker.model_runner.get_model()):
         m = layer.moe_config
-        if not matches(m) or m.moe_parallel_config.ep_size <= 1:
-            continue
-        kernel = getattr(layer.quant_method, "moe_kernel", None)
-        experts = getattr(kernel, "fused_experts", None)
-        if not isinstance(experts, AiterUnquantizedExperts):
+        if m.moe_parallel_config.ep_size <= 1:
             continue
         if getattr(experts, "consumes_expert_mask", None) is not False:
             raise RuntimeError(
@@ -300,6 +306,44 @@ def convert(w1, w2):
     e, twice_n, k = w1.shape
     interleaved = w1.reshape(e, 2, twice_n // 2, k).transpose(1, 2).contiguous()
     return interleaved.reshape_as(w1), w2.contiguous()
+
+
+@contextmanager
+def logical_sharded_state(model):
+    """Export Core's gate/up order without changing live AITER parameters."""
+    weights = {}
+    for layer, _ in _aiter_layers(model):
+        weight = layer.w13_weight
+        if weight.dtype != torch.bfloat16 or weight.ndim != 3 or weight.shape[1] % 2:
+            raise ValueError("Unexpected M3 AITER W13 layout during sharded export")
+        weights[weight.device, weight.data_ptr()] = weight
+
+    def restore_order(module, state, prefix, local_metadata):
+        # Core filters aliases after state_dict(). Keep tied entries tied and
+        # stage only the transformed weights on CPU to avoid a second HBM copy.
+        copies = {}
+        for name, value in state.items():
+            key = value.device, value.data_ptr()
+            weight = weights.get(key)
+            if weight is None:
+                continue
+            if value.dtype != weight.dtype or not value.is_set_to(weight):
+                raise ValueError(f"Unexpected M3 AITER W13 alias: {name}")
+            if key not in copies:
+                e, twice_n, k = value.shape
+                gates_ups = value.detach().reshape(e, twice_n // 2, 2, k).transpose(1, 2)
+                copies[key] = gates_ups.to(
+                    device="cpu", copy=True, memory_format=torch.contiguous_format,
+                ).reshape_as(value)
+            state[name] = copies[key]
+        if len(copies) != len(weights):
+            raise RuntimeError("Missing M3 AITER W13 in sharded state")
+
+    handle = model.register_state_dict_post_hook(restore_order)
+    try:
+        yield
+    finally:
+        handle.remove()
 
 
 def prepare():

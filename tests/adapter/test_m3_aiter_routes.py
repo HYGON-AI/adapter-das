@@ -330,7 +330,11 @@ def m3_worker(candidate, monkeypatch, request):
         def load_model(self, **kwargs):
             self.weight_transfer_engine = SimpleNamespace(
                 model=None, reset_weight_update_target=lambda: None, shutdown=lambda: None,
+                supports_draft_weight_update=True,
             )
+
+        def save_sharded_state(self, path, pattern=None, max_size=None):
+            return self.model_runner.model.state_dict()
 
         def reload_weights(self, **kwargs):
             return 17
@@ -873,6 +877,123 @@ def test_publication_error_cannot_resume_graph_dispatch(candidate, m3_worker, mo
         worker.reload_weights()
     with pytest.raises(RuntimeError, match="update incomplete"):
         worker.execute_model(None)
+
+
+@pytest.mark.parametrize("failed", [0, 1])
+def test_failed_draft_transfer_blocks_all_workers_until_reload(worker_pair, failed):
+    peer, worker, _, run = worker_pair
+    worker.vllm_config.parallel_config.enable_fault_tolerance = False
+    assert run("_start_weight_update", True) == [None, None]
+    first, last = run("update_weights", {"fail_rank": failed})
+    assert first is None and isinstance(last, (ValueError, RuntimeError))
+    for method, args in (("update_weights", ({},)), ("finish_weight_update", ()),
+                         ("save_sharded_state", ("unused",))):
+        first, last = run(method, *args)
+        assert first is None and "update incomplete" in str(last)
+    for rank in (peer, worker):
+        with pytest.raises(RuntimeError, match="update incomplete"):
+            rank.execute_model(None)
+    assert run("load_model") == [None, None]
+    assert run("_start_weight_update", True) == [None, None]
+    assert run("update_weights", {}) == [None, None]
+    assert run("finish_weight_update") == [None, None]
+    assert peer.execute_model(None) == worker.execute_model(None) == "dispatched"
+
+
+def test_mp_export_error_leaves_inference_and_next_rpc_usable(worker_pair, monkeypatch):
+    peer, worker, _, run = worker_pair
+    worker.vllm_config.parallel_config.enable_fault_tolerance = False
+    for rank in (peer, worker):
+        model = torch.nn.Module()
+        rank.model_runner = SimpleNamespace(model=model, get_model=lambda model=model: model)
+
+    def save(self, path, **kwargs):
+        if self.rank == 0:
+            raise OSError("disk full")
+
+    monkeypatch.setattr(type(worker).__base__, "save_sharded_state", save)
+    first, last = run("save_sharded_state", "unused")
+    assert first is None and "sharded export failed on another rank" in str(last)
+    assert peer.execute_model(None) == worker.execute_model(None) == "dispatched"
+    assert run("reload_weights") == [None, None]
+
+
+def test_unsupported_draft_does_not_block_inference(worker_pair):
+    peer, worker, _, run = worker_pair
+    worker.vllm_config.parallel_config.enable_fault_tolerance = False
+    peer.weight_transfer_engine.supports_draft_weight_update = False
+    first, last = run("_start_weight_update", True)
+    assert first is None and "another rank" in str(last)
+    assert not peer._weight_update_active and not worker._weight_update_active
+    assert peer.execute_model(None) == worker.execute_model(None) == "dispatched"
+
+
+@pytest.mark.parametrize("ep", [False, True])
+def test_m3_sharded_state_round_trip_keeps_runtime_w13(candidate, m3_worker, ep):
+    worker, layers = m3_worker
+    model = torch.nn.ModuleList(layers)
+    worker.model_runner = SimpleNamespace(model=model, get_model=lambda: model)
+    worker.vllm_config.parallel_config.enable_expert_parallel = ep
+    candidate.moe.moe_parallel_config.use_ep = ep
+    candidate.moe.moe_parallel_config.ep_size = 2 if ep else 1
+    w13 = torch.arange(64, dtype=torch.bfloat16).reshape(2, 8, 4)
+    w2 = torch.arange(32, dtype=torch.bfloat16).reshape(2, 4, 4)
+    runtime, down = candidate.provider.convert_weights(candidate.moe, w13, w2)
+    layers[0].w13_weight = torch.nn.Parameter(runtime)
+    model.tied = layers[0].w13_weight
+    layers[0].w2_weight = torch.nn.Parameter(down)
+    # Another provider in the same model must keep the Core layout.
+    layers[1].quant_method.moe_kernel.fused_experts = object()
+    layers[1].w13_weight = torch.nn.Parameter(w13.clone())
+    worker.load_model()
+    live = runtime.clone()
+    # Configuration replacement does not change the loaded weights' layout.
+    worker.vllm_config.model_config.hf_config.model_type = "other"
+    saved = worker.save_sharded_state("unused")
+    assert torch.equal(saved["0.w13_weight"], w13)
+    assert saved["tied"] is saved["0.w13_weight"]
+    assert torch.equal(saved["1.w13_weight"], w13)
+    assert torch.equal(saved["0.w2_weight"], w2)
+    assert saved["0.w13_weight"].data_ptr() != runtime.data_ptr()
+    assert model[0].w13_weight.data_ptr() == runtime.data_ptr()
+    assert torch.equal(model.state_dict()["0.w13_weight"], live)
+    worker.vllm_config.model_config.hf_config.model_type = "minimax_m3_vl"
+    restored, restored_down = candidate.provider.convert_weights(
+        candidate.moe, saved["0.w13_weight"], saved["0.w2_weight"],
+    )
+    assert torch.equal(restored, live) and torch.equal(restored_down, down)
+
+
+@pytest.mark.parametrize("backend,model_type", [
+    ("triton", "minimax_m3_vl"), ("aiter", "other"),
+])
+def test_other_sharded_state_uses_core_layout(m3_worker, backend, model_type):
+    worker, layers = m3_worker
+    worker.vllm_config.kernel_config.moe_backend = backend
+    worker.vllm_config.model_config.hf_config.model_type = model_type
+    model = layers[0]
+    model.w13_weight = torch.nn.Parameter(torch.arange(64, dtype=torch.bfloat16).view(2, 8, 4))
+    worker.model_runner = SimpleNamespace(model=model, get_model=lambda: model)
+    worker.load_model()
+    saved = worker.save_sharded_state("unused")
+    assert saved["w13_weight"].data_ptr() == model.w13_weight.data_ptr()
+
+
+def test_failed_sharded_save_does_not_leave_a_hook(m3_worker, monkeypatch):
+    worker, layers = m3_worker
+    model = layers[0]
+    model.w13_weight = torch.nn.Parameter(torch.arange(64, dtype=torch.bfloat16).view(2, 8, 4))
+    worker.model_runner = SimpleNamespace(model=model, get_model=lambda: model)
+
+    def fail(self, path, pattern, max_size):
+        assert (path, pattern, max_size) == ("unused", "part-{part}", 128)
+        assert not torch.equal(model.state_dict()["w13_weight"], model.w13_weight)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(type(worker).__base__, "save_sharded_state", fail)
+    with pytest.raises(OSError, match="disk full"):
+        worker.save_sharded_state("unused", pattern="part-{part}", max_size=128)
+    assert model.state_dict()["w13_weight"].data_ptr() == model.w13_weight.data_ptr()
 
 
 def test_draft_update_leaves_target_maps_untouched(candidate, m3_worker):

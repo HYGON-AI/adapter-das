@@ -178,11 +178,12 @@ def requires_ep_maps(config):
     return uses_m3_aiter(config) and config.parallel_config.enable_expert_parallel
 
 
-def check_ep_config(config, *, expected):
+def check_ep_config(config, *, expected, aiter=None):
     # Core's update_config can replace model_config without replacing the model.
-    if requires_ep_maps(config) != expected:
+    if (requires_ep_maps(config) != expected
+            or (aiter is not None and uses_m3_aiter(config) != aiter)):
         raise RuntimeError(
-            "M3 AITER EP configuration disagrees with the loaded model. "
+            "M3 AITER configuration disagrees with the loaded model. "
             "Restore the original configuration. If the update already started, "
             "reload the full model on all workers."
         )
@@ -212,18 +213,18 @@ class UpdateStage:
     def __enter__(self):
         return self
 
-    def check_reload_policy(self, guarded):
+    def check_reload_policy(self, aiter, needs_maps):
         """Agree on participation in future votes before retiring any engine."""
         group = self.group
         if group is None:
             return
         with torch.inference_mode(False):
-            count = torch.tensor([int(guarded)], device="cpu", dtype=torch.int32)
+            count = torch.tensor([aiter, needs_maps], device="cpu", dtype=torch.int32)
             torch.distributed.all_reduce(
                 count, op=torch.distributed.ReduceOp.SUM, group=group.cpu_group,
             )
-        if count.item() not in (0, group.world_size):
-            raise RuntimeError("Workers disagree on M3 AITER EP for full reload. "
+        if any(total not in (0, group.world_size) for total in count.tolist()):
+            raise RuntimeError("Workers disagree on M3 AITER or EP for full reload. "
                                "Restore consistent model configuration on all ranks.")
 
     def __exit__(self, exc_type, error, traceback):
@@ -252,7 +253,7 @@ class UpdateStage:
                 return True
             return False
         if exc_type is None:
-            raise RuntimeError(f"M3 AITER EP {self.operation} failed on another rank ({failed_rank})")
+            raise RuntimeError(f"M3 AITER {self.operation} failed on another rank ({failed_rank})")
         return False
 
 
@@ -275,9 +276,11 @@ def validate_loaded_expert_maps(worker, *, expected=None):
     """Verify Core's effective policy and the map exposed by each EP layer."""
     # Only a full load may change ownership. A reload or transfer must still
     # match the existing model when it commits, even after a config override.
+    aiter = None
     if expected is None:
         expected = worker._m3_ep_loaded
-    check_ep_config(worker.vllm_config, expected=expected)
+        aiter = getattr(worker, "_m3_aiter_loaded", None)
+    check_ep_config(worker.vllm_config, expected=expected, aiter=aiter)
     if not expected:
         return
 

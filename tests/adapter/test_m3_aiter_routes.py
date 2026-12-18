@@ -400,6 +400,17 @@ def m3_worker(candidate, monkeypatch, request):
     worker.model_runner = SimpleNamespace(get_model=lambda: SimpleNamespace(modules=lambda: layers))
     if getattr(request, "param", None) == "other":
         worker.vllm_config.model_config.hf_config.model_type = "other"
+    if getattr(request, "param", None) == "tp":
+        worker.vllm_config.parallel_config.enable_expert_parallel = False
+        candidate.moe.moe_parallel_config.use_ep = False
+        candidate.moe.moe_parallel_config.ep_size = 1
+        for layer in layers:
+            layer.expert_map = None
+            layer.w13_weight = torch.nn.Parameter(
+                torch.zeros(2, 8, 4, dtype=torch.bfloat16), requires_grad=False,
+            )
+        model = torch.nn.ModuleList(layers)
+        worker.model_runner = SimpleNamespace(model=model, get_model=lambda: model)
     worker.load_model()
     return worker, layers
 
@@ -429,10 +440,10 @@ def worker_pair(m3_worker, monkeypatch):
     def reduce_votes():
         assert len(votes) == 2
         (op,) = {op for op, _ in votes}
-        reduce = min if op == torch.distributed.ReduceOp.MIN else sum
-        result = reduce(vote.item() for _, vote in votes)
+        stacked = torch.stack([vote for _, vote in votes])
+        result = stacked.amin(0) if op == torch.distributed.ReduceOp.MIN else stacked.sum(0)
         for _, vote in votes:
-            vote.fill_(result)
+            vote.copy_(result)
         votes.clear()
 
     barrier = Barrier(2, action=reduce_votes, timeout=5)
@@ -925,6 +936,73 @@ def test_unsupported_draft_does_not_block_inference(worker_pair):
     first, last = run("_start_weight_update", True)
     assert first is None and "another rank" in str(last)
     assert not peer._weight_update_active and not worker._weight_update_active
+    assert peer.execute_model(None) == worker.execute_model(None) == "dispatched"
+
+
+@pytest.mark.parametrize("m3_worker", ["tp"], indirect=True)
+def test_tp_update_blocks_partial_shards_until_complete(m3_worker, monkeypatch):
+    worker, layers = m3_worker
+    worker.rank = 0
+    assert worker._m3_aiter_loaded and not worker._m3_ep_loaded
+    assert worker.save_sharded_state("unused")["0.w13_weight"].count_nonzero() == 0
+    worker._start_weight_update()
+    worker.update_weights({})
+    layers[0].w13_weight.fill_(100)
+    with pytest.raises(RuntimeError, match="update incomplete"):
+        worker.save_sharded_state("unused")
+    with pytest.raises(ValueError, match="Receive failed"):
+        worker.update_weights({"fail_rank": 0})
+    assert not worker._weight_update_active
+    for call in (lambda: worker.save_sharded_state("unused"),
+                 lambda: worker.execute_model(None), worker.finish_weight_update):
+        with pytest.raises(RuntimeError, match="update incomplete"):
+            call()
+    original = type(worker).__base__.load_model
+
+    def restore(self, **kwargs):
+        original(self, **kwargs)
+        for layer in layers:
+            layer.w13_weight.zero_()
+
+    monkeypatch.setattr(type(worker).__base__, "load_model", restore)
+    worker.load_model()
+    assert worker.save_sharded_state("unused")["0.w13_weight"].count_nonzero() == 0
+    worker._start_weight_update()
+    worker.update_weights({})
+    for layer in layers:
+        layer.w13_weight.fill_(50)
+    worker.finish_weight_update()
+    saved = worker.save_sharded_state("unused")
+    assert all((value == 50).all() for value in saved.values())
+    assert worker.execute_model(None) == "dispatched"
+
+
+@pytest.mark.parametrize("m3_worker", ["tp"], indirect=True)
+def test_tp_rejects_config_change_before_writing(m3_worker):
+    worker, _ = m3_worker
+    config = worker.vllm_config.model_config.hf_config
+    config.model_type = "other"
+    with pytest.raises(RuntimeError, match="loaded model"):
+        worker._start_weight_update()
+    assert not worker._weight_update_active
+    assert worker.execute_model(None) == "dispatched"
+
+
+@pytest.mark.parametrize("m3_worker", ["tp"], indirect=True)
+@pytest.mark.parametrize("failed", [0, 1])
+def test_tp_receive_failure_blocks_peer_until_full_reload(worker_pair, failed):
+    peer, worker, _, run = worker_pair
+    worker.vllm_config.parallel_config.enable_fault_tolerance = False
+    assert run("_start_weight_update") == [None, None]
+    first, last = run("update_weights", {"fail_rank": failed})
+    assert first is None and last is not None
+    first, last = run("save_sharded_state", "unused")
+    assert first is None and "update incomplete" in str(last)
+    for rank in (peer, worker):
+        with pytest.raises(RuntimeError, match="update incomplete"):
+            rank.execute_model(None)
+    assert run("load_model") == [None, None]
+    assert all(not rank._weight_update_active for rank in (peer, worker))
     assert peer.execute_model(None) == worker.execute_model(None) == "dispatched"
 
 

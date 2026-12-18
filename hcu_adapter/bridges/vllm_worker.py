@@ -47,9 +47,9 @@ def _transfer_stage(worker):
 class Worker(OfficialWorker):
     # Full reloads can enter M3 even when the startup model was unrelated.
     _m3_coordinate_reloads = False
-    # Membership survives a full load of a different model. Otherwise a
-    # failed return to M3 can leave only some ranks voting on the next RPC.
-    _m3_ep_participant = False
+    # TP and EP membership survives a full load of a different model. A failed
+    # return to M3 must not leave only some ranks voting on the next RPC.
+    _m3_update_participant = False
     _m3_aiter_loaded = False
     _m3_ep_loaded = False
     _m3_update_incomplete = False
@@ -60,7 +60,7 @@ class Worker(OfficialWorker):
 
         # Ordinary weight RPCs on a non-M3 worker keep their original path.
         # A failed first entry still needs ordered replies until recovery.
-        coordinated = self._m3_ep_participant or (
+        coordinated = self._m3_update_participant or (
             self._m3_coordinate_reloads and self._m3_update_incomplete
         )
         return vllm_m3_aiter.UpdateStage(
@@ -70,7 +70,7 @@ class Worker(OfficialWorker):
     def _require_m3_ready(self):
         if self._m3_update_incomplete:
             raise RuntimeError(
-                "M3 AITER EP weight update incomplete. Finish the active update "
+                "M3 AITER weight update incomplete. Finish the active update "
                 "or reload the full model after a failure."
             )
 
@@ -121,14 +121,14 @@ class Worker(OfficialWorker):
         # Startup already fails as a unit. Every subsequent full load, even
         # on a healthy model, must commit on all workers before resuming.
         aiter = vllm_m3_aiter.uses_m3_aiter(self.vllm_config)
-        guarded = vllm_m3_aiter.requires_ep_maps(self.vllm_config)
-        self._m3_update_incomplete = self._m3_coordinate_reloads or guarded
+        needs_maps = vllm_m3_aiter.requires_ep_maps(self.vllm_config)
+        self._m3_update_incomplete = self._m3_coordinate_reloads or aiter
         if self._m3_coordinate_reloads:
             # A failed full load cannot be completed by an old transfer RPC.
             self._m3_transfer_failed = True
             with self._m3_update_stage() as cleanup:
-                cleanup.check_reload_policy(guarded)
-                if self._m3_ep_participant or guarded:
+                cleanup.check_reload_policy(aiter, needs_maps)
+                if self._m3_update_participant or aiter:
                     self._discard_m3_transfer()
             if not cleanup.succeeded:
                 return
@@ -140,17 +140,17 @@ class Worker(OfficialWorker):
             with set_current_vllm_config(self.vllm_config):
                 _check_optimized_owners()
                 dispatch_post_model_load(self, load_dummy_weights=load_dummy_weights)
-                vllm_m3_aiter.validate_loaded_expert_maps(self, expected=guarded)
+                vllm_m3_aiter.validate_loaded_expert_maps(self, expected=needs_maps)
                 from hcu_adapter.bridges.vllm_flashmla_decode import qualify_after_model_load
 
                 qualify_after_model_load(self.vllm_config, self.device)
         if load.succeeded:
-            self._m3_ep_participant = self._m3_ep_participant or guarded
+            self._m3_update_participant = self._m3_update_participant or aiter
             self._m3_coordinate_reloads = (
-                self._m3_ep_participant or vllm_m3_aiter.can_reload_ep(self.vllm_config)
+                self._m3_update_participant or vllm_m3_aiter.can_reload_ep(self.vllm_config)
             )
             self._m3_aiter_loaded = aiter
-            self._m3_ep_loaded = guarded
+            self._m3_ep_loaded = needs_maps
             self._m3_update_incomplete = False
             self._m3_transfer_failed = False
 
@@ -187,11 +187,14 @@ class Worker(OfficialWorker):
     def _prepare_weight_mutation(self, operation, *, is_draft=False):
         from hcu_adapter.bridges import vllm_m3_aiter
 
-        guarded = self._m3_ep_loaded
+        # Both TP and EP hold interleaved W13. Only EP owns an expert map.
+        guarded = self._m3_aiter_loaded
         with self._m3_update_stage() as preflight:
             self._require_m3_ready()
             if not is_draft:
-                vllm_m3_aiter.check_ep_config(self.vllm_config, expected=self._m3_ep_loaded)
+                vllm_m3_aiter.check_ep_config(
+                    self.vllm_config, expected=self._m3_ep_loaded, aiter=guarded,
+                )
             if guarded and operation == "start_weight_update":
                 # Core performs these checks before touching the target. A
                 # rejected request must leave the previous model usable.

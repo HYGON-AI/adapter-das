@@ -15,6 +15,18 @@ import triton.language as tl
 from .indexer_topk_post_triton import _supported_device
 
 
+@triton.jit
+def _lightop_score_bits(bits):
+    negative = (bits & 0x80000000) != 0
+    zero = (bits & 0x7fffffff) == 0
+    nan = (bits & 0x7fffffff) > 0x7f800000
+    # Native ordered keys distinguish signed zero. Moving positive encodings
+    # down one bit frees +inf for NaNs; the original two zero signs collapse
+    # to -0, and +min-subnormal maps to +0 (strictly above -0 in native order).
+    return tl.where(nan, 0x7f800000,
+                    tl.where(zero, 0x80000000, tl.where(negative, bits, bits - 1)))
+
+
 # Eager prefill widths follow live KV and must share compiled kernels.
 @triton.jit(do_not_specialize=['WIDTH', 'PITCH', 'XROW'])
 def _topk_native_scores(X, Scores, Lengths, Offsets,
@@ -22,15 +34,7 @@ def _topk_native_scores(X, Scores, Lengths, Offsets,
     row, block = tl.program_id(0).to(tl.int64), tl.program_id(1)
     col = block * BLOCK + tl.arange(0, BLOCK)
     value = tl.load(X + row * XROW + col, col < WIDTH, other=-float('inf'))
-    bits = value.to(tl.uint32, bitcast=True)
-    negative = (bits & 0x80000000) != 0
-    zero = (bits & 0x7fffffff) == 0
-    nan = (bits & 0x7fffffff) > 0x7f800000
-    # Native ordered keys distinguish signed zero. Moving positive encodings
-    # down one bit frees +inf for NaNs; the original two zero signs collapse
-    # to -0, and +min-subnormal maps to +0 (strictly above -0 in native order).
-    mapped = tl.where(nan, 0x7f800000,
-              tl.where(zero, 0x80000000, tl.where(negative, bits, bits - 1)))
+    mapped = _lightop_score_bits(value.to(tl.uint32, bitcast=True))
     tl.store(Scores + row * PITCH + col, mapped.to(tl.float32, bitcast=True), col < PITCH)
     if block == 0:
         tl.store(Lengths + row, WIDTH)
@@ -41,18 +45,13 @@ def _topk_native_scores(X, Scores, Lengths, Offsets,
 def _topk_live_scores(X, Ends, Scores, Offsets,
                       WIDTH, PITCH, XROW, BLOCK: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
-    length = tl.minimum(tl.load(Ends + row), WIDTH)
+    length = tl.maximum(0, tl.minimum(tl.load(Ends + row), WIDTH))
     if tl.program_id(1) == 0:
         tl.store(Offsets + row, 0)
     for tile in range(tl.program_id(1), tl.cdiv(length, BLOCK), tl.num_programs(1)):
         col = tile * BLOCK + tl.arange(0, BLOCK)
         value = tl.load(X + row * XROW + col, col < length, other=-float('inf'))
-        bits = value.to(tl.uint32, bitcast=True)
-        negative = (bits & 0x80000000) != 0
-        zero = (bits & 0x7fffffff) == 0
-        nan = (bits & 0x7fffffff) > 0x7f800000
-        mapped = tl.where(nan, 0x7f800000,
-                  tl.where(zero, 0x80000000, tl.where(negative, bits, bits - 1)))
+        mapped = _lightop_score_bits(value.to(tl.uint32, bitcast=True))
         tl.store(Scores + row * PITCH + col,
                  mapped.to(tl.float32, bitcast=True), col < length)
 
@@ -106,23 +105,30 @@ def select_topk(logits, starts, ends, k, *, valid_lengths=None):
     return out
 
 
+def _validate_candidates_inputs(logits, starts, ends, valid_lengths):
+    return not (
+        torch.version.hip is None or not logits.is_cuda or logits.ndim != 2
+        or logits.dtype != torch.float32 or logits.stride(1) != 1
+        or logits.shape[0] <= 0 or logits.shape[1] <= 0
+        or logits.stride(0) < logits.shape[1]
+        or starts.shape != logits.shape[:1] or ends.shape != starts.shape
+        or starts.dtype != torch.int32 or ends.dtype != torch.int32
+        or not starts.is_contiguous() or not ends.is_contiguous()
+        or starts.device != logits.device or ends.device != logits.device
+        or any(t.is_neg() for t in (logits, starts, ends))
+        or (valid_lengths is not None and (
+            valid_lengths.shape != ends.shape or valid_lengths.dtype != torch.int32
+            or valid_lengths.device != logits.device or not valid_lengths.is_contiguous()))
+    )
+
+
 def select_topk_candidates(logits, starts, ends, k, *, valid_lengths=None):
     """Return absolute, unordered native candidates before output translation."""
-    if (torch.version.hip is None or not logits.is_cuda or logits.ndim != 2
-            or logits.dtype != torch.float32 or logits.stride(1) != 1
-            or k not in ((512, 1024, 2048) if valid_lengths is not None else (512,))
-            or logits.shape[0] <= 0 or logits.shape[1] <= 0
-            or (valid_lengths is None and not 512 <= logits.shape[1] <= 32768)
-            or logits.stride(0) < logits.shape[1]
-            or starts.shape != logits.shape[:1] or ends.shape != starts.shape
-            or starts.dtype != torch.int32 or ends.dtype != torch.int32
-            or not starts.is_contiguous() or not ends.is_contiguous()
-            or starts.device != logits.device or ends.device != logits.device
-            or any(t.is_neg() for t in (logits, starts, ends))):
+    if not _validate_candidates_inputs(logits, starts, ends, valid_lengths):
         return None
-    if valid_lengths is not None and (
-            valid_lengths.shape != ends.shape or valid_lengths.dtype != torch.int32
-            or valid_lengths.device != logits.device or not valid_lengths.is_contiguous()):
+    if k not in ((512, 1024, 2048) if valid_lengths is not None else (512,)):
+        return None
+    if valid_lengths is None and not 512 <= logits.shape[1] <= 32768:
         return None
     if not _supported_device(logits.device.index):
         return None
@@ -132,6 +138,8 @@ def select_topk_candidates(logits, starts, ends, k, *, valid_lengths=None):
         return None
     rows, width = logits.shape
     pitch = max(k, triton.cdiv(width, 4) * 4)
+    if rows * pitch >= 2**31:
+        return None
     scores = torch.empty((rows, pitch), dtype=torch.float32, device=logits.device)
     lengths = (torch.empty((rows,), dtype=torch.int32, device=logits.device)
                if valid_lengths is None else valid_lengths)
@@ -142,7 +150,7 @@ def select_topk_candidates(logits, starts, ends, k, *, valid_lengths=None):
             logits, scores, lengths, offsets,
             width, pitch, logits.stride(0), 4096, num_warps=4)
     else:
-        sms = torch.cuda.get_device_properties(logits.device).multi_processor_count
+        sms = max(1, torch.cuda.get_device_properties(logits.device).multi_processor_count)
         _topk_live_scores[(rows, min(triton.cdiv(pitch, 4096), triton.cdiv(sms, rows)))](
             logits, lengths, scores, offsets,
             width, pitch, logits.stride(0), 4096, num_warps=4)

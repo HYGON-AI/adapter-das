@@ -69,6 +69,120 @@ def test_prefill_top512_preserves_multiblock_order(candidate_mask):
     assert torch.equal(out, expected)
 
 
+@pytest.mark.parametrize('rows,width', [
+    (2, 98304), (7, 65536), (8, 65536), (16, 524288),
+    (32, 262144), (64, 131072), (85, 98304), (127, 40960),
+])
+@pytest.mark.parametrize('bounded', [True, False])
+def test_wide_prefill_top512_small_row_chunks_match_mbtopk(rows, width, bounded):
+    from hcu_adapter.kernels.indexer_prefill_wide_topk_triton import select_wide_prefill_topk
+    from hcu_adapter.kernels.indexer_topk_post_triton import finish_topk
+
+    device = 'cuda'
+    generator = torch.Generator(device=device).manual_seed(169 + rows + int(bounded))
+    scores = torch.randn((rows, width), generator=generator, device=device)
+    if rows >= 5:
+        scores[::5].round_()
+        scores[1::5].fill_(-0.0)
+        scores[1::5, ::317] = 0.0
+        scores[2::5, ::7] = float('nan')
+        scores[4::5, 10:50] = -0.0
+        scores[4::5, 50:120] = 0.0
+        scores[4::5, 120:700] = -0.25
+    else:
+        scores[0, :600] = -0.0
+        scores[0, 600:900] = 0.0
+        scores[0, 900:910] = float('nan')
+        scores[1, 10:50] = -0.0
+        scores[1, 50:120] = 0.0
+        scores[1, 120:700] = -0.25
+    ends = torch.randint(1024, width + 1, (rows,), generator=generator, device=device, dtype=torch.int32)
+    ends[0] = 0
+    ends[1] = 127
+    if rows >= 3:
+        ends[2] = 512
+    starts = torch.zeros_like(ends)
+    if rows >= 4:
+        starts[3] = 97
+        ends[3] = width + 9
+    cols = torch.arange(width, device=device)[None, :]
+    scores.masked_fill_(cols < starts[:, None], -float('inf'))
+    expected_scores = scores.masked_fill(cols >= ends[:, None], -float('inf'))
+    if bounded:
+        scores.masked_fill_(cols >= ends[:, None], float('nan'))
+    else:
+        scores.copy_(expected_scores)
+    out = torch.empty((rows, 512), dtype=torch.int32, device=device)
+    assert select_wide_prefill_topk(scores, starts, ends, out, bounded=bounded)
+    values, indices = expected_scores.topk(512, dim=1)
+    expected = finish_topk(values, indices, starts, ends, 512, width)
+    assert torch.equal(out, expected)
+
+
+def test_wide_prefill_top512_contracts_and_negative_length_clamp():
+    from hcu_adapter.kernels.indexer_prefill_wide_topk_triton import select_wide_prefill_topk
+
+    device = 'cuda'
+    logits = torch.zeros((4, 40960), dtype=torch.float32, device=device)
+    starts = torch.zeros((4,), dtype=torch.int32, device=device)
+    ends = torch.full((4,), 40960, dtype=torch.int32, device=device)
+    out = torch.empty((4, 512), dtype=torch.int32, device=device)
+
+    # Contract rejections (no fallback errors or partial writes)
+    assert not select_wide_prefill_topk(logits[:0], starts[:0], ends[:0], out[:0])
+    assert not select_wide_prefill_topk(logits[:1], starts[:1], ends[:1], out[:1])
+    assert not select_wide_prefill_topk(logits[:, :32768], starts, ends, out)
+    assert not select_wide_prefill_topk(logits, starts, torch.arange(8, device=device, dtype=torch.int32)[::2], out)
+    if hasattr(torch, '_neg_view'):
+        try:
+            neg_view = torch._neg_view(ends)
+        except RuntimeError:
+            neg_view = None
+        if neg_view is not None:
+            assert not select_wide_prefill_topk(logits, starts, neg_view, out)
+
+    # Numerically negative lengths (ends.neg(), is_neg() == False) clamp cleanly to 0 -> all -1
+    neg_lengths = ends.neg()
+    assert not neg_lengths.is_neg()
+    assert select_wide_prefill_topk(logits, starts, neg_lengths, out, bounded=True)
+    assert torch.equal(out, torch.full_like(out, -1))
+
+
+@pytest.mark.parametrize('rows,width', [(2, 131072), (16, 131072)])
+def test_wide_prefill_direct_top512_distant_ties(rows, width):
+    from hcu_adapter.kernels.indexer_prefill_wide_topk_triton import select_wide_prefill_topk
+    from hcu_adapter.kernels.indexer_topk_post_triton import finish_topk
+
+    device = 'cuda'
+    starts = torch.zeros((rows,), dtype=torch.int32, device=device)
+    ends = torch.full((rows,), width - 17, dtype=torch.int32, device=device)
+    scores = torch.full((rows, width), -5.0, dtype=torch.float32, device=device)
+    # Row 0: >512 ties across distant columns
+    scores[0, :150] = 3.0
+    scores[0, 32600:33000] = 1.5
+    scores[0, 65400:65800] = 1.5
+    # Row 1: mixed signed zero below cutoff (-0.0 at lower cols) + negative NaN payload
+    scores[1, 10:50] = -0.0
+    scores[1, 50:120] = 0.0
+    scores[1, 120:700] = -0.25
+    scores[1, 32769] = float('inf')
+    scores.view(torch.int32)[1, 32770] = -4194303  # 0xffc00001
+    assert scores.view(torch.int32)[1, 32770] == -4194303
+    if rows > 2:
+        # The native zero bucket is full before it sees the late +0 values.
+        scores[2, :600] = -0.0
+        scores[2, width - 300:width - 40] = 0.0
+        scores[2, 50000] = 3.0
+
+    out = torch.empty((rows, 512), dtype=torch.int32, device=device)
+    assert select_wide_prefill_topk(scores, starts, ends, out, bounded=True)
+    cols = torch.arange(width, device=device)[None, :]
+    ref_scores = scores.masked_fill(cols >= ends[:, None], -float('inf'))
+    values, indices = ref_scores.topk(512, dim=1)
+    expected = finish_topk(values, indices, starts, ends, 512, width)
+    assert torch.equal(out, expected)
+
+
 @pytest.mark.parametrize('rows,width', [(1, 4), (7, 32772), (128, 65536)])
 def test_native_fp4_candidate_prefill(rows, width):
     from hcu_adapter.kernels.indexer_live_mask_triton import mask_decode_candidates
@@ -242,3 +356,17 @@ def test_grouped_wo_a_matches_integer_reference(rows):
         accum = (codes.unsqueeze(2) * w).sum(-1, dtype=torch.int32)
         expected = accum.float() * (peak / 127) * scales.view(groups, rank)[:, cols]
         torch.testing.assert_close(actual[:, :, cols], expected.bfloat16(), rtol=0, atol=0)
+
+
+def test_wide_top512_nonzero_ties_exceed_native_candidates():
+    from hcu_adapter.kernels.indexer_prefill_wide_topk_triton import select_wide_prefill_topk
+
+    width = 98304
+    scores = torch.zeros((2, width), device='cuda', dtype=torch.float32)
+    scores[0, :2048] = 1.0
+    scores[1, ::32] = 2.0
+    starts = torch.zeros(2, device='cuda', dtype=torch.int32)
+    ends = torch.full_like(starts, width)
+    out = torch.empty((2, 512), device='cuda', dtype=torch.int32)
+    assert select_wide_prefill_topk(scores, starts, ends, out)
+    assert torch.equal(out, scores.topk(512, dim=1).indices.int())

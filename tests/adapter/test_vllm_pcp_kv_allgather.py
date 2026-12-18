@@ -134,3 +134,90 @@ def test_pcp_gather_joins_after_q_projection(monkeypatch, use_q_rope, use_pynccl
         layer.forward_mqa(q, source, None, output)
         assert torch.count_nonzero(output).item() == 0
     assert pcp_fork._pending_pcp_kv.get() is None
+
+
+@pytest.mark.parametrize("padding", [0, 51])
+def test_fused_qnorm_rope_kv_insert_rejects_copied_non_owner_metadata(monkeypatch, padding):
+    import copy
+
+    with patch.object(
+        torch.cuda, "get_device_properties",
+        return_value=SimpleNamespace(gcnArchName="gfx938"),
+    ):
+        cls = pcp_fork.build_classes()["attention"]
+
+    layer = cls.__new__(cls)
+    torch.nn.Module.__init__(layer)
+    layer.swa_cache_layer = SimpleNamespace(
+        prefix="layer.swa", kv_cache=torch.zeros(1, 64, 584, dtype=torch.uint8))
+    layer.rotary_emb = SimpleNamespace(is_neox_style=False, cos_sin_cache=torch.ones(257, 64))
+    layer.use_pcp = True
+    layer.kv_mxfp8 = False
+    layer.kv_cache_torch_dtype = torch.uint8
+    layer.n_local_heads = layer.padded_heads = 64
+    layer.rope_head_dim = 64
+    layer._initialize_q_rope = None
+
+    calls = []
+    short_extend_calls = []
+
+    def fake_prepare(q, positions, cos_sin):
+        return lambda *a, **kw: calls.append("rotate")
+
+    fake_prepare.short_extend = lambda q, positions, cos_sin: short_extend_calls.append(q.shape[0])
+    layer._prepare_q_rope = fake_prepare
+    layer._pcp_short_extends_are_prefill = lambda meta: True
+    layer._packed_query = lambda tensor, *args: calls.append(("tile", tensor.shape[0])) or tensor
+
+    from vllm import distributed
+    monkeypatch.setattr(cls, "accepts_unnormed_unroped_query", property(lambda self: False))
+    monkeypatch.setattr(distributed, "get_pcp_group", lambda: SimpleNamespace(
+        all_gather=lambda tensor, dim: calls.append("gather") or tensor))
+    monkeypatch.setattr(torch.ops._C, "fused_deepseek_v4_kv_rope_insert",
+                        lambda *args: calls.append("insert"), raising=False)
+    monkeypatch.setattr(
+        cls.__mro__[1],
+        "_fused_qnorm_rope_kv_insert",
+        lambda self, q, kv, positions, meta: (calls.append("native"), q)[1],
+    )
+
+    pos = torch.arange(257)
+    swa = SimpleNamespace(
+        num_prefill_tokens=251 - padding,
+        num_decode_tokens=6,
+        cache_slot_mapping=pos,
+        cache_positions=pos,
+        block_size=64,
+    )
+    active_meta = {"layer.swa": swa}
+    copied_meta = copy.copy(active_meta)
+    copied_meta["layer.swa"] = copy.copy(swa)
+    monkeypatch.setattr(
+        pcp_fork, "_forward_context_resolver",
+        lambda: SimpleNamespace(attn_metadata=active_meta),
+    )
+
+    q = torch.zeros(257, 64, 512, dtype=torch.bfloat16)
+    kv = torch.zeros(257, 512, dtype=torch.bfloat16)
+
+    assert layer._fused_qnorm_rope_kv_insert(q, kv, pos, copied_meta) is q
+    assert calls == ["native"]
+    assert short_extend_calls == []
+
+    calls.clear()
+    assert layer._fused_qnorm_rope_kv_insert(q, kv, pos, active_meta) is q
+    if padding:
+        assert calls == ["gather", "insert", ("tile", 256), ("tile", 1)]
+        assert short_extend_calls == []
+    else:
+        assert calls == ["gather", "insert"]
+        assert short_extend_calls == [257]
+
+    # Head padding changes the output shape, so neither in-place path applies.
+    calls.clear()
+    short_extend_calls.clear()
+    layer.n_local_heads = 32
+    narrow = q[:, :32].contiguous()
+    assert layer._fused_qnorm_rope_kv_insert(narrow, kv, pos, active_meta) is narrow
+    assert calls == ["native"]
+    assert short_extend_calls == []

@@ -180,6 +180,9 @@
   "tests/test_ops_cpu.py",
   "tests/test_vllm_expert_gather_bridge.py",
   "tests/test_vllm_ihc_bridge.py",
+  "tests/test_wide_fallback_device.py",
+  "tests/test_wide_prefill_topk_cpu.py",
+  "tests/test_wide_prefill_topk_device.py",
   "tests/vendor/test_flash_attn.py"
  ],
  "gpu": {

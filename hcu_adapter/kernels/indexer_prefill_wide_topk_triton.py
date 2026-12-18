@@ -9,7 +9,7 @@ from .indexer_topk_post_triton import finish_topk
 
 
 @triton.jit(do_not_specialize=['row_stride'])
-def _unsorted_indices(logits, candidates, lengths, output, row_stride):
+def _order_wide_top512(logits, candidates, lengths, output, row_stride):
     row = tl.program_id(0).to(tl.int64)
     lane = tl.arange(0, 1024)
     idx = tl.load(candidates + row * 1024 + lane)
@@ -76,26 +76,32 @@ def _unsorted_indices(logits, candidates, lengths, output, row_stride):
             start += 1024
 
 
-def select_wide_prefill_topk(logits, starts, lengths, out):
-    if logits.ndim != 2:
+def select_wide_prefill_topk(logits, starts, lengths, out, *, bounded=True):
+    if logits.ndim != 2 or not logits.is_cuda:
         return False
     rows, width = logits.shape
-    if (rows < 128 or not 32768 < width < 2**31 or out.shape != (rows, 512)
+    if (rows < 2 or not 32768 < width < 2**31 or out.shape != (rows, 512)
             or out.dtype != torch.int32 or out.device != logits.device or out.is_neg()
-            or lengths.shape != (rows,) or lengths.dtype != torch.int32):
+            or lengths.shape != (rows,) or lengths.dtype != torch.int32
+            or lengths.device != logits.device or not lengths.is_contiguous()
+            or lengths.is_neg()):
         return False
-    # Native ragged TopK trusts these device lengths. Use absolute candidates
-    # here and translate against starts exactly once, in finish_topk.
-    bounded = lengths.clamp(0, width)
-    candidates = select_topk_candidates(logits, starts, lengths, 1024, valid_lengths=bounded)
-    if candidates is None:
-        return False
-    idx = torch.empty((rows, 512), dtype=torch.int64, device=logits.device)
-    _unsorted_indices[(rows,)](logits, candidates, bounded, idx, logits.stride(0), num_warps=8)
-    values = logits.gather(1, idx.clamp_min(0)).masked_fill_(idx < 0, -float('inf'))
-    scores, permutation = values.sort(dim=1, descending=True)
-    result = finish_topk(scores, idx.gather(1, permutation), starts, lengths, 512, width)
-    if result is None:
-        return False
-    out.copy_(result)
-    return True
+    with torch.cuda.device(logits.device):
+        # Native ragged TopK trusts these device lengths. Use absolute candidates
+        # here and translate against starts exactly once, in finish_topk.
+        scan_lengths = (lengths.clamp(0, width) if bounded
+                        else torch.full((rows,), width, dtype=torch.int32, device=logits.device))
+        # LightOp need not prefer low column IDs at a tied cutoff. Over-select
+        # so a tie spanning the entire candidate set can be repaired from logits.
+        candidates = select_topk_candidates(logits, starts, lengths, 1024, valid_lengths=scan_lengths)
+        if candidates is None:
+            return False
+        idx = torch.empty((rows, 512), dtype=torch.int64, device=logits.device)
+        _order_wide_top512[(rows,)](logits, candidates, scan_lengths, idx, logits.stride(0), num_warps=8)
+        values = logits.gather(1, idx.clamp_min(0)).masked_fill_(idx < 0, -float('inf'))
+        scores, permutation = values.sort(dim=1, descending=True, stable=True)
+        result = finish_topk(scores, idx.gather(1, permutation), starts, lengths, 512, width)
+        if result is None:
+            return False
+        out.copy_(result)
+        return True

@@ -950,6 +950,17 @@ def enabled(name):
     return v not in ("", "0", "None", "refused")
 
 
+def custom_ops_enabled():
+    """Return the process-wide custom-operator master switch.
+
+    This small runtime predicate intentionally reads the environment on every
+    call. The switch is used as a rollback control, so a test or an embedding
+    process may change it after the adapter module has been imported.
+    """
+    raw = os.environ.get("VLLM_HCU_USE_CUSTOM_OPS", "1").strip().lower()
+    return raw not in ("", "0", "false", "no", "off")
+
+
 def adapter_log_mode():
     """Resolve the adapter's startup and runtime logging mode."""
     value, _ = resolve("HCU_ADAPTER_LOG", evaluate_auto=False)

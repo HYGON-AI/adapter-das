@@ -1,5 +1,8 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 """Restore the multiblock torch Top512 ordering after native candidate selection."""
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -76,26 +79,69 @@ def _unsorted_indices(logits, candidates, lengths, output, row_stride):
             start += 1024
 
 
+@triton.jit(do_not_specialize=["pitch"])
+def _values512(X, Idx, Values, pitch):
+    row = tl.program_id(0).to(tl.int64)
+    k = row * 512 + tl.arange(0, 512)
+    col = tl.load(Idx + k)
+    score = tl.load(X + row * pitch + col, col >= 0, other=-float("inf"))
+    tl.store(Values + k, score)
+
+
+@triton.jit
+def _emit512(Values, Idx, Perm, Starts, Ends, Out):
+    row = tl.program_id(0).to(tl.int64)
+    k = row * 512 + tl.arange(0, 512)
+    idx = tl.load(Idx + row * 512 + tl.load(Perm + k)).to(tl.int32)
+    invalid = tl.load(Values + k) == -float("inf")
+    start = tl.load(Starts + row)
+    if tl.load(Ends + row) - start <= 512:
+        idx = tl.sort(tl.where(invalid, 0x7fffffff, idx), descending=False)
+        invalid = idx == 0x7fffffff
+    tl.store(Out + k, tl.where(invalid, -1, idx - start))
+
+
 def select_wide_prefill_topk(logits, starts, lengths, out):
     if logits.ndim != 2:
         return False
     rows, width = logits.shape
     if (rows < 128 or not 32768 < width < 2**31 or out.shape != (rows, 512)
             or out.dtype != torch.int32 or out.device != logits.device or out.is_neg()
-            or lengths.shape != (rows,) or lengths.dtype != torch.int32):
+            or lengths.shape != (rows,) or lengths.dtype != torch.int32
+            or lengths.device != logits.device or not lengths.is_contiguous() or lengths.is_neg()):
         return False
-    # Native ragged TopK trusts these device lengths. Use absolute candidates
-    # here and translate against starts exactly once, in finish_topk.
-    bounded = lengths.clamp(0, width)
-    candidates = select_topk_candidates(logits, starts, lengths, 1024, valid_lengths=bounded)
-    if candidates is None:
-        return False
-    idx = torch.empty((rows, 512), dtype=torch.int64, device=logits.device)
-    _unsorted_indices[(rows,)](logits, candidates, bounded, idx, logits.stride(0), num_warps=8)
-    values = logits.gather(1, idx.clamp_min(0)).masked_fill_(idx < 0, -float('inf'))
-    scores, permutation = values.sort(dim=1, descending=True)
-    result = finish_topk(scores, idx.gather(1, permutation), starts, lengths, 512, width)
-    if result is None:
-        return False
-    out.copy_(result)
-    return True
+    # Guard native candidate selection and the initial Triton reorder as well
+    # as the final reads and stores. Non-CUDA inputs are declined by the selector.
+    with torch.cuda.device(logits.device if logits.is_cuda else -1):
+        bounded = lengths.clamp(0, width)
+        candidates = select_topk_candidates(logits, starts, lengths, 1024, valid_lengths=bounded)
+        if candidates is None:
+            return False
+        idx = torch.empty((rows, 512), dtype=torch.int64, device=logits.device)
+        _unsorted_indices[(rows,)](logits, candidates, bounded, idx, logits.stride(0), num_warps=8)
+        direct = out.is_contiguous() and os.getenv("HCU_DSV41_PREFILL_TOP512") == "1"
+        if direct:
+            # The selector validated contiguous int32 metadata. A row may
+            # otherwise overwrite another program's start or end before it loads.
+            begin = out.data_ptr()
+            end = begin + out.nbytes
+            for meta in (starts, lengths):
+                addr = meta.data_ptr()
+                if addr < end and begin < addr + meta.nbytes:
+                    direct = False
+                    break
+        if direct:
+            values = logits.new_empty((rows, 512))
+            _values512[(rows,)](logits, idx, values, logits.stride(0), num_warps=4)
+        else:
+            values = logits.gather(1, idx.clamp_min(0)).masked_fill_(idx < 0, -float('inf'))
+        # Both paths must use the same sort and tie handling.
+        scores, permutation = values.sort(dim=1, descending=True)
+        if direct:
+            _emit512[(rows,)](scores, idx, permutation, starts, lengths, out, num_warps=4)
+            return True
+        result = finish_topk(scores, idx.gather(1, permutation), starts, lengths, 512, width)
+        if result is None:
+            return False
+        out.copy_(result)
+        return True

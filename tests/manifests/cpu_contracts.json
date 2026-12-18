@@ -177,6 +177,7 @@
   "tests/kernels/test_weak_ref_decouple.py",
   "tests/test_indexpool_top511_gfx936_admission.py",
   "tests/test_ops_cpu.py",
+  "tests/test_prefill_top512_dispatch.py",
   "tests/test_vllm_expert_gather_bridge.py",
   "tests/test_vllm_ihc_bridge.py",
   "tests/vendor/test_flash_attn.py"
@@ -250,6 +251,7 @@
   "tests/kernels/test_dsv41_compression.py": "no card: every test skips without a device",
   "tests/kernels/test_dsv41_grouped_int8_tiles.py": "requires gfx938 and the LightOp INT8 quantizer; every test skips without a device",
   "tests/kernels/test_dsv41_pc_prefill.py": "no card: every test skips without a device",
+  "tests/kernels/test_dsv41_prefill_ops.py": "requires Triton on import and gfx938 for device equivalence tests",
   "tests/kernels/test_dsv41_unfused_state.py": "no card: every test skips without a device",
   "tests/kernels/test_dsv4_q_rope_hcu_order.py": "no card: every test skips without a device",
   "tests/kernels/test_dsv4_wo_a.py": "no card: every test skips without a device",

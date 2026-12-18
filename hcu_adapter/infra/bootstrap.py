@@ -315,7 +315,7 @@ def install() -> None:
         return
 
     # A CPU-only SGLang service worker hides the cards before the HIP probe
-    # imports torch; it runs SGLang's stock CPU-side code and gets no bridge.
+    # imports torch. Only the HTTP worker needs text parser registrations.
     if host == "sglang":
         from hcu_adapter.bridges.sglang_cpu_worker import isolate_inherited_cpu_worker
 

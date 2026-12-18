@@ -17,9 +17,9 @@ by default: ``HCU_SGLANG_CPU_WORKER_ISOLATION=1`` turns it on.
 Enabled, the parent names a CPU-only spawn with a one-use hint in the
 environment of the child it starts (multiprocessing hands a spawned child the
 parent's environment at exec). The child's sitecustomize consumes the hint
-before anything imports torch, hides the cards from the HIP runtime and leaves
-the adapter's bridges out: the worker then runs SGLang's stock CPU-side code,
-as it does on a machine without cards. SGLang's files are not modified.
+before anything imports torch and hides the cards from the HIP runtime.
+HTTP workers still need the host's text parser registrations. Device
+bridges stay disabled. SGLang's files are not modified.
 """
 
 from contextlib import contextmanager
@@ -141,7 +141,13 @@ def isolate_inherited_cpu_worker():
     if parent != os.getppid():
         return False
     os.environ.update(HIDDEN_ENV)
-    LOG.info("HCU adapter: CPU-only SGLang worker (%s): cards hidden, bridges not installed", role)
+    if role == "http_worker":
+        from hcu_adapter.bridges import sglang_qwen4_parsers
+
+        sglang_qwen4_parsers.install()
+        LOG.info("HCU adapter: CPU-only SGLang worker (%s): cards hidden, device bridges skipped", role)
+    else:
+        LOG.info("HCU adapter: CPU-only SGLang worker (%s): cards hidden, bridges not installed", role)
     return True
 
 

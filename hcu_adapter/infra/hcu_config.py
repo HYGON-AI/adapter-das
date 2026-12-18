@@ -303,6 +303,16 @@ BACKEND_CATALOG = {
             "stock": {"status": "candidate", "note": "Explicit startup comparison: preserve unfused prefill and original static selector"},
         },
     },
+    "sglang_qwen4_parsers": {
+        "var": None,
+        "summary": "Qwen4 reasoning and tool parsing on legacy SGLang",
+        "backends": {
+            "qwen4-compat": {
+                "status": "candidate",
+                "note": "Qwen4 auto and delimiter retention",
+            },
+        },
+    },
     "vllm_tokenizer_aliases": {
         "var": None,
         "summary": "Preserve upstream tokenizer selection for the Hygon DeepSeek 70B W8A8 mirror",

@@ -303,6 +303,16 @@ MiniMax PCP8 native-MSA prefill and static-selector fusion (Plugin provider)
 
 路由变量：（auto）
 
+## sglang_qwen4_parsers
+
+Qwen4 reasoning and tool parsing on legacy SGLang
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| qwen4-compat | candidate Qwen4 auto and delimiter retention |
+
+路由变量：（auto）
+
 ## vllm_tokenizer_aliases
 
 Preserve upstream tokenizer selection for the Hygon DeepSeek 70B W8A8 mirror

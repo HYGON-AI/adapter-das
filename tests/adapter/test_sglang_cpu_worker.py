@@ -267,6 +267,10 @@ def test_the_hint_of_another_parent_is_dropped(monkeypatch, caplog):
 
 
 def test_a_spawn_child_of_the_parent_hides_every_card_once(monkeypatch, caplog):
+    from hcu_adapter.bridges import sglang_qwen4_parsers
+
+    installs = []
+    monkeypatch.setattr(sglang_qwen4_parsers, "install", lambda: installs.append(True))
     spawn_child(monkeypatch, "http_worker")
     with caplog.at_level("INFO", logger="hcu.adapter"):
         assert subject.isolate_inherited_cpu_worker() is True
@@ -277,8 +281,9 @@ def test_a_spawn_child_of_the_parent_hides_every_card_once(monkeypatch, caplog):
     assert os.environ["ROCR_VISIBLE_DEVICES"] == "0,1"
     assert subject.HINT_ENV not in os.environ
     assert [record.getMessage() for record in caplog.records] == [
-        "HCU adapter: CPU-only SGLang worker (http_worker): cards hidden, bridges not installed"]
+        "HCU adapter: CPU-only SGLang worker (http_worker): cards hidden, device bridges skipped"]
     assert subject.isolate_inherited_cpu_worker() is False
+    assert installs == [True]
 
 
 def _carry(report):

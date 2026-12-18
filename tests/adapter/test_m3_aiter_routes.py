@@ -339,6 +339,10 @@ def m3_worker(candidate, monkeypatch, request):
         def save_tensorized_model(self, tensorizer_config):
             self.tensorizer_config = tensorizer_config
 
+        def init_weight_transfer_engine(self, init_info):
+            self._check_weight_transfer_engine()
+            self.weight_transfer_engine.init_transfer_engine(init_info)
+
         def shutdown_weight_transfer_engine(self):
             if self._weight_update_active:
                 raise RuntimeError("Cannot release a trainer connection during a weight update")
@@ -1015,6 +1019,87 @@ def test_mp_shutdown_cannot_leave_a_stale_export_reply(worker_pair, failed):
         rank.weight_transfer_engine.shutdown = lambda r=rank.rank: closed.append(r)
     assert run("shutdown_weight_transfer_engine") == [None, None]
     assert sorted(closed) == [0, 0, 1, 1]
+
+
+@pytest.mark.parametrize("failed", [0, 1])
+def test_mp_initialization_failure_cannot_poison_export(worker_pair, failed):
+    peer, worker, _, run = worker_pair
+    worker.vllm_config.parallel_config.enable_fault_tolerance = False
+    calls = []
+
+    def connect(info, rank):
+        calls.append(rank)
+        if rank == info.get("fail"):
+            raise ValueError("rendezvous failed")
+
+    for rank in (peer, worker):
+        rank.weight_transfer_engine.init_transfer_engine = lambda info, r=rank.rank: connect(info, r)
+    first, last = run("init_weight_transfer_engine", {"fail": failed})
+    assert first is None and isinstance(last, (ValueError, RuntimeError))
+    assert run("save_tensorized_model", {}) == [None, None]
+    assert "initialization failed" in str(run("_start_weight_update")[-1])
+    assert run("init_weight_transfer_engine", {}) == [None, None]
+    assert run("_start_weight_update") == [None, None]
+    calls.clear()
+    assert "update incomplete" in str(run("init_weight_transfer_engine", {})[-1])
+    assert run("update_weights", {"fail_rank": failed})[-1] is not None
+    assert "update incomplete" in str(run("init_weight_transfer_engine", {})[-1])
+    assert not calls
+
+
+@pytest.mark.parametrize("m3_worker", ["tp", "ep"], indirect=True)
+@pytest.mark.parametrize("operation", ["reload", "transfer"])
+@pytest.mark.parametrize("fault", [None, "w1", "w2", "w3", "duplicate", "short", "absent"])
+def test_checkpoint_expert_coverage_before_commit(
+    worker_pair, candidate, monkeypatch, operation, fault,
+):
+    peer, worker, layers, run = worker_pair
+    worker.vllm_config.parallel_config.enable_fault_tolerance = False
+    layer = layers[0]
+    ep = layer.moe_config.moe_parallel_config.ep_size > 1
+    local = [1, 3] if ep else [0, 1]
+    records = [(i, shard) for i in range(4 if ep else 2) for shard in ("w1", "w2", "w3")]
+    if fault in ("w1", "w2", "w3"):
+        records.remove((local[-1], fault))
+    if fault == "duplicate":
+        records[-1] = (local[-1], "w1")
+    info = SimpleNamespace(
+        load_numel=95 if fault == "short" else 96, load_numel_total=96,
+        loaded_weights=[
+            ("w2_weight" if shard == "w2" else "w13_weight",
+             SimpleNamespace(arguments={"expert_id": expert, "shard_id": shard}))
+            for expert, shard in records
+        ],
+    )
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.reload.layerwise",
+                        SimpleNamespace(get_layerwise_info=lambda _: info))
+    layer.w13_weight = torch.nn.Parameter(torch.empty(2, 8, 4, device="meta"))
+    layer.w2_weight = torch.nn.Parameter(torch.empty(2, 4, 4, device="meta"))
+
+    def process(rank):
+        if rank is worker and fault != "absent":
+            layer.w13_weight = torch.nn.Parameter(torch.ones(2, 8, 4, dtype=torch.bfloat16))
+            layer.w2_weight = torch.nn.Parameter(torch.ones(2, 4, 4, dtype=torch.bfloat16))
+            candidate.m3.convert(layer.w13_weight, layer.w2_weight)
+
+    base = type(worker).__base__
+    if operation == "reload":
+        monkeypatch.setattr(base, "reload_weights", process)
+        first, last = run("reload_weights")
+    else:
+        monkeypatch.setattr(base, "finish_weight_update", process)
+        assert run("_start_weight_update") == [None, None]
+        first, last = run("finish_weight_update")
+    assert first is None
+    if fault is None:
+        assert last is None
+        assert peer.execute_model(None) == worker.execute_model(None) == "dispatched"
+    else:
+        assert isinstance(last, RuntimeError) and "expert" in str(last)
+        for rank in (peer, worker):
+            with pytest.raises(RuntimeError, match="update incomplete"):
+                rank.execute_model(None)
+        assert "update incomplete" in str(run("save_tensorized_model", {})[-1])
 
 
 def test_unsupported_draft_does_not_block_inference(worker_pair):

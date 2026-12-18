@@ -6,6 +6,7 @@
 import logging
 import os
 from contextlib import contextmanager
+from contextvars import ContextVar
 from weakref import WeakKeyDictionary, ref
 
 import torch
@@ -305,7 +306,80 @@ def validate_loaded_expert_maps(worker, *, expected=None):
         _publish_map(*update)
 
 
+_EXPERT_RELOAD = ContextVar("m3_expert_reload", default=None)
+
+
+def _validate_expert_shards(layer, info):
+    # Core can finalize a short layer (e.g. padding), and a duplicate shard
+    # can satisfy its element count. M3 AITER admits only unpadded weights.
+    m = layer.moe_config
+    if m.moe_parallel_config.ep_size > 1:
+        local = {i for i, slot in enumerate(layer.expert_map[:m.num_experts].tolist())
+                 if slot >= 0}
+    else:
+        local = set(range(m.num_local_experts))
+    name = getattr(layer, "layer_name", "M3 AITER")
+    if len(local) != m.num_local_experts:
+        raise RuntimeError(f"{name}: invalid local expert count during reload")
+    required = {(expert, shard) for expert in local for shard in ("w1", "w2", "w3")}
+    for param_name, args in info.loaded_weights:
+        if param_name not in ("w13_weight", "w2_weight"):
+            continue
+        expert = args.arguments["expert_id"]
+        if expert not in local:
+            continue
+        shard = args.arguments["shard_id"]
+        expected = "w2_weight" if shard == "w2" else "w13_weight"
+        if param_name != expected or (expert, shard) not in required:
+            raise RuntimeError(f"{name}: duplicate or invalid expert shard {expert}/{shard}")
+        required.remove((expert, shard))
+    if required:
+        expert, shard = min(required)
+        raise RuntimeError(f"{name}: missing expert shard {expert}/{shard}")
+    if info.load_numel != info.load_numel_total:
+        raise RuntimeError(f"{name}: incomplete unpadded expert weights")
+
+
+class ExpertReload:
+    """Validate the local checkpoint shards before Core discards its load records."""
+
+    def __init__(self, model, *, transfer=False):
+        # Checkpoint transfer engines restore the parameters on meta at start.
+        # Engines writing preprocessed kernel weights do not use this protocol.
+        self.pending = {
+            layer for layer, _ in _aiter_layers(model)
+            if hasattr(layer, "w2_weight") and (not transfer or layer.w13_weight.is_meta)
+        }
+
+    def validate_conversion(self, w13):
+        from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
+
+        for layer in self.pending:
+            weight = layer.w13_weight
+            if weight is w13 or (not weight.is_meta and weight.is_set_to(w13)):
+                _validate_expert_shards(layer, get_layerwise_info(layer))
+                self.pending.remove(layer)
+                return
+        raise RuntimeError("Unexpected M3 AITER expert conversion during checkpoint reload")
+
+    def require_complete(self):
+        if self.pending:
+            raise RuntimeError(f"M3 AITER checkpoint missing {len(self.pending)} expert layer(s)")
+
+
+@contextmanager
+def track_expert_reload(reload):
+    token = _EXPERT_RELOAD.set(reload)
+    try:
+        yield
+    finally:
+        _EXPERT_RELOAD.reset(token)
+
+
 def convert(w1, w2):
+    reload = _EXPERT_RELOAD.get()
+    if reload is not None:
+        reload.validate_conversion(w1)
     # Core stores [all gates, all ups]; vendor OAI consumes alternating lanes.
     e, twice_n, k = w1.shape
     interleaved = w1.reshape(e, 2, twice_n // 2, k).transpose(1, 2).contiguous()

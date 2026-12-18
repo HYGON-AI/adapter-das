@@ -134,6 +134,14 @@ def install() -> None:
                 "HCU adapter: scheduler device bridge not installed", exc_info=True
             )
         try:
+            from hcu_adapter.bridges import sglang_qwen4_parsers
+
+            sglang_qwen4_parsers.install()
+        except Exception:
+            logging.getLogger("hcu.adapter").warning(
+                "HCU adapter: Qwen4 parser registration failed", exc_info=True
+            )
+        try:
             from hcu_adapter import diffusion_norm
 
             diffusion_norm.install()

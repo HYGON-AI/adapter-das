@@ -66,6 +66,7 @@ SERVICE_STATE = {
 # Never marked, and never an "installed" confirmation (those are INFO and need
 # HCU_ADAPTER_LOG=info).
 PER_PROCESS = {
+    "bridges/_sglang/qwen4_tools.py finish Qwen4 stream ended inside an incomplete ",
     "bootstrap.py install HCU adapter bootstrap: host=%s source=%s",
     "hcu_env.py log_summary cfg_line",
     "hcu_env.py log_summary 'HCU adapter env: ' + ' '.join(parts)",

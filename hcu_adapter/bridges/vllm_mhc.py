@@ -63,7 +63,7 @@ class _Publication:
 
 
 def selected_mode() -> str:
-    if op_disabled('vllm_mhc'):
+    if not hcu_env.vllm_custom_ops_allowed() or op_disabled('vllm_mhc'):
         return 'stock'
     value, source = hcu_env.resolve(MODE_VARIABLE, host='vllm')
     if value not in ('stock', 'torch', 'aiter'):
@@ -126,7 +126,7 @@ def _default_mega_provider():
 
 
 def selected_mega():
-    if op_disabled('vllm_mhc'):
+    if not hcu_env.vllm_custom_ops_allowed() or op_disabled('vllm_mhc'):
         return False
     value, source = hcu_env.resolve(MEGA_VARIABLE, host='vllm')
     if value not in ('0', '1'):

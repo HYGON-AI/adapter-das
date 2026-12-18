@@ -244,6 +244,8 @@ def install(module=None) -> bool:
     """Rebind `QuantFP8.forward_cuda` when the LightOp contract is available."""
     from hcu_adapter.infra import hcu_env
 
+    if not hcu_env.vllm_custom_ops_allowed():
+        return False
     if not hcu_env.enabled("HCU_LIGHTOP_PER_TOKEN_FP8"):
         LOG.info("HCU LightOp per-token FP8: skipped (%s=0)",
                  "HCU_LIGHTOP_PER_TOKEN_FP8")

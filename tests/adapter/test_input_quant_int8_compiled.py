@@ -273,15 +273,24 @@ class CompiledQuantTests(unittest.TestCase):
         self.assertIsNone(azp)
 
     def test_install_master_off_leaves_binding_and_gpu_untouched(self):
+        self.check_disabled_install(master=False, child=True)
+
+    def test_install_child_off_leaves_binding_and_gpu_untouched(self):
+        self.check_disabled_install(master=True, child=False)
+
+    def check_disabled_install(self, *, master, child):
         infra = ModuleType("hcu_adapter.infra")
-        infra.hcu_env = SimpleNamespace(enabled=lambda name: False)
+        infra.hcu_env = SimpleNamespace(vllm_custom_ops_allowed=lambda: master,
+                                        enabled=lambda name: child)
         host = ModuleType("hcu_adapter")
         host.infra = infra
         module = SimpleNamespace(scaled_int8_quant=self.original)
-        with patch.dict(sys.modules, {"hcu_adapter": host,
-                                     "hcu_adapter.infra": infra}):
+        with patch.dict(sys.modules, {"hcu_adapter": host, "hcu_adapter.infra": infra}), \
+                patch.object(self.bridge.importlib, "import_module") as load:
             self.assertFalse(self.bridge.install(module))
+            load.assert_not_called()
         self.assertEqual(module.scaled_int8_quant, self.original)
+        self.assertFalse(STATE.lightop_calls)
         self.assertFalse(STATE.publications)
         self.assertFalse(STATE.property_queries)
 

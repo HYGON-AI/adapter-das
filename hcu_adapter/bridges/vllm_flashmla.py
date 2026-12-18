@@ -50,7 +50,7 @@ SUPPORTED_ARCHES = ('gfx936', 'gfx938')
 
 
 def selected_mode():
-    if op_disabled(OP):
+    if not hcu_env.vllm_custom_ops_allowed() or op_disabled(OP):
         return 'stock'
     mode, source = hcu_env.resolve(MODE_VARIABLE, host='vllm')
     if mode not in ('stock', 'native'):

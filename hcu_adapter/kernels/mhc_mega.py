@@ -16,11 +16,16 @@ from importlib import import_module
 import inspect
 import logging
 from pathlib import Path
+import threading
 import weakref
 
 import torch
 
 LOG = logging.getLogger('hcu.adapter')
+
+# One full 32K x 5120 BF16 producer step per device. Captured addresses
+# have graph lifetime and must never be evicted by the eager cache.
+_EAGER_Y_BYTES_PER_DEVICE = 32768 * 5120 * 2
 
 _PARAMETERS = (
     'x', 'residual', 'shifted_prev_mix', 'post_mix', 'comb_res_mix', 'fn',
@@ -98,6 +103,8 @@ class MhcMegaRuntime:
         self._packed = {}
         self._ones = {}
         self._scratch = {}
+        self._eager_scratch = {}
+        self._eager_lock = threading.Lock()
         self.repack_count = 0
         self.reuse_count = 0
         self.versionless_repack_count = 0
@@ -137,7 +144,42 @@ class MhcMegaRuntime:
                 self.repack_count, self.reuse_count,
                 self.versionless_repack_count, calls)
 
+    def _eager_y_scratch(self, residual, stream):
+        tokens, _, hidden = residual.shape
+        key = (residual.device, residual.dtype, hidden, stream.cuda_stream)
+        buffer = self._eager_scratch.get(key)
+        if buffer is None or buffer.shape[0] < tokens:
+            with self._eager_lock:
+                buffer = self._eager_scratch.get(key)
+                if buffer is None or buffer.shape[0] < tokens:
+                    # Drop both references before growing on this stream. An idle
+                    # allocation can then be reused without overlapping its replacement.
+                    # Concurrent users keep their own references; graph buffers live separately.
+                    cache = self._eager_scratch
+                    cache.pop(key, None)
+                    del buffer
+                    buffer = residual.new_empty((tokens, hidden))
+                    self._scratch_allocations += 1
+                    if buffer.nbytes <= _EAGER_Y_BYTES_PER_DEVICE:
+                        retained = sum(buf.nbytes for k, buf in cache.items()
+                                       if k[0] == residual.device)
+                        for candidate in tuple(cache):
+                            if retained + buffer.nbytes <= _EAGER_Y_BYTES_PER_DEVICE:
+                                break
+                            if candidate[0] == residual.device:
+                                retained -= cache.pop(candidate).nbytes
+                        cache[key] = buffer
+                else:
+                    self._scratch_reuses += 1
+        else:
+            self._scratch_reuses += 1
+        return buffer if buffer.shape[0] == tokens else buffer[:tokens]
+
     def _y_scratch(self, residual, stream):
+        if residual.is_cuda:
+            with torch.cuda.device(residual.device):
+                if not torch.cuda.is_current_stream_capturing():
+                    return self._eager_y_scratch(residual, stream)
         # Same-stream calls are ordered. Concurrent streams need distinct y
         # buffers even though y is discarded; do not introduce write races.
         tokens, _, hidden = residual.shape

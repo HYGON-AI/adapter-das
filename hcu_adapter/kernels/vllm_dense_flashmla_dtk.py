@@ -29,6 +29,10 @@ from vllm.v1.attention.backends.utils import (
     reshape_query_for_spec_decode,
 )
 
+from hcu_adapter.bridges.vllm_mla_prefill_dtype import (
+    install_w8a8_prefill_proj_dtype,
+    wrap_w8a8_prefill_proj_dtype as wrap_w8a8_prefill_proj_dtype,
+)
 from hcu_adapter.kernels.vllm_dense_e5m2_cache_triton import (
     gather_dense_e5m2,
     store_dense_e5m2,
@@ -44,7 +48,6 @@ BACKENDS = {
 
 def register_backend(kv_cache_dtype='fp8_e5m2'):
     from vllm import _custom_ops
-    from vllm.model_executor.layers.attention import mla_attention
     from vllm.v1.attention.backends import registry
 
     backend = registry.AttentionBackendEnum.FLASHMLA
@@ -58,9 +61,7 @@ def register_backend(kv_cache_dtype='fp8_e5m2'):
         _custom_ops.gather_and_maybe_dequant_cache = wrap_dense_prefix_gather(
             _custom_ops.gather_and_maybe_dequant_cache
         )
-    mla_attention._get_kv_b_proj_input_dtype = wrap_w8a8_prefill_proj_dtype(
-        mla_attention._get_kv_b_proj_input_dtype
-    )
+    install_w8a8_prefill_proj_dtype()
 
 
 def wrap_dense_prefix_gather(stock_gather):
@@ -80,24 +81,6 @@ def wrap_dense_prefix_gather(stock_gather):
         )
 
     return gather
-
-
-def wrap_w8a8_prefill_proj_dtype(stock_input_dtype):
-    @wraps(stock_input_dtype)
-    def input_dtype(kv_b_proj, use_fp8_prefill):
-        dtype = stock_input_dtype(kv_b_proj, use_fp8_prefill)
-        if dtype != torch.int8:
-            return dtype
-        from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import (
-            CompressedTensorsW8A8Int8,
-        )
-
-        if isinstance(getattr(kv_b_proj, 'scheme', None), CompressedTensorsW8A8Int8):
-            # The projection quantizes the activation using its own input scale.
-            return kv_b_proj.params_dtype
-        return dtype
-
-    return input_dtype
 
 
 def expand_decode_rows(block_table, seq_lens, query_len):

@@ -161,6 +161,16 @@ def test_non_pcp_config_stays_native_even_in_native_mode(clean_env, native, monk
     assert native.calls == [cfg]
 
 
+def test_master_off_skips_pcp_rope_probes(clean_env):
+    from hcu_adapter.kernels import pcp_rope_policy
+
+    clean_env.setenv('VLLM_HCU_USE_CUSTOM_OPS', '0')
+    clean_env.setenv(pcp_rope_policy.MODE_VARIABLE, 'hcu')
+    clean_env.setattr(pcp_rope_policy, '_compatible_route', lambda: pytest.fail('unexpected probe'))
+    for op in (pcp_fork.Q_ROPE_OP, 'vllm_inverse_rope'):
+        assert pcp_rope_policy.selected_mode(op) == 'stock'
+
+
 def test_published_stock_q_rope_cannot_be_enabled_in_place(clean_env):
     from hcu_adapter.infra import hcu_config
     from hcu_adapter.kernels import pcp_rope_policy

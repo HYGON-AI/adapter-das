@@ -510,6 +510,115 @@ def test_dense_flashmla_registration_is_arch_dtype_scoped(
     assert calls == ([cache_dtype] if registered else [])
 
 
+@pytest.mark.parametrize('arch,dtype,sparse,request_backend,expected', [
+    ('gfx936', 'auto', False, None, 'TRITON_MLA'),
+    ('gfx936', 'auto', False, 'FLASHMLA', 'TRITON_MLA'),
+    ('gfx938', 'fp8_e4m3', False, 'FLASHMLA', 'TRITON_MLA'),
+    ('gfx936', 'fp8_e5m2', False, 'FLASHMLA', 'FLASHMLA'),
+    ('gfx936', 'auto', True, None, None),
+    ('gfx936', 'auto', False, 'ROCM_AITER_MLA', 'ROCM_AITER_MLA'),
+])
+def test_master_off_dense_selection(monkeypatch, arch, dtype, sparse, request_backend, expected):
+    from vllm.model_executor.layers.attention import mla_attention
+    from vllm.platforms.rocm import RocmPlatform
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from hcu_adapter.kernels import vllm_dense_flashmla_dtk as dense
+
+    calls = []
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '0')
+    monkeypatch.setattr(host, 'require_runtime_healthy', lambda: None)
+    monkeypatch.setattr(host, 'HcuPlatform', None, raising=False)
+    monkeypatch.setattr(host, 'detect_hcu', lambda: SimpleNamespace(architecture=arch))
+    monkeypatch.setattr(dense, 'register_backend', calls.append)
+    monkeypatch.setattr(mla_attention, '_get_kv_b_proj_input_dtype',
+                        mla_attention._get_kv_b_proj_input_dtype)
+    monkeypatch.setattr(AttentionBackendEnum, 'is_overridden', lambda self: False)
+    monkeypatch.setattr(RocmPlatform, 'get_attn_backend_cls', classmethod(lambda cls, backend, *_: backend))
+    config = SimpleNamespace(use_mla=True, use_sparse=sparse, kv_cache_dtype=dtype)
+    platform = host._hcu_platform_class()
+    selected = request_backend and AttentionBackendEnum[request_backend]
+    assert platform.get_attn_backend_cls(selected, config) is (expected and AttentionBackendEnum[expected])
+    assert calls == ([dtype] if dtype == 'fp8_e5m2' else [])
+    if request_backend == 'FLASHMLA' and dtype != 'fp8_e5m2':
+        monkeypatch.setattr(AttentionBackendEnum, 'is_overridden', lambda self: True)
+        assert platform.get_attn_backend_cls(selected, config) is selected
+        assert not calls
+
+
+@pytest.mark.parametrize('arch,dtype', [
+    ('gfx936', 'auto'), ('gfx936', 'bfloat16'), ('gfx938', 'fp8_e4m3'),
+])
+@pytest.mark.parametrize('automatic', [False, True])
+def test_master_off_keeps_w8a8_prefix_input_without_dtk(monkeypatch, arch, dtype, automatic):
+    from enum import Enum, auto
+    import sys
+    import torch
+
+    class Backend(Enum):
+        FLASHMLA = auto()
+        TRITON_MLA = auto()
+        FLASH_ATTN = auto()
+        FLASHMLA_SPARSE = auto()
+
+        def is_overridden(self):
+            return self in overrides
+
+    class Rocm:
+        @classmethod
+        def get_attn_backend_cls(cls, backend, *_):
+            return backend
+
+    class W8A8:
+        pass
+
+    def stock(proj, use_fp8_prefill):
+        return proj.weight.dtype
+
+    overrides = set()
+    mla = SimpleNamespace(_get_kv_b_proj_input_dtype=stock)
+    ct = 'vllm.model_executor.layers.quantization.compressed_tensors.schemes'
+    for name, module in {
+        'vllm.platforms.rocm': SimpleNamespace(RocmPlatform=Rocm),
+        'vllm.v1.attention.backends.registry': SimpleNamespace(AttentionBackendEnum=Backend),
+        'vllm.model_executor.layers.attention': SimpleNamespace(mla_attention=mla),
+        ct + '.compressed_tensors_w8a8_int8': SimpleNamespace(CompressedTensorsW8A8Int8=W8A8),
+        'flash_mla': None,
+        'hcu_adapter.kernels.vllm_dense_flashmla_dtk': None,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '0')
+    monkeypatch.setitem(host.__dict__, 'HcuPlatform', None)
+    monkeypatch.setattr(host, 'require_runtime_healthy', lambda: None)
+    monkeypatch.setattr(host, 'detect_hcu', lambda: SimpleNamespace(architecture=arch))
+    platform = host._hcu_platform_class()
+    cfg = SimpleNamespace(use_mla=True, use_sparse=False, kv_cache_dtype=dtype)
+    requested = None if automatic else Backend.FLASHMLA
+    overrides.add(Backend.TRITON_MLA)
+    assert platform.get_attn_backend_cls(requested, cfg) is Backend.TRITON_MLA
+    assert mla._get_kv_b_proj_input_dtype is stock
+    overrides.clear()
+    if not automatic:
+        overrides.add(Backend.FLASHMLA)
+        assert platform.get_attn_backend_cls(requested, cfg) is requested
+        assert mla._get_kv_b_proj_input_dtype is stock
+        overrides.clear()
+    assert platform.get_attn_backend_cls(requested, cfg) is Backend.TRITON_MLA
+    select_dtype = mla._get_kv_b_proj_input_dtype
+    workspace = torch.tensor([.25, -.75, 1.75, -1.25], dtype=torch.bfloat16)
+    proj = SimpleNamespace(scheme=W8A8(), params_dtype=workspace.dtype,
+                           weight=torch.empty(1, dtype=torch.int8))
+    # MLACommonImpl casts the prefix before the linear layer quantizes it.
+    inputs = workspace.to(select_dtype(proj, False))
+    assert inputs.dtype == workspace.dtype and torch.equal(inputs, workspace)
+    proj.scheme = object()
+    assert select_dtype(proj, False) == torch.int8
+    proj.weight = workspace
+    assert select_dtype(proj, False) == workspace.dtype
+    assert platform.get_attn_backend_cls(requested, cfg) is Backend.TRITON_MLA
+    assert mla._get_kv_b_proj_input_dtype is select_dtype
+    assert select_dtype.__wrapped__ is stock
+
+
 def test_dense_e4m3_flashmla_native_query_and_cache_contract(
     monkeypatch, make_dense_flashmla_impl,
 ):

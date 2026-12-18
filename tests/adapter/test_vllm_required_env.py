@@ -19,6 +19,50 @@ from hcu_adapter.bridges import vllm as bridge
 NAMES = ("HCU_ADAPTER_VLLM_REQUIRED_EXTENSIONS", "HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES")
 
 
+@pytest.mark.parametrize('raw,expected', [(None, True), ('1', True), (' True ', True),
+                                         ('yes', True), ('ON', True), ('0', False),
+                                         ('FALSE', False), ('no', False), (' off ', False)])
+def test_vllm_custom_ops_process_policy(monkeypatch, raw, expected):
+    name = 'VLLM_HCU_USE_CUSTOM_OPS'
+    if raw is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, raw)
+    assert hcu_env.vllm_custom_ops_allowed() is expected
+
+
+@pytest.mark.parametrize('raw', ['', 'auto', '2'])
+def test_invalid_custom_ops_policy(monkeypatch, raw):
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', raw)
+    with pytest.raises(ValueError, match='VLLM_HCU_USE_CUSTOM_OPS'):
+        hcu_env.vllm_custom_ops_allowed()
+
+
+def test_master_off_precedes_vendor_selection(monkeypatch):
+    from hcu_adapter.bridges import (
+        vllm_flashmla, vllm_flashmla_decode, vllm_input_quant_int8_lightop,
+        vllm_input_quant_lightop, vllm_mhc, vllm_sparse_indexer,
+    )
+
+    monkeypatch.delenv('HCU_DISABLE_OPS', raising=False)
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '0')
+    monkeypatch.setenv('HCU_VLLM_MHC_MEGA', '1')
+    monkeypatch.setenv('HCU_VLLM_MHC_DELAYED_FUSION', '1')
+    for bridge in (vllm_flashmla, vllm_flashmla_decode, vllm_sparse_indexer, vllm_mhc):
+        monkeypatch.setenv(bridge.MODE_VARIABLE, 'aiter' if bridge is vllm_mhc else 'native')
+        assert bridge.selected_mode() == 'stock'
+    assert not vllm_mhc.selected_mega()
+    assert not vllm_mhc.selected_delayed_fusion(vllm_mhc.selected_mode())
+
+    class Untouched:
+        def __getattr__(self, name):
+            pytest.fail(f'unexpected binding probe: {name}')
+
+    for dtype, bridge in [('FP8', vllm_input_quant_lightop), ('INT8', vllm_input_quant_int8_lightop)]:
+        monkeypatch.setenv(f'HCU_LIGHTOP_PER_TOKEN_{dtype}', '1')
+        assert not bridge.install(Untouched())
+
+
 @pytest.mark.parametrize("name", NAMES)
 def test_required_startup_variable_is_registered_documented_and_explicit_only(name):
     spec = hcu_env.REGISTRY[name]

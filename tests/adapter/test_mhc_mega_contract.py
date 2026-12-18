@@ -94,6 +94,26 @@ def test_y_scratch_reuses_shape_but_separates_shapes_and_streams(monkeypatch):
     assert runtime.cache_stats()['scratch_reuses'] == 2
 
 
+def test_eager_y_scratch_bounds_variable_rows_and_isolates_streams(monkeypatch):
+    runtime, _ = _runtime(monkeypatch)
+    stream = SimpleNamespace(cuda_stream=0)
+    other = SimpleNamespace(cuda_stream=1)
+    residual = torch.empty(4096, 4, 8, dtype=torch.bfloat16)
+    largest = runtime._eager_y_scratch(residual, stream)
+    for rows in range(1, 4097, 13):
+        view = runtime._eager_y_scratch(residual[:rows], stream)
+        assert view.shape == (rows, 8) and view.is_contiguous()
+        assert view.data_ptr() == largest.data_ptr()
+    assert runtime._eager_y_scratch(residual, stream) is largest
+    concurrent = runtime._eager_y_scratch(residual, other)
+    expanded = runtime._eager_y_scratch(torch.empty(4100, 4, 8, dtype=residual.dtype), stream)
+    assert len({largest.data_ptr(), concurrent.data_ptr(), expanded.data_ptr()}) == 3
+    assert runtime._eager_y_scratch(residual, other) is concurrent
+    assert len(runtime._eager_scratch) == 2
+    assert not runtime._scratch
+    assert runtime.cache_stats()['scratch_allocations'] == 3
+
+
 def test_cpu_or_unsupported_seams_never_enter_mega():
     residual = torch.zeros(2, 4, 5120, dtype=torch.bfloat16)
     fn = torch.zeros(24, 20480)
@@ -150,3 +170,160 @@ def test_registered_mega_schema_and_fake_tensor(monkeypatch):
         ((2, 4, 16), torch.bfloat16), ((2, 4, 1), torch.float32),
         ((2, 4, 4), torch.float32), ((2, 16), torch.bfloat16), ((2, 4), torch.float32),
     ]
+
+
+@pytest.mark.parametrize("capturing", [False, True])
+def test_y_scratch_queries_capture_state_on_residual_device(monkeypatch, capturing):
+    from contextlib import contextmanager
+
+    runtime = MhcMegaRuntime(None, None)
+    device_stack = [0]
+    queried_devices = []
+
+    @contextmanager
+    def switch_device(dev):
+        device_stack.append(torch.device(dev).index)
+        try:
+            yield
+        finally:
+            device_stack.pop()
+
+    def is_capturing():
+        queried_devices.append(device_stack[-1])
+        return capturing
+
+    monkeypatch.setattr(torch.cuda, "device", switch_device)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", is_capturing)
+
+    residual = SimpleNamespace(
+        is_cuda=True,
+        device=torch.device("cuda", 2),
+        dtype=torch.bfloat16,
+        shape=(4, 4, 16),
+        new_empty=lambda shape: torch.empty(shape, dtype=torch.bfloat16),
+    )
+    stream = SimpleNamespace(cuda_stream=99)
+    out = runtime._y_scratch(residual, stream)
+    assert out.shape == (4, 16)
+    assert queried_devices == [2]
+    assert device_stack == [0]
+    if capturing:
+        assert not runtime._eager_scratch
+        assert len(runtime._scratch) == 1
+    else:
+        assert len(runtime._eager_scratch) == 1
+        assert not runtime._scratch
+
+
+def test_eager_y_scratch_resize_is_thread_safe_and_monotonic():
+    import threading
+    import time
+
+    runtime = MhcMegaRuntime(None, None)
+    key = (torch.device("cpu"), torch.bfloat16, 16, 7)
+    sizes = [64, 512, 16, 256]
+    barrier = threading.Barrier(len(sizes))
+    results = [None] * len(sizes)
+    errors = []
+
+    def allocate(tokens, shape):
+        if tokens < 512:
+            time.sleep(0.015)
+        return torch.empty(shape, dtype=torch.bfloat16)
+
+    def worker(idx, tokens):
+        try:
+            residual = SimpleNamespace(
+                device=torch.device("cpu"),
+                dtype=torch.bfloat16,
+                shape=(tokens, 4, 16),
+                new_empty=lambda shape, t=tokens: allocate(t, shape),
+            )
+            stream = SimpleNamespace(cuda_stream=7)
+            barrier.wait()
+            results[idx] = runtime._eager_y_scratch(residual, stream)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i, sz)) for i, sz in enumerate(sizes)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+    assert not errors
+    for out, sz in zip(results, sizes):
+        assert out.shape == (sz, 16)
+    assert runtime._eager_scratch[key].shape == (512, 16)
+
+
+def test_eager_growth_releases_idle_buffer_before_replacement(monkeypatch):
+    import weakref
+    from hcu_adapter.kernels import mhc_mega
+
+    runtime = MhcMegaRuntime(None, None)
+    stream = SimpleNamespace(cuda_stream=7)
+    # Model a tight allocator with room for either allocation, but not both.
+    monkeypatch.setattr(mhc_mega, '_EAGER_Y_BYTES_PER_DEVICE', 128)
+    old = weakref.ref(runtime._eager_y_scratch(torch.empty(7, 4, 4), stream))
+    assert old() is not None
+
+    def allocate(shape):
+        if old() is not None:
+            raise MemoryError('idle buffer still held during growth')
+        return torch.empty(shape)
+
+    residual = SimpleNamespace(device=torch.device('cpu'), dtype=torch.float32,
+                               shape=(8, 4, 4), new_empty=allocate)
+    assert runtime._eager_y_scratch(residual, stream).nbytes == 128
+
+
+def test_eager_retained_bytes_across_streams_and_oversized_request(monkeypatch):
+    from hcu_adapter.kernels import mhc_mega
+
+    runtime = MhcMegaRuntime(None, None)
+    monkeypatch.setattr(mhc_mega, '_EAGER_Y_BYTES_PER_DEVICE', 128)
+    residual = torch.empty(9, 4, 8, dtype=torch.bfloat16)
+    first, second = (SimpleNamespace(cuda_stream=i) for i in range(2))
+    pinned = runtime._y_scratch(residual, first)
+    older = runtime._eager_y_scratch(residual[:4], first)
+    older.fill_(2)
+    runtime._eager_y_scratch(residual[:4], second)
+    assert len(runtime._eager_scratch) == 2
+    larger = runtime._eager_y_scratch(residual[:5], second)
+    assert list(runtime._eager_scratch.values()) == [larger]
+    assert torch.all(older == 2)
+    assert runtime._eager_y_scratch(residual, second).shape == (9, 8)
+    assert not runtime._eager_scratch
+    assert runtime._y_scratch(residual, first) is pinned
+
+
+def test_alternating_full_streams_measure_retention_and_reallocation_separately():
+    from hcu_adapter.kernels import mhc_mega
+
+    runtime = MhcMegaRuntime(None, None)
+    streams = [SimpleNamespace(cuda_stream=i) for i in range(2)]
+    # Meta tensors model logical bytes only, not the device allocator peak.
+    full = torch.empty((32768, 4, 5120), dtype=torch.bfloat16, device='meta')
+    budget = mhc_mega._EAGER_Y_BYTES_PER_DEVICE
+    overlap = []
+
+    def retained():
+        return sum(t.nbytes for t in runtime._eager_scratch.values())
+
+    def allocate(shape):
+        buf = full.new_empty(shape)
+        overlap.append(retained() + buf.nbytes)
+        return buf
+
+    residual = SimpleNamespace(device=full.device, dtype=full.dtype, shape=full.shape,
+                               new_empty=allocate)
+    pinned = runtime._y_scratch(full[:1], streams[0])
+    for stream in streams * 2:
+        runtime._eager_y_scratch(residual, stream)
+        assert retained() == budget
+        assert runtime._eager_y_scratch(full[:16], stream).shape == (16, 5120)
+        assert runtime._y_scratch(full[:1], streams[0]) is pinned
+    # At most two full buffers during replacement. The captured allocation
+    # remains separate from eager eviction, and small calls reuse the large one.
+    assert max(overlap) <= 2 * budget
+    assert runtime.cache_stats()['scratch_allocations'] == 1 + 4

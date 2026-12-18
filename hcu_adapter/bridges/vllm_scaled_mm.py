@@ -54,7 +54,7 @@ def _markov_uses_lt(rows, device):
 
 def install() -> bool:
     from hcu_adapter.infra import registry
-    from hcu_adapter.infra import hcu_config
+    from hcu_adapter.infra import hcu_config, hcu_env
     from hcu_adapter.bridges.vllm import detect_hcu, VllmCompatibilityError
     from hcu_adapter.infra.kill_switch import op_disabled
 
@@ -62,7 +62,7 @@ def install() -> bool:
     if not detection.detected or detection.architecture not in ('gfx936', 'gfx938'):
         return False
     choice = hcu_config.load()['ops'].get('vllm_scaled_mm', 'auto')
-    disabled = op_disabled('vllm_scaled_mm')
+    disabled = not hcu_env.vllm_custom_ops_allowed() or op_disabled('vllm_scaled_mm')
     module = import_module('vllm.model_executor.kernels.linear.scaled_mm.triton')
     installed = getattr(module, _MARKER, None)
     if installed is not None:

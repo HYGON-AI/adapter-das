@@ -8,11 +8,11 @@ from hcu_adapter.kernels.fp4_staging_triton import (
 
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and supports_staging_device('cuda')),
-    reason='FP4 staging requires HIP gfx938 with 64 CUs',
+    reason='FP4 staging requires HIP gfx938 with 64 or 72 CUs',
 )
 
 
-def check_cpu_oracle(cache, table, lengths, pages, out_table):
+def check_cpu_oracle(cache, table, lengths, pages, out_table, live_only):
     cache, table, lengths = cache.cpu(), table.cpu(), lengths.cpu()
     pages, out_table = pages.cpu(), out_table.cpu()
     records = cache.shape[1]
@@ -22,7 +22,7 @@ def check_cpu_oracle(cache, table, lengths, pages, out_table):
         length = min(int(lengths[row]), max_pages * 64)
         live_pages = (length + 63) // 64
         for page in range(max_pages):
-            if page >= live_pages:
+            if live_only and page >= live_pages:
                 assert (pages[row, page] == 137).all()
                 assert int(out_table[row, page]) == -37
                 continue
@@ -41,7 +41,8 @@ def check_cpu_oracle(cache, table, lengths, pages, out_table):
 
 @pytest.mark.parametrize('records', [32, 128])
 @pytest.mark.parametrize('rows,capacity', [(0, 0), (1, 65), (7, 513), (17, 1025), (42, 4097), (129, 257), (257, 65)])
-def test_copy_and_changed_metadata_graph(records, rows, capacity):
+@pytest.mark.parametrize('live_only', [False, True])
+def test_copy_and_changed_metadata_graph(records, rows, capacity, live_only):
     torch.manual_seed(records + rows)
     max_pages = (capacity + 63) // 64
     cols = (max_pages * 64 + records - 1) // records
@@ -54,11 +55,11 @@ def test_copy_and_changed_metadata_graph(records, rows, capacity):
     out_table = out_storage[:, ::2]
 
     def execute():
-        assert stage_decode_pages(cache, table, lengths, pages, out_table, live_only=True)
+        assert stage_decode_pages(cache, table, lengths, pages, out_table, live_only=live_only)
 
     execute()
     torch.cuda.synchronize()
-    check_cpu_oracle(cache, table, lengths, pages, out_table)
+    check_cpu_oracle(cache, table, lengths, pages, out_table, live_only)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     graph = torch.cuda.CUDAGraph()
@@ -71,5 +72,5 @@ def test_copy_and_changed_metadata_graph(records, rows, capacity):
         out_table.fill_(-37)
         graph.replay()
         torch.cuda.synchronize()
-        check_cpu_oracle(cache, table, lengths, pages, out_table)
+        check_cpu_oracle(cache, table, lengths, pages, out_table, live_only)
         assert (out_storage[:, 1::2] == -37).all()

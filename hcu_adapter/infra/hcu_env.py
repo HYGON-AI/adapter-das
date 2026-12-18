@@ -149,6 +149,11 @@ def _auto_hcu_fork_impl():
 
 
 REGISTRY = {
+    "VLLM_HCU_USE_CUSTOM_OPS": {
+        "env": "VLLM_HCU_USE_CUSTOM_OPS", "default": "1",
+        "hosts": ("vllm",),
+        "about": "vLLM 可选算子总控。=0 保留官方路径，不改变必要兼容层和显式后端。",
+    },
     "HCU_TRITON_FAST_LAUNCH": {
         "env": "HCU_TRITON_FAST_LAUNCH", "default": "0",
         "about": "MLA Triton selector 的可选 CompiledKernel launch replay。"
@@ -875,6 +880,31 @@ def environment_value(name):
     """
     spec = REGISTRY[name]
     return os.environ.get(spec["env"], str(spec["default"]))
+
+
+def vllm_custom_ops_allowed() -> bool:
+    """Match the DAS plugin's process switch without enabling opt-in kernels."""
+    name = "VLLM_HCU_USE_CUSTOM_OPS"
+    raw = environment_value(name)
+    value = raw.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be a boolean value, got {raw!r}")
+
+
+def vllm_sparse_indexer_mode() -> str:
+    """Effective C4 OOT selection shared by registration and FP4 admission."""
+    from .kill_switch import op_disabled
+
+    if not vllm_custom_ops_allowed() or op_disabled("vllm_sparse_indexer"):
+        return "stock"
+    name = "HCU_VLLM_SPARSE_INDEXER_IMPL"
+    value, _ = resolve(name, host="vllm")
+    if value not in ("stock", "native"):
+        raise ValueError(f"{name} must be stock or native")
+    return value
 
 
 def resolve(name, *, host=None, evaluate_auto=True):

@@ -14,6 +14,17 @@ from hcu_adapter.infra import hcu_config
 from hcu_adapter.bridges import vllm as host, vllm_scaled_mm as bridge
 
 
+def test_master_off_keeps_both_official_call_sites(startup, monkeypatch):
+    module, publications = startup
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', ' OFF ')
+    hcu_config._STATE['ops']['vllm_scaled_mm'] = 'lightop'
+    monkeypatch.setattr(bridge, 'import_module', lambda name: {module.__name__: module}[name])
+    assert not bridge.install()
+    assert module.TritonInt8ScaledMMLinearKernel().apply_weights(*range(5)) == 'official'
+    assert module.TritonFP8ScaledMMLinearKernel().apply_scaled_mm(*range(5)) == 'official'
+    assert not publications
+
+
 @pytest.fixture
 def startup(monkeypatch):
     module = ModuleType('vllm.model_executor.kernels.linear.scaled_mm.triton')

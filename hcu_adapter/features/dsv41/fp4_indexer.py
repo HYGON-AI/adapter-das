@@ -175,7 +175,7 @@ def validate_config(cfg, *, block_size=None):
     if spec is not None and (spec.method != 'dspark' or spec.num_speculative_tokens != 5
                              or spec.enable_adaptive_verification):
         errors.append('only nonadaptive DSpark(5) or no speculation supported')
-    if hcu_env.resolve('HCU_VLLM_SPARSE_INDEXER_IMPL', host='vllm')[0] != 'stock':
+    if hcu_env.vllm_sparse_indexer_mode() != 'stock':
         errors.append('C4 Adapter OOT and V41 FP4 cannot own SparseAttnIndexer together')
     if (op_disabled('vllm_fp4_packer')
             or hcu_env.resolve('HCU_VLLM_FP4_PACKER_IMPL', host='vllm')[0] != 'triton'):

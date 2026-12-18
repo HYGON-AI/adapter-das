@@ -20,7 +20,6 @@ from packaging.version import Version
 
 from hcu_adapter.infra import hcu_env
 from hcu_adapter.infra import registry
-from hcu_adapter.infra.kill_switch import op_disabled
 from hcu_adapter.infra.runtime_lifecycle import ProcessLocalLifecycle
 
 MODE_VARIABLE = 'HCU_VLLM_SPARSE_INDEXER_IMPL'
@@ -48,12 +47,7 @@ class _Publication:
 
 
 def selected_mode() -> str:
-    if op_disabled('vllm_sparse_indexer'):
-        return 'stock'
-    value, _ = hcu_env.resolve(MODE_VARIABLE)
-    if value not in ('stock', 'native'):
-        raise ValueError(f'{MODE_VARIABLE} must be stock or native')
-    return value
+    return hcu_env.vllm_sparse_indexer_mode()
 
 
 def _refuse(reason, error=None):

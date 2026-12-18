@@ -42,8 +42,6 @@ concurrency:
 
 env:
   SGLANG_REPO_URL: ${{ vars.SGLANG_REPO_URL || 'https://github.com/sgl-project/sglang.git' }}
-  # 跟踪上游 release 分支而不是固定 commit
-  SGLANG_REF: release/v0.5.22
   PIP_TRUSTED_HOST: ${{ inputs.pip_trusted_host || vars.PIP_TRUSTED_HOST }}
   PIP_INDEX_URL: ${{ inputs.pip_index_url || vars.PIP_INDEX_URL }}
 
@@ -59,6 +57,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       image: ${{ steps.read.outputs.image }}
+      sglang_ref: ${{ steps.sglang_ref.outputs.ref }}
     steps:
       - name: Checkout base branch
         uses: actions/checkout@v4
@@ -78,6 +77,19 @@ jobs:
           image="$(tr -d '[:space:]' < ci/ci_docker_image)"
           echo "用镜像: $image"
           echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve latest upstream sglang tag
+        id: sglang_ref
+        run: |
+          set -euo pipefail
+          tag="$(git ls-remote --tags --refs "$SGLANG_REPO_URL" \
+            | awk -F'refs/tags/' '{print $2}' \
+            | grep -E '^v[0-9]+\.[0-9]+(\.[0-9]+)*$' \
+            | sort -V \
+            | tail -n 1 || true)"
+          [ -n "$tag" ] || { echo "::error::无法查询上游 sglang 最新 tag: $SGLANG_REPO_URL"; exit 1; }
+          echo "上游 sglang 最新 tag: $tag"
+          echo "ref=$tag" >> "$GITHUB_OUTPUT"
 
   build:
     name: build whl
@@ -99,33 +111,21 @@ jobs:
       # 让 L1 自己推等于两边各算一遍，迟早对不上
       wheel_dir: ${{ steps.stage.outputs.wheel_dir }}
       source_tree: ${{ steps.stage.outputs.source_tree }}
+      # 构建时检出提交的 SHA；验证 job 按这个确切提交 checkout，树校验才有保证
+      source_commit: ${{ steps.stage.outputs.source_commit }}
       # dual = main 线（两个 dist）；single = release 线（一个 sgl-kernel 含两个包）
       whl_model: ${{ steps.build.outputs.whl_model }}
     steps:
-      - name: Checkout base branch
+      - name: Checkout PR merge ref
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.ref || github.ref }}
-          fetch-depth: 0
+          # 与 vllm-l15 验证 job 检出同一个提交：直接取 GitHub 的 PR test-merge ref，
+          # 不在本 job 里现场 merge —— 否则 base/PR 一前进，本地 merge 的 tree 就和
+          # 事件时刻的 merge_commit_sha 对不上，vllm_validation_install.sh 的树校验会失败
+          ref: ${{ github.event.pull_request.merge_commit_sha || (github.event.pull_request.number && format('refs/pull/{0}/merge', github.event.pull_request.number)) || (inputs.pr-number != '' && format('refs/pull/{0}/merge', inputs.pr-number)) || github.sha }}
+          fetch-depth: 1
           # Keep the token out of .git/config so PR code cannot read it.
           persist-credentials: false
-
-      - name: Merge PR into base
-        if: github.event_name == 'pull_request_target' || inputs.pr-number != ''
-        env:
-          # Pass via env instead of inline ${{ }} so a manual input cannot inject shell commands.
-          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr-number }}
-          # The repo is private, so the fetch needs a token; pass it only to this one command so it never lands in .git/config.
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # 容器里 workspace 常以别的 uid 挂进来，git 会以 dubious ownership 拒绝操作
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          auth=$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)
-          git -c http.extraheader="AUTHORIZATION: basic ${auth}" \
-            fetch "https://github.com/${GITHUB_REPOSITORY}.git" "pull/${PR_NUMBER}/head:pr"
-          git merge --no-ff --no-edit pr
 
       - name: build whl
         id: build
@@ -190,6 +190,7 @@ jobs:
           ls -l "$WHEEL_DIR"
           echo "wheel_dir=$WHEEL_DIR" >> "$GITHUB_OUTPUT"
           echo "source_tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+          echo "source_commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   l0:
     name: L0 structural gate
@@ -200,30 +201,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Checkout base branch
+      - name: Checkout PR merge ref
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.ref || github.ref }}
-          fetch-depth: 0
+          # 与 vllm-l15 验证 job 检出同一个提交：直接取 GitHub 的 PR test-merge ref，
+          # 不在本 job 里现场 merge —— 否则 base/PR 一前进，本地 merge 的 tree 就和
+          # 事件时刻的 merge_commit_sha 对不上，vllm_validation_install.sh 的树校验会失败
+          ref: ${{ github.event.pull_request.merge_commit_sha || (github.event.pull_request.number && format('refs/pull/{0}/merge', github.event.pull_request.number)) || (inputs.pr-number != '' && format('refs/pull/{0}/merge', inputs.pr-number)) || github.sha }}
+          fetch-depth: 1
           # Keep the token out of .git/config so PR code cannot read it.
           persist-credentials: false
-
-      - name: Merge PR into base
-        if: github.event_name == 'pull_request_target' || inputs.pr-number != ''
-        env:
-          # Pass via env instead of inline ${{ }} so a manual input cannot inject shell commands.
-          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr-number }}
-          # The repo is private, so the fetch needs a token; pass it only to this one command so it never lands in .git/config.
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # 容器里 workspace 常以别的 uid 挂进来，git 会以 dubious ownership 拒绝操作
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          auth=$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)
-          git -c http.extraheader="AUTHORIZATION: basic ${auth}" \
-            fetch "https://github.com/${GITHUB_REPOSITORY}.git" "pull/${PR_NUMBER}/head:pr"
-          git merge --no-ff --no-edit pr
       - name: L0 gate
         timeout-minutes: 5
         run: python3 ci/l0_gate.py
@@ -254,35 +241,22 @@ jobs:
         # 容器 job 的默认 shell 是 sh，set -o pipefail 是 bash 扩展，不显式指定会在第一行就退出
         shell: bash
     env:
+      SGLANG_REF: ${{ needs.image.outputs.sglang_ref }}
       # 冷容器把脚本内各段超时窗口放大一倍
       HCU_L1_TIMEOUT_SCALE: "2"
       # 可选缓存种子，由 ci/cache_export.sh 生成并放到 /ci_public
       HCU_CACHE_SEED: /ci_public/adapter-das/cache/hcu_cache_seed.tgz
     steps:
-      - name: Checkout base branch
+      - name: Checkout PR merge ref
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.ref || github.ref }}
-          fetch-depth: 0
+          # 与 vllm-l15 验证 job 检出同一个提交：直接取 GitHub 的 PR test-merge ref，
+          # 不在本 job 里现场 merge —— 否则 base/PR 一前进，本地 merge 的 tree 就和
+          # 事件时刻的 merge_commit_sha 对不上，vllm_validation_install.sh 的树校验会失败
+          ref: ${{ github.event.pull_request.merge_commit_sha || (github.event.pull_request.number && format('refs/pull/{0}/merge', github.event.pull_request.number)) || (inputs.pr-number != '' && format('refs/pull/{0}/merge', inputs.pr-number)) || github.sha }}
+          fetch-depth: 1
           # Keep the token out of .git/config so PR code cannot read it.
           persist-credentials: false
-
-      - name: Merge PR into base
-        if: github.event_name == 'pull_request_target' || inputs.pr-number != ''
-        env:
-          # Pass via env instead of inline ${{ }} so a manual input cannot inject shell commands.
-          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr-number }}
-          # The repo is private, so the fetch needs a token; pass it only to this one command so it never lands in .git/config.
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # 容器里 workspace 常以别的 uid 挂进来，git 会以 dubious ownership 拒绝操作
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          auth=$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)
-          git -c http.extraheader="AUTHORIZATION: basic ${auth}" \
-            fetch "https://github.com/${GITHUB_REPOSITORY}.git" "pull/${PR_NUMBER}/head:pr"
-          git merge --no-ff --no-edit pr
 
       - name: install whl
         timeout-minutes: 5
@@ -535,30 +509,16 @@ jobs:
       HCU_L1_TIMEOUT_SCALE: "2"
       HCU_CACHE_SEED: /ci_public/adapter-das/cache/hcu_cache_seed.tgz
     steps:
-      - name: Checkout base branch
+      - name: Checkout PR merge ref
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.ref || github.ref }}
-          fetch-depth: 0
+          # 与 vllm-l15 验证 job 检出同一个提交：直接取 GitHub 的 PR test-merge ref，
+          # 不在本 job 里现场 merge —— 否则 base/PR 一前进，本地 merge 的 tree 就和
+          # 事件时刻的 merge_commit_sha 对不上，vllm_validation_install.sh 的树校验会失败
+          ref: ${{ github.event.pull_request.merge_commit_sha || (github.event.pull_request.number && format('refs/pull/{0}/merge', github.event.pull_request.number)) || (inputs.pr-number != '' && format('refs/pull/{0}/merge', inputs.pr-number)) || github.sha }}
+          fetch-depth: 1
           # Keep the token out of .git/config so PR code cannot read it.
           persist-credentials: false
-
-      - name: Merge PR into base
-        if: github.event_name == 'pull_request_target' || inputs.pr-number != ''
-        env:
-          # Pass via env instead of inline ${{ }} so a manual input cannot inject shell commands.
-          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr-number }}
-          # The repo is private, so the fetch needs a token; pass it only to this one command so it never lands in .git/config.
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # 容器里 workspace 常以别的 uid 挂进来，git 会以 dubious ownership 拒绝操作
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          auth=$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)
-          git -c http.extraheader="AUTHORIZATION: basic ${auth}" \
-            fetch "https://github.com/${GITHUB_REPOSITORY}.git" "pull/${PR_NUMBER}/head:pr"
-          git merge --no-ff --no-edit pr
 
       - name: install whl
         timeout-minutes: 5
@@ -672,9 +632,10 @@ jobs:
     uses: ./.github/workflows/vllm-validation.yml
     with:
       image: ${{ needs.image.outputs.image }}
-      ref: ${{ github.event.pull_request.merge_commit_sha || (inputs.pr-number != '' && format('refs/pull/{0}/merge', inputs.pr-number)) || github.sha }}
+      ref: ${{ github.event.pull_request.merge_commit_sha || (github.event.pull_request.number && format('refs/pull/{0}/merge', github.event.pull_request.number)) || (inputs.pr-number != '' && format('refs/pull/{0}/merge', inputs.pr-number)) || github.sha }}
       suite: upstream
       wheel-dir: ${{ needs.build.outputs.wheel_dir }}
       source-tree: ${{ needs.build.outputs.source_tree }}
+      source-commit: ${{ needs.build.outputs.source_commit }}
       pip-index-url: ${{ inputs.pip_index_url || vars.PIP_INDEX_URL }}
       pip-trusted-host: ${{ inputs.pip_trusted_host || vars.PIP_TRUSTED_HOST }}

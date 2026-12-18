@@ -403,6 +403,8 @@ def install(module=None) -> bool:
 
     global _BINDING
 
+    if not hcu_env.vllm_custom_ops_allowed():
+        return False
     if not hcu_env.enabled(_ENV):
         LOG.info("HCU LightOp per-token INT8: skipped (%s=0)", _ENV)
         return False

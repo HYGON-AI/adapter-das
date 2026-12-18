@@ -80,7 +80,7 @@ def _stage_fp4_live_pages(Cache, Table, Lengths, Pages, OutTable,
 def _supported_device(index):
     props = torch.cuda.get_device_properties(index)
     return (getattr(props, 'gcnArchName', '').split(':')[0] == 'gfx938'
-            and props.multi_processor_count == 64)
+            and props.multi_processor_count in (64, 72))
 
 
 def supports_staging_device(device):

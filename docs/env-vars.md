@@ -28,6 +28,23 @@ vLLM候选 API、availability/selection、required+kill 与 registration/pass �
 [vLLM AR兼容](frameworks/vllm032-allreduce.md)。所有新列出的外部输入均在 hcu_env 注册；
 同名 provider 环境输入不增设等价开关。
 
+## vLLM 0.33：K100_AI 可选算子回退
+
+在启动 driver 和所有 worker 前执行 `export VLLM_HCU_USE_CUSTOM_OPS=0`，
+再运行原来的 `vllm serve` 命令。恢复原默认值用 `unset VLLM_HCU_USE_CUSTOM_OPS`。
+修改后必须重启全部进程；该变量与 DAS Plugin 共享，按进程环境读取，不写回配置。
+
+关闭时保留 Core 的 FP8/INT8 输入量化、Triton scaled-MM、mHC（含 mega、
+delayed fusion）、可选的 C4 OOT indexer、PCP RoPE 及 V4.1 FlashMLA prefill/decode 原路径。
+此时即使设置 `HCU_VLLM_SPARSE_INDEXER_IMPL=native`，C4 OOT 也按 `stock` 处理，
+不占用 V4.1 MXFP4 的注册键。配套 Plugin 仍会检查 FP4 读写实现和实际注册方。
+DeepSeek V4 的 TP8/DP8 专用 C4 兼容路径单独判定，排查时可用
+`HCU_DISABLE_OPS=vllm_sparse_indexer` 一并禁用。
+支持的自动 dense MLA 和受管 dense FLASHMLA 回到 Triton MLA。
+此时 W8A8 的前缀投影仍保留浮点输入，由投影层按自身的缩放因子量化。不要用此开关
+替换 E5M2 缓存、稀疏 MLA 后端、第三方注册、显式 MoE 后端或必要的 FP8 兼容层。
+退出优化不保证 Core 对所有架构或模型都有可运行实现；仍需在目标卡验收。
+
 ## MiniMax Plugin 部署边界
 
 MiniMax PCP8/EP8 新能力不增加私有环境开关。固定计数路由、guarded shared
@@ -53,6 +70,7 @@ MiniMax prefill 优化使用正式配置 `ops.vllm_minimax_prefill`：准入模�
 
 | 变量 | 默认 | 自动规则 | 说明 |
 |---|---|---|---|
+| `VLLM_HCU_USE_CUSTOM_OPS` | 1 | 仅 vLLM | 继承 0.28 启动总控；`0/false/no/off` 优先于受管子开关，`1/true/yes/on` 保留各自准入及 `HCU_DISABLE_OPS`。忽略大小写和两端空白，空串或非法值拒绝启动。 |
 | `HCU_VLLM_FLASHMLA_DECODE` | **native** | —（candidate，默认探测 wheel/ABI；显式 `stock` 回退） | `ops.vllm_flashmla_decode: native` 启动期只换绑 V4.1 模型模块的 decode 全局名；gfx936/gfx938、D512、584-byte OCP packed FP8，原地 cache 直传，无 BF16 KV gather。CSR 仅重打包 indices，Q heads 补到 H64/H128；每次调用使用独立 native plan，不改 core metadata。普通输出返回 0，MXFP8 复用官方 inverse-RoPE/quant 回调并返回行数。`HCU_DISABLE_OPS=vllm_flashmla_decode` 优先，已安装后变策略须新进程。adaptive_splits/未覆盖契约回 stock；数值/Graph/服务/性能均待真实设备验收。 |
 | `HCU_VLLM_FLASHMLA_PREFILL` | **native** | —（candidate，默认探测 wheel/ABI；显式 `stock` 回退） | vLLM 0.33 V4.1：`native` 在启动期只换绑模型模块的 sparse prefill 全局名，gfx936/gfx938、D512/BF16、dense int32 indices；其余入参走 stock。正式配置 `ops.vllm_flashmla_prefill: native`；`HCU_DISABLE_OPS=vllm_flashmla_prefill` 优先，在新进程保留 stock。已安装后修改策略/目标拒绝，须新进程。契约/设备/Graph/模型/性能分开验收，不复用 DeepInfer 的 `HCU_NATIVE_FLASHMLA` 或 FP32 API。 |
 | `HCU_MLA_PREFILL_ZERO_COPY` | **1** | — | vLLM V4.1 的 PCP 稀疏预填充路径默认尝试复用 FlashMLA 的输出存储。仅对 gfx938 上已验证的 FlashMLA（DTK 2610，提交 `07ceff1`）启用，要求 PCP 层独占完整的连续 BF16 输出，且返回结果布局匹配、存储独立。设为 `0` 或条件不满足时使用 `copy_`。 |

@@ -18,6 +18,9 @@ on:
       source-tree:
         type: string
         default: ''
+      source-commit:
+        type: string
+        default: ''
       models:
         type: string
         default: 'q25-05b q3-32b q3-30b-a3b'
@@ -58,7 +61,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.source-commit || inputs.ref }}
           persist-credentials: false
       - name: Validate suite and reserved device
         env:

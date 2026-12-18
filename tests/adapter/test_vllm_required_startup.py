@@ -130,6 +130,15 @@ def test_conflicting_required_capability_latches_without_either_activation(start
     assert all(r.status is extensions.ExtensionStatus.FAILED for r in bridge.extension_reports())
 
 
+def test_invalid_master_latches_before_runtime_checks(startup, monkeypatch):
+    _, checks = startup
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', 'auto')
+    with pytest.raises(bridge.LatchedVllmRuntimeError, match='VLLM_HCU_USE_CUSTOM_OPS'):
+        bridge.hcu_runtime_plugin()
+    assert not checks
+    assert not bridge.extension_reports()
+
+
 @pytest.mark.parametrize("raw", (",", "attention,", "a,,b", "two words"))
 def test_malformed_requirements_fail_before_runtime_checks(startup, monkeypatch, raw):
     points, checks = startup
@@ -275,8 +284,10 @@ def test_real_vllm_bootstrap_common_logs_once_then_actual_runtime_preserves_poli
     # Enable the real logging policy explicitly while keeping unrelated
     # registry entries outside this controlled CPU contract.
     monkeypatch.setattr(hcu_env, "REGISTRY",
-                        {key: hcu_env.REGISTRY[key] for key in (*names, "HCU_ADAPTER_LOG")})
+                        {key: hcu_env.REGISTRY[key] for key in (
+                            *names, "HCU_ADAPTER_LOG", "VLLM_HCU_USE_CUSTOM_OPS")})
     monkeypatch.setenv("HCU_ADAPTER_LOG", "1")
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     monkeypatch.setattr(hcu_config, "lookup", lambda name: None)
     monkeypatch.setattr(hcu_config, "summary_line", lambda: "")
     monkeypatch.setattr(nccl_topo_guard, "install", lambda: order.append("topology-double"))
@@ -316,7 +327,7 @@ def test_real_vllm_bootstrap_common_logs_once_then_actual_runtime_preserves_poli
     assert len(summaries) == 1
     assert order == ["actual-summary", "topology-double", "warmup-double"]
     if mode == "default":
-        assert summaries == ["HCU adapter env: HCU_ADAPTER_LOG=1(explicit)"]
+        assert summaries == ["HCU adapter env: HCU_ADAPTER_LOG=1(explicit) VLLM_HCU_USE_CUSTOM_OPS=1(default)"]
     else:
         for name in names:
             assert name + "=" in summaries[0]

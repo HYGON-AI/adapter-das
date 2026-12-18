@@ -26,7 +26,7 @@ def _compatible_route():
 
 
 def selected_mode(op):
-    if op_disabled("vllm_pcp") or op_disabled(op):
+    if not hcu_env.vllm_custom_ops_allowed() or op_disabled("vllm_pcp") or op_disabled(op):
         return "stock"
     mode, _ = hcu_env.resolve(MODE_VARIABLE, host="vllm")
     if mode not in ("auto", "hcu", "stock"):

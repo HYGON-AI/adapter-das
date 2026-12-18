@@ -42,6 +42,7 @@
   "tests/adapter/test_fa_vendor_kwargs.py",
   "tests/adapter/test_flashinfer_import.py",
   "tests/adapter/test_fp4_expert_load.py",
+  "tests/adapter/test_fp4_staging_device.py",
   "tests/adapter/test_fused_a_gemm_gate.py",
   "tests/adapter/test_gdn_aiter.py",
   "tests/adapter/test_gdn_cutedsl_fallback.py",

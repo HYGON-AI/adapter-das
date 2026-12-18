@@ -5,6 +5,14 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 # hcu-sglang-adapter 开发规约
 
+## vLLM 0.33 K100_AI 回退
+
+复用 `export VLLM_HCU_USE_CUSTOM_OPS=0`，具体范围见 `docs/env-vars.md`。
+有官方替代的可选桥在加载 vendor 或重绑前检查 `hcu_env.vllm_custom_ops_allowed()`，
+不使用通用 `enabled()` 解析此跨仓布尔值。保留单算子快关、必要兼容层、
+显式 MoE、稀疏 MLA 与 E5M2 缓存契约，不改变硬件检测。测试必须包含总控关且
+子项强开、未设置与非法值；整机验收分进程运行默认与关闭两组，不用 CPU 结果代替。
+
 DeepSeek-R1-Distill-Llama-70B W8A8 的干净 Core 迁移先读
 [checkpoint 镜像别名](references/deepseek-llama70b-tokenizer-aliases.md)。
 优先扩展已有上游 checkpoint 选位，不全局替换 HF tokenizer 类，不改权重元数据。

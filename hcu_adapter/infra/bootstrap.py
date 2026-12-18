@@ -314,6 +314,11 @@ def install() -> None:
         _installed_pid = pid
         return
 
+    if host == "sglang" and ACTIVE_HOST_ENV not in os.environ:
+        from .glm53_launch import apply_launch_defaults
+
+        apply_launch_defaults(sys.argv, original_argv)
+
     # The HIP probe imports torch: it comes after the selection so that a
     # process with no host never pays for it.
     if not _is_hip():

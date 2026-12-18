@@ -27,7 +27,8 @@ single-arm design never firing in real launches:
 Rules (each logged once at apply time):
 * has_indexer (config exposes index_kpool / indexer-head keys anywhere in
   the (possibly composite) config — GLM-5.3-Flash keeps them under
-  text_config; DeepSeek V3.2 at top level):
+  text_config; DeepSeek V3.2 at top level). The HCU plugin supplies both
+  defaults for GLM-5.3 and Flash when selected and installed:
   - SGLANG_DSA_FUSE_TOPK=0        — fused topk transform has no HIP arm
   - SGLANG_DISABLE_DSA_INDEXER_FUSION=1 — rope_first/indexer fusion has no
     HIP arm (upstream's own escape hatch, default False)
@@ -51,6 +52,8 @@ import json
 import logging
 import os
 import sys
+
+from .glm53_launch import hcu_plugin_active, model_kind
 
 logger = logging.getLogger("hcu.adapter")
 
@@ -114,7 +117,7 @@ def apply_model_env(model_config) -> list[str]:
     (empty list = nothing to do / everything already explicit)."""
     hf = _hf_config_like(model_config)
     applied = []
-    if _has_indexer(hf):
+    if _has_indexer(hf) and not (model_kind(hf) and hcu_plugin_active()):
         applied += _setdefault(
             (
                 ("SGLANG_DSA_FUSE_TOPK", "0"),
@@ -141,6 +144,8 @@ def _walk_sections(cfg: dict, depth: int = 0):
 
 def _model_path_from_argv(argv=None) -> str | None:
     argv = list(sys.argv if argv is None else argv)
+    if len(argv) >= 3 and argv[1] == "serve" and not argv[2].startswith("-"):
+        return argv[2]
     for i, a in enumerate(argv):
         if a == "--model-path" and i + 1 < len(argv):
             return argv[i + 1]
@@ -165,7 +170,9 @@ def apply_from_argv(argv=None) -> list[str]:
         return []
     applied = []
     sections = list(_walk_sections(cfg))
-    if any(any(sec.get(k) for k in _DSA_HINT_KEYS) for sec in sections):
+    if any(any(sec.get(k) for k in _DSA_HINT_KEYS) for sec in sections) and not (
+        model_kind(cfg) and hcu_plugin_active()
+    ):
         applied += _setdefault(
             (
                 ("SGLANG_DSA_FUSE_TOPK", "0"),

@@ -832,6 +832,20 @@ REGISTRY = {
                  "转录。=0 走官方内核（注：glm5_next 实际不消费这两个内核，"
                  "该开关是无效操作，留作其他 mHC 模型用）",
     },
+    "HCU_DSA_ORDERED_SHORT_TOPK": {
+        "env": "HCU_DSA_ORDERED_SHORT_TOPK", "default": "0",
+        "about": "Use fixed KPool projections and stable logical-order DSA selection on HIP.",
+    },
+    "HCU_DSA_SPARSE_TRITON": {
+        "env": "HCU_DSA_SPARSE_TRITON", "default": "1",
+        "about": "HIP 上单 KV 头 DSA 稀疏 MQA 使用固定分块 Triton 核。"
+                 "默认让位于 hcu 插件和 HCU_FA_IMPL=emu，0 回退 PyTorch，force 跳过让位判断",
+    },
+    "HCU_TILELANG_MHC": {
+        "env": "HCU_TILELANG_MHC", "default": "1",
+        "about": "HIP 上为 SGLang 的 TileLang mHC 路径适配 Wave64。"
+                 "仅适配显式启用的前后处理或 fixed 模式，默认让位于 hcu 插件，0 关闭，force 跳过上述判断",
+    },
     "HCU_MHC_UNFUSE": {
         "env": "HCU_MHC_UNFUSE", "default": "1",
         "about": "强制 SGLANG_OPT_FUSE_MHC_POST_PRE=false（HIP 上）：跨层融合"

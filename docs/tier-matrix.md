@@ -378,13 +378,63 @@ MLA HiCache byte transfers through device pointer tables and pinned host memory
 
 路由变量：（auto）
 
+## dsa_short_topk
+
+Deterministic KPool indexing and logical-order DSA selection
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| ordered | candidate Earlier ties, logical output order |
+
+路由变量：`HCU_DSA_ORDERED_SHORT_TOPK`
+
+## dsa_kpool_topk
+
+Deterministic KPool group selection and token mapping
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| ordered | candidate IEEE-754 bit order, then position |
+
+路由变量：`HCU_DSA_ORDERED_SHORT_TOPK`
+
+## mhc_pre
+
+SGLang TileLang mHC pre with fixed split-K
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| wave64 | candidate TileLang or fixed paths on HIP |
+
+路由变量：`HCU_TILELANG_MHC`
+
+## mhc_post
+
+SGLang TileLang mHC post
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| wave64 | candidate TileLang or fixed paths on HIP |
+
+路由变量：`HCU_TILELANG_MHC`
+
+## hc_split_sinkhorn
+
+SGLang TileLang mHC split and Sinkhorn
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| wave64 | candidate TileLang or fixed paths on HIP |
+
+路由变量：`HCU_TILELANG_MHC`
+
 ## sglang_mla_sparse
 
 SGLang BF16 NoPE sparse MLA interface
 
 | 档位 | 状态 / 备注 |
 |---|---|
-| emu | candidate Default Torch compatibility implemen |
+| emu | candidate Explicit Torch compatibility impleme |
 | dtk | candidate Opt-in H1-64 D512 topk2048-2112 nati |
 
 路由变量：（auto）

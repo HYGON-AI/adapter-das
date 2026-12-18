@@ -339,6 +339,12 @@ def m3_worker(candidate, monkeypatch, request):
         def save_tensorized_model(self, tensorizer_config):
             self.tensorizer_config = tensorizer_config
 
+        def shutdown_weight_transfer_engine(self):
+            if self._weight_update_active:
+                raise RuntimeError("Cannot release a trainer connection during a weight update")
+            if self.weight_transfer_engine is not None:
+                self.weight_transfer_engine.shutdown()
+
         def reload_weights(self, **kwargs):
             return 17
 
@@ -982,6 +988,33 @@ def test_tensorizer_requires_complete_weights_on_all_ranks(worker_pair, failed):
     assert run("load_model") == [None, None]
     assert run("save_tensorized_model", config) == [None, None]
     assert all(rank.tensorizer_config == config for rank in (peer, worker))
+
+
+@pytest.mark.parametrize("m3_worker", ["tp", "ep"], indirect=True)
+@pytest.mark.parametrize("failed", [0, 1])
+def test_mp_shutdown_cannot_leave_a_stale_export_reply(worker_pair, failed):
+    peer, worker, _, run = worker_pair
+    worker.vllm_config.parallel_config.enable_fault_tolerance = False
+    closed = []
+    for rank in (peer, worker):
+        rank.weight_transfer_engine.shutdown = lambda r=rank.rank: closed.append(r)
+    assert run("_start_weight_update") == [None, None]
+    first, last = run("update_weights", {"fail_rank": failed})
+    assert first is None and last is not None
+    assert peer._weight_update_active != worker._weight_update_active
+    # MP stops reading at the first error. Both RPCs must fail on the last queue.
+    first, last = run("shutdown_weight_transfer_engine")
+    assert first is None and "update incomplete" in str(last)
+    assert not closed
+    first, last = run("save_tensorized_model", {})
+    assert first is None and "update incomplete" in str(last)
+    assert all(not hasattr(rank, "tensorizer_config") for rank in (peer, worker))
+    assert run("load_model") == [None, None]
+    assert sorted(closed) == [0, 1]
+    for rank in (peer, worker):
+        rank.weight_transfer_engine.shutdown = lambda r=rank.rank: closed.append(r)
+    assert run("shutdown_weight_transfer_engine") == [None, None]
+    assert sorted(closed) == [0, 0, 1, 1]
 
 
 def test_unsupported_draft_does_not_block_inference(worker_pair):

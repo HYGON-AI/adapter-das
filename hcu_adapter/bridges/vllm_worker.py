@@ -171,6 +171,13 @@ class Worker(OfficialWorker):
             self._require_m3_ready()
             return super().save_tensorized_model(tensorizer_config)
 
+    def shutdown_weight_transfer_engine(self) -> None:
+        # Core clears the active flag only on the failed receiver. Refuse
+        # shutdown on all ranks until full reload retires the old engines.
+        with self._m3_update_stage("transfer shutdown"):
+            self._require_m3_ready()
+            return super().shutdown_weight_transfer_engine()
+
     def _check_graph_dispatch(self) -> None:
         # A failed RPC can leave this worker alive with partially updated weights.
         self._require_m3_ready()

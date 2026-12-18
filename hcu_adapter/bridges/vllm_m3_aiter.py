@@ -180,6 +180,23 @@ def requires_ep_maps(config):
     return uses_m3_aiter(config) and config.parallel_config.enable_expert_parallel
 
 
+def validate_resolved_worker(config):
+    """EP needs the Adapter worker to publish maps before the first forward."""
+    if not requires_ep_maps(config):
+        return
+    from hcu_adapter.bridges.vllm_model_load import model_mutation_guard_unavailable_reason
+
+    # Use the shared load/update coverage check after Core and the extension
+    # selector have both resolved the worker. Eager also needs this snapshot.
+    reason = model_mutation_guard_unavailable_reason(config)
+    if reason is not None:
+        raise RuntimeError(
+            f"M3 AITER EP requires a worker that validates expert maps: {reason}. "
+            "Use --distributed-executor-backend mp with the default worker "
+            "or select --moe-backend triton."
+        )
+
+
 def check_ep_config(config, *, expected, aiter=None):
     # Core's update_config can replace model_config without replacing the model.
     if (requires_ep_maps(config) != expected

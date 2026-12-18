@@ -308,6 +308,64 @@ def test_loaded_ep_checks_core_policy_and_actual_map(candidate, monkeypatch):
         validate(worker)
 
 
+@pytest.mark.parametrize("executor,requested,override,mode,allowed", [
+    ("mp", "auto", None, "ep", True),
+    ("uni", "auto", None, "ep", True),
+    ("ray", "auto", None, "ep", False),
+    ("mp", "custom.Worker", None, "ep", False),
+    ("mp", "auto", "extension.Worker", "ep", False),
+    ("mp", "auto", None, "elastic", False),
+    ("ray", "auto", None, "tp", True),
+    ("mp", "custom.Worker", None, "other", True),
+    ("ray", "auto", None, "triton", True),
+])
+def test_m3_map_admission_uses_final_worker(candidate, monkeypatch, executor,
+                                            requested, override, mode, allowed):
+    from hcu_adapter.bridges import vllm as platform
+    from hcu_adapter.bridges import vllm_model_load as host
+
+    class CorePlatform:
+        @classmethod
+        def check_and_update_config(cls, cfg):
+            if cfg.parallel_config.worker_cls == "auto":
+                cfg.parallel_config.worker_cls = host.OFFICIAL_MODEL_LOAD_WORKER
+
+    def stub(path, **values):
+        monkeypatch.setitem(sys.modules, path, SimpleNamespace(**values))
+
+    stub("vllm.platforms.rocm", RocmPlatform=CorePlatform)
+    stub("hcu_adapter.bridges.vllm_cli", validate_config_switches=lambda cfg: None)
+    stub("hcu_adapter.bridges.vllm_sparse_flashmla", configure_cache_dtype=lambda cfg: None)
+    stub("hcu_adapter.features.dsa.glm_flashmla", configure=lambda *args: None)
+    stub("hcu_adapter.bridges.vllm_moe_aiter", configure_padding_policy=lambda backend: None)
+    monkeypatch.setattr(platform, "require_runtime_healthy", lambda: None)
+    monkeypatch.setattr(platform, "_configure_indexer_kv_dtype", lambda cfg: None)
+    monkeypatch.setattr(platform, "_installed_vllm_version", lambda: "0.33.0")
+    monkeypatch.setattr(platform, "detect_hcu", lambda: SimpleNamespace(architecture="gfx938"))
+    monkeypatch.setitem(vars(platform), "HcuPlatform", None)
+    cls = platform._hcu_platform_class()
+    if override:
+        cls.register_worker_selector(lambda worker, cfg: override)
+    candidate.envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH = False
+    cfg = candidate.config
+    cfg.parallel_config.worker_cls = requested
+    cfg.parallel_config.distributed_executor_backend = executor
+    cfg.parallel_config.enable_expert_parallel = mode != "tp"
+    cfg.parallel_config.enable_elastic_ep = mode == "elastic"
+    if mode == "other":
+        cfg.model_config.hf_config.model_type = "other"
+    if mode == "triton":
+        cfg.kernel_config.moe_backend = "triton"
+    if allowed:
+        cls.check_and_update_config(cfg)
+        if mode == "ep":
+            assert cfg.parallel_config.worker_cls == host.POST_MODEL_LOAD_WORKER
+    else:
+        with pytest.raises(RuntimeError, match="M3 AITER EP.*--distributed-executor-backend mp.*triton"):
+            cls.check_and_update_config(cfg)
+        assert not candidate.calls
+
+
 @pytest.fixture
 def m3_worker(candidate, monkeypatch, request):
     """Run the Adapter Worker with two device-map doubles and a minimal Core."""

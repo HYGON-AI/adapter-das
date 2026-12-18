@@ -314,6 +314,15 @@ def install() -> None:
         _installed_pid = pid
         return
 
+    # A CPU-only SGLang service worker hides the cards before the HIP probe
+    # imports torch; it runs SGLang's stock CPU-side code and gets no bridge.
+    if host == "sglang":
+        from hcu_adapter.bridges.sglang_cpu_worker import isolate_inherited_cpu_worker
+
+        if isolate_inherited_cpu_worker():
+            _installed_pid = pid
+            return
+
     # The HIP probe imports torch: it comes after the selection so that a
     # process with no host never pays for it.
     if not _is_hip():

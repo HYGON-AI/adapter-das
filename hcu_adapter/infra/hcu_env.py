@@ -322,6 +322,16 @@ REGISTRY = {
                  "SGLANG_MAMBA_CONV_DTYPE=float16（上游 conv 池硬编码 bf16，"
                  "fp16 首 forward 必崩）；显式 export 永远赢；off=退回手敲",
     },
+    # SGLang CPU-only service workers off the cards (bridges/sglang_cpu_worker.py)
+    "HCU_SGLANG_CPU_WORKER_ISOLATION": {
+        "env": "HCU_SGLANG_CPU_WORKER_ISOLATION", "default": "0",
+        "about": "SGLang 纯 CPU 服务进程离卡（detokenizer worker / router、"
+                 "scheduler 已预拉起的 DP controller、文本模型的 HTTP tokenizer "
+                 "worker）：1=spawn 时父进程发一次性提示，子进程 sitecustomize "
+                 "在导入 torch 前隐藏卡且不装桥（给一碰导入链就留上下文的 "
+                 "HIP 运行时用）；0=默认不改（DTK 2610 发版镜像实测这些进程"
+                 "只打开 /dev/kfd、不挂卡）；只认显式 export",
+    },
     # bring-up env guards (box16 campaign 2026-10-25; each acts only on a
     # detectable failure precondition and logs one line when it acts)
     "HCU_NCCL_TOPO_GUARD": {

@@ -66,6 +66,7 @@ PER_PROCESS = {
     "bridges/vllm_sleep.py _sleep HCU sleep retains the policy of already ",
     "_base.py __mro_entries__ HCU adapter: '%s' missing from %s -- sub",
     "bridges/sglang_aiter_ar.py install HCU adapter: aiter custom all-reduce ref",
+    "bridges/sglang_cpu_worker.py isolate_inherited_cpu_worker HCU adapter: dropping a malformed CPU-on",
     "bridges/sglang_deep_ep.py install dropped unmapped kwargs: %s",
     "bridges/sglang_deep_ep.py install x_global_scale dropped on bf16 dispatch ",
     "bridges/sglang_deep_gemm.py install HCU DeepGEMM bridge: wrapper re-import s",

@@ -767,6 +767,21 @@ BACKEND_CATALOG = {
                     "note": "退回手敲 env（triage）"},
         },
     },
+    "sglang_cpu_worker": {
+        "var": "HCU_SGLANG_CPU_WORKER_ISOLATION",
+        "summary": "SGLang 纯 CPU 服务进程离卡（detokenizer worker / router、"
+                   "scheduler 已预拉起的 DP controller、文本模型的 HTTP tokenizer "
+                   "worker）",
+        "backends": {
+            "off": {"status": "production",
+                    "note": "默认；不补丁。DTK 2610 发版镜像实测这些进程只打开 "
+                            "/dev/kfd、不挂卡（无显存、无计算队列）"},
+            "on": {"status": "validated",
+                   "note": "spawn 时父进程发一次性环境提示，子进程 sitecustomize "
+                           "在导入 torch 前把 HIP/CUDA 可见性都置 -1 且不装桥；"
+                           "多模态模型的 HTTP worker 不隔离"},
+        },
+    },
     "kv_pool_strides": {
         "var": None,
         "summary": "KV 池 stride 张量构造（行为还原：torch2.11 不能从 "

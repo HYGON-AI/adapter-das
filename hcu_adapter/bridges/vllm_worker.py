@@ -147,7 +147,7 @@ class Worker(OfficialWorker):
         if load.succeeded:
             self._m3_update_participant = self._m3_update_participant or aiter
             self._m3_coordinate_reloads = (
-                self._m3_update_participant or vllm_m3_aiter.can_reload_ep(self.vllm_config)
+                self._m3_update_participant or vllm_m3_aiter.can_reload_m3(self.vllm_config)
             )
             self._m3_aiter_loaded = aiter
             self._m3_ep_loaded = needs_maps

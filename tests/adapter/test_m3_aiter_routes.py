@@ -398,10 +398,11 @@ def m3_worker(candidate, monkeypatch, request):
             layer.quant_method = SimpleNamespace(moe_kernel=kernel)
             layer.expert_map = torch.tensor([-1, 0, -1, 1]).as_subclass(DeviceMap)
     worker.model_runner = SimpleNamespace(get_model=lambda: SimpleNamespace(modules=lambda: layers))
-    if getattr(request, "param", None) == "other":
+    if getattr(request, "param", None) in ("other", "other_tp"):
         worker.vllm_config.model_config.hf_config.model_type = "other"
-    if getattr(request, "param", None) == "tp":
+    if getattr(request, "param", None) in ("tp", "other_tp"):
         worker.vllm_config.parallel_config.enable_expert_parallel = False
+        worker.vllm_config.parallel_config.tensor_parallel_size = 2
         candidate.moe.moe_parallel_config.use_ep = False
         candidate.moe.moe_parallel_config.ep_size = 1
         for layer in layers:
@@ -560,7 +561,7 @@ def test_mp_full_reload_can_collectively_leave_ep(worker_pair):
     assert run("reload_weights") == [None, None]
 
 
-@pytest.mark.parametrize("m3_worker", ["other"], indirect=True)
+@pytest.mark.parametrize("m3_worker", ["other", "other_tp"], indirect=True)
 def test_non_m3_weight_updates_do_not_join_reload_votes(worker_pair, monkeypatch):
     _, _, _, run = worker_pair
     monkeypatch.setattr(torch.distributed, "all_reduce",
@@ -575,13 +576,44 @@ def test_non_m3_weight_updates_do_not_join_reload_votes(worker_pair, monkeypatch
     ("enable_expert_parallel", False), ("data_parallel_size", 2),
     ("prefill_context_parallel_size", 2), ("moe_backend", "triton"),
 ])
-def test_ep_reload_group_excludes_unrelated_topologies(candidate, field, value):
+def test_m3_reload_group_excludes_unrelated_topologies(candidate, field, value):
     config = candidate.config
     config.model_config.hf_config.model_type = "other"
-    assert candidate.m3.can_reload_ep(config)
+    assert candidate.m3.can_reload_m3(config)
     target = config.kernel_config if field == "moe_backend" else config.parallel_config
     setattr(target, field, value)
-    assert not candidate.m3.can_reload_ep(config)
+    assert not candidate.m3.can_reload_m3(config)
+
+
+@pytest.mark.parametrize("m3_worker", ["other_tp"], indirect=True)
+@pytest.mark.parametrize("failure", ["policy", "rank_0", "rank_1"])
+def test_first_tp_reload_never_splits_update_participation(worker_pair, monkeypatch, failure):
+    peer, worker, _, run = worker_pair
+    worker.vllm_config.parallel_config.enable_fault_tolerance = False
+    peer.vllm_config = deepcopy(worker.vllm_config)
+    worker.vllm_config.model_config.hf_config.model_type = "minimax_m3_vl"
+    core = type(worker).__base__
+    original = core.load_model
+
+    def load(rank, **kwargs):
+        if failure == f"rank_{rank.rank}":
+            raise OSError("checkpoint read failed")
+        return original(rank, **kwargs)
+
+    if failure != "policy":
+        peer.vllm_config.model_config.hf_config.model_type = "minimax_m3_vl"
+    with monkeypatch.context() as fault:
+        fault.setattr(core, "load_model", load)
+        first, last = run("load_model")
+    assert first is None and last is not None
+    for rank in (peer, worker):
+        assert not rank._m3_aiter_loaded and not rank._m3_update_participant
+        with pytest.raises(RuntimeError, match="update incomplete"):
+            rank.execute_model(None)
+    peer.vllm_config.model_config.hf_config.model_type = "minimax_m3_vl"
+    assert run("load_model") == [None, None]
+    assert run("reload_weights") == [None, None]
+    assert all(rank._m3_aiter_loaded and not rank._m3_ep_loaded for rank in (peer, worker))
 
 
 @pytest.mark.parametrize("m3_worker", ["other", "m3"], indirect=True, ids=["first", "return"])

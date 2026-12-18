@@ -158,13 +158,14 @@ def _canonical_map(mapping, global_experts, local_experts, *, layer=None, pendin
     return table
 
 
-def can_reload_ep(config):
+def can_reload_m3(config):
     # Core can replace model_config, but not the backend or executor topology.
     # Avoid collectives across separate DP executors or unsupported PCP groups.
     parallel = getattr(config, "parallel_config", None)
     return (
         getattr(getattr(config, "kernel_config", None), "moe_backend", None) == "aiter"
-        and getattr(parallel, "enable_expert_parallel", False)
+        and (getattr(parallel, "enable_expert_parallel", False)
+             or getattr(parallel, "tensor_parallel_size", 1) > 1)
         and getattr(parallel, "data_parallel_size", 1) == 1
         and getattr(parallel, "prefill_context_parallel_size", 1) == 1
     )

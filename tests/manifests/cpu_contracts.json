@@ -70,6 +70,7 @@
   "tests/adapter/test_jit_build_log.py",
   "tests/adapter/test_jit_fp8_ffi.py",
   "tests/adapter/test_jit_fp8_ffi_tree_face_drift.py",
+  "tests/adapter/test_jit_qwen4_pdl.py",
   "tests/adapter/test_jit_sources.py",
   "tests/adapter/test_kvcacheio_allocator_compat.py",
   "tests/adapter/test_l0_gate_ops_import_depth.py",

@@ -251,14 +251,14 @@ def _verify_auto_stack_supported():
         return False
 
 
-def _verify_auto_contract_supported(p, torch):
-    """The verified packed TP2 GDN profile; all checks are tensor metadata."""
+def _verify_packed_contract_supported(p, torch, *, heads, value_heads):
+    """Match a packed draft4 GDN contract using tensor metadata."""
     cu = p.get("cu_seqlens")
     if cu is None:
         return False
     n = cu.numel() - 1
-    if (n < 1 or tuple(p["q"].shape[:3]) != (1, n * 4, 8)
-            or p["v"].shape[-2] != 24 or p["cache_steps"] != 4
+    if (n < 1 or tuple(p["q"].shape[:3]) != (1, n * 4, heads)
+            or p["v"].shape[-2] != value_heads or p["cache_steps"] != 4
             or p.get("use_qk_l2norm_in_kernel") is not True
             or p.get("lower_bound") is not None):
         return False
@@ -274,6 +274,26 @@ def _verify_auto_contract_supported(p, torch):
         return False
     return (p["A_log"].dtype == torch.float32
             and p["dt_bias"].dtype in (torch.float32, torch.bfloat16))
+
+
+def _verify_auto_contract_supported(p, torch):
+    return _verify_packed_contract_supported(p, torch, heads=8, value_heads=24)
+
+
+def _verify_hip_contract_supported(p, torch):
+    heads, value_heads = p["q"].shape[-2], p["v"].shape[-2]
+    if (heads, value_heads) not in ((8, 24), (16, 48)):
+        return False
+    if not _verify_packed_contract_supported(p, torch, heads=heads, value_heads=value_heads):
+        return False
+    tokens = p["q"].shape[1]
+    gate = p["a"]
+    return (
+        p.get("cache_replayssm_inputs", False) is False
+        and tuple(gate.shape) in ((tokens, value_heads), (1, tokens, value_heads))
+        and gate.stride(-1) == 1
+        and gate.stride(-2) >= value_heads
+    )
 
 
 def _verify_entry(*args, **kwargs):
@@ -392,9 +412,11 @@ def _bind_target_verify_aiter(function, vendor, torch, *, policy="aiter"):
         supported = _verify_contract_supported(p, torch)
         base_supported = supported
         auto_supported = None
-        if supported and policy == "auto":
-            supported = _verify_auto_contract_supported(p, torch)
-            auto_supported = supported
+        if supported and policy in ("auto", "aiter_hip"):
+            if policy == "auto":
+                supported = auto_supported = _verify_auto_contract_supported(p, torch)
+            else:
+                supported = _verify_hip_contract_supported(p, torch)
             if supported:
                 device = p["q"].device
                 if device.index not in device_arches:
@@ -406,7 +428,8 @@ def _bind_target_verify_aiter(function, vendor, torch, *, policy="aiter"):
                     except (AttributeError, RuntimeError, ValueError) as exc:
                         device_arches[device.index] = ""
                         device_probe_errors[device.index] = type(exc).__name__
-                supported = device_arches[device.index] in _VERIFY_AUTO_ARCHES
+                arch = device_arches[device.index]
+                supported = arch in _VERIFY_AUTO_ARCHES
         if not supported:
             if (not declined and p.get("disable_state_update") is True
                     and p.get("is_kda", False) is False):
@@ -473,14 +496,17 @@ def _import_fused_sigmoid_gating_recurrent():
         return face
 
 
-def _load_target_verify_providers():
+def _load_target_verify_providers(*, native_hip=False):
     import torch
     if torch.version.hip is None:
         return None
     face = _import_fused_sigmoid_gating_recurrent()
-    from aiter.ops.triton.fla.fused_sigmoid_gating_recurrent import (
-        fused_sigmoid_gating_delta_rule_update as vendor,
-    )
+    if native_hip:
+        from aiter import sglang_fused_sigmoid_gating_delta_rule_update as vendor
+    else:
+        from aiter.ops.triton.fla.fused_sigmoid_gating_recurrent import (
+            fused_sigmoid_gating_delta_rule_update as vendor,
+        )
     return torch, face.fused_sigmoid_gating_delta_rule_update, vendor, face.__name__
 
 
@@ -491,15 +517,16 @@ def _install_target_verify_aiter():
         LOG.warning("HCU adapter: GDN verify kept upstream by HCU_DISABLE_OPS=gdn_verify", extra={"once_per_service": True})
         return
     mode, source = hcu_env.resolve("HCU_LINEAR_ATTN_GDN_VERIFY")
-    if mode not in ("auto", "triton", "aiter"):
-        raise ValueError("HCU_LINEAR_ATTN_GDN_VERIFY must be auto, triton or aiter")
+    if mode not in ("auto", "triton", "aiter", "aiter_hip"):
+        raise ValueError("HCU_LINEAR_ATTN_GDN_VERIFY must be auto, triton, aiter or aiter_hip")
     if mode == "triton":
         return
     if mode == "auto" and not _verify_auto_stack_supported():
         LOG.debug("HCU adapter: GDN verify auto kept upstream: stack not qualified")
         return
     try:
-        providers = _load_target_verify_providers()
+        providers = (_load_target_verify_providers(native_hip=True)
+                     if mode == "aiter_hip" else _load_target_verify_providers())
         if providers is None:
             return
         if len(providers) == 4:
@@ -509,7 +536,7 @@ def _install_target_verify_aiter():
             face_module = "sglang.kernels.ops.attention.fla.fused_sigmoid_gating_recurrent"
         _bind_target_verify_aiter(function, vendor, torch, policy=mode)
     except (ImportError, OSError, AttributeError, RuntimeError, TypeError, ValueError):
-        if mode == "aiter":
+        if mode in ("aiter", "aiter_hip"):
             raise
         LOG.warning("HCU adapter: GDN verify auto kept upstream: provider/API "
                     "unavailable", exc_info=True)

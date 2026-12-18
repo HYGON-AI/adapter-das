@@ -125,9 +125,14 @@ def test_cache_is_process_and_configuration_specific(monkeypatch, change):
     assert len(calls) == 2
 
 
-@pytest.mark.parametrize("experts,hidden,intermediate", [(128, 4096, 1536), (256, 3072, 1024)])
-def test_ep4_vendor_problem_tracks_local_shards_and_mask_sentinel(
-    monkeypatch, experts, hidden, intermediate
+@pytest.mark.parametrize("architecture,ep_size,experts,hidden,intermediate,vendor_experts", [
+    ("gfx938", 4, 128, 4096, 1536, 129),
+    ("gfx938", 4, 256, 3072, 1024, 257),
+    ("gfx936", 2, 128, 2048, 768, 128),
+    ("gfx936", 8, 256, 3072, 1536, 256),
+])
+def test_ep_vendor_problem_tracks_local_shards_and_mask_sentinel(
+    monkeypatch, architecture, ep_size, experts, hidden, intermediate, vendor_experts
 ):
     observed = []
 
@@ -136,8 +141,90 @@ def test_ep4_vendor_problem_tracks_local_shards_and_mask_sentinel(
         return frozenset({"raw"})
 
     install_router(monkeypatch, query)
-    problem = arguments(experts=experts // 4, hidden=hidden, intermediate=intermediate)
+    local_experts = experts // ep_size
+    problem = arguments(architecture=architecture, experts=local_experts,
+                        hidden=hidden, intermediate=intermediate)
     assert bridge._raw_layout_support(**problem) == (True, None)
     assert bridge._raw_layout_support(**problem, global_experts=experts + 1) == (True, None)
     # AITER takes E from expert_mask.numel(), local_E from w1.shape[0].
-    assert observed == [(experts // 4, experts // 4, False), (experts + 1, experts // 4, True)]
+    assert observed == [(local_experts, local_experts, False), (vendor_experts, local_experts, True)]
+
+
+@pytest.mark.parametrize("architecture,ep_size,experts,hidden,width,vendor_size", [
+    ("gfx936", 2, 128, 2048, 768, 128),
+    ("gfx936", 8, 256, 3072, 1536, 256),
+    ("gfx938", 4, 128, 4096, 1536, 129),
+    ("gfx938", 4, 256, 3072, 1024, 257),
+])
+def test_apply_preserves_core_mask_and_routes_last_expert(
+    monkeypatch, architecture, ep_size, experts, hidden, width, vendor_size,
+):
+    import sys
+    import torch
+
+    activation = SimpleNamespace(SILU="silu", GELU="gelu")
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.layers.fused_moe.activation",
+                        SimpleNamespace(MoEActivation=activation))
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(envs=SimpleNamespace(
+        VLLM_MOE_SKIP_PADDING=False,
+    )))
+    monkeypatch.setitem(sys.modules, "vllm._aiter_ops", SimpleNamespace(
+        rocm_aiter_ops=SimpleNamespace(is_fused_moe_enabled=lambda: True),
+    ))
+    monkeypatch.setattr(bridge, "_OP_STATE", "ready")
+    monkeypatch.setattr(bridge, "_PUBLICATION", SimpleNamespace(require_runtime_healthy=lambda: None))
+    queries = []
+
+    def query(problem):
+        queries.append(problem.E)
+        return frozenset({"raw"})
+
+    install_router(monkeypatch, query)
+    provider = bridge.HcuUnquantizedAiterCompatibility(architecture)
+    local = experts // ep_size
+    moe = SimpleNamespace(
+        num_experts=experts, num_logical_experts=experts, num_local_experts=local,
+        hidden_dim=hidden, hidden_dim_unpadded=hidden, intermediate_size_per_partition=width,
+        intermediate_size_per_partition_unpadded=width, intermediate_pad=None,
+        tp_shard_with_padding=False, experts_per_token=8, activation=activation.SILU,
+        in_dtype=torch.bfloat16, moe_backend="aiter", has_bias=False, is_lora_enabled=False,
+        aiter_fmoe_shared_expert_enabled=False, swiglu_limit=None, swiglu_alpha=None,
+        swiglu_beta=None, activation_situ_beta=None, activation_situ_linear_beta=None,
+        moe_parallel_config=SimpleNamespace(
+            use_ep=True, ep_size=ep_size, ep_rank=ep_size - 1, dp_size=1, tp_size=1,
+            pcp_size=1, sp_size=1, enable_eplb=False, all2all_backend="allgather_reducescatter",
+        ),
+    )
+    quant = SimpleNamespace(w1_scale=None, w2_scale=None, w1_bias=None, w2_bias=None,
+                            gemm1_alpha=None, gemm1_beta=None, gemm1_clamp_limit=None)
+    mapping = torch.full((experts,), -1, dtype=torch.int32)
+    mapping[-local:] = torch.arange(local, dtype=torch.int32)
+    layer = SimpleNamespace(_expert_map=mapping, expert_mask=None)
+    bridge._install_expert_mask(layer, moe)
+    mask = layer.expert_mask
+    before = mask.clone()
+    assert before.tolist() == [0] * (experts - local) + [1] * local + [0]
+    ids = torch.stack((torch.arange(8), torch.arange(experts - 8, experts)))
+    x = torch.zeros(2, hidden, dtype=torch.bfloat16)
+
+    def weight(shape):
+        return SimpleNamespace(shape=shape, dtype=x.dtype, device=x.device,
+                               ndim=3, is_contiguous=lambda: True)
+
+    def vendor(inputs, w1, w2, weights, routes, received, act):
+        assert queries == [vendor_size]
+        assert received.shape == (vendor_size,)
+        assert torch.equal(received, before[:vendor_size])
+        assert received.data_ptr() == mask.data_ptr()
+        if vendor_size == experts + 1:
+            assert received is mask
+        assert torch.equal(routes, ids)
+        assert received[routes[0]].sum() == 0
+        assert received[routes[1, -1]] == 1
+        return inputs
+
+    monkeypatch.setattr(bridge, "_OP", vendor)
+    provider.apply(moe, quant, torch.empty_like(x), x, weight((local, 2 * width, hidden)),
+                   weight((local, hidden, width)), torch.ones(2, 8), ids, activation.SILU,
+                   experts, mask, None, None, None, None, None, False)
+    assert layer.expert_mask is mask and torch.equal(mask, before)

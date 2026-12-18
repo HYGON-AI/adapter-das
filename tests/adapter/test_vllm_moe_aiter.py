@@ -225,6 +225,38 @@ def test_padding_policy_preserves_non_hcu_platform(monkeypatch, architecture):
     assert envs.VLLM_MOE_SKIP_PADDING
 
 
+@pytest.mark.parametrize("size,experts,hidden,width", [(2, 128, 2048, 768), (8, 256, 3072, 1536)])
+def test_bw1000_ep_contract(monkeypatch, ep4_method, size, experts, hidden, width):
+    parallel = replace(
+        FusedMoEParallelConfig.make_no_parallel(), use_ep=True, ep_size=size,
+        ep_rank=size - 1, all2all_backend="allgather_reducescatter",
+    )
+    moe = config(
+        num_experts=experts, num_logical_experts=experts, num_local_experts=experts // size,
+        hidden_dim=hidden, intermediate_size=width, experts_per_token=8,
+        moe_parallel_config=parallel,
+    )
+    provider = HcuUnquantizedAiterCompatibility("gfx936")
+    calls = []
+    def record_layout(*args):
+        calls.append(args)
+        return True, None
+
+    monkeypatch.setattr(bridge, "_raw_layout_support", record_layout)
+    assert provider.supports_config(moe) == (True, None)
+    assert calls[0][-1] == experts + 1
+    assert not HcuUnquantizedAiterCompatibility("gfx938").supports_config(moe)[0]
+    for change in (dict(in_dtype=torch.float16), dict(moe_backend="auto"),
+                   dict(activation=MoEActivation.GELU), dict(experts_per_token=7),
+                   dict(num_local_experts=1)):
+        assert not provider.supports_config(replace(moe, **change))[0]
+    for change in (dict(ep_rank=size), dict(ep_rank=-1), dict(enable_eplb=True),
+                   dict(dp_size=2), dict(all2all_backend="passthrough")):
+        other = replace(parallel, **change)
+        assert not provider.requires_expert_mask(experts, hidden, width, 8, other)
+    assert len(calls) == 1
+
+
 def ep4_config(experts):
     hidden, intermediate = {128: (4096, 1536), 256: (3072, 1024)}[experts]
     parallel = replace(

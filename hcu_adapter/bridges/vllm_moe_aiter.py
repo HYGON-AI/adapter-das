@@ -30,6 +30,11 @@ def _is_hcu_architecture(architecture):
     return architecture in SUPPORTED_HCU_ARCHES
 
 
+def _vendor_mask_size(architecture, core_mask_size):
+    """Core appends a sentinel that gfx936 excludes from the AITER mask."""
+    return core_mask_size - 1 if architecture == "gfx936" else core_mask_size
+
+
 @lru_cache(maxsize=1024)
 def _raw_layout_support(
     pid, architecture, dtype, experts, hidden, intermediate, topk, activation, global_experts=None
@@ -47,8 +52,11 @@ def _raw_layout_support(
         getattr(router, "feasible_layouts", None)
     ):
         return False, "HCU AITER raw-layout capability API unavailable"
+    vendor_experts = (
+        experts if global_experts is None else _vendor_mask_size(architecture, global_experts)
+    )
     problem = router.FusedMoeProblem(
-        arch=architecture, M=1, topk=topk, E=global_experts or experts,
+        arch=architecture, M=1, topk=topk, E=vendor_experts,
         model_dim=hidden, inter_dim=intermediate, dtype=dtype,
         q_dtype_a="none", q_dtype_w="none", quant_kind="none",
         quant_type="no", g1u1=True, activation=activation,
@@ -161,6 +169,19 @@ class HcuUnquantizedAiterCompatibility:
         return not (m3.matches(moe_config) and moe_config.moe_backend == "aiter" and m3.scoped())
 
     def requires_expert_mask(self, num_experts, hidden_size, intermediate_size, topk, parallel):
+        if self.architecture == "gfx936":
+            return (
+                parallel.use_ep
+                and (parallel.ep_size, num_experts, hidden_size, intermediate_size) in (
+                    (2, 128, 2048, 768),
+                    (8, 256, 3072, 1536),
+                )
+                and topk == 8
+                and 0 <= parallel.ep_rank < parallel.ep_size
+                and parallel.tp_size == parallel.dp_size == parallel.pcp_size == parallel.sp_size == 1
+                and not parallel.enable_eplb
+                and parallel.all2all_backend == "allgather_reducescatter"
+            )
         return (
             self.architecture == "gfx938"
             and (num_experts, hidden_size, intermediate_size) in (
@@ -181,6 +202,13 @@ class HcuUnquantizedAiterCompatibility:
         if m3.matches(moe):
             return False
         parallel = moe.moe_parallel_config
+        if self.architecture == "gfx936" and parallel.use_ep:
+            from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+            if (moe.moe_backend != "aiter" or moe.in_dtype != torch.bfloat16
+                    or moe.activation != MoEActivation.SILU
+                    or moe.num_experts != moe.num_logical_experts):
+                return False
         return self.requires_expert_mask(
             moe.num_logical_experts, moe.hidden_dim,
             moe.intermediate_size_per_partition, moe.experts_per_token, parallel,
@@ -221,7 +249,7 @@ class HcuUnquantizedAiterCompatibility:
             from vllm._aiter_ops import rocm_aiter_ops
 
             if not rocm_aiter_ops.is_fused_moe_enabled() and not _has_ep4_method():
-                return False, "HCU AITER EP4 requires expert_mask from Core or das_hcu_aiter_ep4"
+                return False, "HCU AITER EP requires expert_mask from Core or das_hcu_aiter_ep4"
         if m.aiter_fmoe_shared_expert_enabled:
             return False, "HCU AITER shared expert fusion is not validated"
         if (
@@ -387,6 +415,10 @@ class HcuUnquantizedAiterCompatibility:
             )
         if _OP is None:
             raise RuntimeError("HCU AITER operator must be prepared before apply")
+        if expert_map is not None:
+            size = _vendor_mask_size(self.architecture, expert_map.shape[0])
+            if size != expert_map.shape[0]:
+                expert_map = expert_map[:size]
         result = _OP(
             hidden_states,
             w1,
@@ -410,11 +442,11 @@ def _install_expert_mask(layer, moe):
         if (mapping is None or mask.shape != (moe.num_logical_experts + 1,)
                 or mask.dtype != torch.int32 or not mask.is_contiguous()
                 or mask.device != mapping.device):
-            raise ValueError("Unexpected Core expert mask for HCU EP4")
+            raise ValueError("Unexpected Core expert mask for HCU EP")
         return
     if (mapping is None or mapping.shape != (moe.num_logical_experts,)
             or mapping.dtype != torch.int32):
-        raise ValueError("Unexpected Core expert placement for HCU EP4")
+        raise ValueError("Unexpected Core expert placement for HCU EP")
     # AITER reserves one additional invalid routing slot. Meta construction
     # keeps the shape until the loader maps the producer's registered buffer.
     mask = mapping.new_zeros(moe.num_logical_experts + 1)

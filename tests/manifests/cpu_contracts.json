@@ -90,6 +90,7 @@
   "tests/adapter/test_l1_affected.py",
   "tests/adapter/test_l1_gate_ownership.py",
   "tests/adapter/test_lightop_meta_size.py",
+  "tests/adapter/test_m3_aiter_routes.py",
   "tests/adapter/test_mamba_state_scatter_bridge.py",
   "tests/adapter/test_mhc_aiter_contract.py",
   "tests/adapter/test_mhc_mega_contract.py",

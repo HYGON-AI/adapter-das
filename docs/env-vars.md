@@ -45,6 +45,18 @@ DeepSeek V4 的 TP8/DP8 专用 C4 兼容路径单独判定，排查时可用
 替换 E5M2 缓存、稀疏 MLA 后端、第三方注册、显式 MoE 后端或必要的 FP8 兼容层。
 退出优化不保证 Core 对所有架构或模型都有可运行实现；仍需在目标卡验收。
 
+### vLLM 的 DeepEP 和 DeepGEMM
+
+- `HCU_DEEPEP_BRIDGE=1`（默认）为显式 DeepEP LL 后端翻译 DTK 的 dispatch 签名。
+  这是接口兼容层，关闭可选算子总控时仍保留；可单独设置 `HCU_DEEPEP_BRIDGE=0` 关闭。
+  未安装 DeepEP、无法加载或已支持上游 `use_fp8` 接口时不打补丁。
+- `HCU_DEEPGEMM_BRIDGE=1`（默认关闭）允许 vLLM 使用分组 FP8 MoE 桥。
+  需要 DTK `deepgemm`、可选算子总控、`HCU_TRITON_CONTIG` 和 `HCU_TRITON_MASKED_FP8`。
+  不接管其他 `deep_gemm` 包。128×128 块量化使用逻辑 FP32 scale 和 Triton，
+  不要求 DTK 的通道打包接口，也不启用稠密 DeepGEMM 或 UE8M0。
+  调用 DTK 通道量化入口时，建议由权重加载方预打包并在重载时刷新七维权重；
+  直接传入三维通道权重会在每次调用时重新打包，桥内不跨调用缓存权重。
+
 ## MiniMax Plugin 部署边界
 
 MiniMax PCP8/EP8 新能力不增加私有环境开关。固定计数路由、guarded shared

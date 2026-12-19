@@ -1,0 +1,150 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+"""vLLM DeepEP bridge: opt-in gate and dispatch signature translation.
+
+CPU plumbing only — a clean interpreter with a mocked DTK ``deep_ep`` Buffer.
+The translation is the host-agnostic dispatch patch shared with sglang; this
+pins that vllm's call shape (routing weights only at combine, ``topk_weights``
+present in the caller frame) is translated to the DTK fork shape. Multi-card EP
+numerics need a multi-HCU MoE environment and are out of scope here.
+"""
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+
+def _run(script, extra_env=None):
+    root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ, HCU_ADAPTER_HOST="none", HIP_VISIBLE_DEVICES="",
+               CUDA_VISIBLE_DEVICES="", PYTHONPATH=str(root))
+    env.pop("HCU_DEEPEP_BRIDGE", None)
+    env.pop("VLLM_HCU_USE_CUSTOM_OPS", None)
+    if extra_env:
+        env.update(extra_env)
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env, cwd=root, capture_output=True, text=True, timeout=90,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_optional_package_failures_and_upstream_abi_are_noops():
+    _run(r"""
+import importlib.machinery
+import sys
+import types
+from hcu_adapter.bridges import vllm_deep_ep
+class Broken:
+    def find_spec(self, name, *args):
+        if name == 'deep_ep':
+            return importlib.machinery.ModuleSpec(name, self)
+    def create_module(self, spec):
+        return None
+    def exec_module(self, module):
+        raise ImportError('missing native dependency')
+sys.meta_path.insert(0, Broken())
+assert vllm_deep_ep.install() is False
+m = sys.modules['deep_ep'] = types.ModuleType('deep_ep')
+assert vllm_deep_ep.install() is False
+class Buffer:
+    low_latency_dispatch = iter  # no inspectable signature
+m.Buffer = Buffer
+assert vllm_deep_ep.install() is False
+def upstream(self, x, topk_idx, capacity, experts, use_fp8=False):
+    pass
+Buffer.low_latency_dispatch = upstream
+assert vllm_deep_ep.install() is False
+assert Buffer.low_latency_dispatch is upstream
+""")
+
+
+def test_optout_disabled():
+    # Explicit =0 disables the bridge even when the DTK wheel is present.
+    _run(r"""
+import sys
+from hcu_adapter.bridges import vllm_deep_ep
+assert vllm_deep_ep.install() is False
+assert "deep_ep" not in sys.modules
+""", extra_env={"HCU_DEEPEP_BRIDGE": "0"})
+
+
+def test_default_enabled_applies_patch():
+    # HCU_DEEPEP_BRIDGE registry default is 1: with a DTK wheel present the
+    # host-agnostic dispatch patch is applied without any explicit env.
+    _run(r"""
+import sys, types, torch, inspect
+class Buffer:
+    def low_latency_dispatch(self, x, topk_idx, topk_weight, num_max, num_experts, quant_type=1, **kw):
+        return (None, None), None, None, None, None
+m = types.ModuleType("deep_ep"); m.Buffer = Buffer
+sys.modules["deep_ep"] = m
+native_signature = inspect.signature(Buffer.low_latency_dispatch)
+from hcu_adapter.bridges import vllm_deep_ep
+assert vllm_deep_ep.install() is True
+assert Buffer.low_latency_dispatch.__name__ == "_ll_dispatch_v0521"
+assert inspect.signature(Buffer.low_latency_dispatch) == native_signature
+first = Buffer.low_latency_dispatch
+assert vllm_deep_ep.install() and Buffer.low_latency_dispatch is first
+assert 'topk_weight' in inspect.signature(Buffer().low_latency_dispatch).parameters
+""")
+
+
+def test_noop_without_wheel():
+    _run(r"""
+import importlib.util
+import sys
+orig = importlib.util.find_spec
+importlib.util.find_spec = lambda k, *a, **kw: (
+    None if k == "deep_ep" else orig(k, *a, **kw)
+)
+from hcu_adapter.bridges import vllm_deep_ep
+assert vllm_deep_ep.install() is False
+assert "deep_ep" not in sys.modules
+""", extra_env={"HCU_DEEPEP_BRIDGE": "1"})
+
+
+@pytest.mark.parametrize("master", ["0", "1"])
+def test_dispatch_translation_for_vllm_callshape(master):
+    _run(r"""
+import sys
+import types
+import torch
+
+calls = {}
+class Buffer:
+    def low_latency_dispatch(self, x, topk_idx, topk_weight, num_max, num_experts,
+                             quant_type=1, quant_group_size=0, fp8_round_scale=False,
+                             async_finish=False, return_recv_hook=False, x_scales=None,
+                             ll_route_hint=None):
+        calls.update(topk_weight=topk_weight, quant_type=quant_type,
+                     num_max=num_max, num_experts=num_experts)
+        return (None, None), None, None, None, None
+
+m = types.ModuleType("deep_ep")
+m.Buffer = Buffer
+sys.modules["deep_ep"] = m
+
+from hcu_adapter.bridges import vllm_deep_ep
+assert vllm_deep_ep.install() is True
+assert Buffer.low_latency_dispatch.__name__ == "_ll_dispatch_v0521"
+
+# vllm deepep_ll.prepare_async carries topk_weights as a local; dispatch omits them.
+def prepare_async(a1, topk_weights, topk_ids, num_experts):
+    return Buffer().low_latency_dispatch(
+        a1, topk_ids, 128, num_experts,
+        use_fp8=True, use_ue8m0=False, round_scale=False,
+        async_finish=False, return_recv_hook=True,
+    )
+
+tw = torch.zeros(1, 2)
+prepare_async(torch.zeros(1, 8), tw, torch.zeros(1, 2, dtype=torch.long), 8)
+assert calls["topk_weight"] is tw          # taken from the caller frame
+assert calls["quant_type"] == 2            # fp8, non-ue8m0
+assert calls["num_max"] == 128 and calls["num_experts"] == 8
+Buffer().low_latency_dispatch(None, None, tw, 64, 4, quant_type=1)
+assert calls['quant_type'] == 1 and calls['num_max'] == 64
+""", extra_env={"HCU_DEEPEP_BRIDGE": "1", "VLLM_HCU_USE_CUSTOM_OPS": master})

@@ -1,8 +1,23 @@
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 
 requires_hcu = pytest.mark.skipif(not torch.cuda.is_available(), reason="HCU required")
+
+
+@pytest.mark.parametrize(
+    "arch,expected",
+    [("gfx936", True), ("gfx938", True), ("gfx938:sramecc+:xnack-", True), ("gfx942", False)],
+)
+def test_qsa_mqa_supported_device(monkeypatch, arch, expected):
+    from hcu_adapter.kernels import qsa_mqa_boltops
+
+    props = SimpleNamespace(gcnArchName=arch)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
+    # A unique cache key keeps mocked properties separate from real devices.
+    assert qsa_mqa_boltops._supported_device(object()) is expected
 
 
 def assert_logits(actual, expected):

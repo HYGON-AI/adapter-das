@@ -229,6 +229,7 @@
 /*==PURE-BEGIN*/
 // ---- BACKEND_CATALOG snapshot (hcu_config.py, 2026-10-14). default = first prod entry.
 const CATALOG = {
+  "sglang_qwen4_parsers": {"var": null, "summary": "Qwen4 reasoning and tool parsing on legacy SGLang", "backends": {"qwen4-compat": {"s": "candidate", "n": "Qwen4 auto and delimiter retention"}}},
   "hook_alias_propagation": {"var": null, "vars": {"fast": {"HCU_HOOK_ALIAS_FAST": "1"}, "stock": {"HCU_HOOK_ALIAS_FAST": "0"}}, "summary": "SGLang from-import alias propagation", "backends": {"fast": {"s": "production", "n": "CPython CPU identity scan behind the known source fingerprint; falls back to stock when unsupported"}, "stock": {"s": "validated", "n": "Official full namespace scan; rollback path"}}},
   "cuda_graph": {"var": null, "summary": "HIP stream queries for breakable prefill graphs", "backends": {"prefill-bcg-driver-truth": {"s": "candidate", "n": "Preserves graph capture; HCU_DISABLE_OPS=prefill_graph_driver keeps original binding. Model validation remains separate."}}},
   "native_extend_launch": {"var": null, "summary": "MiniMax-M3 dense extend launcher platform semantics", "backends": {"official": {"s": "production", "n": "Preserve the current official launcher and adapter hook chain."}, "native": {"s": "candidate", "n": "gfx938 BF16 64/4-head extend with FP8 KV and page64 uses private HIP launcher globals; other inputs fall back."}}},

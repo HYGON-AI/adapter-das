@@ -323,7 +323,7 @@ def validate_loaded_expert_maps(worker, *, expected=None):
         _publish_map(*update)
 
 
-_EXPERT_RELOAD = ContextVar("m3_expert_reload", default=None)
+_VALIDATE_EXPERT_CONVERSION = ContextVar("m3_validate_expert_conversion", default=None)
 
 
 def _validate_expert_shards(layer, info):
@@ -385,18 +385,36 @@ class ExpertReload:
 
 
 @contextmanager
-def track_expert_reload(reload):
-    token = _EXPERT_RELOAD.set(reload)
+def track_expert_reload(reload, *, receiving=False):
+    error = None
+
+    def validate(w13):
+        nonlocal error
+        if error is not None:
+            return
+        try:
+            reload.validate_conversion(w13)
+        except Exception as exc:
+            if not receiving:
+                raise
+            # Other ranks may still be receiving tensors in this broadcast
+            # sequence. Report the first validation error at the RPC boundary
+            # without retaining the traceback and its weight tensors.
+            error = f"{type(exc).__name__}: {exc}"
+
+    token = _VALIDATE_EXPERT_CONVERSION.set(validate if reload is not None else None)
     try:
         yield
+        if error is not None:
+            raise RuntimeError(f"M3 AITER expert validation failed: {error}")
     finally:
-        _EXPERT_RELOAD.reset(token)
+        _VALIDATE_EXPERT_CONVERSION.reset(token)
 
 
 def convert(w1, w2):
-    reload = _EXPERT_RELOAD.get()
-    if reload is not None:
-        reload.validate_conversion(w1)
+    validate = _VALIDATE_EXPERT_CONVERSION.get()
+    if validate is not None:
+        validate(w1)
     # Core stores [all gates, all ups]; vendor OAI consumes alternating lanes.
     e, twice_n, k = w1.shape
     interleaved = w1.reshape(e, 2, twice_n // 2, k).transpose(1, 2).contiguous()

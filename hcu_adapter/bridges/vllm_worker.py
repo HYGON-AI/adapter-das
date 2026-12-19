@@ -316,11 +316,12 @@ class Worker(OfficialWorker):
     def update_weights(self, update_info: dict | list[dict]) -> None:
         from hcu_adapter.bridges import vllm_m3_aiter
 
-        with _transfer_stage(self), vllm_m3_aiter.track_expert_reload(self._m3_expert_reload):
+        with _transfer_stage(self):
             if self._m3_transfer_failed:
                 self._require_m3_ready()
             try:
-                return super().update_weights(update_info)
+                with vllm_m3_aiter.track_expert_reload(self._m3_expert_reload, receiving=True):
+                    return super().update_weights(update_info)
             except BaseException:
                 if getattr(self, "_ple_update", None) is not None:
                     self._abort_ple_update()

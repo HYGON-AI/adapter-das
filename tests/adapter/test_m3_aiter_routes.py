@@ -1106,7 +1106,7 @@ def test_mp_initialization_failure_cannot_poison_export(worker_pair, failed):
 
 
 @pytest.mark.parametrize("m3_worker", ["tp", "ep"], indirect=True)
-@pytest.mark.parametrize("operation", ["reload", "transfer"])
+@pytest.mark.parametrize("operation", ["reload", "receive", "transfer"])
 @pytest.mark.parametrize("fault", [None, "w1", "w2", "w3", "duplicate", "short", "absent"])
 def test_checkpoint_expert_coverage_before_commit(
     worker_pair, candidate, monkeypatch, operation, fault,
@@ -1144,6 +1144,31 @@ def test_checkpoint_expert_coverage_before_commit(
     if operation == "reload":
         monkeypatch.setattr(base, "reload_weights", process)
         first, last = run("reload_weights")
+    elif operation == "receive":
+        # An unpacked NCCL update can convert a local layer before the
+        # trainer has sent all tensors in this RPC.
+        broadcast = Barrier(2, timeout=3)
+        received = [0, 0]
+
+        def receive(rank, info):
+            for index in range(12):
+                broadcast.wait()
+                received[rank.rank] += 1
+                if index == 8:
+                    process(rank)
+
+        monkeypatch.setattr(base, "update_weights", receive)
+        assert run("_start_weight_update") == [None, None]
+        first, last = run("update_weights", {})
+        assert received == [12, 12]
+        if fault in (None, "absent"):
+            assert first is last is None
+            first, last = run("finish_weight_update")
+        else:
+            assert all(rank._m3_transfer_failed for rank in (peer, worker))
+            assert "update incomplete" in str(run("update_weights", {})[-1])
+            assert "update incomplete" in str(run("finish_weight_update")[-1])
+            assert received == [12, 12]
     else:
         monkeypatch.setattr(base, "finish_weight_update", process)
         assert run("_start_weight_update") == [None, None]

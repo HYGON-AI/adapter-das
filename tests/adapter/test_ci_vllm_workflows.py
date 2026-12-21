@@ -2,15 +2,285 @@
 import importlib.util
 import json
 import os
-from pathlib import Path
-import unittest
+import shutil
 import subprocess
+import sys
 import tempfile
+import unittest
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_nightly_reuses_the_same_build_in_every_vllm_job(self):
+        import yaml
+
+        nightly = yaml.safe_load((ROOT / ".github/workflows/hcu-nightly-test.yml").read_text(encoding="utf-8"))
+        jobs = nightly["jobs"]
+        self.assertNotIn("sglang_ref", json.dumps(jobs["image"]))
+        self.assertEqual(jobs["sglang-ref"]["if"], "inputs.hosts != 'vllm'")
+        self.assertEqual(jobs["vllm-build"]["needs"], ["image"])
+        build = jobs["vllm-build"]
+        self.assertEqual(build["if"], "inputs.hosts != 'sglang'")
+        self.assertEqual(build["runs-on"], "hygon-build")
+        self.assertIn("actions/upload-artifact@v4", [s.get("uses") for s in build["steps"]])
+        self.assertEqual(json.dumps(build).count("bash packaging/build.sh"), 1)
+        self.assertIn("vllm-build", jobs["notify"]["needs"])
+        for name in ("lane", "l15", "l2", "comm", "readiness", "observe", "numerics", "parallel"):
+            jid = "vllm-" + name
+            job = jobs[jid]
+            self.assertIn("vllm-build", job["needs"])
+            self.assertIn(jid, jobs["notify"]["needs"])
+            self.assertNotIn("bash packaging/build.sh", json.dumps(job))
+            for key in ("artifact", "source_commit", "l0_commit", "source_tree", "wheel_digest"):
+                self.assertIn("needs.vllm-build.outputs." + key, json.dumps(job))
+            if name != "lane":
+                self.assertIs(job["with"]["nightly"], True)
+                self.assertEqual(job["uses"], "./.github/workflows/vllm-validation.yml")
+                self.assertIn("== 'dual'", job["if"])
+        for jid in ("l15", "l2"):
+            self.assertNotIn("vllm-build", jobs[jid]["needs"])
+            self.assertIn("sglang-ref", jobs[jid]["needs"])
+
+    def test_parallel_suite_reserves_pair_and_never_replaces_single_card_l2(self):
+        import yaml
+
+        workflow = yaml.safe_load((ROOT / ".github/workflows/vllm-validation.yml").read_text(encoding="utf-8"))
+        job = workflow["jobs"]["validate"]
+        for key in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
+            self.assertIn("inputs.suite == 'parallel'", job["env"][key])
+            self.assertIn("'0,1'", job["env"][key])
+        self.assertIn("inputs.suite == 'parallel'", job["runs-on"])
+        self.assertIn("'hygon-bw1100-4card'", job["runs-on"])
+        soft = [s for s in job["steps"] if "continue-on-error" in s]
+        self.assertEqual({s["id"] for s in soft}, {"extended", "parallel"})
+        self.assertTrue(all(s["continue-on-error"] == "${{ inputs.nightly }}" for s in soft))
+        parallel = next(s for s in soft if s["id"] == "parallel")
+        self.assertIn('--devices "$HIP_VISIBLE_DEVICES"', parallel["run"])
+        self.assertIn("vllm_parallel_models.json", parallel["run"])
+        self.assertTrue(any("--devices 0 --out results/vllm-l2" in s.get("run", "") for s in job["steps"]))
+
+    @staticmethod
+    def parallel_report():
+        from ci import feishu_notify as notify
+
+        ids = ("q3-32b-tp2", "q3-30b-a3b-ep2")
+        return {"verdict": "PASS", "items": dict.fromkeys(ids, "PASS"),
+                "models": {mid: dict.fromkeys((k for k, _ in notify.GATES), "PASS") for mid in ids}}
+
+    @staticmethod
+    def validation_steps():
+        import yaml
+
+        workflow = yaml.safe_load((ROOT / ".github/workflows/vllm-validation.yml").read_text(encoding="utf-8"))
+        return workflow["jobs"]["validate"]["steps"]
+
+    @staticmethod
+    def summarize(steps, root, suite, outcome):
+        step = next(s for s in steps if s.get("id") == "summary")
+        code = step["run"].split("\n", 1)[1].rsplit("\nPY", 1)[0]
+        env = {**os.environ, "SUITE": suite, "OUTCOME": outcome, "PYTHONPATH": str(ROOT)}
+        raw = subprocess.check_output([sys.executable, "-c", code], cwd=root, env=env,
+                                      text=True, timeout=10)
+        return dict(line.split("=", 1) for line in raw.splitlines())
+
+    def test_numerics_jsd_consistency_in_summary_and_standalone_card(self):
+        from ci.vllm_numerics_report import LIMITS, MODES, POLICY_NAME, POSITIONS
+        from tools.checkpoint_accuracy import POLICY
+
+        steps = self.validation_steps()
+        suite = "vllm-numerics"
+        for jsd, decision, expected, color in (
+            (POLICY["max_top20_tail_jsd"], "PASS", "PASS", "green"),
+            (0.1, "PASS", "FAIL", "red"),
+            (0.1, "FAIL", "FAIL", "red"),
+        ):
+            with self.subTest(jsd=jsd, decision=decision), tempfile.TemporaryDirectory() as temp:
+                items = {f"{k}-{m}": "PASS" for m in MODES for k in ("fp32", "provider")}
+                items["fp32-1"] = decision
+                metrics = {
+                    m: {"positions": POSITIONS, "matches": POSITIONS, "operators": 1,
+                        "jsd": 0, "hits": int(m != "0"), "v1": "PASS",
+                        "maxima": dict.fromkeys(POLICY.keys() | LIMITS.keys(), 0.0)}
+                    for m in MODES
+                }
+                metrics["1"]["jsd"] = jsd
+                metrics["1"]["maxima"]["max_top20_tail_jsd"] = jsd
+                if jsd > POLICY["max_top20_tail_jsd"]:
+                    metrics["1"]["v1"] = "FAIL"
+                report = {"policy": POLICY_NAME, "items": items, "metrics": metrics, "verdict": decision}
+                folder = Path(temp) / "results" / suite
+                folder.mkdir(parents=True)
+                (folder / "summary.json").write_text(json.dumps(report))
+                outputs = self.summarize(steps, temp, suite, "success")
+                summary = json.loads(outputs["summary"])
+                self.assertEqual(summary["verdict"], expected)
+                if decision == expected:
+                    self.assertEqual(summary["metrics"], metrics)
+                needs = {suite: {"result": "success", "outputs": outputs}}
+                env = dict(os.environ, NEEDS_JSON=json.dumps(needs), FEISHU_WEBHOOK="", FEISHU_SIGN_SECRET="")
+                raw = subprocess.check_output(
+                    [sys.executable, "-I", "-X", "utf8", str(ROOT / "ci/feishu_notify.py")],
+                    cwd=temp, env=env, encoding="utf-8", timeout=10,
+                )
+                self.assertEqual(json.loads(raw)["card"]["header"]["template"], color)
+                if decision == "FAIL":
+                    self.assertIn("最大 JSD 0.1", raw)
+
+    @unittest.skipUnless(shutil.which("bash"), "workflow requires Bash")
+    def test_only_probe_failures_are_optional_after_install(self):
+        from ci import feishu_notify as notify
+
+        steps = self.validation_steps()
+        prepare = next(s for s in steps if s.get("id") == "prepare")
+        extended = next(s for s in steps if s.get("id") == "extended")
+        install = next(s for s in steps if "vllm_validation_install.sh" in s.get("run", ""))
+        initial = next(s for s in steps if s.get("name") == "Validate suite and reserved device")
+        self.assertLess(steps.index(install), steps.index(prepare))
+        self.assertLess(steps.index(prepare), steps.index(extended))
+        self.assertNotIn("continue-on-error", prepare)
+        self.assertIn(extended["if"], prepare["if"])
+        self.assertIn("inputs.suite == 'parallel'", prepare["if"])
+        self.assertEqual(extended["continue-on-error"], "${{ inputs.nightly }}")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "ci").mkdir()
+            shutil.copy(ROOT / "ci/vllm_extended.sh", root / "ci")
+            stub = root / "python3"
+            stub.write_text('#!/bin/bash\nif [[ "$2" == tools.hcu_ci_preflight ]]; then\n'
+                            '  if [[ -e busy ]]; then exit 2; fi\n  exit 0\nfi\ntouch started\nexit 23\n',
+                            newline="\n")
+            stub.chmod(0o755)
+
+            def run(step, suite="vllm-comm", devices="0,1"):
+                env = {**os.environ, "SUITE": suite, "HIP_VISIBLE_DEVICES": devices}
+                return subprocess.run(["bash", "-e", "-c", 'export PATH="$PWD:$PATH"\n' + step["run"]],
+                                      cwd=root, env=env, check=False, capture_output=True, text=True, timeout=10)
+
+            self.assertEqual(run(initial).returncode, 0)
+            (root / "busy").touch()
+            self.assertEqual(run(prepare).returncode, 2)
+            self.assertFalse((root / "results").exists())
+            standalone = {"run": 'HCU_GPU_IDS=0,1 OUTPUT_DIR=results/standalone bash ci/vllm_extended.sh vllm-comm'}
+            self.assertEqual(run(standalone).returncode, 2)
+            (root / "busy").unlink()
+            self.assertEqual(run(prepare, "parallel").returncode, 0)
+            self.assertTrue((root / "results/vllm-parallel").is_dir())
+            self.assertEqual(run(prepare, "vllm-observe", "0").returncode, 0)
+            self.assertNotEqual(run(prepare, "vllm-observe", "0").returncode, 0)
+            self.assertFalse((root / "started").exists())
+            self.assertEqual(run(extended, "vllm-observe", "0").returncode, 23)
+            self.assertTrue((root / "started").exists())
+            outputs = self.summarize(steps, root, "vllm-observe", "failure")
+            needs = {"vllm-observe": {"result": "success", "outputs": outputs}}
+            self.assertEqual(json.loads(outputs["summary"])["items"]["execution"], "FAIL")
+            self.assertEqual(notify.overall(notify.job_results(needs), needs)[1], "red")
+            self.assertNotEqual(run(extended, "vllm-observe", "0").returncode, 0)
+
+    def test_parallel_workflow_and_card_require_all_manifest_evidence(self):
+        from ci import feishu_notify as notify
+
+        steps = self.validation_steps()
+        mid = "q3-30b-a3b-ep2"
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "results/vllm-parallel/summary.json"
+            path.parent.mkdir(parents=True)
+            for missing in (None, "item", "model", "G4-long", "invalid", "failed", "models"):
+                with self.subTest(missing=missing):
+                    report = self.parallel_report()
+                    if missing == "item":
+                        del report["items"][mid]
+                    elif missing == "model":
+                        del report["models"][mid]
+                    elif missing == "G4-long":
+                        del report["models"][mid]["G4-long"]
+                    elif missing == "failed":
+                        report["models"][mid]["G4-long"] = "FAIL"
+                    elif missing == "models":
+                        del report["models"]
+                    elif missing == "invalid":
+                        report["models"][mid] = ["PASS"]
+                    path.write_text(json.dumps(report))
+                    outputs = self.summarize(steps, temp, "parallel", "success")
+                    result = json.loads(outputs["summary"])
+                    self.assertEqual(result, json.loads(path.with_name("workflow-summary.json").read_text()))
+                    self.assertEqual(result["verdict"], "FAIL" if missing else "PASS")
+                    if missing:
+                        self.assertEqual(result["items"][mid], "FAIL")
+                        key = "item" if missing == "item" else "G4-long"
+                        self.assertIn(key, result["failed_checks"][mid])
+                    # Feed the original report to the notifier too, without relying on summary repair.
+                    original = {"summary": json.dumps(report), "models": json.dumps(report.get("models", {}))}
+                    for data in (original, outputs):
+                        needs = {"vllm-parallel": {"result": "success", "outputs": data}}
+                        states = notify.job_results(needs)
+                        status = notify.overall(states, needs)
+                        self.assertEqual(status[1], "red" if missing else "green")
+                        card = notify.build_card(needs, states, *status)
+                        self.assertIn(f"**{mid}**", json.dumps(card, ensure_ascii=False))
+
+    def test_parallel_card_recovers_absent_output_but_rejects_partial_output(self):
+        from ci import feishu_notify as notify
+
+        report = self.parallel_report()
+        outputs = {"summary": json.dumps(report)}
+        needs = {"vllm-parallel": {"result": "success", "outputs": outputs}}
+        states = notify.job_results(needs)
+        self.assertEqual(notify.overall(states, needs)[1], "green")
+        self.assertIn("长文 ✅", notify.l2_markdown(needs, "vllm-parallel"))
+        del report["models"]["q3-30b-a3b-ep2"]["G4-long"]
+        outputs["models"] = json.dumps(report["models"])
+        self.assertEqual(notify.overall(notify.job_results(needs), needs)[1], "red")
+        self.assertIn("长文 ❌", notify.l2_markdown(needs, "vllm-parallel"))
+
+    def test_optional_results_and_missing_evidence_are_visible_on_card(self):
+        from ci import feishu_notify as notify
+
+        good = self.parallel_report()
+        gates = good["models"]
+        needs = {"vllm-parallel": {"result": "success", "outputs": {
+            "summary": json.dumps(good), "models": json.dumps(gates)}}}
+        for raw in ("", "bad", "[]", "{}", json.dumps({"verdict": "FAIL", "items": {"q25": "PASS"}})):
+            needs["vllm-observe"] = {"result": "success", "outputs": {"summary": raw}}
+            results = notify.job_results(needs)
+            self.assertEqual(results["vllm-observe"], "failure")
+            self.assertEqual(notify.overall(results, needs)[1], "red")
+            card = json.dumps(notify.build_card(needs, results, *notify.overall(results, needs)), ensure_ascii=False)
+            self.assertEqual(card.count("**q3-30b-a3b-ep2**"), 1)
+            self.assertNotIn("全部通过", card)
+        del needs["vllm-observe"]
+        self.assertEqual(notify.overall(notify.job_results(needs), needs)[1], "green")
+
+    def test_wheel_digest_binds_both_files_and_rejects_extra_wheels(self):
+        if shutil.which("bash") is None:
+            self.skipTest("wheel digest requires Bash")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "ci").mkdir()
+            (root / "packaging").mkdir()
+            shutil.copy(ROOT / "ci/vllm_wheel_digest.sh", root / "ci")
+            def digest():
+                return subprocess.run(["bash", "ci/vllm_wheel_digest.sh", "."], cwd=root,
+                                      capture_output=True, text=True, timeout=10)
+            native = root / "sgl_kernel-v1.whl"
+            native.write_bytes(b"native")
+            self.assertEqual(digest().returncode, 0)  # single distribution release
+            (root / "packaging/build.sh").touch()
+            self.assertNotEqual(digest().returncode, 0)
+            adapter = root / "hcu_adapter-v1.whl"
+            adapter.write_bytes(b"python")
+            original = digest()
+            self.assertEqual(original.returncode, 0, original.stderr)
+            self.assertRegex(original.stdout.strip(), "^[0-9a-f]{64}$")
+            native.write_bytes(b"changed")
+            self.assertNotEqual(digest().stdout, original.stdout)
+            native.write_bytes(b"native")
+            adapter.write_bytes(b"changed")
+            self.assertNotEqual(digest().stdout, original.stdout)
+            (root / "sgl_kernel-extra.whl").touch()
+            self.assertNotEqual(digest().returncode, 0)
+
     def test_nightly_has_separate_vllm_layers_and_model_input(self):
         text = (ROOT/".github/workflows/hcu-nightly-test.yml").read_text(encoding="utf-8")
         for value in ("  vllm-l15:", "  vllm-l2:", "vllm_l2_models:", "vllm-validation.yml"):
@@ -36,7 +306,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn("source-commit: ${{ needs.build.outputs.source_commit }}", block)
         manual = pr.split("  vllm-extended:")[1]
         self.assertIn("github.event_name == 'workflow_dispatch'", manual)
-        for suite in ("vllm-comm", "vllm-readiness", "vllm-observe"):
+        for suite in ("vllm-comm", "vllm-readiness", "vllm-observe", "vllm-numerics"):
             self.assertIn(suite, manual)
             self.assertIn(suite, validation)
         self.assertIn('[[ "$L0_COMMIT" == "$SOURCE_COMMIT" ]]', validation)

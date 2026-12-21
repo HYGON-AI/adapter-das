@@ -61,13 +61,18 @@ def free_port():
 
 
 def server_argv(case, path, port, model_name):
-    return ["vllm", "serve", str(path), "--served-model-name", model_name,
-            "--host", "127.0.0.1", "--port", str(port), "--trust-remote-code",
-            "--tensor-parallel-size", str(case["tp"]), "--dtype", "bfloat16",
-            "--gpu-memory-utilization", "0.80", "--max-model-len", "8192",
-            "--max-num-batched-tokens", "8192", "--max-num-seqs", "4",
-            "--enable-prefix-caching", "--compilation-config",
-            '{"cudagraph_mode":"FULL_AND_PIECEWISE"}']
+    command = [
+        "vllm", "serve", str(path), "--served-model-name", model_name,
+        "--host", "127.0.0.1", "--port", str(port), "--trust-remote-code",
+        "--tensor-parallel-size", str(case["tp"]), "--dtype", "bfloat16",
+        "--gpu-memory-utilization", "0.80", "--max-model-len", "8192",
+        "--max-num-batched-tokens", "8192", "--max-num-seqs", "4",
+        "--enable-prefix-caching", "--compilation-config",
+        '{"cudagraph_mode":"FULL_AND_PIECEWISE"}',
+    ]
+    if case.get("enable_expert_parallel"):
+        command.append("--enable-expert-parallel")
+    return command
 
 
 class OwnedServer:
@@ -149,6 +154,7 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
         require_free_port(port)
         name = "ci-" + case["id"] + "-" + uuid.uuid4().hex
         command = _command_builder(case, path, port, name)
+        result.update(tp=case["tp"], enable_expert_parallel=case.get("enable_expert_parallel", False))
         result.update(command=command, model_path=str(path), devices=devices[:case["tp"]], served_model_name=name,
                       model_config_sha256=hashlib.sha256((path/"config.json").read_bytes()).hexdigest())
         visibility = ",".join(map(str, devices[:case["tp"]]))
@@ -225,8 +231,11 @@ def load_models(path):
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", mid) or mid in ids:
             raise SuiteError("invalid or duplicate model id")
         parts = Path(path)
-        if not path or parts.is_absolute() or ".." in parts.parts or "\\" in path or not isinstance(tp, int) or not 1 <= tp <= 8:
+        if not path or parts.is_absolute() or ".." in parts.parts or "\\" in path or type(tp) is not int or not 1 <= tp <= 8:
             raise SuiteError(f"invalid local checkpoint or TP: {mid}")
+        ep = model.get("enable_expert_parallel", False)
+        if type(ep) is not bool or (ep and tp < 2):
+            raise SuiteError(f"invalid expert parallel settings: {mid}")
         ids.add(mid)
     return data["models"]
 
@@ -251,7 +260,8 @@ def main(argv=None):
     ids = args.models or [case["id"] for case in cases]
     if len(ids) != len(set(ids)) or set(ids) - {case["id"] for case in cases}:
         parser.error("unknown or duplicate model ids")
-    if not re.fullmatch(r"\d+(,\d+)*", args.devices) or len(set(args.devices.split(','))) != len(args.devices.split(',')):
+    if (not re.fullmatch(r"(?:0|[1-9]\d*)(?:,(?:0|[1-9]\d*))*", args.devices)
+            or len(set(args.devices.split(','))) != len(args.devices.split(','))):
         parser.error("devices must be unique explicit numeric IDs")
     devices = list(map(int, args.devices.split(',')))
     summary = {"framework": "vllm", "layer": "L2", "models": {}, "items": {}, "verdict": "FAIL"}

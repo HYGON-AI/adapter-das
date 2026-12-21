@@ -25,13 +25,27 @@ import os
 import sys
 import time
 import urllib.request
+from pathlib import Path
+
+if __name__ == "__main__" and not __package__:
+    # The nightly job runs this file directly. Reports share policy with tools/.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from ci import vllm_numerics_report as numerics
+from ci import vllm_parallel_report as parallel
 
 JOBS = [
     ("l15", "L1.5 SGLang 上游门禁"),
+    ("vllm-build", "vLLM 构建"),
     ("vllm-lane", "L1 vLLM 宿主车道"),
     ("l2", "L2 SGLang 端到端模型"),
     ("vllm-l15", "L1.5 vLLM 上游门禁"),
     ("vllm-l2", "L2 vLLM 端到端模型"),
+    ("vllm-comm", "vLLM 双卡通信"),
+    ("vllm-readiness", "vLLM 启动与图模式"),
+    ("vllm-observe", "vLLM 模型观察"),
+    ("vllm-numerics", "vLLM 精度与算子"),
+    ("vllm-parallel", "vLLM TP2 / EP2"),
 ]
 ICON = {"success": "✅", "failure": "❌", "cancelled": "⚪", "skipped": "⏭️"}
 GATES = [
@@ -62,13 +76,50 @@ def load_needs():
         return {}
 
 
+OBSERVE_JOBS = {"vllm-comm", "vllm-readiness", "vllm-observe", "vllm-numerics", "vllm-parallel"}
+
+
+def model_results(outputs, jid):
+    raw = outputs.get("models")
+    try:
+        if not raw and jid == "vllm-parallel":
+            summary = json.loads(outputs.get("summary") or "{}")
+            models = summary.get("models") if isinstance(summary, dict) else None
+        else:
+            models = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return models if isinstance(models, dict) else {}
+
+
 def job_results(needs):
-    return {jid: needs.get(jid, {}).get("result", "skipped") for jid, _ in JOBS}
+    results = {}
+    for jid, _ in JOBS:
+        state = needs.get(jid, {}).get("result", "skipped")
+        if state == "success" and jid in OBSERVE_JOBS:
+            # Optional nightly probes keep a successful job even on test failure.
+            try:
+                report = json.loads(needs[jid].get("outputs", {}).get("summary") or "{}")
+            except (TypeError, ValueError):
+                report = {}
+            items = report.get("items") if isinstance(report, dict) else None
+            if (not isinstance(items, dict) or not items or report.get("verdict") != "PASS"
+                    or any(item != "PASS" for item in items.values())):
+                state = "failure"
+            elif jid == "vllm-numerics" and not numerics.complete(report):
+                state = "failure"
+            elif jid == "vllm-parallel":
+                models = model_results(needs[jid]["outputs"], jid)
+                if models != report.get("models") or parallel.failures(items, models):
+                    state = "failure"
+        results[jid] = state
+    return results
 
 
 def overall(results, needs=None):
     # observe affects job exit status, never the meaning of recorded failures.
-    for value in (needs or {}).values():
+    v1_failure = False
+    for jid, value in (needs or {}).items():
         outputs = value.get("outputs", {})
         for key in ("summary", "models"):
             try:
@@ -80,43 +131,52 @@ def overall(results, needs=None):
             items = artifact.get("items", {})
             if artifact.get("verdict") == "FAIL" or (isinstance(items, dict) and "FAIL" in items.values()):
                 return "存在失败", "red"
+            if jid == "vllm-numerics" and key == "summary" and numerics.complete(artifact):
+                v1_failure = any(m["v1"] == "FAIL" for m in artifact["metrics"].values())
             if key == "models" and any(isinstance(gates, dict) and "FAIL" in gates.values()
                                        for gates in artifact.values()):
                 return "存在失败", "red"
+    if (needs or {}).get("image", {}).get("result") in ("failure", "cancelled"):
+        return "镜像解析失败", "red"
+    if (needs or {}).get("sglang-ref", {}).get("result") in ("failure", "cancelled"):
+        return "SGLang 标签解析失败", "red"
     states = set(results.values())
     if "failure" in states or "cancelled" in states:
         return "存在失败", "red"
     if states - {"skipped"} == {"success"}:
+        if v1_failure and results.get("vllm-numerics") == "success":
+            return "vLLM V2 通过，V1 精度超限", "orange"
         return ("已执行车道通过" if "skipped" in states else "全部通过"), "green"
     return "未完整执行", "grey"
 
 
 def l2_markdown(needs, jid="l2", label="SGLang L2", order_env="L2_MODELS"):
-    raw = needs.get(jid, {}).get("outputs", {}).get("models") or ""
-    try:
-        models = json.loads(raw) if raw else {}
-    except json.JSONDecodeError:
-        models = {}
-    if not models:
+    models = model_results(needs.get(jid, {}).get("outputs", {}), jid)
+    if not models and jid != "vllm-parallel":
         return f"**{label} 判定**\n未取到 result 文件（suite 未执行或该 job 被取消）"
 
-    order = env(order_env).split() or list(models)
+    order = parallel.model_ids() if jid == "vllm-parallel" else env(order_env).split() or list(models)
+    items = (job_items(needs, jid) or {}) if jid == "vllm-parallel" else None
     lines = [f"**{label} 判定**"]
     for mid in order:
         gates = models.get(mid) or {}
-        if not gates:
+        if not isinstance(gates, dict) or not gates:
             lines.append(f"**{mid}** — 未执行（无 result 文件）")
             continue
         parts = []
-        for key, label in GATES:
+        if items is not None and items.get(mid) != "PASS":
+            parts.append("总判定 ❌")
+        for key, gate_label in GATES:
             state = gates.get(key)
             if state == "PASS":
-                parts.append(f"{label} ✅")
+                parts.append(f"{gate_label} ✅")
             elif state == "FAIL":
-                parts.append(f"{label} ❌")
+                parts.append(f"{gate_label} ❌")
+            elif jid == "vllm-parallel":
+                parts.append(f"{gate_label} ❌（缺少有效结果）")
             else:
                 # 文件被 judge_model 截断或 G1 之后就中断时会缺门
-                parts.append(f"{label} ⏭️")
+                parts.append(f"{gate_label} ⏭️")
         lines.append(f"**{mid}**  " + "  ".join(parts))
     return "\n".join(lines)
 
@@ -127,8 +187,10 @@ def job_items(needs, jid):
     if not raw:
         return None
     try:
-        return json.loads(raw).get("items") or {}
-    except json.JSONDecodeError:
+        report = json.loads(raw)
+        items = report.get("items") if isinstance(report, dict) else None
+        return items if isinstance(items, dict) else None
+    except (TypeError, ValueError):
         return None
 
 
@@ -142,11 +204,19 @@ def details_markdown(needs, results):
     """
     lines = []
     for jid, label in JOBS:
-        if jid in ("l2", "vllm-l2"):
+        if jid in ("l2", "vllm-l2", "vllm-parallel"):
             continue
         result = results.get(jid, "skipped")
         items = job_items(needs, jid)
+        if jid == "vllm-numerics" and items:
+            report = json.loads(needs[jid]["outputs"]["summary"])
+            lines.extend(numerics.lines(report))
         if items is None:
+            if jid in OBSERVE_JOBS and result == "failure":
+                lines.append(f"**{label}** 缺少有效验收记录")
+            continue
+        if jid in OBSERVE_JOBS and result == "failure" and "FAIL" not in items.values():
+            lines.append(f"**{label}** 观察失败或记录不完整，请检查本次任务的 result.json")
             continue
         if not items:
             lines.append(
@@ -192,21 +262,24 @@ def build_card(needs, results, status_text, template):
             },
         }
         for jid, label in JOBS
+        if jid in needs and results[jid] != "skipped"
     ]
     ref = env("REF_NAME") or "-"
     trigger = TRIGGER.get(env("EVENT_NAME"), env("EVENT_NAME") or "未知触发")
     run_url = env("RUN_URL")
-    elements = [
-        {"tag": "div", "fields": fields},
-        {"tag": "hr"},
-    ]
+    elements = [{"tag": "div", "fields": fields}, {"tag": "hr"}] if fields else []
     details = details_markdown(needs, results)
     if details:
         elements.append({"tag": "div", "text": {"tag": "lark_md", "content": details}})
         elements.append({"tag": "hr"})
-    elements.append({"tag": "div", "text": {"tag": "lark_md", "content": l2_markdown(needs)}})
-    elements.append({"tag": "div", "text": {"tag": "lark_md", "content":
-        l2_markdown(needs, "vllm-l2", "vLLM L2", "VLLM_L2_MODELS")}})
+    for jid, label, order in (
+        ("l2", "SGLang L2", "L2_MODELS"),
+        ("vllm-l2", "vLLM L2", "VLLM_L2_MODELS"),
+        ("vllm-parallel", "vLLM TP2 / EP2", None),
+    ):
+        if results.get(jid, "skipped") != "skipped":
+            elements.append({"tag": "div", "text": {"tag": "lark_md", "content":
+                l2_markdown(needs, jid, label, order)}})
     if run_url:
         elements.append(
             {

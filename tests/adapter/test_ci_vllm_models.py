@@ -42,6 +42,36 @@ class ModelSuiteTests(unittest.TestCase):
         return {"choices": [{"message": {"content": text}, "finish_reason": finish}],
                 "usage": {"prompt_tokens": tokens}}
 
+    def test_parallel_manifest_admission_and_command(self):
+        manifest = suite.DEFAULT_MANIFEST.with_name("vllm_parallel_models.json")
+        cases = suite.load_models(manifest)
+        self.assertEqual([case["id"] for case in cases], ["q3-32b-tp2", "q3-30b-a3b-ep2"])
+        for case in cases:
+            command = suite.server_argv(case, Path("/models/test"), 8000, "probe")
+            self.assertEqual(command[command.index("--tensor-parallel-size") + 1], "2")
+            self.assertEqual("--enable-expert-parallel" in command, case["id"].endswith("ep2"))
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "manifest.json"
+            for value, tp in ((True, 1), ("false", 2), (1, 2), (False, True)):
+                bad = dict(cases[1], tp=tp, enable_expert_parallel=value)
+                path.write_text(json.dumps({"schema_version": 1, "models": [bad]}))
+                with self.assertRaises(suite.SuiteError):
+                    suite.load_models(path)
+        with self.assertRaises(SystemExit):
+            suite.main(["--devices", "0,00", "--manifest", str(manifest)])
+
+    def test_parallel_refuses_one_device_before_launch(self):
+        case = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_parallel_models.json"))[1]
+        with tempfile.TemporaryDirectory() as temp, patch.object(suite, "OwnedServer") as server:
+            root = Path(temp)
+            checkpoint = root / case["path"]
+            checkpoint.mkdir(parents=True)
+            (checkpoint / "config.json").write_text("{}")
+            result = suite.run_case(case, root, root / "out", devices=[0])
+            self.assertEqual(result["verdict"], "FAIL")
+            self.assertIn("insufficient", result["error"])
+            server.assert_not_called()
+
     def test_completion_rejects_errors_empty_truncated_and_reasoning_only(self):
         for response in ({"error": "bad"}, {}, self.response(""),
                          self.response("4", "length"),

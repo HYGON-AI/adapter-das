@@ -17,6 +17,7 @@
   "tests/adapter/test_ci_vllm_extended.py",
   "tests/adapter/test_ci_vllm_lane.py",
   "tests/adapter/test_ci_vllm_models.py",
+  "tests/adapter/test_ci_vllm_numerics.py",
   "tests/adapter/test_ci_vllm_upstream.py",
   "tests/adapter/test_ci_vllm_workflows.py",
   "tests/adapter/test_common_bridge.py",

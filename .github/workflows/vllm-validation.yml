@@ -12,6 +12,15 @@ on:
       suite:
         type: string
         required: true
+      nightly:
+        type: boolean
+        default: false
+      wheel-artifact:
+        type: string
+        default: ''
+      wheel-digest:
+        type: string
+        default: ''
       wheel-dir:
         type: string
         default: ''
@@ -45,7 +54,7 @@ permissions:
 jobs:
   validate:
     name: vLLM ${{ inputs.suite == 'models' && 'L2 e2e models' || inputs.suite == 'upstream' && 'L1.5 upstream gate' || inputs.suite }}
-    runs-on: ${{ (inputs.suite == 'models' || inputs.suite == 'vllm-comm') && 'hygon-bw1100-4card' || 'hygon-bw1100-1card' }}
+    runs-on: ${{ (inputs.suite == 'models' || inputs.suite == 'vllm-comm' || inputs.suite == 'parallel') && 'hygon-bw1100-4card' || 'hygon-bw1100-1card' }}
     timeout-minutes: 240
     container:
       image: ${{ inputs.image }}
@@ -54,8 +63,8 @@ jobs:
         shell: bash
     env:
       HCU_ADAPTER_HOST: none
-      HIP_VISIBLE_DEVICES: ${{ inputs.suite == 'vllm-comm' && '0,1' || '0' }}
-      CUDA_VISIBLE_DEVICES: ${{ inputs.suite == 'vllm-comm' && '0,1' || '0' }}
+      HIP_VISIBLE_DEVICES: ${{ (inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
+      CUDA_VISIBLE_DEVICES: ${{ (inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
       PIP_INDEX_URL: ${{ inputs.pip-index-url || vars.PIP_INDEX_URL }}
       PIP_TRUSTED_HOST: ${{ inputs.pip-trusted-host || vars.PIP_TRUSTED_HOST }}
     outputs:
@@ -71,33 +80,58 @@ jobs:
           SUITE: ${{ inputs.suite }}
         run: |
           case "$SUITE" in
-            upstream|models|vllm-comm|vllm-readiness|vllm-observe) ;;
+            upstream|models|parallel|vllm-comm|vllm-readiness|vllm-observe|vllm-numerics) ;;
             *) exit 2 ;;
           esac
           python3 -m tools.hcu_ci_preflight --devices "$HIP_VISIBLE_DEVICES"
+      - name: Download the nightly build
+        if: inputs.nightly && inputs.wheel-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.wheel-artifact }}
+          path: .vllm-wheels
       - name: Install this checkout's paired wheels
         env:
+          NIGHTLY: ${{ inputs.nightly && '1' || '0' }}
+          WHEEL_ARTIFACT: ${{ inputs.wheel-artifact }}
+          WHEEL_DIGEST: ${{ inputs.wheel-digest }}
           WHEEL_DIR: ${{ inputs.wheel-dir }}
           SOURCE_TREE: ${{ inputs.source-tree }}
           SUITE: ${{ inputs.suite }}
           SOURCE_COMMIT: ${{ inputs.source-commit }}
           L0_COMMIT: ${{ inputs.l0-commit }}
         run: |
+          set -euo pipefail
+          if [[ "$NIGHTLY" == 1 ]]; then
+            [[ -n "$WHEEL_ARTIFACT" && -n "$WHEEL_DIGEST" && "$SOURCE_COMMIT" == "$GITHUB_SHA" ]] || exit 1
+            WHEEL_DIR=.vllm-wheels
+          fi
           if [[ "$SUITE" == vllm-* || -n "$WHEEL_DIR$SOURCE_TREE$SOURCE_COMMIT$L0_COMMIT" ]]; then
             [[ "$L0_COMMIT" == "$SOURCE_COMMIT" ]] || { echo "L0/build commit mismatch"; exit 1; }
             [[ -n "$WHEEL_DIR" && -n "$SOURCE_TREE" && -n "$SOURCE_COMMIT" ]] || exit 1
             [[ "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)" == "$SOURCE_COMMIT" ]] || exit 1
           fi
-          bash ci/vllm_validation_install.sh "$WHEEL_DIR" "$SOURCE_TREE"
+          bash ci/vllm_validation_install.sh "$WHEEL_DIR" "$SOURCE_TREE" "$WHEEL_DIGEST"
+      - name: Recheck reserved devices and create a fresh result directory
+        id: prepare
+        if: startsWith(inputs.suite, 'vllm-') || inputs.suite == 'parallel'
+        env:
+          SUITE: ${{ inputs.suite }}
+        run: |
+          dir="$SUITE"
+          if [[ "$SUITE" == parallel ]]; then dir=vllm-parallel; fi
+          HCU_GPU_IDS="$HIP_VISIBLE_DEVICES" OUTPUT_DIR="$PWD/results/$dir" bash ci/vllm_extended.sh "$SUITE" --prepare
       - name: Run optional vLLM validation on the installed build
+        id: extended
         if: startsWith(inputs.suite, 'vllm-')
+        continue-on-error: ${{ inputs.nightly }}
         env:
           SUITE: ${{ inputs.suite }}
           HCU_VLLM_MODEL_ID: ${{ vars.HCU_VLLM_MODEL_ID }}
           HCU_VLLM_BASELINE: ${{ vars.HCU_VLLM_BASELINE }}
           HCU_VLLM_GSM8K_JSONL: ${{ vars.HCU_VLLM_GSM8K_JSONL }}
         run: |
-          HCU_GPU_IDS="$HIP_VISIBLE_DEVICES" OUTPUT_DIR="$PWD/results/$SUITE" bash ci/vllm_extended.sh "$SUITE"
+          HCU_GPU_IDS="$HIP_VISIBLE_DEVICES" OUTPUT_DIR="$PWD/results/$SUITE" bash ci/vllm_extended.sh "$SUITE" --run-prepared
       - name: Checkout pinned upstream tests
         if: inputs.suite == 'upstream'
         uses: actions/checkout@v4
@@ -120,18 +154,43 @@ jobs:
           read -r -a models <<< "$MODEL_IDS"
           [ "${#models[@]}" -gt 0 ]
           python3 -m tools.vllm_model_suite --devices 0 --out results/vllm-l2 "${models[@]}"
+      - name: vLLM two-device model suite
+        id: parallel
+        if: inputs.suite == 'parallel'
+        continue-on-error: ${{ inputs.nightly }}
+        env:
+          VLLM_PLUGINS: hcu_adapter
+        run: |
+          python3 -m tools.vllm_model_suite --devices "$HIP_VISIBLE_DEVICES" \
+            --manifest tests/manifests/vllm_parallel_models.json --out results/vllm-parallel
       - name: Summarize validation
         id: summary
         if: always()
         env:
           SUITE: ${{ inputs.suite }}
+          OUTCOME: ${{ inputs.suite == 'parallel' && steps.parallel.outcome || steps.extended.outcome }}
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os
           from pathlib import Path
           suite = os.environ['SUITE']
-          path = Path('results') / {'models': 'vllm-l2', 'upstream': 'vllm-l15'}.get(suite, suite) / 'summary.json'
+          dirs = {'models': 'vllm-l2', 'upstream': 'vllm-l15', 'parallel': 'vllm-parallel'}
+          path = Path('results') / dirs.get(suite, suite) / 'summary.json'
           value = json.loads(path.read_text()) if path.is_file() else {'verdict': 'FAIL', 'items': {'execution': 'FAIL'}}
+          if suite == 'parallel':
+              from ci.vllm_parallel_report import validate
+              value = validate(value)
+          if suite == 'vllm-numerics':
+              from ci.vllm_numerics_report import complete
+              if not complete(value):
+                  value = {'verdict': 'FAIL', 'items': {'incomplete-report': 'FAIL'}}
+          if suite == 'parallel' or suite.startswith('vllm-'):
+              if os.environ['OUTCOME'] != 'success' or not value.get('items'):
+                  value['verdict'] = 'FAIL'
+                  if 'FAIL' not in value.get('items', {}).values():
+                      value.setdefault('items', {})['execution'] = 'FAIL'
+              path.parent.mkdir(parents=True, exist_ok=True)
+              (path.parent / 'workflow-summary.json').write_text(json.dumps(value) + '\n')
           print('summary=' + json.dumps(value, separators=(',', ':')))
           print('models=' + json.dumps(value.get('models', {}), separators=(',', ':')))
           PY

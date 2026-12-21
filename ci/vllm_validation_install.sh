@@ -17,17 +17,28 @@ else
     bash packaging/build.sh
     WHEELS="$ROOT/dist"
 fi
+# Nightly downloads one run-scoped artifact. Verify it before changing the environment.
+owner=hcu-adapter
+if [[ -n "${3:-}" ]]; then
+    digest="$(bash ci/vllm_wheel_digest.sh "$WHEELS")"
+    [[ "$digest" == "$3" ]] || { echo "Nightly wheel digest mismatch" >&2; exit 1; }
+    if [[ ! -f packaging/build.sh ]]; then
+        owner=sgl-kernel
+    fi
+fi
 shopt -s nullglob
 native=("$WHEELS"/sgl_kernel-*.whl)
 adapter=("$WHEELS"/hcu_adapter-*.whl)
-[ "${#native[@]}" = 1 ] && [ "${#adapter[@]}" = 1 ] \
-    || { echo "Expected one paired sgl-kernel/hcu-adapter wheel" >&2; exit 1; }
+if (( ${#native[@]} != 1 )) || [[ "$owner" == hcu-adapter && ${#adapter[@]} != 1 ]]; then
+    echo "Unexpected sgl-kernel/hcu-adapter wheel count" >&2
+    exit 1
+fi
 python3 -m pip uninstall -y sgl-kernel hcu-adapter
 # Build metadata in cwd must not masquerade as an installed distribution.
 rm -rf "$ROOT/build" "$ROOT"/*.egg-info \
     "$ROOT/packaging/hcu-adapter/build" "$ROOT/packaging/hcu-adapter"/*.egg-info
-python3 -m pip install --no-deps --force-reinstall "${native[0]}" "${adapter[0]}"
-purelib="$(cd / && env -u PYTHONPATH python3 -c 'import importlib.metadata as m; print(m.distribution("hcu-adapter").locate_file(""))')"
+python3 -m pip install --no-deps --force-reinstall "${native[@]}" "${adapter[@]}"
+purelib="$(cd / && env -u PYTHONPATH python3 -c 'import importlib.metadata as m, sys; print(m.distribution(sys.argv[1]).locate_file(""))' "$owner")"
 python3 - "$ROOT" "$purelib" <<'PY'
 from pathlib import Path
 import sys
@@ -40,18 +51,26 @@ print('Adapter wheel/source byte identity: PASS')
 PY
 for name in hcu_adapter sgl_kernel sitecustomize.py; do
     [ -e "$purelib/$name" ] || { echo "Missing installed package: $name" >&2; exit 1; }
-    rm -rf "$ROOT/$name"
+    rm -rf "${ROOT:?}/$name"
     ln -s "$purelib/$name" "$ROOT/$name"
 done
-python3 - <<'PY'
+python3 - "$owner" <<'PY'
 import importlib.metadata as m
+import sys
 from pathlib import Path
 from packaging.requirements import Requirement
 import hcu_adapter, sgl_kernel, sitecustomize
-dist = m.distribution('hcu-adapter')
+owner = sys.argv[1]
+dist = m.distribution(owner)
 root = Path(dist.locate_file('')).resolve()
 for module in (hcu_adapter, sgl_kernel, sitecustomize):
     assert Path(module.__file__).resolve().is_relative_to(root), module.__file__
+if owner == "sgl-kernel":
+    assert not list(m.distributions(name="hcu-adapter")), "stale adapter distribution"
+    eps = [ep for ep in m.entry_points(group="vllm.platform_plugins") if ep.name == "hcu_adapter"]
+    assert eps and all(ep.dist.name == owner for ep in eps), "unexpected platform plugin owner"
+    print("Installed single release wheel:", dist.version)
+    sys.exit(0)
 requirements = [Requirement(r) for r in dist.requires or []]
 pins = [r for r in requirements if r.name.replace('_', '-') == 'sgl-kernel']
 assert len(pins) == 1 and m.version('sgl-kernel') in pins[0].specifier, pins

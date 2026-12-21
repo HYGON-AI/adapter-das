@@ -26,15 +26,15 @@ class UpstreamGateTests(unittest.TestCase):
         key = "VLLM_HCU_USE_CUSTOM_OPS"
         env = {key: "1", "HIP_VISIBLE_DEVICES": "0"}
         runs = {c["id"]: (c, e) for c, e in gate.trials(data["cases"], env)}
-        for name in ("mla-gather", "moe-routing", "quantization-fp8"):
+        for name in ("dense-hnd", "mla-gather", "moe-routing", "quantization-fp8", "mamba-state"):
             base, normal = runs[name]
             fallback, off = runs[name + "-fallback"]
             self.assertNotIn(key, normal)
             self.assertEqual(off, {**env, key: "0"})
             self.assertEqual(base["nodeids"], fallback["nodeids"])
             self.assertEqual(base["mode"], fallback["mode"])
-        for name in ("dense-hnd", "mamba-state"):
-            self.assertEqual(runs[name][1][key], "1")
+        self.assertEqual(runs["activation"][1][key], "1")
+        self.assertEqual(sum(len(c["nodeids"]) for c, _ in runs.values()), 76)
         self.assertEqual(env[key], "1")
 
     def test_invalid_or_colliding_fallbacks(self):

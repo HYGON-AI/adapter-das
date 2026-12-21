@@ -19,11 +19,13 @@ def test_readiness_requires_both_modes_and_identical_outputs(tmp_path):
     for family in FAMILIES:
         for mode in ("eager", "graph"):
             result = dict(family=family, mode=mode, verdict="PASS", config=config(family),
-                          vllm="0.33.0", captures=int(mode == "graph"), token_ids=[[1] * 4] * 3)
+                          vllm="0.33.0", captures=int(mode == "graph"),
+                          replays=[3 if mode == "graph" else 0] * 5,
+                          token_ids=[[t] * 4 for t in (1, 2, 3, 4, 3, 2, 1)])
             (tmp_path / f"{family}-{mode}.json").write_text(json.dumps(result))
     assert summarize("vllm-readiness", tmp_path)["verdict"] == "PASS"
     path = tmp_path / "hybrid-graph.json"
-    for change in (dict(captures=0), dict(token_ids=[[2]]), dict(mode="eager"),
+    for change in (dict(replays=[3, 3, 0, 3, 3]), dict(captures=0), dict(token_ids=[[2]]), dict(mode="eager"),
                    dict(verdict="FAIL"), dict(config={}), dict(vllm="0.34")):
         path.write_text(json.dumps({**result, **change}))
         assert summarize("vllm-readiness", tmp_path)["items"]["hybrid"] == "FAIL"
@@ -92,10 +94,10 @@ def test_manual_jobs_keep_reserved_device_policy():
     assert 'bash ci/vllm_validation_install.sh "$WHEEL_DIR" "$BUILT_TREE"' in workflow
     assert "SUITE" in reusable and '[[ -n "$WHEEL_DIR" && -n "$SOURCE_TREE"' in reusable
     assert "!startsWith(inputs.lane, 'vllm')" in workflow
-    assert "inputs.suite == 'vllm-comm' && '0,1'" in reusable
+    assert "inputs.suite == 'vllm-comm') && '0,1'" in reusable
     assert reusable.index("vllm_validation_install.sh") < reusable.index("bash ci/vllm_extended.sh")
     script = (root / "ci/vllm_extended.sh").read_text(encoding="utf-8")
-    for name in ("vllm-comm", "vllm-readiness", "vllm-observe"):
+    for name in ("vllm-comm", "vllm-readiness", "vllm-observe", "vllm-numerics"):
         assert name in workflow and name + ")" in script
     assert 'tools.hcu_ci_preflight --devices "$HCU_GPU_IDS"' in script
     assert "for family in " + " ".join(FAMILIES) in script

@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "models": [
+    {"id": "q3-32b-tp2", "path": "qwen3/Qwen3-32B", "tp": 2},
+    {"id": "q3-30b-a3b-ep2", "path": "qwen3/Qwen3-30B-A3B", "tp": 2, "enable_expert_parallel": true}
+  ]
+}

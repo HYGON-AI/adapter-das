@@ -100,17 +100,22 @@ def _device_index(device):
     return current_device() if parsed.index is None else parsed.index
 
 
-@lru_cache(maxsize=None)
-def _architecture_for_index(device):
-    import amdsmi
-
+def pci_bus_id(device):
+    """PCI address of a visible HIP device, including mask reordering."""
     runtime = _runtime()
     query = runtime.hipDeviceGetPCIBusId
     query.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
     query.restype = ctypes.c_int
     bdf = ctypes.create_string_buffer(32)
     _check(query(bdf, len(bdf), device), "hipDeviceGetPCIBusId")
-    address = bdf.value.decode().lower()
+    return bdf.value.decode().lower()
+
+
+@lru_cache(maxsize=None)
+def _architecture_for_index(device):
+    import amdsmi
+
+    address = pci_bus_id(device)
     amdsmi.amdsmi_init()
     for handle in amdsmi.amdsmi_get_processor_handles():
         if amdsmi.amdsmi_get_gpu_device_bdf(handle).lower() == address:

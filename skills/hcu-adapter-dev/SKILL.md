@@ -50,6 +50,13 @@ staging 和显式异步 HIP 方向，选择性唤醒必须保留尚未恢复的�
 
 `--reasoning-parser auto --tool-call-parser auto` 由 `bridges/sglang_qwen4_parsers.py` 按模型配置或官方 Jinja 模板识别。调度进程和 HTTP worker 各自注册检测器，OpenAI Chat 请求保留推理和工具边界。不要按权重目录名匹配。升级宿主时用 `tests/adapter/test_sglang_qwen4_parsers.py` 核对原生注册、导入顺序和流式解析。
 
+## vLLM 0.33 本机 AllReduce
+
+验证普通 `vllm serve` 时，先移除 `HCU_AITER_AR` 与 `AITER_AR_MAX_SIZE_MB`。
+gfx936 80 CU 单机 TP2、TP4 的 IPC 准入条件见
+[`references/kill-switches.md`](references/kill-switches.md)。检查所有 worker
+实装的通信器、8 MiB 边界及回退路径。启动成功不能证明选中了 AITER。
+
 ## vLLM 0.33 MiniMax / GLM 迁移案例
 
 BW1000 非量化 AITER EP：Qwen3-VL-30B-A3B-Instruct 为 EP2、128/64 专家、

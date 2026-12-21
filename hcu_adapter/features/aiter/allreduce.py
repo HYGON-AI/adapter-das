@@ -67,6 +67,19 @@ def _flag(name):
     raise AllReduceCompatibilityError(f"{name} must be a boolean")
 
 
+def allow_serve_default():
+    """An explicit backend or veto always wins over local IPC auto-selection."""
+    return (
+        hcu_env.resolve("HCU_AITER_AR", host="vllm")[1] not in ("explicit", "config")
+        and not kill_switch.op_disabled("aiter_ar")
+        and hcu_env.vllm_custom_ops_allowed()
+        and _flag("VLLM_ROCM_USE_AITER_CUSTOM_AR")
+        and _value("AITER_AR_TRANSPORT").strip().lower() == "ipc"
+        and _value("AITER_AR_SMALL_MESSAGE").strip().lower() == "off"
+        and not _flag("AITER_AR_ENABLE_REG_CAPTURE")
+    )
+
+
 def requested_policy():
     # A kill veto is not an availability failure, even when required. Do not
     # parse irrelevant vendor options (or probe any architecture) while killed.

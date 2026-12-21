@@ -382,6 +382,157 @@ def enable(monkeypatch):
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_CUSTOM_AR", "1")
 
 
+def _serve_args(**overrides):
+    return SimpleNamespace(**{
+        "tensor_parallel_size": 4, "pipeline_parallel_size": 1, "data_parallel_size": 1,
+        "prefill_context_parallel_size": 1, "decode_context_parallel_size": 1,
+        "distributed_executor_backend": None, "data_parallel_backend": "mp", "nnodes": 1,
+        "disable_custom_all_reduce": False, "enable_expert_parallel": False, **overrides,
+    })
+
+
+@pytest.fixture
+def local_serve(monkeypatch, provider):
+    monkeypatch.setattr(bridge, "_installed_vllm_version", lambda: "0.33.0+rocm72")
+    monkeypatch.setattr(compat, "_validated_ipc_group", lambda tp: True)
+    monkeypatch.setenv("HCU_AITER_AR", "0")
+    monkeypatch.delenv("HCU_AITER_AR")
+    return provider
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+def test_serve_selects_once_at_dispatch_not_parser_construction(monkeypatch, local_serve, tp):
+    import argparse
+    from hcu_adapter.bridges import vllm_cli
+    platform = _cpu_hcu_platform(monkeypatch)
+    parser = argparse.ArgumentParser(prog="vllm serve")
+    parser.add_argument("--tensor-parallel-size", "-tp", type=int)
+    parser.set_defaults(additional_config={}, **vars(_serve_args()))
+    monkeypatch.setattr(vllm_cli, "_switches", {})
+    vllm_cli.add_config_switches(parser)
+    vllm_cli.add_config_switches(parser)
+
+    def dispatch(args):
+        assert args.dispatch_function is dispatch
+        assert args.tensor_parallel_size == tp
+        assert os.environ["HCU_AITER_AR"] == "1"
+        assert "AITER_AR_MAX_SIZE_MB" not in os.environ
+        assert platform.use_custom_allreduce()
+        assert compat.state().selected
+        return "served"
+
+    dispatch.__module__ = "vllm.entrypoints.cli.serve"
+    dispatch.__qualname__ = "ServeSubcommand.cmd"
+    parser.set_defaults(dispatch_function=dispatch)
+    args = parser.parse_args(["-tp", str(tp)])
+    assert "HCU_AITER_AR" not in os.environ and not compat.state().installed
+    assert args.dispatch_function(args) == "served"
+
+
+@pytest.mark.parametrize("options", [
+    {"tensor_parallel_size": 1}, {"tensor_parallel_size": 8}, {"nnodes": 2},
+    {"disable_custom_all_reduce": True}, {"enable_expert_parallel": True},
+    {"pipeline_parallel_size": 2}, {"data_parallel_size": 2}, {"data_parallel_rank": 0},
+    {"prefill_context_parallel_size": 2}, {"decode_context_parallel_size": 2},
+    {"distributed_executor_backend": "ray"}, {"distributed_executor_backend": "external_launcher"},
+    {"data_parallel_backend": "ray"},
+])
+def test_serve_other_geometry_keeps_official_path(monkeypatch, local_serve, options):
+    monkeypatch.setattr(compat, "_validated_ipc_group", lambda tp: pytest.fail("unexpected probe"))
+    compat.prepare_serve(_serve_args(**options))
+    assert "HCU_AITER_AR" not in os.environ and not compat.state().installed
+
+
+@pytest.mark.parametrize("name,value", [
+    ("HCU_AITER_AR", "0"), ("HCU_DISABLE_OPS", "aiter_ar"),
+    ("VLLM_ROCM_USE_AITER_CUSTOM_AR", "0"), ("VLLM_HCU_USE_CUSTOM_OPS", "0"),
+    ("VLLM_BATCH_INVARIANT", "1"), ("AITER_AR_TRANSPORT", "fabric"),
+    ("AITER_AR_ENABLE_REG_CAPTURE", "1"), ("AITER_AR_SMALL_MESSAGE", "ll"),
+])
+def test_serve_preserves_veto_or_nonstandard_transport(monkeypatch, local_serve, name, value):
+    monkeypatch.setenv(name, value)
+    monkeypatch.setattr(compat, "_validated_ipc_group", lambda tp: pytest.fail("unexpected probe"))
+    compat.prepare_serve(_serve_args())
+    assert os.getenv("HCU_AITER_AR") == ("0" if name == "HCU_AITER_AR" else None)
+    assert not compat.state().installed
+
+
+@pytest.mark.parametrize("reason", ["arch", "topology", "missing", "abi", "version"])
+def test_serve_auto_clean_failure_preserves_official_path(monkeypatch, local_serve, reason):
+    if reason == "arch":
+        monkeypatch.setattr(compat, "_validated_ipc_group", lambda tp: False)
+    elif reason == "topology":
+        def unknown(tp):
+            raise RuntimeError("SMI unavailable")
+        monkeypatch.setattr(compat, "_validated_ipc_group", unknown)
+    elif reason == "missing":
+        local_serve[2].custom_ar = False
+    elif reason == "abi":
+        monkeypatch.setattr(ops_module.rocm_aiter_ops, "register_custom_allreduce_ops", None)
+    else:
+        monkeypatch.setattr(bridge, "_installed_vllm_version", lambda: "0.32.0")
+    compat.prepare_serve(_serve_args())
+    assert "HCU_AITER_AR" not in os.environ and not compat.state().installed
+    assert compat.FACTOR not in envs.environment_variables
+
+
+@pytest.mark.parametrize("ids,arch,cu,connected,expected", [
+    ([2, 0], "gfx936", 80, True, True),
+    ([3, 0, 2, 1], "gfx936", 80, True, True),
+    ([1, 1], "gfx936", 80, True, False),
+    ([0, 1], "gfx938", 80, True, False),
+    ([0, 1, 2, 3], "gfx936", 64, True, False),
+    ([0, 1, 2, 3], "gfx936", 80, False, False),
+])
+def test_serve_checks_every_visible_device_by_bus_id(
+        monkeypatch, ids, arch, cu, connected, expected):
+    from hcu_adapter.infra import hip_metadata
+
+    class Platform:
+        @staticmethod
+        def is_fully_connected(physical):
+            assert physical == ids
+            return connected
+
+    monkeypatch.setitem(sys.modules, "vllm.platforms.rocm", SimpleNamespace(
+        RocmPlatform=Platform, with_amdsmi_context=lambda fn: fn))
+    monkeypatch.setitem(sys.modules, "amdsmi", SimpleNamespace(
+        amdsmi_get_processor_handles=lambda: range(4),
+        amdsmi_get_gpu_device_bdf=lambda i: f"0000:A{i}:00.0",
+        amdsmi_get_gpu_asic_info=lambda i: {
+            "target_graphics_version": arch if i == ids[-1] else "gfx936"
+        },
+    ))
+    monkeypatch.setattr(hip_metadata, "pci_bus_id", lambda i: f"0000:a{ids[i]}:00.0")
+    monkeypatch.setattr(hip_metadata, "multiprocessor_count", lambda i: cu if i else 80)
+    assert compat._validated_ipc_group(len(ids)) is expected
+
+
+def test_serve_auto_partial_registration_is_fatal(monkeypatch, local_serve):
+    def fail():
+        raise ops_module.CustomAllreduceRegistrationError("partial", registration_started=True)
+
+    monkeypatch.setattr(ops_module.rocm_aiter_ops, "register_custom_allreduce_ops", staticmethod(fail))
+    with pytest.raises(compat.ExtensionCommitError):
+        compat.prepare_serve(_serve_args())
+    with pytest.raises(compat.ExtensionCommitError):
+        compat.state()
+
+
+@pytest.mark.parametrize("backend", ["official-fallback", "official-aiter"])
+def test_serve_respects_config_selection(monkeypatch, tmp_path, local_serve, backend):
+    from hcu_adapter.infra import hcu_config
+
+    path = tmp_path / "serve-ar.json"
+    path.write_text('{"version":1,"ops":{"vllm_allreduce":"' + backend + '"}}')
+    monkeypatch.setenv("HCU_CONFIG", str(path))
+    monkeypatch.setattr(hcu_config, "_STATE", dict(loaded=False, path=None, ops={}, overrides={}, hosts={}))
+    monkeypatch.setattr(compat, "_validated_ipc_group", lambda tp: pytest.fail("unexpected probe"))
+    compat.prepare_serve(_serve_args())
+    assert "HCU_AITER_AR" not in os.environ
+    assert compat.prepare_runtime().selected is (backend == "official-aiter")
+
+
 def _cpu_hcu_platform(monkeypatch, architecture="gfx936"):
     """Explicit import/identity metadata double, never a hardware execution claim."""
     # Only the import-time architecture descriptor is synthetic. Restore the

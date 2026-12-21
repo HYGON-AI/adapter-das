@@ -27,7 +27,10 @@ SGLang cookbook 兼容：未通过环境或配置文件指定 `HCU_W4A16_MOE_IMP
 行或 `HCU_ADAPTER_DUMP`（规约见 [governance.md](governance.md) §4）。
 
 下表 HCU_AITER_AR 的历史生产/GraphSafe 与纯 NCCL 说明仅指 SGLang。
-vLLM 的 auto 保守关闭，不调用 SGLang 探测；显式1/配置 opt-in仍受
+vLLM 0.33 的 `vllm serve` 对单机 MP、gfx936 80 CU、单跳 HSL 全互连的
+TP2/TP4 自动选择 AITER IPC，要求 PP、DP、PCP、DCP 均为 1 且未启用 EP。
+无需设置 `HCU_AITER_AR` 或 `AITER_AR_MAX_SIZE_MB`。其他场景沿用原选路。
+vLLM 不调用 SGLang 探测。显式设置和自动选择均受
 HCU_DISABLE_OPS=aiter_ar 优先 veto。OFF保留官方 fallback 链，不声称纯RCCL。
 vLLM候选 API、availability/selection、required+kill 与 registration/pass 分界见
 [vLLM AR兼容](frameworks/vllm032-allreduce.md)。所有新列出的外部输入均在 hcu_env 注册；
@@ -130,7 +133,7 @@ MiniMax prefill 优化使用正式配置 `ops.vllm_minimax_prefill`：准入模�
 | `HCU_HYV4_CT_SCALE` | **1（默认）** | hyv4 CT int8 检查点才动（S1 2026-11-03） | HYV4 CT-int8 scale 命名运行时兼容（`hyv4_ct_scale_patch.py`）：v0522 `hunyuan_v4.py`/`hunyuan_v4_nextn.py` load_weights 无条件把 `.weight_scale` 改名 `.weight_scale_inv`（fp8 block 命名），CT W8A8Int8/WNA16 参数叫 `.weight_scale` → Hy4-preview-Channel-INT4-w4a8 加载期 `KeyError: '...shared_experts.gate_up_proj.weight_scale_inv'`。在两个 HYV4 类上挂类内 `do_load_weights`：模型未注册 `*_inv` 参数时把社区追加的 `_inv` 去掉再交给原 mixin 加载（语义同 DAS `hyv4_linear_scale_suffix`）；fp8 block 模型不变。保留社区 load_weights 与 mixin 函数对象，不读写社区源码。上游各平台同病。=0 跳过安装 |
 | `HCU_FLASHMLA_SPARSE_CHUNK_MB` | **512（默认）** | 长 prefill OOM 才动（S1 2026-11-03） | sparse FlashMLA emu（`sgl_kernel/flash_mla_sparse.py`）按 s_q 分块的 fp32 工作集预算（MiB）。原实现一次 gather 全部行（`[s_q, topk, d_qk]` + `[s_q, H, topk]` 三份 fp32），HY4 8k-token prefill chunk 需 34 GiB，prefill graph 捕获期 OOM；行间独立，分块与整块数值逐位一致。调小省显存、调大少几次 launch |
 | `HCU_WNA16_CHANNEL_MOE` | **1（默认）** | channel-int4 才动（box16 2026-10-25） | channel-wise int4 MoE 改写（`wna16_channel_moe.py`）：compressed-tensors pack-quantized `strategy=channel`（group=-1，如 DeepSeek-V4.1-Flash-INT4）经 WNA16TritonMoE 给出 `block_shape=[0,-1]`，树上 triton invoke 的 gptq 反量化分支只在 `block_shape[1]>0` 走，u8 packed 权重直落普通 kernel 的 `tl.dot(bf16,u8)` 编译期炸（首中=decode 图捕获，服务起不来）。channel≡整行一组的退化 group-wise：改写 `block_shape=[0,max(K_up,K_down)]`（两 GEMM cdiv==1，scheme 转置后的 [E,N,1] scale 直配）→ 数值等价、零权重转换、capture 安全。仅命中 `use_int4_w4a16` 且 group≤0 的调用面；fp8/int8/分组 int4/bf16 不动；=0 还原 stock |
-| `HCU_AITER_AR` | auto | **历史 SGLang 行为**：gfx93\* 且检测到**旧版** aiter（`aiter.ops.triton.custom_all_reduce`）→ 自动拒用（图重放损坏，1eb038d）；新版 `aiter.dist` GraphSafe 类已过全套压测 → 自动允许。vLLM auto 保守关闭，不继承该验证。 | **SGLang** TP all-reduce 的 aiter 档开关（2026-10-18 路由更正后语义）：auto（默认）随检测；=1 显式夺回（压测先行：`pytest tests/vendor/test_allreduce.py`）；=0 显式拒用 → **纯 NCCL fallback（仅指该 SGLang 路径）**。**vLLM** OFF/kill 仅保留官方 fallback 链，不保证 RCCL；详见 [vLLM AR 兼容](frameworks/vllm032-allreduce.md)。历史自家 custom AR 已于 2026-10-19 除役删除（R-01/A 与 R-13 #1），`HCU_TRITON_AR*` 四键随之撤销。 |
+| `HCU_AITER_AR` | auto | **历史 SGLang 行为**：gfx93\* 且检测到**旧版** aiter（`aiter.ops.triton.custom_all_reduce`）→ 自动拒用（图重放损坏，1eb038d）；新版 `aiter.dist` GraphSafe 类已过全套压测 → 自动允许。vLLM CLI 仅对上文已验证的本地配置自动选择。 | **SGLang** TP all-reduce 的 aiter 档开关（2026-10-18 路由更正后语义）：auto（默认）随检测；=1 显式夺回（压测先行：`pytest tests/vendor/test_allreduce.py`）；=0 显式拒用 → **纯 NCCL fallback（仅指该 SGLang 路径）**。**vLLM** OFF/kill 仅保留官方 fallback 链，不保证 RCCL；详见 [vLLM AR 兼容](frameworks/vllm032-allreduce.md)。历史自家 custom AR 已于 2026-10-19 除役删除（R-01/A 与 R-13 #1），`HCU_TRITON_AR*` 四键随之撤销。 |
 | `VLLM_ROCM_USE_AITER_CUSTOM_AR` | 1 (official) | vLLM only | 官方 AR 子开关；0 veto Adapter 的 HCU_AITER_AR opt-in，不打开全局 AITER。 |
 | `AITER_AR_MAX_SIZE_MB` | 8 | vLLM AR candidate only | vLLM 使用 AITER 时普通 AllReduce 的消息上限（MiB）。仅在构造通信器时补缺省值，显式环境变量优先。staging 至少 128 MiB 且至少为上限两倍，融合算子的上限不变。非默认 config 与 provider 环境不一致时在安装前拒绝。 |
 | `AITER_AR_TRANSPORT` | ipc | vLLM AR candidate only | 现有 provider ipc/fabric/auto；fabric 显式选择需公开 native capability。仅默认/显式 env；不把 config 暂写 env。 |

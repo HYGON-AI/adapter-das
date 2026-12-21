@@ -17,6 +17,7 @@
   "tests/adapter/test_ci_vllm_extended.py",
   "tests/adapter/test_ci_vllm_lane.py",
   "tests/adapter/test_ci_vllm_models.py",
+  "tests/adapter/test_ci_vllm_numerics.py",
   "tests/adapter/test_ci_vllm_upstream.py",
   "tests/adapter/test_ci_vllm_workflows.py",
   "tests/adapter/test_common_bridge.py",
@@ -197,6 +198,9 @@
   "tests/test_ops_cpu.py",
   "tests/test_vllm_expert_gather_bridge.py",
   "tests/test_vllm_ihc_bridge.py",
+  "tests/test_wide_fallback_device.py",
+  "tests/test_wide_prefill_topk_cpu.py",
+  "tests/test_wide_prefill_topk_device.py",
   "tests/vendor/test_flash_attn.py"
  ],
  "gpu": {

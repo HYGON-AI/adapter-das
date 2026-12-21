@@ -1008,6 +1008,24 @@ jobs:
       pip-index-url: ${{ inputs.pip_index_url || vars.PIP_INDEX_URL }}
       pip-trusted-host: ${{ inputs.pip_trusted_host || vars.PIP_TRUSTED_HOST }}
 
+  vllm-numerics:
+    name: vLLM CPU FP32 comparison and operator coverage
+    if: inputs.hosts != 'sglang' && needs.vllm-build.outputs.layout == 'dual'
+    needs: [image, vllm-build]
+    uses: ./.github/workflows/vllm-validation.yml
+    with:
+      image: ${{ needs.image.outputs.image }}
+      ref: ${{ github.sha }}
+      suite: vllm-numerics
+      nightly: true
+      wheel-artifact: ${{ needs.vllm-build.outputs.artifact }}
+      wheel-digest: ${{ needs.vllm-build.outputs.wheel_digest }}
+      source-commit: ${{ needs.vllm-build.outputs.source_commit }}
+      source-tree: ${{ needs.vllm-build.outputs.source_tree }}
+      l0-commit: ${{ needs.vllm-build.outputs.l0_commit }}
+      pip-index-url: ${{ inputs.pip_index_url || vars.PIP_INDEX_URL }}
+      pip-trusted-host: ${{ inputs.pip_trusted_host || vars.PIP_TRUSTED_HOST }}
+
   vllm-parallel:
     name: vLLM TP2 and EP2
     if: inputs.hosts != 'sglang' && needs.vllm-build.outputs.layout == 'dual'
@@ -1031,7 +1049,7 @@ jobs:
     # 判定已由各测试 job 完成；这里只负责透出，任务失败/取消时也要发
     if: always()
     needs: [image, sglang-ref, l15, l2, vllm-build, vllm-lane, vllm-l15, vllm-l2,
-            vllm-comm, vllm-readiness, vllm-observe, vllm-parallel]
+            vllm-comm, vllm-readiness, vllm-observe, vllm-numerics, vllm-parallel]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

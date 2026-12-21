@@ -69,10 +69,13 @@
       "id": "dense-hnd",
       "nodeids": [
         "tests/kernels/attention/test_cache.py::test_reshape_and_cache_flash[cuda-tensor-HND-auto-cuda:0-0-dtype0-1024-8-64-8-42]",
-        "tests/kernels/attention/test_cache.py::test_reshape_and_cache_flash[cuda-tensor-HND-fp8-cuda:0-0-dtype0-1024-8-64-8-42]"
+        "tests/kernels/attention/test_cache.py::test_reshape_and_cache_flash[cuda-tensor-HND-fp8-cuda:0-0-dtype0-1024-8-64-8-42]",
+        "tests/kernels/attention/test_cache.py::test_reshape_and_cache_flash[cuda-tensor-HND-auto-cuda:0-0-dtype0-1024-16-80-8-42]",
+        "tests/kernels/attention/test_cache.py::test_reshape_and_cache_flash[cuda-tensor-HND-fp8-cuda:0-0-dtype0-1024-16-80-8-42]"
       ],
       "timeout": 600,
-      "mode": "observe"
+      "mode": "observe",
+      "check_fallback": true
     },
     {
       "id": "mla-gather",
@@ -80,7 +83,9 @@
         "tests/kernels/attention/test_cache.py::test_gather_and_maybe_dequant_cache_mla_large_uneven_sequences[cuda:0-False-auto]",
         "tests/kernels/attention/test_cache.py::test_gather_and_maybe_dequant_cache_mla_large_uneven_sequences[cuda:0-False-fp8]",
         "tests/kernels/attention/test_cache.py::test_gather_and_maybe_dequant_cache_mla_large_uneven_sequences[cuda:0-True-auto]",
-        "tests/kernels/attention/test_cache.py::test_gather_and_maybe_dequant_cache_mla_large_uneven_sequences[cuda:0-True-fp8]"
+        "tests/kernels/attention/test_cache.py::test_gather_and_maybe_dequant_cache_mla_large_uneven_sequences[cuda:0-True-fp8]",
+        "tests/kernels/attention/test_cache.py::test_cp_gather_cache_mla_with_seq_starts[cuda:0-True-auto]",
+        "tests/kernels/attention/test_cache.py::test_cp_gather_cache_mla_with_seq_starts[cuda:0-True-fp8]"
       ],
       "timeout": 600,
       "mode": "observe",
@@ -92,7 +97,9 @@
         "tests/kernels/moe/test_moe_align_block_size.py::test_moe_align_scatter_masks_invalid_routes[False-32-8]",
         "tests/kernels/moe/test_moe_align_block_size.py::test_moe_align_scatter_masks_invalid_routes[False-256-1024]",
         "tests/kernels/moe/test_moe_align_block_size.py::test_moe_align_scatter_masks_invalid_routes[True-32-8]",
-        "tests/kernels/moe/test_moe_align_block_size.py::test_moe_align_scatter_masks_invalid_routes[True-256-1024]"
+        "tests/kernels/moe/test_moe_align_block_size.py::test_moe_align_scatter_masks_invalid_routes[True-256-1024]",
+        "tests/kernels/moe/test_moe_align_block_size.py::test_moe_align_block_size_with_expert_map[True-64-8-2-16]",
+        "tests/kernels/moe/test_moe_align_block_size.py::test_moe_align_block_size_with_expert_map[False-64-8-2-16]"
       ],
       "timeout": 600,
       "mode": "observe",
@@ -104,7 +111,9 @@
         "tests/kernels/quantization/test_fp8_quant_group.py::test_quantfp8_group_functionality[True-42-128-2048-128]",
         "tests/kernels/quantization/test_fp8_quant_group.py::test_quantfp8_group_functionality[True-42-8-513-64]",
         "tests/kernels/quantization/test_fp8_quant_group.py::test_quantfp8_group_functionality[False-42-128-2048-128]",
-        "tests/kernels/quantization/test_fp8_quant_group.py::test_quantfp8_group_functionality[False-42-8-513-64]"
+        "tests/kernels/quantization/test_fp8_quant_group.py::test_quantfp8_group_functionality[False-42-8-513-64]",
+        "tests/kernels/quantization/test_fp8_quant_group.py::test_quantfp8_group_multidimensional[True-42]",
+        "tests/kernels/quantization/test_fp8_quant_group.py::test_quantfp8_group_multidimensional[False-42]"
       ],
       "timeout": 600,
       "mode": "observe",
@@ -116,10 +125,13 @@
         "tests/kernels/mamba/test_causal_conv1d.py::test_causal_conv1d_update_with_batch_gather[3-True-2064-4-1-True-True-itype1]",
         "tests/kernels/mamba/test_causal_conv1d.py::test_causal_conv1d_update_with_batch_gather[3-True-2064-4-3-True-True-itype1]",
         "tests/kernels/mamba/test_causal_conv1d.py::test_causal_conv1d_update_with_batch_gather[3-False-2064-4-1-True-True-itype1]",
-        "tests/kernels/mamba/test_causal_conv1d.py::test_causal_conv1d_update_with_batch_gather[3-False-2064-4-3-True-True-itype1]"
+        "tests/kernels/mamba/test_causal_conv1d.py::test_causal_conv1d_update_with_batch_gather[3-False-2064-4-3-True-True-itype1]",
+        "tests/kernels/mamba/test_causal_conv1d.py::test_causal_conv1d_varlen[4-True-64-249-4-True-True-itype0]",
+        "tests/kernels/mamba/test_causal_conv1d.py::test_causal_conv1d_varlen[4-False-64-249-4-True-True-itype0]"
       ],
       "timeout": 600,
-      "mode": "observe"
+      "mode": "observe",
+      "check_fallback": true
     }
   ]
 }

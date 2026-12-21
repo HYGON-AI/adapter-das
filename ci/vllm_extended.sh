@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 : "${HCU_GPU_IDS:?explicit reservation required}" "${OUTPUT_DIR:?fresh run directory required}"
 case "$1" in
   parallel|vllm-comm) [[ "$HCU_GPU_IDS" =~ ^[0-9]+,[0-9]+$ ]] ;;
-  vllm-readiness|vllm-observe) [[ "$HCU_GPU_IDS" != *,* ]] ;;
+  vllm-readiness|vllm-observe|vllm-numerics) [[ "$HCU_GPU_IDS" != *,* ]] ;;
   *) exit 2 ;;
 esac
 # Standalone callers prepare and run together. Actions must finish preparation
@@ -49,6 +49,12 @@ case "$1" in
           --out "$OUTPUT_DIR/$family-$mode.json" 2>&1 | tee "$OUTPUT_DIR/$family-$mode.log" || rc=1
       done
     done
+    ;;
+  vllm-numerics)
+    # The CPU reference never imports an active host. Only fresh workers see the reserved HCU.
+    HCU_ADAPTER_HOST=none VLLM_PLUGINS=none HIP_VISIBLE_DEVICES=-1 CUDA_VISIBLE_DEVICES=-1 \
+      timeout 5400 python3 -m tools.vllm_numerics --out "$OUTPUT_DIR" --device "$HCU_GPU_IDS"
+    exit 0
     ;;
   vllm-observe)
     args=()

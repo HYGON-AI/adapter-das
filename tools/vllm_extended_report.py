@@ -6,7 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
-from tools.vllm_readiness import FAMILIES, config
+from tools.vllm_readiness import FAMILIES, check_replay, config
 from tools.vllm_upstream_gate import write_json
 
 
@@ -41,7 +41,10 @@ def summarize(suite, root):
                   and type(graph.get("captures")) is int and graph["captures"] > 0
                   and eager.get("config") == graph.get("config") == config(family)
                   and eager.get("vllm") and eager["vllm"] == graph.get("vllm")
-                  and eager.get("token_ids") and eager["token_ids"] == graph.get("token_ids"))
+                  and all(check_replay(data.get("token_ids"), data.get("replays"), is_graph,
+                                       config(family)["vocab_size"])
+                          for data, is_graph in ((eager, False), (graph, True)))
+                  and eager["token_ids"] == graph["token_ids"])
             items[family] = "PASS" if ok else "FAIL"
     return {"suite": suite, "items": items, "verdict": "PASS" if set(items.values()) == {"PASS"} else "FAIL"}
 

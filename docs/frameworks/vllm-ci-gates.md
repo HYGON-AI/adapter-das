@@ -16,12 +16,13 @@ xpass、过滤、超时或缺少执行统计均记 FAIL。传统宿主套件可�
 
 `tests/manifests/vllm_l15_v033.json` 绑定官方 v0.33.0 commit `4ba787ec9959e566d3b587a796dff07673324da5`。首批 20 个精确节点覆盖激活 4、RMSNorm 8、RoPE 4、KV cache 4，包含 FP16/BF16、残差、非连续输入及 FP8 cache。
 
-另加 18 个 observe 节点，覆盖 Dense HND 缓存、MLA 非等长序列与偏移、
-MoE 无效和非本地专家、FP8 分组量化及 Mamba 带 padding 的状态更新。
-其中 MLA、MoE、FP8 三组设置 `check_fallback: true`，分别以未设置总控和
-`VLLM_HCU_USE_CUSTOM_OPS=0` 的新进程运行相同节点，后者单独留存
-`-fallback` 日志和结果。两次各自执行原上游断言，不证明特定 vendor 算子命中。
-共 38 个唯一节点、50 次调用；真卡确认后才能升级为 blocking。
+另有 28 个 observe 节点构成五类组件矩阵。Dense 增加 HND 缓存和 head size 80，
+MLA 覆盖非等长序列及带偏移的非对齐 CP gather，MoE 覆盖无效路由与非本地专家映射，
+量化覆盖三维 FP8 分组输入，Mamba 覆盖有无 padding 的变长卷积和状态更新。
+五组都设置 `check_fallback: true`，以未设置总控和
+`VLLM_HCU_USE_CUSTOM_OPS=0` 的独立进程运行同一批上游断言。
+共 48 个唯一节点、76 次调用。回退结果按 `-fallback` 单独留存。
+这只验证对应配置的结果，特定 provider 的实际调用需要独立证据。
 
 测试、配置及 conftest 有 SHA256 绑定，执行前后均校验；tracked 上游源码修改会被拒绝。上游只提供原始 tests 和 fixtures，运行时仍加载安装版 DTK Core，不把 upstream/vllm 加入模块路径。每组独立进程，记录版本、路径、架构、精确节点、argv、JSON、JUnit 和原始日志。
 
@@ -107,6 +108,7 @@ vLLM L1，配对 wheel 的任务只在双包布局执行。
 | `vllm-l2` | 0 | 原有 TP1 四门。`vllm_l2_models` 只控制本任务 |
 | `vllm-comm` | 0,1 | 双卡通信和显式 DeepEP LL 桥接 |
 | `vllm-readiness`、`vllm-observe` | 各用 0 | 五类启动与小模型观察。默认 q25-05b，题集与基线按下文设置 |
+| `vllm-numerics` | 0 | 固定 Qwen2.5-0.5B-Instruct，CPU FP32 对照和独立 FP8 探针 |
 | `vllm-parallel` | 0,1 | 顺序启动 Qwen3-32B TP2、Qwen3-30B-A3B TP2 + EP2，各跑四门 |
 
 双卡模型清单为 `tests/manifests/vllm_parallel_models.json`。MoE 使用
@@ -120,7 +122,7 @@ HCU_ADAPTER_HOST=none VLLM_PLUGINS=hcu_adapter python3 -m tools.vllm_model_suite
   --devices 0,1 --manifest tests/manifests/vllm_parallel_models.json --out results/vllm-parallel
 ```
 
-新增的通信、就绪、观察与双卡模型任务先采用观察模式。只允许测试步骤失败后继续
+新增的通信、就绪、观察、数值对照与双卡模型任务先采用观察模式。只允许测试步骤失败后继续
 汇总，构建、下载、安装、设备检查和上传失败仍会使任务失败。见各任务
 `results/vllm-*/workflow-summary.json` 和飞书卡片。观察失败或缺少报告显示红色。
 安装后再次检查预留设备并创建全新的结果目录，两项均成功后才运行观察用例。
@@ -138,7 +140,7 @@ Qwen3 MoE 的真实 L2 另揭示一处宿主资格差异：旧 Core 的 LL BF16 
 在 `HCU MR CI (K8s)` 选择 workflow_dispatch 的对应 lane，可指定 PR 编号。
 由公共 build 生成配套 wheel，验证任务按 build 输出的提交和 Git 树检出，
 复用 vLLM 安装流程核验包来源及版本互锁。仅跑 vLLM 时无需解析 SGLang tag。
-双卡通信在四卡池显式使用 0,1，模型就绪和小模型观察各申请单卡。
+双卡通信在四卡池显式使用 0,1，模型就绪、小模型观察和数值对照各申请单卡。
 PR 的 vLLM 验证要求 L0 和构建检出相同提交。若两次检出之间 PR 有更新，任务会报错，需基于新提交重新运行。
 这些 PR 扩展任务也纳入 Nightly，常规 PR 标签和 SGLang 保持原有测试范围。
 
@@ -151,15 +153,61 @@ PR 的 vLLM 验证要求 L0 和构建检出相同提交。若两次检出之间 
 | --- | --- | --- |
 | `vllm-comm` | 同节点两卡 | 两个总控值各启动一次 torchrun。AllGather 和 AllReduce 执行 eager 与三次变输入回放。显式 DeepEP LL 在两个设置下都需要 ABI 桥，检查 8 行与 3 行输入的专家计数和 BF16/FP8 回传。按 rank、行数与通信精度分别使用固定种子生成符号。每 128 通道一组，幅值取 1、1/2、1/4 或 1/8。前三行的幅值组合可区分全部 32 组，用来检查分组缩放因子错位。两路专家分别返回 x 和 −x，按 0.75 和 0.25 加权后应为 0.5x。 |
 | `vllm-readiness` | 单卡 | 离线构造 Qwen3、Qwen3 MoE、DeepSeek V3 MLA、Qwen3 Next 纯 GDN 层与混合层。每个配置在独立进程分别启动 eager 和 FULL_DECODE_ONLY，校验捕获计数、单请求和混合长度双请求生成、模式间 token 一致性。 |
+| `vllm-numerics` | 单卡 | 总控关闭、开启、默认三个进程，每组检查六条输入的 24 个生成位置 |
 | `vllm-observe` | 单卡 | 对本地模型执行 L2 四门，追加固定算术题、交替后缀的长短请求和可选 GSM8K。默认使用 q25-05b，模型 ID 由 HCU_VLLM_MODEL_ID 选择。 |
 
 ```bash
 HCU_GPU_IDS=0,1 OUTPUT_DIR=results/comm-1 bash ci/vllm_extended.sh vllm-comm
 HCU_GPU_IDS=0 OUTPUT_DIR=results/engine-1 bash ci/vllm_extended.sh vllm-readiness
+HCU_GPU_IDS=0 OUTPUT_DIR=results/numeric-1 bash ci/vllm_extended.sh vllm-numerics
 HCU_GPU_IDS=0 OUTPUT_DIR=results/base bash ci/vllm_extended.sh vllm-observe
 HCU_GPU_IDS=0 HCU_VLLM_BASELINE=results/base OUTPUT_DIR=results/candidate \
   bash ci/vllm_extended.sh vllm-observe
 ```
+
+### 真实权重的精度与算子对照
+
+单卡任务 `vllm-numerics` 复用 q25-05b 的本地 safetensors。每个 vLLM 进程在
+BF16 eager 下处理相同的中英文短请求、512 和 2048 token 请求、重复输入与变更口令。
+总控按 0、1、未设置分别启动，显式两组均打开 LightOp 单项开关以隔离总控影响。
+每次运行前后核对权重和 tokenizer 字节摘要。CPU 进程禁用 Adapter 并隐藏设备，
+以 Transformers FP32 eager 对各组自己的生成前缀逐位置重算。
+
+`engine-*.json` 保存 token、Top20、实际观察到的部分 PyTorch 算子名称和调度次数。
+`comparison.json` 记录首次 Top1 分歧的从零开始的位置、采样 logprob 误差、
+greedy regret、Top20 和尾部概率差异。Top1 匹配率只作诊断。每组同时保留两套结果。
+
+- `v1` 原样记录共享策略 `bf16-cpu-fp32-top20-v1` 的六项判定，包括
+  Top20 逐候选最大 logprob 误差上限 0.15。SGLang 的判定保持不变。
+- `decision` 对应 vLLM 观察策略 `vllm-bf16-cpu-fp32-top20-tv-v2`。
+  采样 logprob、greedy regret、JSD、尾部质量和遗漏质量沿用 V1。
+  对 HCU 返回的 20 个 token，依 ID 提取 CPU 概率，两侧分别用第 21 桶
+  表示其余概率。JSD 和总变差 TV 均基于这 21 桶，不能解释为完整词表距离。
+  TV 是各桶概率差绝对值之和的一半。取所有生成位置的最大值，观察上限为
+  0.02，即任意一组桶的概率总量最多相差两个百分点。这样可以区分极低概率
+  候选的相对波动与显著的概率转移。此上限只用于当前固定样本的观察任务。
+- 为捕获单个开关路径的低概率候选回归，V2 另将开启、默认组与关闭组按
+  token ID 对齐，最大 logprob 偏差不得超过 0.15。只比较前缀仍相同的位置，
+  包含首个生成分歧位置。一侧未返回的候选，按该侧第 20 名分数作为上界，
+  只计算能确定的最小差距。分歧之后仍逐位置与各自前缀的 CPU FP32 对照。
+
+独立探针在模型采样结束后直接调用 `QuantFP8.forward_cuda`，检查有符号输入
+的量化类型、逐行 scale、反量化误差和桥内命中计数增量。三行输入的分布和幅值
+各不相同，预期 scale 取该行绝对值最大值除以平台 FP8 上限，再按 Core 的最小
+scale 截断。关闭时预期走 Core，开启及当前默认配置
+各应命中 LightOp 一次。缺少 LightOp、异常回退或禁用后误调用均会标红。
+探针结果与模型调度分列，不能据此推断 BF16 模型或其他后端使用了 FP8。
+工作流与飞书复核策略版本、各项最大值和判定。V2 或探针失败、证据缺失、
+判定矛盾时标红。仅 V1 超限时卡片为橙色，展示原始 FAIL 与误差。
+V2 通过不能视为 V1 通过，也不能据此晋级为阻塞门禁。
+
+### 图回放与请求隔离
+
+`vllm-readiness` 使用五轮请求，单请求 A、混合长度双请求、不同内容的等长单请求 B、
+交换两个请求的位置、再次运行 A。核对每轮生成期间的 `CUDAGraph.replay` Python
+调用数，eager 应为 0，graph 应大于 0。交换后输出应随请求移动，A 的结果应可复现，
+并与 B 有别。两种模式的全部输出必须一致。若运行时改为纯 C++ 回放，需重新核对
+计数方式。记录的 Python 入口次数不等于设备 kernel 执行次数。
 
 ### 观察值与升级对比
 
@@ -175,5 +223,4 @@ HCU_VLLM_BASELINE 对应上一次输出根目录。升级前后应固定设备�
 墙钟中位数，长度变化时不计算延迟比值。重复前缀可能命中缓存。该指标不代表
 TTFT、TPOT 或并发吞吐。比较前会检查两侧 L2 结果、观察错误、8 个算术答案、长短各 6 条采样及中位数。
 即使 L2 通过，带有 `observation_error` 的记录也不能用作基线。参考文件缺失、结果不完整或对照条件错误均使可选任务失败。
-分数和耗时只留档，不对常规 PR 设阈值。随机权重只检查启动、捕获和生成，
-不证明模型精度、指定算子命中或实际回放次数。
+分数和耗时只留档，不对常规 PR 设阈值。随机权重用于启动、回放和状态隔离验证，不能证明真实模型精度。

@@ -27,7 +27,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("actions/upload-artifact@v4", [s.get("uses") for s in build["steps"]])
         self.assertEqual(json.dumps(build).count("bash packaging/build.sh"), 1)
         self.assertIn("vllm-build", jobs["notify"]["needs"])
-        for name in ("lane", "l15", "l2", "comm", "readiness", "observe", "parallel"):
+        for name in ("lane", "l15", "l2", "comm", "readiness", "observe", "numerics", "parallel"):
             jid = "vllm-" + name
             job = jobs[jid]
             self.assertIn("vllm-build", job["needs"])
@@ -84,6 +84,49 @@ class WorkflowTests(unittest.TestCase):
         raw = subprocess.check_output([sys.executable, "-c", code], cwd=root, env=env,
                                       text=True, timeout=10)
         return dict(line.split("=", 1) for line in raw.splitlines())
+
+    def test_numerics_jsd_consistency_in_summary_and_standalone_card(self):
+        from ci.vllm_numerics_report import LIMITS, MODES, POLICY_NAME, POSITIONS
+        from tools.checkpoint_accuracy import POLICY
+
+        steps = self.validation_steps()
+        suite = "vllm-numerics"
+        for jsd, decision, expected, color in (
+            (POLICY["max_top20_tail_jsd"], "PASS", "PASS", "green"),
+            (0.1, "PASS", "FAIL", "red"),
+            (0.1, "FAIL", "FAIL", "red"),
+        ):
+            with self.subTest(jsd=jsd, decision=decision), tempfile.TemporaryDirectory() as temp:
+                items = {f"{k}-{m}": "PASS" for m in MODES for k in ("fp32", "provider")}
+                items["fp32-1"] = decision
+                metrics = {
+                    m: {"positions": POSITIONS, "matches": POSITIONS, "operators": 1,
+                        "jsd": 0, "hits": int(m != "0"), "v1": "PASS",
+                        "maxima": dict.fromkeys(POLICY.keys() | LIMITS.keys(), 0.0)}
+                    for m in MODES
+                }
+                metrics["1"]["jsd"] = jsd
+                metrics["1"]["maxima"]["max_top20_tail_jsd"] = jsd
+                if jsd > POLICY["max_top20_tail_jsd"]:
+                    metrics["1"]["v1"] = "FAIL"
+                report = {"policy": POLICY_NAME, "items": items, "metrics": metrics, "verdict": decision}
+                folder = Path(temp) / "results" / suite
+                folder.mkdir(parents=True)
+                (folder / "summary.json").write_text(json.dumps(report))
+                outputs = self.summarize(steps, temp, suite, "success")
+                summary = json.loads(outputs["summary"])
+                self.assertEqual(summary["verdict"], expected)
+                if decision == expected:
+                    self.assertEqual(summary["metrics"], metrics)
+                needs = {suite: {"result": "success", "outputs": outputs}}
+                env = dict(os.environ, NEEDS_JSON=json.dumps(needs), FEISHU_WEBHOOK="", FEISHU_SIGN_SECRET="")
+                raw = subprocess.check_output(
+                    [sys.executable, "-I", "-X", "utf8", str(ROOT / "ci/feishu_notify.py")],
+                    cwd=temp, env=env, encoding="utf-8", timeout=10,
+                )
+                self.assertEqual(json.loads(raw)["card"]["header"]["template"], color)
+                if decision == "FAIL":
+                    self.assertIn("最大 JSD 0.1", raw)
 
     @unittest.skipUnless(shutil.which("bash"), "workflow requires Bash")
     def test_only_probe_failures_are_optional_after_install(self):
@@ -263,7 +306,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn("source-commit: ${{ needs.build.outputs.source_commit }}", block)
         manual = pr.split("  vllm-extended:")[1]
         self.assertIn("github.event_name == 'workflow_dispatch'", manual)
-        for suite in ("vllm-comm", "vllm-readiness", "vllm-observe"):
+        for suite in ("vllm-comm", "vllm-readiness", "vllm-observe", "vllm-numerics"):
             self.assertIn(suite, manual)
             self.assertIn(suite, validation)
         self.assertIn('[[ "$L0_COMMIT" == "$SOURCE_COMMIT" ]]', validation)

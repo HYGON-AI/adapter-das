@@ -25,11 +25,14 @@ import os
 import sys
 import time
 import urllib.request
+from pathlib import Path
 
 if __name__ == "__main__" and not __package__:
-    import vllm_parallel_report as parallel
-else:
-    from ci import vllm_parallel_report as parallel
+    # The nightly job runs this file directly. Reports share policy with tools/.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from ci import vllm_numerics_report as numerics
+from ci import vllm_parallel_report as parallel
 
 JOBS = [
     ("l15", "L1.5 SGLang 上游门禁"),
@@ -41,6 +44,7 @@ JOBS = [
     ("vllm-comm", "vLLM 双卡通信"),
     ("vllm-readiness", "vLLM 启动与图模式"),
     ("vllm-observe", "vLLM 模型观察"),
+    ("vllm-numerics", "vLLM 精度与算子"),
     ("vllm-parallel", "vLLM TP2 / EP2"),
 ]
 ICON = {"success": "✅", "failure": "❌", "cancelled": "⚪", "skipped": "⏭️"}
@@ -72,7 +76,7 @@ def load_needs():
         return {}
 
 
-OBSERVE_JOBS = {"vllm-comm", "vllm-readiness", "vllm-observe", "vllm-parallel"}
+OBSERVE_JOBS = {"vllm-comm", "vllm-readiness", "vllm-observe", "vllm-numerics", "vllm-parallel"}
 
 
 def model_results(outputs, jid):
@@ -102,6 +106,8 @@ def job_results(needs):
             if (not isinstance(items, dict) or not items or report.get("verdict") != "PASS"
                     or any(item != "PASS" for item in items.values())):
                 state = "failure"
+            elif jid == "vllm-numerics" and not numerics.complete(report):
+                state = "failure"
             elif jid == "vllm-parallel":
                 models = model_results(needs[jid]["outputs"], jid)
                 if models != report.get("models") or parallel.failures(items, models):
@@ -112,7 +118,8 @@ def job_results(needs):
 
 def overall(results, needs=None):
     # observe affects job exit status, never the meaning of recorded failures.
-    for value in (needs or {}).values():
+    v1_failure = False
+    for jid, value in (needs or {}).items():
         outputs = value.get("outputs", {})
         for key in ("summary", "models"):
             try:
@@ -124,6 +131,8 @@ def overall(results, needs=None):
             items = artifact.get("items", {})
             if artifact.get("verdict") == "FAIL" or (isinstance(items, dict) and "FAIL" in items.values()):
                 return "存在失败", "red"
+            if jid == "vllm-numerics" and key == "summary" and numerics.complete(artifact):
+                v1_failure = any(m["v1"] == "FAIL" for m in artifact["metrics"].values())
             if key == "models" and any(isinstance(gates, dict) and "FAIL" in gates.values()
                                        for gates in artifact.values()):
                 return "存在失败", "red"
@@ -135,6 +144,8 @@ def overall(results, needs=None):
     if "failure" in states or "cancelled" in states:
         return "存在失败", "red"
     if states - {"skipped"} == {"success"}:
+        if v1_failure and results.get("vllm-numerics") == "success":
+            return "vLLM V2 通过，V1 精度超限", "orange"
         return ("已执行车道通过" if "skipped" in states else "全部通过"), "green"
     return "未完整执行", "grey"
 
@@ -197,6 +208,9 @@ def details_markdown(needs, results):
             continue
         result = results.get(jid, "skipped")
         items = job_items(needs, jid)
+        if jid == "vllm-numerics" and items:
+            report = json.loads(needs[jid]["outputs"]["summary"])
+            lines.extend(numerics.lines(report))
         if items is None:
             if jid in OBSERVE_JOBS and result == "failure":
                 lines.append(f"**{label}** 缺少有效验收记录")

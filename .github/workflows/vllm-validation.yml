@@ -80,7 +80,7 @@ jobs:
           SUITE: ${{ inputs.suite }}
         run: |
           case "$SUITE" in
-            upstream|models|parallel|vllm-comm|vllm-readiness|vllm-observe) ;;
+            upstream|models|parallel|vllm-comm|vllm-readiness|vllm-observe|vllm-numerics) ;;
             *) exit 2 ;;
           esac
           python3 -m tools.hcu_ci_preflight --devices "$HIP_VISIBLE_DEVICES"
@@ -180,6 +180,10 @@ jobs:
           if suite == 'parallel':
               from ci.vllm_parallel_report import validate
               value = validate(value)
+          if suite == 'vllm-numerics':
+              from ci.vllm_numerics_report import complete
+              if not complete(value):
+                  value = {'verdict': 'FAIL', 'items': {'incomplete-report': 'FAIL'}}
           if suite == 'parallel' or suite.startswith('vllm-'):
               if os.environ['OUTCOME'] != 'success' or not value.get('items'):
                   value['verdict'] = 'FAIL'

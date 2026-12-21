@@ -3,6 +3,8 @@
 """Single-device, offline vLLM Engine smoke. Run each family/mode in a fresh process."""
 
 import argparse
+import cProfile
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -40,6 +42,23 @@ def config(family):
                 num_hidden_layers=1 if family == "gdn" else 2)
 
 
+# Reuse both batch sizes after changing contents and exchanging the two slots.
+WAVES = (((4, 5, 6),), ((9, 8, 7, 6), (11,) * 33),
+         ((12, 13, 14),), ((11,) * 33, (9, 8, 7, 6)), ((4, 5, 6),))
+
+
+def check_replay(tokens, replays, graph, vocab):
+    if (not isinstance(tokens, list) or len(tokens) != sum(map(len, WAVES))
+            or any(not isinstance(row, list) or len(row) != 4 or any(
+                type(t) is not int or not 0 <= t < vocab for t in row) for row in tokens)
+            or not isinstance(replays, list) or len(replays) != len(WAVES)
+            or any(type(n) is not int or n < 0 or (n > 0) != graph for n in replays)):
+        return False
+    # A -> B -> A must recover A, and swapping the slots must swap the outputs.
+    return (tokens[0] == tokens[6] and tokens[0] != tokens[3]
+            and tokens[1] == tokens[5] and tokens[2] == tokens[4] and tokens[1] != tokens[2])
+
+
 def probe(family, mode, model):
     import torch
     import vllm
@@ -63,17 +82,35 @@ def probe(family, mode, model):
     if graph != (captures > 0):
         raise RuntimeError(f"{mode} captured {captures} graphs")
     params = vllm.SamplingParams(temperature=0, max_tokens=4, ignore_eos=True, detokenize=False)
-    outputs = []
-    for prompts in ([[4, 5, 6]], [[9, 8, 7, 6], [11] * 33]):
-        results = engine.generate([{"prompt_token_ids": ids} for ids in prompts],
-                                  params, use_tqdm=False)
+    outputs, replays = [], []
+    calls = Counter()
+    for prompts in WAVES:
+        # Count actual Python replay calls only during generation, excluding capture.
+        with cProfile.Profile(builtins=False, subcalls=False) as profile:
+            results = engine.generate([{"prompt_token_ids": list(ids)} for ids in prompts],
+                                      params, use_tqdm=False)
+        stats = profile.getstats()
+        replays.append(sum(s.callcount for s in stats if s.code is torch.cuda.CUDAGraph.replay.__code__))
+        # Report Python entry points only. Graph kernels do not re-enter Python.
+        for stat in stats:
+            code = stat.code
+            if isinstance(code, str):
+                continue
+            path = Path(code.co_filename)
+            if path.name == "_custom_ops.py" and path.parent.name == "vllm":
+                calls[f"vllm._custom_ops.{code.co_name}"] += stat.callcount
+            elif path.parent.name == "bridges" and path.stem.startswith("vllm_"):
+                calls[f"{path.stem}.{code.co_name}"] += stat.callcount
         tokens = [list(result.outputs[0].token_ids) for result in results]
         if len(tokens) != len(prompts) or any(
                 len(row) != 4 or any(not 0 <= t < cfg["vocab_size"] for t in row)
                 for row in tokens):
             raise RuntimeError("missing or malformed generated tokens")
         outputs.extend(tokens)
-    return dict(vllm=vllm.__version__, captures=captures, token_ids=outputs, config=cfg)
+    if not check_replay(outputs, replays, graph, cfg["vocab_size"]):
+        raise RuntimeError(f"invalid replay or state isolation: {replays}, {outputs}")
+    return dict(vllm=vllm.__version__, captures=captures, token_ids=outputs, replays=replays,
+                python_calls=dict(calls), config=cfg)
 
 
 def main():

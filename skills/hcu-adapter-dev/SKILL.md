@@ -397,6 +397,11 @@ eager/graph 与捕获数，双卡显式 DeepEP LL 在两种总控下都保留 AB
 Nightly 的 vLLM 任务复用本次 `vllm-build` 产物，安装前校验提交、树和 wheel 摘要。
 单卡 L2 与 `vllm_parallel_models.json` 中的 TP2 / EP2 分开验收。双卡用例不降级为
 单卡。新增观察任务的失败与缺失结果必须在报告和通知中可见。详见上述 CI 文档。
+`vllm-numerics` 的 CPU 参考使用隐藏设备的独立解释器，固定权重字节和输入，
+按各组自身生成的前缀对照。不要把独立 LightOp 探针命中计入模型调用。
+vLLM 的 Top20+尾部 TV 观察策略与共享 V1 分开报告。保留 V1 超限和原始
+logprob，开关间只对齐共同前缀，不能把 V2 通过解释为 V1 通过。
+`vllm-readiness` 要同时核对真实回放调用、变输入、交换槽位和重复请求。
 
 
 | 你要做的事 | 先读 |

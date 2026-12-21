@@ -310,7 +310,7 @@ def build():
                     ~visible, -float("inf"))
             return logits
 
-        def local_topk(logits, starts, ends, k, *, valid_lengths=None):
+        def local_topk(logits, starts, ends, k, *, valid_lengths=None, prefill=False):
             rows, width = logits.shape
             if not rows or not width:
                 return torch.full((rows, k), -1, dtype=torch.int32, device=logits.device)
@@ -319,6 +319,18 @@ def build():
                 native = select_topk(logits, starts, ends, k, valid_lengths=valid_lengths)
                 if native is not None:
                     return native
+                # Decode logits may span max_model_len even for short contexts.
+                # Only prefill chunks budget for a second full-width score buffer.
+                from hcu_adapter.infra import hcu_env
+                if (hcu_env.custom_ops_enabled() and prefill
+                        and valid_lengths is None and rows >= 2
+                        and k == 512 and 32768 < width < 2**31):
+                    from hcu_adapter.kernels.indexer_prefill_wide_topk_triton import (
+                        select_wide_prefill_topk,
+                    )
+                    wide = torch.empty((rows, k), dtype=torch.int32, device=logits.device)
+                    if select_wide_prefill_topk(logits, starts, ends, wide, bounded=False):
+                        return wide
             if valid_lengths is not None:
                 columns = torch.arange(width, device=logits.device)
                 logits.masked_fill_(columns[None, :] >= valid_lengths[:, None], -float('inf'))
@@ -360,7 +372,8 @@ def build():
                 helper = inner
             return helper
 
-        def _select(logits, starts, ends, out, candidates, block_size, write, *, bounded=False):
+        def _select(logits, starts, ends, out, candidates, block_size, write, *,
+                    bounded=False, prefill=False):
             if candidates is not None:
                 helper = _collaborator(
                     "candidate_select" if write else "candidate_mask")
@@ -393,7 +406,7 @@ def build():
                         "V41 candidate-block selection failed on a non-CUDA "
                         f"tensor; the helper is likely CUDA-only ({error})") from error
             out.copy_(local_topk(logits, starts, ends, out.shape[1],
-                                 valid_lengths=ends if bounded else None))
+                                 valid_lengths=ends if bounded else None, prefill=prefill))
 
         @eager_break_during_capture
         def indexer(hidden_states: torch.Tensor, prefix: str, cache: torch.Tensor,
@@ -474,7 +487,7 @@ def build():
                     _select(logits, chunk.cu_seqlen_ks, chunk.cu_seqlen_ke,
                             selected_out[start:end],
                             None if candidates is None else candidates[start:end],
-                            candidate_block_size, candidate_write)
+                            candidate_block_size, candidate_write, prefill=True)
             if q.is_cuda:
                 if meta.num_decode_tokens:
                     if meta.decode is None:

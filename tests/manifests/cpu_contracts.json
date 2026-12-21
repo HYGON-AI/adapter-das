@@ -197,8 +197,12 @@
   "tests/test_indexpool_top511_gfx936_admission.py",
   "tests/test_moe_config_guard.py",
   "tests/test_ops_cpu.py",
+  "tests/test_tra173_compressor_prefill_cpu.py",
   "tests/test_vllm_expert_gather_bridge.py",
   "tests/test_vllm_ihc_bridge.py",
+  "tests/test_wide_fallback_device.py",
+  "tests/test_wide_prefill_topk_cpu.py",
+  "tests/test_wide_prefill_topk_device.py",
   "tests/vendor/test_flash_attn.py"
  ],
  "gpu": {
@@ -321,6 +325,7 @@
   "tests/kernels/test_shared_act_quant_precision.py": "needs 'triton' (absent from the CPU job)",
   "tests/kernels/test_small_copy_jit_gpu.py": "no card: every test skips without a device",
   "tests/kernels/test_tra114_regressions.py": "needs gfx938 ROCm GPU, triton, and vllm host packages (absent from the CPU job)",
+  "tests/kernels/test_tra173_compressor_prefill_gpu.py": "needs gfx938 ROCm GPU and triton (absent from the CPU job)",
   "tests/kernels/test_int8_scaled_mm_cpp.py": "needs gfx938 and installed hipBLASLt; exercises device algorithms and graph replay",
   "tests/kernels/test_int8_hip_gemm.py": "needs gfx938 HCU device; exercises native HIP INT8 alignment, bounds and launch errors",
   "tests/kernels/test_vllm_grouped_fp8.py": "requires Triton and device execution for FP8 grouped GEMMs and graph replay",

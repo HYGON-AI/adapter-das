@@ -55,5 +55,6 @@ def finish_topk(values, indices, starts, ends, k, width):
     if not _supported_device(values.device.index):
         return None
     out = torch.empty(values.shape, dtype=torch.int32, device=values.device)
-    _indexer_topk_post[(values.shape[0],)](values, indices, starts, ends, out, k, num_warps=4)
+    with torch.cuda.device(values.device):
+        _indexer_topk_post[(values.shape[0],)](values, indices, starts, ends, out, k, num_warps=4)
     return out

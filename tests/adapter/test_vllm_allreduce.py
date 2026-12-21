@@ -556,8 +556,12 @@ def _cpu_hcu_platform(monkeypatch, architecture="gfx936"):
     return bridge.HcuPlatform()
 
 
-@pytest.mark.parametrize("case", ["on", "config", "off", "kill", "child-veto", "batch-invariant", "user-disable"])
-def test_real_platform_config_worker_and_communicator_chain(monkeypatch, provider, tmp_path, case):
+@pytest.mark.parametrize("case,tp", [
+    ("on", 2), ("config", 2), ("off", 2), ("kill", 2), ("child-veto", 2),
+    ("batch-invariant", 2), ("user-disable", 2),
+    ("serve-auto", 2), ("serve-auto", 4), ("serve-auto", 8),
+])
+def test_real_platform_config_worker_and_communicator_chain(monkeypatch, provider, tmp_path, case, tp):
     """Regression: CLI config must reach AITER, not just a direct TP constructor.
 
     Real ParallelConfig, actual GPU worker init function, real global-enable
@@ -592,15 +596,23 @@ def test_real_platform_config_worker_and_communicator_chain(monkeypatch, provide
         with pytest.raises(compat.AllReduceCompatibilityError, match="VLLM_BATCH_INVARIANT"):
             compat.install()
         assert not compat.state().installed
+    elif case == "serve-auto":
+        for name in ("HCU_AITER_AR", "AITER_AR_MAX_SIZE_MB", "VLLM_ROCM_USE_AITER_CUSTOM_AR"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setattr(bridge, "_installed_vllm_version", lambda: "0.33.0+rocm72")
+        monkeypatch.setattr(compat, "_validated_ipc_group", lambda size: size == tp)
+        compat.prepare_serve(_serve_args(tensor_parallel_size=tp))
+        assert ops_module.rocm_aiter_ops.is_custom_all_reduce_enabled()
+        assert "AITER_AR_MAX_SIZE_MB" not in os.environ
     else:
         compat.install()
     platform = _cpu_hcu_platform(monkeypatch)
     monkeypatch.setattr(parallel_module, "current_platform", platform)
     monkeypatch.setattr(cuda_communicator, "current_platform", platform)
     monkeypatch.setattr(quick_all_reduce, "current_platform", platform)
-    parallel = ParallelConfig(tensor_parallel_size=2, distributed_executor_backend="external_launcher",
+    parallel = ParallelConfig(tensor_parallel_size=tp, distributed_executor_backend="mp" if case == "serve-auto" else "external_launcher",
                               disable_custom_all_reduce=case == "user-disable")
-    expected = case in ("on", "config")
+    expected = case in ("on", "config", "serve-auto")
     assert parallel.disable_custom_all_reduce is not expected
     config.parallel_config = parallel
     # Restore the actual module-global enable flag after the real worker mutates it.
@@ -612,11 +624,11 @@ def test_real_platform_config_worker_and_communicator_chain(monkeypatch, provide
 
     class Group:
         def rank(self): return 0
-        def size(self): return 2
+        def size(self): return tp
 
     class CpuPyNccl:
         disabled = False
-        world_size = 2
+        world_size = tp
 
         def __init__(self, group, device):
             boundaries.append("pynccl-native-boundary")
@@ -650,13 +662,15 @@ def test_real_platform_config_worker_and_communicator_chain(monkeypatch, provide
                 return SimpleNamespace(gcnArchName="gfx936")
             metadata.setattr(torch.cuda, "get_device_properties", properties)
             actual.append(CudaCommunicator(Group(), torch.device("cpu"), unique_name="tp:cpu-contract",
-                                          global_ranks=[0, 1], global_world_size=2))
+                                          global_ranks=list(range(tp)), global_world_size=tp))
 
     monkeypatch.setattr(gpu_worker, "ensure_model_parallel_initialized", build_group)
     with set_current_vllm_config(config):
         gpu_worker.init_worker_distributed_environment(config, rank=0, backend="gloo")
     comm, = actual
     assert comm.use_aiter_allreduce is expected
+    if case == "serve-auto":
+        assert comm.world_size == tp and os.environ["AITER_AR_MAX_SIZE_MB"] == "8"
     assert comm.ca_comm is None  # Never widen to the rejected native C++ provider.
     assert metadata_calls == ([0] if expected else [])
     assert (comm.qr_comm is not None) is expected

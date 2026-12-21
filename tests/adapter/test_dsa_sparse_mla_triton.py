@@ -449,34 +449,43 @@ class FixedSplitTest(unittest.TestCase):
         for short, wide in zip(narrow, mixed):
             self.assertTrue(torch.equal(short[0].view(torch.uint8), wide[1].view(torch.uint8)))
 
+    @staticmethod
+    def _specialization_key(kernel):
+        no_spec = set(kernel.options.get("do_not_specialize", ()))
+        no_align = set(kernel.options.get("do_not_specialize_on_alignment", ()))
+        ann = kernel.fn.__annotations__
+        constexpr = kernel.tl.constexpr
+        entries = []
+        for name, val in kernel.args.items():
+            if ann.get(name) is constexpr:
+                entries.append((name, "constexpr", val))
+            elif isinstance(val, int) and not isinstance(val, bool):
+                if name in no_spec:
+                    entries.append((name, "i", None))
+                else:
+                    div16 = None if name in no_align else (val % 16 == 0)
+                    entries.append((name, "i", val == 1, div16))
+        return (kernel.config[0], kernel.config[1], tuple(entries))
+
     def test_transposed_qv_variable_rows_share_specialization_and_bits(self):
         gen = torch.Generator().manual_seed(358)
         signatures = set()
-        for rows, pool in ((1, 17), (7, 65), (16, 128)):
+        for rows, pool, width in ((1, 1, 1), (7, 17, 17), (16, 128, 32)):
             qv = torch.randn(8, rows, 512, generator=gen, dtype=torch.bfloat16).transpose(0, 1)
+            out = torch.empty(8, rows, 512, dtype=qv.dtype).transpose(0, 1)
             self.assertEqual(qv.stride(), (512, rows * 512, 1))
+            self.assertEqual(out.stride(), (512, rows * 512, 1))
             kv = torch.randn(pool, 1, 512, generator=gen, dtype=qv.dtype)
-            table = torch.randint(-1, pool, (rows, 33), generator=gen, dtype=torch.int32)
-            lengths = torch.randint(0, 34, (rows,), generator=gen, dtype=torch.int32)
+            table = torch.randint(-1, pool, (rows, width), generator=gen, dtype=torch.int32)
+            lengths = torch.randint(0, width + 1, (rows,), generator=gen, dtype=torch.int32)
             sink = torch.linspace(-1.0, 2.0, 8)
-            got, got_lse = self.op._launch(qv, kv, table, lengths, 512 ** -0.5, sink=sink)
-            # Simulate Triton's non-constexpr specialization key on runtime strides.
-            key = (
-                self.stage.config[0],
-                self.stage.config[1],
-                tuple(sorted(self.stage.config[2].items())),
-                tuple(
-                    (name, self.stage.args[name] == 1, self.stage.args[name] % 16 == 0)
-                    for name in ("sq", "sh", "sp", "st")
-                ),
-                tuple(
-                    (name, self.merge.args[name] == 1, self.merge.args[name] % 16 == 0)
-                    for name in ("so", "soh")
-                ),
-            )
-            signatures.add(key)
+            got, got_lse = self.op._launch(qv, kv, table, lengths, 512 ** -0.5, sink=sink, out=out)
+            signatures.add((
+                self._specialization_key(self.stage),
+                self._specialization_key(self.merge),
+            ))
             ref, ref_lse = self.op._launch(qv.contiguous(), kv, table, lengths, 512 ** -0.5, sink=sink)
-            self.assertTrue(torch.equal(got.view(torch.int16), ref.view(torch.int16)))
+            self.assertTrue(torch.equal(got.contiguous().view(torch.int16), ref.view(torch.int16)))
             self.assertTrue(torch.equal(got_lse.view(torch.int32), ref_lse.view(torch.int32)))
         self.assertEqual(len(signatures), 1)
 

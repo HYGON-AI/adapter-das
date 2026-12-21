@@ -15,6 +15,9 @@ auto 默认不选，不调用 SGLang provider 探测。`HCU_AITER_AR=1` 的 opt-
 仍受 `HCU_DISABLE_OPS=aiter_ar` 和官方子开关的 veto；OFF 保留官方
 fallback 顺序，不保证纯 RCCL。注册 fused ops、实际 fusion pass、native
 数学、变输入 Graph 与模型须分项取证；见 `docs/frameworks/vllm032-allreduce.md`。
+vLLM 选中 AITER 后，普通 AllReduce 默认上限为 8 MiB，构造通信器时才补
+`AITER_AR_MAX_SIZE_MB`。显式环境变量优先。该值不控制是否启用 AITER，
+也不改变默认 128 MiB staging 和 64 MiB fused 上限。
 
 ## HCU_DISABLE_OPS（快关总闸）
 

@@ -297,6 +297,8 @@ def isolated(monkeypatch):
     monkeypatch.setattr(adapter_registry, "_BOUND", {})
     init = AiterCustomAllreduce.__init__
     gate = ops_module.rocm_aiter_ops.__dict__["is_custom_all_reduce_enabled"]
+    # The selected constructor can supply a previously absent worker default.
+    monkeypatch.setenv("AITER_AR_MAX_SIZE_MB", "8")
     for name in tuple(os.environ):
         if name.startswith("AITER_AR_") or name in (
             "VLLM_ROCM_USE_AITER", "VLLM_ROCM_USE_AITER_CUSTOM_AR", "HCU_AITER_AR", "HCU_DISABLE_OPS"

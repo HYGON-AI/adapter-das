@@ -68,8 +68,13 @@ execute the installed provider's two getter definitions and small-message read
 expression, without importing/booting the provider or claiming constructor,
 native or GPU execution. Config-only non-default support remains unavailable.
 
-Ordinary admission defaults64MiB, staging128MiB, transportIPC, graph registration
-False (copy-in). Explicit provider size/transport/small-message/registration
+For vLLM, ordinary AITER AllReduce defaults to an 8 MiB message limit. The
+selected wrapper supplies this default once in the worker environment at
+construction because the standalone provider would otherwise use 64 MiB.
+Explicit environment settings take precedence. This applies across models and
+does not select a backend by itself. The default staging buffer remains
+128 MiB with IPC transport and graph registration disabled (copy-in).
+Explicit provider size/transport/small-message/registration
 inputs are registered and remain opt-in; fabric requires its public capability.
 They must agree across ranks according to the provider's existing contract.
 The official default staging is128MiB. Ordinary admission is capped by

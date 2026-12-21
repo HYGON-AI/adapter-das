@@ -196,6 +196,10 @@ def _install(*, require_available=False):
             _check_owner_state()
             if not policy.selected:
                 raise AllReduceCompatibilityError("AITER AR dispatch is OFF; use the official fallback chain")
+            # AITER reads ordinary admission from the worker environment at
+            # construction. Its max_size argument controls shared staging instead.
+            # Publish only the registered default, never a config override.
+            os.environ.setdefault("AITER_AR_MAX_SIZE_MB", str(policy_api.DEFAULT_AR_MIB))
             _attempted = True
             try:
                 return original(self, group, device,

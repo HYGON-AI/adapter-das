@@ -15,6 +15,7 @@ from ...infra import kill_switch
 from hcu_adapter.infra import hcu_env
 
 MIB = 1024 * 1024
+DEFAULT_AR_MIB = int(hcu_env.REGISTRY["AITER_AR_MAX_SIZE_MB"]["default"])
 
 
 class AllReduceCompatibilityError(RuntimeError):
@@ -24,7 +25,7 @@ class AllReduceCompatibilityError(RuntimeError):
 @dataclass(frozen=True)
 class Policy:
     selected: bool
-    admission_bytes: int = 64 * MIB
+    admission_bytes: int = DEFAULT_AR_MIB * MIB
     staging_bytes: int = 128 * MIB
     transport: str = "ipc"
     register_graph_buffers: bool = False

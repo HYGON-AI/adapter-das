@@ -22,9 +22,9 @@ on:
             required: false
             default: ''
         lane:
-            description: 'GPU 车道: sglang(默认) / vllm / all'
+            description: '选择常规车道或单独执行 vLLM 扩展验收'
             type: choice
-            options: [sglang, vllm, all]
+            options: [sglang, vllm, all, vllm-comm, vllm-readiness, vllm-observe]
             default: sglang
         full-kernels:
             description: 'kernels 段跑全量（不按 tools/l1_affected.py 的受影响选集）'
@@ -80,6 +80,10 @@ jobs:
 
       - name: Resolve latest upstream sglang tag
         id: sglang_ref
+        # vLLM-only builds do not need the SGLang tag service.
+        if: >-
+          !startsWith(inputs.lane, 'vllm') &&
+          github.event.label.name != 'vllm' && github.event.label.name != 'ci-vllm'
         run: |
           set -euo pipefail
           tag="$(git ls-remote --tags --refs "$SGLANG_REPO_URL" \
@@ -200,8 +204,11 @@ jobs:
     # L0 刻意零依赖（docs/ci.md 设计取舍），用不到卡和镜像，放云端 runner
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      source_commit: ${{ steps.checkout.outputs.commit }}
     steps:
       - name: Checkout PR merge ref
+        id: checkout
         uses: actions/checkout@v4
         with:
           # 与 vllm-l15 验证 job 检出同一个提交：直接取 GitHub 的 PR test-merge ref，
@@ -349,6 +356,13 @@ jobs:
           python3 --version
           python3 -c "import torch; print('torch', torch.__version__, 'devices', torch.cuda.device_count())"
           ls -d /sglang-v0522 /root/sglang-v0522-src /sglang-v0521 /root/sglang-v0521-src 2>/dev/null || true
+
+      - name: Install sglang-runtime packages the image lacks
+        # 新上游 tag 带进来的运行时依赖，基线镜像重打之前由这一步补齐：上游 v1.0.1 起
+        # sglang.srt.utils.common import meteorjson，镜像里没有；2026-12-19 nightly 上游树一上
+        # PYTHONPATH 就倒——L1.5 kernels 段 133 个 error，L2 三个模型全部起不来。只装
+        # sglang-runtime extra 里缺的包；已装的钉成约束，版本不动。
+        run: HCU_ADAPTER_HOST=none python3 tools/ci_runtime_deps.py
 
       # R-17 三绑定（docs/ci.md）：PR 的 l1 与 nightly 的 l15 用同一个上游树锚点。
       # 镜像内有预置树就用镜像（source=image）；没有才 clone（source=clone）。
@@ -512,50 +526,56 @@ jobs:
       - name: Checkout PR merge ref
         uses: actions/checkout@v4
         with:
-          # 与 vllm-l15 验证 job 检出同一个提交：直接取 GitHub 的 PR test-merge ref，
-          # 不在本 job 里现场 merge —— 否则 base/PR 一前进，本地 merge 的 tree 就和
-          # 事件时刻的 merge_commit_sha 对不上，vllm_validation_install.sh 的树校验会失败
-          ref: ${{ github.event.pull_request.merge_commit_sha || (github.event.pull_request.number && format('refs/pull/{0}/merge', github.event.pull_request.number)) || (inputs.pr-number != '' && format('refs/pull/{0}/merge', inputs.pr-number)) || github.sha }}
+          # Test the exact commit staged by build, even if the PR moved.
+          ref: ${{ needs.build.outputs.source_commit }}
           fetch-depth: 1
           # Keep the token out of .git/config so PR code cannot read it.
           persist-credentials: false
+
+      - name: Verify vLLM checkout matches the staged build
+        env:
+          BUILT_TREE: ${{ needs.build.outputs.source_tree }}
+          BUILT_COMMIT: ${{ needs.build.outputs.source_commit }}
+          L0_COMMIT: ${{ needs.l0.outputs.source_commit }}
+        run: |
+          set -euo pipefail
+          [[ "$L0_COMMIT" == "$BUILT_COMMIT" ]] || { echo "L0/build commit mismatch"; exit 1; }
+          [[ "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)" == "$BUILT_COMMIT" ]]
+          [[ "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse 'HEAD^{tree}')" == "$BUILT_TREE" ]]
 
       - name: install whl
         timeout-minutes: 5
         env:
           WHEEL_DIR: ${{ needs.build.outputs.wheel_dir }}
           WHL_MODEL: ${{ needs.build.outputs.whl_model }}
+          BUILT_TREE: ${{ needs.build.outputs.source_tree }}
         run: |
           set -e
           [ -n "$WHEEL_DIR" ] || { echo "::error::build job 没有输出 wheel_dir"; exit 1; }
           ls -l "$WHEEL_DIR"
+          if [ "$WHL_MODEL" = dual ]; then
+            # Use the same byte identity and dependency pin checks as L1.5.
+            bash ci/vllm_validation_install.sh "$WHEEL_DIR" "$BUILT_TREE"
+            exit 0
+          fi
+          [[ "$WHL_MODEL" == single ]] || exit 1
 
           # 以 pip 实际安装位置为准。在 / 下执行、去掉 PYTHONPATH，免得认到源码树里的
           # *.egg-info；sitecustomize 的启动日志也打在 stdout，用 sed 只取 Location 行
           loc() { (cd / && env -u PYTHONPATH python3 -m pip show "$1" 2>/dev/null | sed -n 's/^Location: //p'); }
 
-          if [ "$WHL_MODEL" = single ]; then
-            # release 线：本次只产出 sgl-kernel 一个 dist，而它自带 hcu_adapter/ 与
-            # sitecustomize.py；镜像里预装的 hcu-adapter dist 认领的正是同一批文件。
-            # 不先卸掉会留下一个 RECORD 已失效的 dist：它仍注册 vllm entry-points，
-            # 之后 pip 卸载它还会连带删掉新 wheel 的文件。所以必须先卸后装。
-            HCU_ADAPTER_HOST=none python3 -m pip uninstall -y hcu-adapter \
-              || echo "镜像里没有 hcu-adapter，跳过"
-            HCU_ADAPTER_HOST=none python3 -m pip install --no-deps --force-reinstall \
-              "$WHEEL_DIR"/sgl_kernel-*.whl
-          else
-            # main 线：两个 dist 各自拥有自己的包，force-reinstall 会先按 RECORD 卸旧版
-            HCU_ADAPTER_HOST=none python3 -m pip install --no-deps --force-reinstall \
-              "$WHEEL_DIR"/sgl_kernel-*.whl "$WHEEL_DIR"/hcu_adapter-*.whl
-          fi
+          # release 线：本次只产出 sgl-kernel 一个 dist，而它自带 hcu_adapter/ 与
+          # sitecustomize.py；镜像里预装的 hcu-adapter dist 认领的正是同一批文件。
+          # 不先卸掉会留下一个 RECORD 已失效的 dist：它仍注册 vllm entry-points，
+          # 之后 pip 卸载它还会连带删掉新 wheel 的文件。所以必须先卸后装。
+          HCU_ADAPTER_HOST=none python3 -m pip uninstall -y hcu-adapter \
+            || echo "镜像里没有 hcu-adapter，跳过"
+          HCU_ADAPTER_HOST=none python3 -m pip install --no-deps --force-reinstall \
+            "$WHEEL_DIR"/sgl_kernel-*.whl
 
           purelib="$(loc sgl-kernel)"
           [ -n "$purelib" ] || { echo "::error::装完找不到 sgl-kernel 的安装位置"; exit 1; }
-          if [ "$WHL_MODEL" = dual ]; then
-            [ "$purelib" = "$(loc hcu-adapter)" ] \
-              || { echo "::error::安装位置异常：'$purelib' vs '$(loc hcu-adapter)'"; exit 1; }
-          fi
-          # 两条线都要求这三个模块由本次安装提供（release 线的单 dist 全带）
+          # release 线要求这三个模块由本次安装提供（release 线的单 dist 全带）
           for p in hcu_adapter/__init__.py sgl_kernel/__init__.py sitecustomize.py; do
             [ -f "$purelib/$p" ] || { echo "::error::安装后 $purelib/$p 不存在"; exit 1; }
           done
@@ -569,33 +589,29 @@ jobs:
             ln -s "$purelib/$p" "$GITHUB_WORKSPACE/$p"
           done
 
-          HCU_ADAPTER_HOST=none python3 - "$purelib" "$WHL_MODEL" <<'PY'
+          HCU_ADAPTER_HOST=none python3 - "$purelib" <<'PY'
           import os, sys, importlib.metadata as im
           purelib = os.path.realpath(sys.argv[1])
-          model = sys.argv[2]
           import hcu_adapter, sgl_kernel, sitecustomize
           for m in (hcu_adapter, sgl_kernel, sitecustomize):
               real = os.path.realpath(m.__file__)
               assert real.startswith(purelib + os.sep), f"{m.__name__} -> {real}, not under {purelib}"
               print(f"{m.__name__}: {m.__file__} -> {real}")
           print("sgl-kernel", im.version("sgl-kernel"))
-          if model == "dual":
-              print("hcu-adapter", im.version("hcu-adapter"))
+          # 单 dist 模型下不能再有 hcu-adapter：它和本次的 sgl-kernel 抢同一批文件
+          try:
+              stale = im.version("hcu-adapter")
+          except im.PackageNotFoundError:
+              print("hcu-adapter: absent (correct for release line)")
           else:
-              # 单 dist 模型下不能再有 hcu-adapter：它和本次的 sgl-kernel 抢同一批文件
-              try:
-                  stale = im.version("hcu-adapter")
-              except im.PackageNotFoundError:
-                  print("hcu-adapter: absent (correct for release line)")
-              else:
-                  raise SystemExit(f"hcu-adapter {stale} still installed; it shadows the wheel")
-              # entry-points 必须由 sgl-kernel 这个 dist 提供
-              eps = [e for e in im.entry_points(group="vllm.platform_plugins")
-                     if e.name == "hcu_adapter"]
-              assert eps, "vllm platform plugin entry-point missing after install"
-              owners = {e.dist.name for e in eps if e.dist}
-              assert owners == {"sgl-kernel"}, f"entry-point owners: {owners}"
-              print("entry-point owner: sgl-kernel")
+              raise SystemExit(f"hcu-adapter {stale} still installed; it shadows the wheel")
+          # entry-points 必须由 sgl-kernel 这个 dist 提供
+          eps = [e for e in im.entry_points(group="vllm.platform_plugins")
+                 if e.name == "hcu_adapter"]
+          assert eps, "vllm platform plugin entry-point missing after install"
+          owners = {e.dist.name for e in eps if e.dist}
+          assert owners == {"sgl-kernel"}, f"entry-point owners: {owners}"
+          print("entry-point owner: sgl-kernel")
           PY
 
       - name: vLLM host lane (ci/vllm_host_lane.sh)
@@ -637,5 +653,24 @@ jobs:
       wheel-dir: ${{ needs.build.outputs.wheel_dir }}
       source-tree: ${{ needs.build.outputs.source_tree }}
       source-commit: ${{ needs.build.outputs.source_commit }}
+      l0-commit: ${{ needs.l0.outputs.source_commit }}
+      pip-index-url: ${{ inputs.pip_index_url || vars.PIP_INDEX_URL }}
+      pip-trusted-host: ${{ inputs.pip_trusted_host || vars.PIP_TRUSTED_HOST }}
+
+  vllm-extended:
+    name: vLLM optional validation
+    needs: [image, l0, build]
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      contains(fromJSON('["vllm-comm","vllm-readiness","vllm-observe"]'), inputs.lane)
+    uses: ./.github/workflows/vllm-validation.yml
+    with:
+      image: ${{ needs.image.outputs.image }}
+      ref: ${{ needs.build.outputs.source_commit }}
+      suite: ${{ inputs.lane }}
+      wheel-dir: ${{ needs.build.outputs.wheel_dir }}
+      source-tree: ${{ needs.build.outputs.source_tree }}
+      source-commit: ${{ needs.build.outputs.source_commit }}
+      l0-commit: ${{ needs.l0.outputs.source_commit }}
       pip-index-url: ${{ inputs.pip_index_url || vars.PIP_INDEX_URL }}
       pip-trusted-host: ${{ inputs.pip_trusted_host || vars.PIP_TRUSTED_HOST }}

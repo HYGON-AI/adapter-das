@@ -35,6 +35,8 @@ sglang-runtime = [
     "watchfiles",
     "pyzmq>=25.1.2",
     "orjson",
+    # upstream v1.0.1 reads and writes JSON with meteorjson and no longer declares orjson
+    "meteorjson>=3.13.0,<4",
     "msgspec",
     "setproctitle",
     "psutil",

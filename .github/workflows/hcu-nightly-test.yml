@@ -290,6 +290,12 @@ jobs:
               print("entry-point owner: sgl-kernel")
           PY
 
+      - name: Install sglang-runtime packages the image lacks
+        # 新上游 tag 带进来的运行时依赖，基线镜像重打之前由这一步补齐：上游 v1.0.1 起
+        # sglang.srt.utils.common import meteorjson，镜像里没有；2026-12-19 nightly 上游树一上
+        # PYTHONPATH 就倒——L1.5 kernels 段 133 个 error，L2 三个模型全部起不来。只装
+        # sglang-runtime extra 里缺的包；已装的钉成约束，版本不动。
+        run: HCU_ADAPTER_HOST=none python3 tools/ci_runtime_deps.py
       - name: Fetch upstream sglang tree
         run: |
           up=""
@@ -848,6 +854,12 @@ jobs:
               print("entry-point owner: sgl-kernel")
           PY
 
+      - name: Install sglang-runtime packages the image lacks
+        # 新上游 tag 带进来的运行时依赖，基线镜像重打之前由这一步补齐：上游 v1.0.1 起
+        # sglang.srt.utils.common import meteorjson，镜像里没有；2026-12-19 nightly 上游树一上
+        # PYTHONPATH 就倒——L1.5 kernels 段 133 个 error，L2 三个模型全部起不来。只装
+        # sglang-runtime extra 里缺的包；已装的钉成约束，版本不动。
+        run: HCU_ADAPTER_HOST=none python3 tools/ci_runtime_deps.py
       - name: Fetch upstream sglang tree
         run: |
           up=""

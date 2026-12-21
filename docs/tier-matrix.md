@@ -1,8 +1,18 @@
 # 算子档位矩阵（自动生成，勿手改）
 
-> 生成：`python tools/gen_tier_matrix.py`（最近 2026-12-18）；事实源 = `BACKEND_CATALOG`（hcu_adapter/infra/hcu_config.py）。
+> 生成：`python tools/gen_tier_matrix.py`（最近 2026-12-20）；事实源 = `BACKEND_CATALOG`（hcu_adapter/infra/hcu_config.py）。
 > L0 `impl-naming` 做新鲜度校验改表须随 catalog 同 commit（governance §3b）。
 > 文件命名导航规则见 governance §3b；缺档 = 该行空白——那是实现排期的直接输入。
+
+## sglang_qwen4_parsers
+
+Qwen4 reasoning and tool parsing on legacy SGLang
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| qwen4-compat | candidate Qwen4 auto and delimiter retention |
+
+路由变量：（auto）
 
 ## small_copy
 
@@ -398,13 +408,63 @@ MLA HiCache byte transfers through device pointer tables and pinned host memory
 
 路由变量：（auto）
 
+## dsa_short_topk
+
+Deterministic KPool indexing and logical-order DSA selection
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| ordered | candidate Earlier ties, logical output order |
+
+路由变量：`HCU_DSA_ORDERED_SHORT_TOPK`
+
+## dsa_kpool_topk
+
+Deterministic KPool group selection and token mapping
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| ordered | candidate IEEE-754 bit order, then position |
+
+路由变量：`HCU_DSA_ORDERED_SHORT_TOPK`
+
+## mhc_pre
+
+SGLang TileLang mHC pre with fixed split-K
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| wave64 | candidate TileLang or fixed paths on HIP |
+
+路由变量：`HCU_TILELANG_MHC`
+
+## mhc_post
+
+SGLang TileLang mHC post
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| wave64 | candidate TileLang or fixed paths on HIP |
+
+路由变量：`HCU_TILELANG_MHC`
+
+## hc_split_sinkhorn
+
+SGLang TileLang mHC split and Sinkhorn
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| wave64 | candidate TileLang or fixed paths on HIP |
+
+路由变量：`HCU_TILELANG_MHC`
+
 ## sglang_mla_sparse
 
 SGLang BF16 NoPE sparse MLA interface
 
 | 档位 | 状态 / 备注 |
 |---|---|
-| emu | candidate Default Torch compatibility implemen |
+| emu | candidate Explicit Torch compatibility impleme |
 | dtk | candidate Opt-in H1-64 D512 topk2048-2112 nati |
 
 路由变量：（auto）
@@ -641,11 +701,11 @@ DeepSeek-V3 fused QKV-A GEMM 最小延迟路径 (deepseek_v2 prepare_qkv_latent 
 
 ## triton_pdl
 
-triton 编译期 PDL 指令剥离（行为还原：gfx936 无 griddepcontrol）
+在缺少 griddepcontrol 的 HCU 上关闭 Triton PDL
 
 | 档位 | 状态 / 备注 |
 |---|---|
-| strip | production make_amdgcn 输出剔除 griddepcontrol.* 两行 |
+| strip | production 前端将 grid_dependency_* 降为空操作，make_amd |
 
 路由变量：（auto）
 
@@ -741,6 +801,7 @@ SGLang GDN MTP target verification
 |---|---|
 | triton | production explicit upstream rollback; also aut |
 | aiter | validated vendor verify bridge in gdn_aiter.py |
+| aiter_hip | experimental Opt-in packed H8/HV24 or H16/HV48 BF |
 | auto | production default policy: qualified DTK2610 st |
 
 路由变量：`HCU_LINEAR_ATTN_GDN_VERIFY`

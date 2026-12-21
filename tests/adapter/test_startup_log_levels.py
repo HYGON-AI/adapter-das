@@ -63,6 +63,7 @@ SERVICE_STATE = {
 # PER_PROCESS: activation notice, summaries gated at their call site, failures,
 # refusals, fallbacks and explicit debug probes. Never marked as routine state.
 PER_PROCESS = {
+    "bridges/_sglang/qwen4_tools.py _call Qwen4 stream ended inside an incomplete ",
     "bridges/vllm_sleep.py _sleep HCU sleep retains the policy of already ",
     "_base.py __mro_entries__ HCU adapter: '%s' missing from %s -- sub",
     "bridges/sglang_aiter_ar.py install HCU adapter: aiter custom all-reduce ref",
@@ -90,6 +91,7 @@ PER_PROCESS = {
     "features/dsa/dsa_mqa_logits_emu.py _warn_once msg",
     "features/dsv4/dsv4_silu_fused_quant.py _hcu_silu_fused_quant HCU silu fused-quant route MISS (once): ",
     "features/gdn/gdn_cutedsl_fallback.py install HCU adapter: gdn CuTeDSL fallback skippe",
+    "features/jit/jit_sources.py bind HCU adapter: jit: dropping the nvcc deno",
     "hook_aliases.py install HCU hook alias optimization: native help",
     "hook_aliases.py install HCU hook alias optimization: source chan",
     "hook_aliases.py install HCU hook alias optimization: unsupported",
@@ -107,6 +109,9 @@ PER_PROCESS = {
     "infra/registry.py log_summary HCU adapter runtime: catalog ops on upst",
     "infra/registry.py log_summary HCU adapter runtime: no ops installed (p",
     "infra/tier_policy.py pick [HCU tier] %s: explicit %s is outside th",
+    "infra/triton_pdl.py _install_asm_stripper HCU adapter: no HIPBackend/HCUBackend.ma",
+    "infra/triton_pdl.py _install_frontend_noop HCU adapter: triton TritonSemantic decla",
+    "infra/triton_pdl.py _install_frontend_noop HCU adapter: triton semantic has no Trit",
     "infra/tvmffi_warmup.py install HCU adapter: tvm-ffi dlpack cache still ",
     "infra/watchdog_cold.py install HCU adapter: cold-JIT watchdog floor not",
     "kernels/mhc_aiter.py load_provider AITER TileLang mHC enabled but pre_big_f",

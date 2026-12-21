@@ -136,6 +136,14 @@ def git_stamp(root):
             "dirty": bool(git("status", "--porcelain", "--untracked-files=no"))}
 
 
+def is_below(path, base):
+    try:
+        Path(path).resolve().relative_to(Path(base).resolve())
+    except ValueError:
+        return False
+    return True
+
+
 def preflight(up_tree, adapter_root, binding_manifest, host="adapter", *, device_count=1):
     """Verify source bindings and allocate on every requested HIP device."""
     if type(device_count) is not int or device_count < 1:
@@ -212,10 +220,17 @@ print('L15_RUNTIME ' + json.dumps({
                    for d in devices)
             or [d["index"] for d in devices] != list(range(device_count))):
         raise ValueError("HCU preflight did not verify every requested device")
-    expected_roots = {"sglang": up_tree / "python",
-                      "sgl_kernel": adapter_root, "hcu_adapter": adapter_root}
-    for name, root in expected_roots.items():
-        Path(runtime["origins"][name]).resolve().relative_to(root.resolve())
+    # The nightly jobs link hcu_adapter and sgl_kernel of the checkout to the
+    # installed files before the gates run, so that the gates import the wheel
+    # that was just built: such an origin lies under the link's target, which
+    # is the checkout's package as well.
+    expected_roots = {"sglang": [up_tree / "python"],
+                      "sgl_kernel": [adapter_root, adapter_root / "sgl_kernel"],
+                      "hcu_adapter": [adapter_root, adapter_root / "hcu_adapter"]}
+    for name, roots in expected_roots.items():
+        origin = Path(runtime["origins"][name]).resolve()
+        if not any(is_below(origin, root) for root in roots):
+            raise ValueError(f"{origin!r} is not in the subpath of {roots[0].resolve()!r}")
     # adapter+plugin: the plugin dist itself lives in site-packages by
     # design; its load evidence is asserted in the probe instead of an
     # origin-path check.

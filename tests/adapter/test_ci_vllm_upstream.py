@@ -21,6 +21,93 @@ class UpstreamGateTests(unittest.TestCase):
                 "cases": [{"id": "norm", "nodeids": ["tests/kernels/test_x.py::test_x[a]"],
                            "timeout": 60, "mode": "observe"}]}
 
+    def test_family_manifest_and_isolated_fallbacks(self):
+        data = gate.validate_manifest(json.loads(gate.DEFAULT_MANIFEST.read_text()))
+        key = "VLLM_HCU_USE_CUSTOM_OPS"
+        env = {key: "1", "HIP_VISIBLE_DEVICES": "0"}
+        runs = {c["id"]: (c, e) for c, e in gate.trials(data["cases"], env)}
+        for name in ("mla-gather", "moe-routing", "quantization-fp8"):
+            base, normal = runs[name]
+            fallback, off = runs[name + "-fallback"]
+            self.assertNotIn(key, normal)
+            self.assertEqual(off, {**env, key: "0"})
+            self.assertEqual(base["nodeids"], fallback["nodeids"])
+            self.assertEqual(base["mode"], fallback["mode"])
+        for name in ("dense-hnd", "mamba-state"):
+            self.assertEqual(runs[name][1][key], "1")
+        self.assertEqual(env[key], "1")
+
+    def test_invalid_or_colliding_fallbacks(self):
+        data = self.manifest()
+        case = data["cases"][0]
+        case["check_fallback"] = "false"
+        with self.assertRaises(gate.GateError):
+            gate.validate_manifest(data)
+        case["check_fallback"] = True
+        data["cases"].append(dict(case, id="norm-fallback",
+                                  nodeids=["tests/kernels/test_x.py::test_x[b]"]))
+        for cases in (data["cases"], data["cases"][::-1]):
+            with self.assertRaises(gate.GateError):
+                gate.validate_manifest(dict(data, cases=cases))
+
+    def test_fallback_failure_keeps_separate_artifacts_and_obeys_mode(self):
+        data = self.manifest()
+        case = data["cases"][0]
+        case["check_fallback"] = True
+        node = case["nodeids"][0]
+
+        def execute(command, view, env, log, timeout):
+            report = next(a.split("=", 1)[1] for a in command if a.startswith("--hcu-report="))
+            outcome = "SKIP" if env.get("VLLM_HCU_USE_CUSTOM_OPS") == "0" else "PASS"
+            gate.write_json(report, {"collected": [node], "results": {node: outcome}})
+            return 0
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(gate, "check_sources"), \
+                patch.object(Path, "symlink_to"), patch.object(gate, "execute", execute), \
+                patch.object(gate, "runtime_inventory", return_value={"core_origin": "test"}):
+            output = Path(temp)
+            for mode, expected in [("observe", 0), ("blocking", 1)]:
+                case["mode"] = mode
+                self.assertEqual(gate.run(data, output, output), expected)
+                report = json.loads((output / "summary.json").read_text())
+                self.assertEqual(report["items"], {"norm": "PASS", "norm-fallback": "FAIL"})
+                self.assertEqual(report["verdict"], "FAIL")
+
+    def test_master_switch_precedes_forced_provider(self):
+        # Probe admission in clean CPU processes; a disabled provider must
+        # return before even inspecting the optional Core module.
+        script = """
+from hcu_adapter.bridges import vllm_input_quant_lightop as quant
+class Probe:
+    @property
+    def QuantFP8(self):
+        raise RuntimeError("provider inspected")
+try:
+    assert not quant.install(Probe())
+except ValueError as exc:
+    assert "VLLM_HCU_USE_CUSTOM_OPS" in str(exc)
+    print("invalid")
+except RuntimeError as exc:
+    assert str(exc) == "provider inspected"
+    print("admitted")
+else:
+    print("fallback")
+"""
+        for master, child, expected in [(None, "1", "admitted"), ("1", "1", "admitted"),
+                                        ("0", "1", "fallback"), ("1", "0", "fallback"),
+                                        ("invalid", "1", "invalid")]:
+            env = dict(os.environ, HCU_ADAPTER_HOST="none", HCU_LIGHTOP_PER_TOKEN_FP8=child,
+                       HIP_VISIBLE_DEVICES="", CUDA_VISIBLE_DEVICES="")
+            env.pop("HCU_CONFIG", None)
+            env.pop("VLLM_HCU_USE_CUSTOM_OPS", None)
+            if master is not None:
+                env["VLLM_HCU_USE_CUSTOM_OPS"] = master
+            with self.subTest(master=master, child=child):
+                result = subprocess.run([sys.executable, "-c", script], cwd=gate.ROOT,
+                                        env=env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip().splitlines()[-1], expected)
+
     def test_manifest_requires_safe_bound_unique_nodeids(self):
         gate.validate_manifest(self.manifest())
         for path in ("../test_x.py", "/test_x.py", "tests/../test_x.py"):

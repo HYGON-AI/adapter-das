@@ -103,12 +103,24 @@ _PATCHES = (
 # Host-side TensorMatcher hardcodes the CUDA dldevice enum; on ROCm the
 # runtime hands it kDLROCM tensors and match fails ("Device value [rocm:N]
 # not in the allowed options: [cuda]"). Same site upstream already runs the
-# kDLGPU = kDLROCM indirection for this exact reason (utils.cuh). Six
-# identical sites (3x concat_mla_k + 3x concat_mla_absorb_q); replace them
-# wholesale -- counting occurrences, not first-match-only, so a partially
+# kDLGPU = kDLROCM indirection for this exact reason (utils.cuh). Replace the
+# sites wholesale -- counting occurrences, not first-match-only, so a partially
 # patched file (e.g. a previous install raced) converges to fully patched.
+#
+# anchor-baseline(①): how the option is spelled -- v0.5.21..v1.0.0: a template
+# argument, `.with_device<kDLCUDA>(device)`, six sites (3x concat_mla_k + 3x
+# concat_mla_absorb_q); v1.0.1: an option on the symbolic device,
+# `device.set_options<kDLCUDA>();`, two sites, followed by `.with_device(device)`.
+# Each form becomes kDLROCM. Neither form in the file = raise (an unpatched
+# matcher would reject HCU tensors at run time, silently here).
 _DLDEVICE_NEEDLE = "        .with_device<kDLCUDA>(device)"
 _DLDEVICE_REPL = "        .with_device<kDLROCM>(device)"
+_DLDEVICE_NEEDLE_V101 = "device.set_options<kDLCUDA>();"
+_DLDEVICE_REPL_V101 = "device.set_options<kDLROCM>();"
+_DLDEVICE_FORMS = (
+    (_DLDEVICE_NEEDLE, _DLDEVICE_REPL),
+    (_DLDEVICE_NEEDLE_V101, _DLDEVICE_REPL_V101),
+)
 
 
 _Q_KERNEL_NEEDLE = "template <bool kUsePDL>\n__global__ void concat_mla_absorb_q_kernel("
@@ -187,6 +199,40 @@ _NATIVE_Q_LAUNCH = """    const bool native_layout = !kUsePDL &&
     }
 """
 
+# anchor-baseline(①): absorb-Q launcher -- v0.5.21..v1.0.0: strides are symbolic
+# sizes S0_a..S1_out and the launch names block_size; v1.0.1: strides are read
+# off the tensors (a.stride(0), ...) and the launch spells
+# kNumWarpsPerBlock * 32. The device kernel is byte-identical across the two, so
+# the native kernel is spliced once and only the launcher insert differs. The
+# launch needle keeps its .enable_pdl line: the k-rope launcher next to it spells
+# the same LaunchKernel call without it.
+_Q_LAUNCH_NEEDLE_V101 = (
+    "    LaunchKernel(grid_size, kNumWarpsPerBlock * 32, device.unwrap())\n"
+    "        .enable_pdl(kUsePDL)("
+)
+_NATIVE_Q_LAUNCH_V101 = """    const bool native_layout = !kUsePDL &&
+        a.stride(0) % kBf16PerVec == 0 && a.stride(1) % kBf16PerVec == 0 &&
+        b.stride(0) % kBf16PerVec == 0 && b.stride(1) % kBf16PerVec == 0 &&
+        out.stride(0) % kBf16PerVec == 0 && out.stride(1) % kBf16PerVec == 0 &&
+        reinterpret_cast<uintptr_t>(a.data_ptr()) % 16 == 0 &&
+        reinterpret_cast<uintptr_t>(b.data_ptr()) % 16 == 0 &&
+        reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0;
+    if (native_layout) {
+      LaunchKernel(div_ceil(num_items, kRowsPerBlock), kThreads, device.unwrap())(
+          concat_mla_absorb_q_hcu_kernel<kUsePDL>,
+          static_cast<const bf16_t*>(a.data_ptr()),
+          static_cast<const bf16_t*>(b.data_ptr()),
+          static_cast<bf16_t*>(out.data_ptr()),
+          num_items, dim_1, a.stride(0), a.stride(1),
+          b.stride(0), b.stride(1), out.stride(0), out.stride(1));
+      return;
+    }
+"""
+_Q_LAUNCHES = (
+    (_Q_LAUNCH_NEEDLE, _NATIVE_Q_LAUNCH),
+    (_Q_LAUNCH_NEEDLE_V101, _NATIVE_Q_LAUNCH_V101),
+)
+
 
 def _apply(root, register):
     """Transform adapter-owned staging files; never pass a community root."""
@@ -204,16 +250,28 @@ def _apply(root, register):
             )
         text = text.replace(needle, repl)
         registered.append(needle)
-    n_dev = text.count(_DLDEVICE_NEEDLE)
-    if n_dev:
-        text = text.replace(_DLDEVICE_NEEDLE, _DLDEVICE_REPL)
-        registered.extend([_DLDEVICE_NEEDLE] * n_dev)
+    n_dev = 0
+    for needle, repl in _DLDEVICE_FORMS:
+        n = text.count(needle)
+        text = text.replace(needle, repl)
+        n_dev += n + text.count(repl)
+        registered.extend([needle] * n)
+    if not n_dev:
+        raise RuntimeError(
+            f"jit_concat_mla: TensorMatcher device option not found in {_RELPATH} -- "
+            "upstream changed; re-derive (governance §3)"
+        )
     if _NATIVE_Q_KERNEL not in text:
-        if text.count(_Q_KERNEL_NEEDLE) != 1 or text.count(_Q_LAUNCH_NEEDLE) != 1:
-            raise RuntimeError("jit_concat_mla: absorb Q kernel or launch contract changed")
+        if text.count(_Q_KERNEL_NEEDLE) != 1:
+            raise RuntimeError("jit_concat_mla: absorb Q kernel contract changed")
+        armed = [(needle, snippet) for needle, snippet in _Q_LAUNCHES if needle in text]
+        if not armed or any(text.count(needle) != 1 for needle, _ in armed):
+            raise RuntimeError("jit_concat_mla: absorb Q launch contract changed")
+        for index, (needle, snippet) in enumerate(armed):
+            text = text.replace(needle, snippet + needle)
+            registered.append(needle)
         text = text.replace(_Q_KERNEL_NEEDLE, _NATIVE_Q_KERNEL + _Q_KERNEL_NEEDLE)
-        text = text.replace(_Q_LAUNCH_NEEDLE, _NATIVE_Q_LAUNCH + _Q_LAUNCH_NEEDLE)
-        registered.extend((_Q_KERNEL_NEEDLE, _Q_LAUNCH_NEEDLE))
+        registered.append(_Q_KERNEL_NEEDLE)
     from hcu_adapter.infra.atomic_io import atomic_write
 
     applied = len(registered)

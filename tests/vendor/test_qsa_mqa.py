@@ -1,8 +1,23 @@
+from unittest.mock import Mock
+
 import pytest
 import torch
 
 
 requires_hcu = pytest.mark.skipif(not torch.cuda.is_available(), reason="HCU required")
+
+
+def check_mqa_route(monkeypatch, mqa, name):
+    from hcu_adapter.kernels import qsa_mqa_boltops
+
+    arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
+    if arch == "gfx936":
+        monkeypatch.setattr(mqa, name, lambda *_a, **_k: pytest.fail("vendor route used Torch reference"))
+        return None
+    monkeypatch.setattr(qsa_mqa_boltops, "_kernels", lambda: pytest.fail("unexpected vendor lookup"))
+    fallback = Mock(wraps=getattr(mqa, name))
+    monkeypatch.setattr(mqa, name, fallback)
+    return fallback
 
 
 def assert_logits(actual, expected):
@@ -28,8 +43,10 @@ def test_public_qsa_prefill_vendor_matches_ragged_reference(rows, keys, monkeypa
     starts = torch.arange(rows, device="cuda", dtype=torch.int32) % 11
     ends = (starts + 1 + torch.arange(rows, device="cuda") * 79).clamp_max(keys).int()
     expected = mqa.torch_qsa_mqa_prefill(q, k, starts, ends, 7.25)
-    monkeypatch.setattr(mqa, "torch_qsa_mqa_prefill", lambda *_a, **_k: pytest.fail("vendor route used Torch reference"))
+    fallback = check_mqa_route(monkeypatch, mqa, "torch_qsa_mqa_prefill")
     actual = qsa_indexer.qsa_mqa_prefill(q, k, starts, ends, 7.25)
+    if fallback is not None:
+        fallback.assert_called_once()
     assert_logits(actual, expected)
 
 
@@ -48,10 +65,12 @@ def test_public_qsa_decode_vendor_graph_uses_live_data(batch, length, monkeypatc
     lengths = torch.linspace(1, length, batch, device="cuda").int()
     lengths[-1] = length
     reference = mqa.torch_qsa_mqa_decode
-    monkeypatch.setattr(mqa, "torch_qsa_mqa_decode", lambda *_a, **_k: pytest.fail("vendor route used Torch reference"))
+    fallback = check_mqa_route(monkeypatch, mqa, "torch_qsa_mqa_decode")
     call = lambda: qsa_indexer.qsa_mqa_decode(q, k, table, lengths, length, 9.75, min_scored_len=512)
     for _ in range(3):
         call()
+    if fallback is not None:
+        assert fallback.call_count == 3
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         output = call()

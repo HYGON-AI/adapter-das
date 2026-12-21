@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 """CPU routing contracts for automatic GDN AITER verify selection."""
+import ast
 import inspect
 import math
 import os
@@ -53,13 +54,13 @@ lower_bound=None, disable_state_update=False, intermediate_states_buffer=None,
 intermediate_state_indices=None, cache_steps=None, retrieve_parent_token=None"""
 
 
-def faces(extra=""):
+def faces(extra="", *, vendor_extra=""):
     ns = {"calls": [], "error": None, "__name__": "cpu_gdn_face"}
     exec("def face(" + PARAMETERS + extra + "):\n"
          " calls.append(('upstream', dict(locals())))\n"
          " return 'upstream'\n", ns)
     vendor = {"calls": ns["calls"], "error": None, "__name__": "cpu_aiter_face"}
-    exec("def vendor(" + PARAMETERS + "):\n"
+    exec("def vendor(" + PARAMETERS + vendor_extra + "):\n"
          " calls.append(('aiter', dict(locals())))\n"
          " if error is not None: raise error\n"
          " return 'aiter'\n", vendor)
@@ -116,6 +117,74 @@ def test_unsupported_contract_keeps_upstream(change):
     p.update(change)
     assert fn(**p) == "upstream"
     assert [x[0] for x in ns["calls"]] == ["upstream"]
+
+
+_V101_EXTRA = (", round_beta_to_input_dtype=False, u_states_buffer=None,"
+               " k_states_buffer=None, g_states_buffer=None")
+_V101_FEATURES = ("round_beta_to_input_dtype", "u_states_buffer",
+                  "k_states_buffer", "g_states_buffer")
+
+
+# sglang v1.0.1 adds an input-dtype beta rounding and the lossless verify
+# tuple ring (nightly 50525379004: the explicit aiter policy refused to
+# install, 88 errors in test_gdn_verify_aiter.py). The AITER kernel
+# implements neither: at their defaults the vendor serves the call, and a
+# caller that asks for one keeps the upstream kernel.
+@pytest.mark.parametrize("feature, value", [
+    ("round_beta_to_input_dtype", True),
+    ("u_states_buffer", TensorMetadata((16, 4, 24, 128))),
+    ("k_states_buffer", TensorMetadata((16, 4, 24, 128))),
+    ("g_states_buffer", TensorMetadata((16, 4, 24))),
+])
+def test_v1_0_1_optional_features_keep_upstream(feature, value):
+    ns, vendor = faces(_V101_EXTRA)
+    fn = bridge._bind_target_verify_aiter(ns["face"], vendor["vendor"], TORCH)
+    p = inputs()
+    p[feature] = value
+    assert fn(**p) == "upstream"
+    assert [x[0] for x in ns["calls"]] == ["upstream"]
+
+
+def test_v1_0_1_defaults_take_the_vendor_and_forward_nothing_new():
+    ns, vendor = faces(_V101_EXTRA)
+    fn = bridge._bind_target_verify_aiter(ns["face"], vendor["vendor"], TORCH)
+    assert fn(**inputs()) == "aiter"
+    call = ns["calls"][-1][1]
+    assert not any(name in call for name in _V101_FEATURES)
+
+
+_PARAMETER_NAMES = tuple(
+    name.split("=")[0].strip()
+    for name in PARAMETERS.replace("\n", " ").split(",") if name.strip()
+)
+
+
+@pytest.mark.skipif(not os.environ.get("HCU_TEST_SGLANG_TREE"),
+                    reason="set HCU_TEST_SGLANG_TREE to a checkout of an upstream tag")
+def test_the_real_tree_verify_face_is_fully_reviewed():
+    """The verify face of HCU_TEST_SGLANG_TREE binds without an 'unreviewed
+    parameter' refusal and serves the default contract."""
+    path = (Path(os.environ["HCU_TEST_SGLANG_TREE"]) / "python/sglang/kernels/ops"
+            / "attention/linear/fused_sigmoid_gating_recurrent.py")
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    function = next(node for node in ast.walk(tree)
+                    if isinstance(node, ast.FunctionDef)
+                    and node.name == "fused_sigmoid_gating_delta_rule_update")
+    arguments = function.args
+    names = [arg.arg for arg in arguments.args]
+    assert names[:len(_PARAMETER_NAMES)] == list(_PARAMETER_NAMES)
+    assert not arguments.kwonlyargs
+    first_default = len(names) - len(arguments.defaults)
+    extra = "".join(
+        ", %s=%s" % (arg.arg, ast.unparse(default))
+        for arg, default in zip(
+            arguments.args[len(_PARAMETER_NAMES):],
+            arguments.defaults[len(_PARAMETER_NAMES) - first_default:],
+        )
+    )
+    ns, vendor = faces(extra)
+    fn = bridge._bind_target_verify_aiter(ns["face"], vendor["vendor"], TORCH)
+    assert fn(**inputs()) == "aiter"
 
 
 def test_provider_failure_is_not_retried_after_possible_write():
@@ -387,7 +456,7 @@ def test_auto_policy_registered_as_default_with_explicit_rollback():
     from hcu_adapter.infra.hcu_config import BACKEND_CATALOG
     assert hcu_env.REGISTRY["HCU_LINEAR_ATTN_GDN_VERIFY"]["default"] == "auto"
     assert set(BACKEND_CATALOG["linear_attn_gdn_verify"]["backends"]) == {
-        "auto", "triton", "aiter",
+        "auto", "triton", "aiter", "aiter_hip",
     }
 
 
@@ -446,3 +515,93 @@ def test_auto_batch_size_does_not_limit_valid_contract(arch, n):
                  "retrieve_parent_token"):
         assert forwarded[name] is p[name]
     assert probes == ([0] if n else [])
+
+def hip_inputs(n=4):
+    p = auto_inputs()
+    tokens = n * 4
+    qkv_strides = (tokens * 10240, 10240, 128, 1)
+    p.update(
+        q=TensorMetadata((1, tokens, 16, 128), strides=qkv_strides),
+        k=TensorMetadata((1, tokens, 16, 128), strides=qkv_strides),
+        v=TensorMetadata((1, tokens, 48, 128), strides=qkv_strides),
+        a=TensorMetadata((tokens, 48), strides=(96, 1)),
+        b=TensorMetadata((tokens, 48), strides=(96, 1)),
+        A_log=TensorMetadata((48,), "fp32"),
+        dt_bias=TensorMetadata((48,)),
+        initial_state_source=TensorMetadata((n + 3, 48, 128, 128), "fp32"),
+        initial_state_indices=TensorMetadata((n,), "i32"),
+        cu_seqlens=TensorMetadata((n + 1,), "i32"),
+        intermediate_states_buffer=TensorMetadata((n + 3, 4, 48, 128, 128), "fp32"),
+        intermediate_state_indices=TensorMetadata((n,), "i32"),
+        retrieve_parent_token=TensorMetadata((n, 4), "i32"),
+    )
+    return p
+
+
+@pytest.mark.parametrize("n", [1, 24, 48, 512])
+@pytest.mark.parametrize("arch", ["gfx936:sramecc+:xnack-", "gfx938:sramecc+:xnack-"])
+def test_hip_verify_uses_native_with_packed_tp1_metadata(n, arch):
+    ns, vendor = faces()
+    torch, probes = auto_torch(arch)
+    fn = ns["face"]
+    signature = inspect.signature(fn)
+    routed = bridge._bind_target_verify_aiter(fn, vendor["vendor"], torch, policy="aiter_hip")
+    assert routed is fn
+    assert inspect.signature(fn) == signature
+    p = hip_inputs(n)
+    assert fn(**p) == "aiter"
+    assert probes == [0]
+    backend, forwarded = ns["calls"][-1]
+    assert backend == "aiter"
+    for name in ("q", "k", "v", "a", "initial_state_source", "intermediate_states_buffer"):
+        assert forwarded[name] is p[name]
+    assert forwarded["b"].is_contiguous()
+
+
+@pytest.mark.parametrize("arch", ["gfx942", "gfx9380"])
+def test_hip_verify_other_arch_keeps_upstream(arch):
+    ns, vendor = faces()
+    torch, probes = auto_torch(arch)
+    fn = bridge._bind_target_verify_aiter(ns["face"], vendor["vendor"], torch, policy="aiter_hip")
+    assert fn(**hip_inputs()) == "upstream"
+    assert probes == [0]
+    assert [backend for backend, _ in ns["calls"]] == ["upstream"]
+
+
+@pytest.mark.parametrize("change", [
+    {"disable_state_update": False},
+    {"cache_ring": True},
+    {"cache_replayssm_inputs": True},
+    {"a": TensorMetadata((16, 48), strides=(96, 2))},
+    {"a": TensorMetadata((16, 48), strides=(47, 1))},
+    {"a": TensorMetadata((8, 96))},
+])
+def test_hip_verify_invalid_contract_keeps_upstream_without_gpu_probe(change):
+    replay = ", cache_replayssm_inputs=False"
+    ns, vendor = faces(", cache_ring=False" + replay, vendor_extra=replay)
+    torch, probes = auto_torch("gfx938")
+    fn = bridge._bind_target_verify_aiter(ns["face"], vendor["vendor"], torch, policy="aiter_hip")
+    p = hip_inputs()
+    p.update(change)
+    assert fn(**p) == "upstream"
+    assert not probes
+    assert [backend for backend, _ in ns["calls"]] == ["upstream"]
+
+
+@pytest.mark.parametrize("arch", ["gfx936", "gfx938"])
+def test_hip_verify_uses_native_with_packed_tp2_metadata(arch):
+    ns, vendor = faces()
+    torch, probes = auto_torch(arch)
+    fn = bridge._bind_target_verify_aiter(ns["face"], vendor["vendor"], torch, policy="aiter_hip")
+    assert fn(**auto_inputs()) == "aiter"
+    assert probes == [0]
+
+
+def test_hip_verify_leaves_unqualified_head_pair_on_upstream():
+    ns, vendor = faces()
+    torch, probes = auto_torch("gfx938")
+    fn = bridge._bind_target_verify_aiter(ns["face"], vendor["vendor"], torch, policy="aiter_hip")
+    p = hip_inputs()
+    p["q"] = p["k"] = TensorMetadata((1, 16, 8, 128))
+    assert fn(**p) == "upstream"
+    assert not probes

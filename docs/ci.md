@@ -524,6 +524,13 @@ gfx936/20261016 镜像 + dtk26.04.1 的 HSA 栈上无法完整跑完（楔死非
   `/ci_public/adapter-das/cache/node/`，之后的 run 直接拷贝；下载带断点续传，PR 车道该
   步骤上限 15 分钟。2026-12-04 的 `47281360878`、`47285763114` 就死在原来的 5 分钟上限上，
   没跑到测试。
+- **运行时依赖**：PR L1 与 nightly 的 L1.5、L2 作业装完 wheel 后跑 `tools/ci_runtime_deps.py`
+  （`tests/adapter/test_ci_runtime_deps.py` 钉住）。上游换到新 tag 后，基线镜像可能缺它新声明的
+  依赖：上游 v1.0.1 起 `sglang.srt.utils.common` import `meteorjson`，2026-12-19 的 nightly
+  `50525379004` 上游树一上 PYTHONPATH 就倒——L1.5 kernels 段 133 个 error，L2 三个模型全部
+  起不来，被测的东西一行没跑。只装根 `pyproject.toml` 里 `sglang-runtime` extra 缺的包；已装的
+  按 `pip freeze` 钉成约束，版本不动。新依赖先进这个 extra（根与 `packaging/hcu-adapter/` 的
+  两个 pyproject 同笔），镜像重打带上之后这一步自然无事可做。
 - **全量在哪**：nightly 每晚全量；PR 需要全量用 `workflow_dispatch` 勾 `full-kernels`。
 
 ### FP8 Linear graph 捕获超时（2026-11-12）

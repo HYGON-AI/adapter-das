@@ -14,16 +14,23 @@ contracts. All transfers are index-based gather/scatter over whole token rows:
     *_lf_pf / *_pf_lf / *_ph_lf : layout bridges between layer-first and
                 page-first buffers; layer rows are strided by the given
                 layout_dim, page/head layouts by page_size / head_num.
-    *direct   : src/dst are per-layer tensor lists (or lists of raw pointer
-                ints) so H2D/D2D can be issued without materializing the
-                all-layer view.
+    *direct   : the host's "direct" io backend. Its indices live on the host
+                (the L2 transfer engine supplies CPU indices even for a device
+                pool) and rows move between a device pool and a host pool:
+                transfer_kv_direct is layer-first on both sides, one index
+                list per side; *_lf_pf takes the per-layer device rows of
+                every layer into the one page-first host buffer
+                (num_pages, num_layers, page_size, ...); *_pf_lf brings one
+                layer of that buffer back to its device rows. An index names a
+                token slot; page_size consecutive slots make a page.
 
 The MLA entrypoints use native AOT operators (compiled into sgl_kernel.native_ops
 from upstream kvcacheio/transfer.cu or provided by a vendor sgl_kernel build)
 and require int64 GPU indices, registered host buffers, and GPU pointer tables
 for all-layer transfers. Other pure-torch entrypoints below retain their
 existing compatibility paths.
-_indices are int32/int64 device tensors of flat token-slot ids; transfers are
+_indices are int32/int64 tensors of flat token-slot ids, on the device of the
+rows they select (on the host for the *direct entrypoints); transfers are
 exact copies (no dtype conversion; item_size is accepted for API parity).
 """
 
@@ -67,9 +74,20 @@ __all__ = [
 ]
 
 
+def _row_ids(indices: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Flat token-slot ids as int64 on ``device``, whichever device they were handed on."""
+    return indices.to(device=device, dtype=torch.long)
+
+
 def _row_index(t: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
     """Rows of a (N, D) or (N, ...) buffer selected by flat token ids."""
-    return t.index_select(0, indices.to(torch.long))
+    return t.index_select(0, _row_ids(indices, t.device))
+
+
+def _page_and_offset(indices: torch.Tensor, page_size: int):
+    """(page, offset in page) of flat token-slot ids, as int64 on the ids' device."""
+    slots = indices.to(torch.long)
+    return slots.div(page_size, rounding_mode="floor"), slots.remainder(page_size)
 
 
 _HIP_HOST_GET_DEV_PTR = None  # None until resolved; False when unavailable
@@ -268,10 +286,15 @@ def transfer_kv_direct(
     dst_indices: torch.Tensor,
     page_size: int,
 ):
-    src_i = src_indices.to(torch.long)
-    dst_i = dst_indices.to(torch.long)
+    """Layer-first on both sides: ``dst[dst_indices] = src[src_indices]``, one list per side.
+
+    Rows are gathered where they are and written where they go, so either side
+    can be the host pool; the copy that crosses is the only synchronisation.
+    """
     for src, dst in zip(src_layers, dst_layers):
-        dst[dst_i] = _row_index(src, src_i).to(dst.dtype)
+        dst[_row_ids(dst_indices, dst.device)] = _row_index(src, src_indices).to(
+            device=dst.device, dtype=dst.dtype
+        )
 
 
 def transfer_embedding_ranges_direct(
@@ -293,7 +316,14 @@ def transfer_kv_per_layer_direct_pf_lf(
     layer_id: int,
     page_size: int,
 ):
-    transfer_kv_direct(src_ptrs, dst_ptrs, src_indices, dst_indices, page_size)
+    """One layer of the page-first buffer ``src_ptrs[0]`` into the device rows ``dst_ptrs[0]``."""
+    (src,) = src_ptrs
+    (dst,) = dst_ptrs
+    pages, offsets = _page_and_offset(src_indices, page_size)
+    rows = src[pages, layer_id, offsets]
+    dst[_row_ids(dst_indices, dst.device)] = rows.to(
+        device=dst.device, dtype=dst.dtype
+    ).reshape((rows.shape[0],) + tuple(dst.shape[1:]))
 
 
 def transfer_kv_all_layer_direct_lf_pf(
@@ -303,7 +333,19 @@ def transfer_kv_all_layer_direct_lf_pf(
     dst_indices: torch.Tensor,
     page_size: int,
 ):
-    transfer_kv_direct(src_ptrs, dst_ptrs, src_indices, dst_indices, page_size)
+    """The device rows of every layer (``src_ptrs``) into the one page-first buffer ``dst_ptrs[0]``.
+
+    ``dst_ptrs[0]`` is (num_pages, num_layers, page_size, ...); the slot each
+    dst index names gives its page and its place in it. A device row may carry
+    fewer leading axes than a page of the host buffer (it is reshaped to it).
+    """
+    (dst,) = dst_ptrs
+    pages, offsets = _page_and_offset(dst_indices, page_size)
+    page_shape = (pages.numel(),) + tuple(dst.shape[3:])
+    for layer, src in enumerate(src_ptrs):
+        dst[pages, layer, offsets] = _row_index(src, src_indices).to(
+            device=dst.device, dtype=dst.dtype
+        ).reshape(page_shape)
 
 
 def _default_mla_block_quota() -> int:

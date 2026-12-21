@@ -246,3 +246,57 @@ def test_gemma_triton_weight_bias(gemma):
     y = fn(x, w)
     ref = _rms_ref(x.float(), w.float(), 1e-6, gemma)
     torch.testing.assert_close(y.float(), ref, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("gemma", [False, True])
+@pytest.mark.parametrize("invalid", [
+    "residual_dtype", "weight_dtype", "residual_device", "weight_device",
+    "weight_stride", "weight_length", None,
+])
+def test_lightop_fused_add_contract_cpu(monkeypatch, invalid, gemma):
+    from unittest.mock import MagicMock, Mock
+
+    from sgl_kernel import layernorm
+
+    vendor = (Mock(), Mock())
+    kernel = MagicMock()
+    monkeypatch.setattr(layernorm, "_FUSED_ADD_IMPL", "lightop")
+    monkeypatch.setattr(layernorm, "_LIGHTOP_FUSED_ADD", vendor)
+    monkeypatch.setattr(layernorm, "HAS_TRITON", True)
+    monkeypatch.setattr(layernorm, "_fused_add_rmsnorm_kernel", kernel, raising=False)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+    x = torch.ones(2, 8, dtype=torch.bfloat16)
+    residual = torch.ones_like(x)
+    weight = torch.arange(8, dtype=x.dtype)
+    if invalid == "weight_stride":
+        weight = torch.arange(16, dtype=x.dtype)[::2]
+    elif invalid == "weight_length":
+        weight = weight[:-1]
+    elif invalid == "weight_dtype":
+        weight = weight.half()
+    elif invalid == "residual_dtype":
+        residual = residual.half()
+    elif invalid == "weight_device":
+        weight = weight.to("meta")
+    elif invalid == "residual_device":
+        residual = residual.to("meta")
+
+    fn = layernorm.gemma_fused_add_rmsnorm if gemma else layernorm.fused_add_rmsnorm
+    if invalid:
+        monkeypatch.setenv("HCU_FUSED_ADD_RMS_IMPL", "lightop")
+        with pytest.raises(RuntimeError, match="explicit tier 'lightop'"):
+            fn(x, residual, weight)
+    monkeypatch.delenv("HCU_FUSED_ADD_RMS_IMPL", raising=False)
+    if invalid in ("weight_length", "residual_device", "weight_device"):
+        with pytest.raises(RuntimeError, match="triton tier cannot serve"):
+            fn(x, residual, weight)
+        kernel.__getitem__.assert_not_called()
+    else:
+        fn(x, residual, weight)
+        if invalid:
+            launch = kernel.__getitem__.return_value.call_args
+            assert launch.kwargs["GEMMA"] is gemma
+            assert launch.args[2].is_contiguous()
+            torch.testing.assert_close(launch.args[2], weight)
+    assert vendor[gemma].call_count == int(invalid is None)
+    vendor[not gemma].assert_not_called()

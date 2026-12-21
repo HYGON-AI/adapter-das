@@ -15,6 +15,28 @@ from unittest.mock import patch
 from tools import vllm_model_suite as suite
 
 
+def _read_pid(path):
+    """The pid written to ``path``, or None while the file is absent or still empty: the
+    child creates the file before it writes, and the PR job of #388 (2026-12-19) read it
+    in between."""
+    try:
+        text = path.read_text().strip()
+    except FileNotFoundError:
+        return None
+    return int(text) if text else None
+
+
+def _task_gone_or_zombie(stat):
+    """True once the task behind a /proc/<pid>/stat is gone or a zombie. procfs answers a
+    read with ESRCH when the task is reaped between stat() and read(): the task being gone,
+    not a failed probe."""
+    try:
+        fields = stat.read_text().split() if stat.exists() else []
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    return not fields or fields[2] == "Z"
+
+
 class ModelSuiteTests(unittest.TestCase):
     def response(self, text="4", finish="stop", tokens=32):
         return {"choices": [{"message": {"content": text}, "finish_reason": finish}],
@@ -145,16 +167,18 @@ with open(os.devnull, 'w') as log:
                                                   stdout=log, stderr=subprocess.STDOUT)
                     try:
                         deadline = time.monotonic()+10
-                        while not pid_file.exists() and time.monotonic() < deadline and controller.poll() is None:
-                            time.sleep(.05)
-                        self.assertTrue(pid_file.exists(), (root/"controller.log").read_text())
-                        owned_pid = int(pid_file.read_text())
+                        while (owned_pid is None and time.monotonic() < deadline
+                               and controller.poll() is None):
+                            owned_pid = _read_pid(pid_file)
+                            if owned_pid is None:
+                                time.sleep(.05)
+                        self.assertIsNotNone(owned_pid, (root/"controller.log").read_text())
                         controller.send_signal(signal.SIGTERM)
                         controller.wait(timeout=12)
                         self.assertNotEqual(controller.returncode, 0)
                         self.assertIsNone(unrelated.poll())
                         stat = Path(f"/proc/{owned_pid}/stat")
-                        self.assertTrue(not stat.exists() or stat.read_text().split()[2] == "Z")
+                        self.assertTrue(_task_gone_or_zombie(stat))
                         if kind == "models":
                             self.assertEqual(json.loads((root/"out/summary.json").read_text())["verdict"], "FAIL")
                     finally:
@@ -168,6 +192,33 @@ with open(os.devnull, 'w') as log:
                                 pass
                         unrelated.terminate()
                         unrelated.wait(timeout=5)
+
+    def test_owned_pid_is_read_once_the_file_carries_it(self):
+        # The PR job of #388 read the pid file between its creation and its write.
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)/"owned.pid"
+            self.assertIsNone(_read_pid(path))
+            path.touch()
+            self.assertIsNone(_read_pid(path))
+            path.write_text("4242\n")
+            self.assertEqual(_read_pid(path), 4242)
+
+    def test_task_probe_reads_a_reaped_task_as_gone(self):
+        class StatOf:
+            def __init__(self, exists, text=None, error=None):
+                self._exists, self._text, self._error = exists, text, error
+            def exists(self):
+                return self._exists
+            def read_text(self):
+                if self._error:
+                    raise self._error
+                return self._text
+        with tempfile.TemporaryDirectory() as temp:
+            self.assertTrue(_task_gone_or_zombie(Path(temp)/"stat"))
+        self.assertTrue(_task_gone_or_zombie(
+            StatOf(True, error=ProcessLookupError(3, "No such process"))))
+        self.assertTrue(_task_gone_or_zombie(StatOf(True, "7 (python) Z 1 0 0")))
+        self.assertFalse(_task_gone_or_zombie(StatOf(True, "7 (python) R 1 0 0")))
 
     def test_selected_devices_override_both_parent_visibility_masks(self):
         fake = Path(__file__).parent / "cases/ci_vllm_http_server.py"

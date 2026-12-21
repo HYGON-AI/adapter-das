@@ -48,6 +48,11 @@ def startup(monkeypatch):
     # backend/runtime tests; do not initialize a GPU from this policy test.
     from hcu_adapter.bridges import vllm_scaled_mm
     monkeypatch.setattr(vllm_scaled_mm, "install", lambda: False)
+    # The DeepGEMM and DeepEP installers have separate policy/ABI tests.
+    # Keep vendor imports and their switch resolution out of this fixture.
+    from hcu_adapter.bridges import vllm_deep_ep, vllm_deep_gemm
+    monkeypatch.setattr(vllm_deep_ep, "install", lambda: False)
+    monkeypatch.setattr(vllm_deep_gemm, "install", lambda: False)
     # These tests exercise required-policy plumbing, not V4.1 bridge policy.
     # Dense/sparse FlashMLA and PCP have dedicated admission/health tests;
     # keep this fixture from publishing real backends or reading their policy

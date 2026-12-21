@@ -24,6 +24,24 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("source-tree: ${{ needs.build.outputs.source_tree }}", text)
         self.assertIn("git rev-parse 'HEAD^{tree}'", text)
 
+    def test_pr_vllm_jobs_bind_l0_and_build_and_keep_extra_suites_manual(self):
+        pr = (ROOT/".github/workflows/pr-hcu-test.yml").read_text(encoding="utf-8")
+        validation = (ROOT/".github/workflows/vllm-validation.yml").read_text(encoding="utf-8")
+        self.assertIn("source_commit: ${{ steps.checkout.outputs.commit }}", pr)
+        self.assertIn("ref: ${{ needs.build.outputs.source_commit }}", pr.split("  vllm-lane:")[1])
+        self.assertIn('[[ "$L0_COMMIT" == "$BUILT_COMMIT" ]]', pr)
+        for job in ("vllm-l15", "vllm-extended"):
+            block = pr.split(f"  {job}:\n")[1].split("\n  vllm-")[0]
+            self.assertIn("l0-commit: ${{ needs.l0.outputs.source_commit }}", block)
+            self.assertIn("source-commit: ${{ needs.build.outputs.source_commit }}", block)
+        manual = pr.split("  vllm-extended:")[1]
+        self.assertIn("github.event_name == 'workflow_dispatch'", manual)
+        for suite in ("vllm-comm", "vllm-readiness", "vllm-observe"):
+            self.assertIn(suite, manual)
+            self.assertIn(suite, validation)
+        self.assertIn('[[ "$L0_COMMIT" == "$SOURCE_COMMIT" ]]', validation)
+        self.assertIn("!startsWith(inputs.lane, 'vllm')", pr)
+
     def test_reusable_workflow_pins_upstream_and_runs_real_controllers(self):
         text = (ROOT/".github/workflows/vllm-validation.yml").read_text(encoding="utf-8")
         for value in ("workflow_call:", "vllm-project/vllm", "4ba787ec9959e566d3b587a796dff07673324da5",

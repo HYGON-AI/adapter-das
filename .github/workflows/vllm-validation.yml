@@ -1,4 +1,4 @@
-name: vLLM L1.5 and L2 validation
+name: vLLM validation
 
 on:
   workflow_call:
@@ -21,6 +21,9 @@ on:
       source-commit:
         type: string
         default: ''
+      l0-commit:
+        type: string
+        default: ''
       models:
         type: string
         default: 'q25-05b q3-32b q3-30b-a3b'
@@ -41,8 +44,8 @@ permissions:
 
 jobs:
   validate:
-    name: vLLM ${{ inputs.suite == 'models' && 'L2 e2e models' || 'L1.5 upstream gate' }}
-    runs-on: ${{ inputs.suite == 'models' && 'hygon-bw1100-4card' || 'hygon-bw1100-1card' }}
+    name: vLLM ${{ inputs.suite == 'models' && 'L2 e2e models' || inputs.suite == 'upstream' && 'L1.5 upstream gate' || inputs.suite }}
+    runs-on: ${{ (inputs.suite == 'models' || inputs.suite == 'vllm-comm') && 'hygon-bw1100-4card' || 'hygon-bw1100-1card' }}
     timeout-minutes: 240
     container:
       image: ${{ inputs.image }}
@@ -51,8 +54,8 @@ jobs:
         shell: bash
     env:
       HCU_ADAPTER_HOST: none
-      HIP_VISIBLE_DEVICES: '0'
-      CUDA_VISIBLE_DEVICES: '0'
+      HIP_VISIBLE_DEVICES: ${{ inputs.suite == 'vllm-comm' && '0,1' || '0' }}
+      CUDA_VISIBLE_DEVICES: ${{ inputs.suite == 'vllm-comm' && '0,1' || '0' }}
       PIP_INDEX_URL: ${{ inputs.pip-index-url || vars.PIP_INDEX_URL }}
       PIP_TRUSTED_HOST: ${{ inputs.pip-trusted-host || vars.PIP_TRUSTED_HOST }}
     outputs:
@@ -67,13 +70,34 @@ jobs:
         env:
           SUITE: ${{ inputs.suite }}
         run: |
-          [[ "$SUITE" == upstream || "$SUITE" == models ]]
-          python3 -m tools.hcu_ci_preflight --devices 0
+          case "$SUITE" in
+            upstream|models|vllm-comm|vllm-readiness|vllm-observe) ;;
+            *) exit 2 ;;
+          esac
+          python3 -m tools.hcu_ci_preflight --devices "$HIP_VISIBLE_DEVICES"
       - name: Install this checkout's paired wheels
         env:
           WHEEL_DIR: ${{ inputs.wheel-dir }}
           SOURCE_TREE: ${{ inputs.source-tree }}
-        run: bash ci/vllm_validation_install.sh "$WHEEL_DIR" "$SOURCE_TREE"
+          SUITE: ${{ inputs.suite }}
+          SOURCE_COMMIT: ${{ inputs.source-commit }}
+          L0_COMMIT: ${{ inputs.l0-commit }}
+        run: |
+          if [[ "$SUITE" == vllm-* || -n "$WHEEL_DIR$SOURCE_TREE$SOURCE_COMMIT$L0_COMMIT" ]]; then
+            [[ "$L0_COMMIT" == "$SOURCE_COMMIT" ]] || { echo "L0/build commit mismatch"; exit 1; }
+            [[ -n "$WHEEL_DIR" && -n "$SOURCE_TREE" && -n "$SOURCE_COMMIT" ]] || exit 1
+            [[ "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)" == "$SOURCE_COMMIT" ]] || exit 1
+          fi
+          bash ci/vllm_validation_install.sh "$WHEEL_DIR" "$SOURCE_TREE"
+      - name: Run optional vLLM validation on the installed build
+        if: startsWith(inputs.suite, 'vllm-')
+        env:
+          SUITE: ${{ inputs.suite }}
+          HCU_VLLM_MODEL_ID: ${{ vars.HCU_VLLM_MODEL_ID }}
+          HCU_VLLM_BASELINE: ${{ vars.HCU_VLLM_BASELINE }}
+          HCU_VLLM_GSM8K_JSONL: ${{ vars.HCU_VLLM_GSM8K_JSONL }}
+        run: |
+          HCU_GPU_IDS="$HIP_VISIBLE_DEVICES" OUTPUT_DIR="$PWD/results/$SUITE" bash ci/vllm_extended.sh "$SUITE"
       - name: Checkout pinned upstream tests
         if: inputs.suite == 'upstream'
         uses: actions/checkout@v4
@@ -105,7 +129,8 @@ jobs:
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os
           from pathlib import Path
-          path = Path('results') / ('vllm-l2' if os.environ['SUITE'] == 'models' else 'vllm-l15') / 'summary.json'
+          suite = os.environ['SUITE']
+          path = Path('results') / {'models': 'vllm-l2', 'upstream': 'vllm-l15'}.get(suite, suite) / 'summary.json'
           value = json.loads(path.read_text()) if path.is_file() else {'verdict': 'FAIL', 'items': {'execution': 'FAIL'}}
           print('summary=' + json.dumps(value, separators=(',', ':')))
           print('models=' + json.dumps(value.get('models', {}), separators=(',', ':')))

@@ -74,7 +74,7 @@ def hcu_create_flashmla_kv_indices(
     width = kv_indices_ptr.shape[1]
     if batch == 0 or width == 0:
         return
-    from sglang.kernels.ops.kvcache.kv_indices import (
+    from sglang.kernels.ops.attention.kv_indices import (
         create_flashmla_kv_indices_triton,
         get_num_kv_index_blocks_flashmla,
     )

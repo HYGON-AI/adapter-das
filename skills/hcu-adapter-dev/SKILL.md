@@ -46,6 +46,10 @@ staging 和显式异步 HIP 方向，选择性唤醒必须保留尚未恢复的�
 路由到 triton / vendor / torch 三档实现，并对全部出口 API 做统一质量验证**。
 "adapter 测试全绿 ⇒ 官方 sglang 无大问题" 是本仓库的验收标准。
 
+## SGLang 1.0.0 的 Qwen4 解析器
+
+`--reasoning-parser auto --tool-call-parser auto` 由 `bridges/sglang_qwen4_parsers.py` 按模型配置或官方 Jinja 模板识别。调度进程和 HTTP worker 各自注册检测器，OpenAI Chat 请求保留推理和工具边界。不要按权重目录名匹配。升级宿主时用 `tests/adapter/test_sglang_qwen4_parsers.py` 核对原生注册、导入顺序和流式解析。
+
 ## vLLM 0.33 MiniMax / GLM 迁移案例
 
 BW1000 非量化 AITER EP：Qwen3-VL-30B-A3B-Instruct 为 EP2、128/64 专家、
@@ -382,6 +386,11 @@ tests/fixtures，运行时仍加载已安装 DTK Core；记录并校验版本、
 指纹。空选择、漂移、超时和非预期 skip 不得报 PASS。L2 使用本次拥有的
 `vllm serve` 进程组与唯一模型名，不能接管已有服务或全局 kill；锚点 smoke
 不替代 HumanEval/GPQA，CPU 回归不替代 Graph 或设备数值。
+
+vLLM 可选验收沿用上述文档及 `ci/vllm_extended.sh`。L1.6 用独立进程检查
+eager/graph 与捕获数，双卡显式 DeepEP LL 在两种总控下都保留 ABI 兼容，
+单项禁用须用可用的 DTK Buffer 验证原方法未变。模型升级用同一题集、设备和
+权重做观察对照，输出长度变化时不计算延迟比。真实任务只使用预留设备。
 
 | 你要做的事 | 先读 |
 |---|---|

@@ -58,6 +58,9 @@ def _synthetic(root):
             add("include/" + name, needle)
     for name, needle, _ in jit_quant_fp8._PATCHES + jit_quant_fp8._PATCHES_V2:
         add("csrc/" + name, needle)
+    for needle, _ in jit_quant_fp8._TENSOR_CASTS:
+        add("csrc/" + jit_quant_fp8._TENSOR_FILE, needle)
+    add("csrc/" + jit_quant_fp8._TENSOR_FILE, jit_quant_fp8._TENSOR_CONSTANT[0])
     for _, needle, _ in jit_quant_fp8._PATCHES_WARP:
         add(jit_warp._RELPATH, needle)
     for name, needle, _ in jit_quant_fp8._PATCHES_INCLUDE:
@@ -124,6 +127,35 @@ def test_diffusion_qknorm_rope_hip_portability_is_staged(tmp_path):
     assert any(relative_path in record["target"] for _, record in manifest["records"])
 
 
+def test_diffusion_qknorm_rope_v1_keeps_native_hip_shuffles(tmp_path):
+    from hcu_adapter.features.jit import jit_rope
+
+    root = tmp_path / "community" / "jit"
+    root.mkdir(parents=True)
+    _synthetic(root)
+    relative = "csrc/diffusion/qknorm_rope.cuh"
+    source = root / relative
+    source.parent.mkdir()
+    original = """
+      const auto [x0, x1] = cast<fp32x2_t>(input_vec[j]);
+      const auto [w0, w1] = cast<fp32x2_t>(weight_vec[j]);
+        const auto [x0, x1] = cast<fp32x2_t>(vec[j]);
+        const auto [w0, w1] = cast<fp32x2_t>(weight_vec[j]);
+    shfl_idx32(kActiveMask, partner_bits, partner_lane);
+    shfl_idx32(kActiveMask, elems[i], partner_lane);
+    """ + "device.set_options<kDLGPU>();\n" * 3
+    source.write_text(original)
+    bundle, manifest = bridge.prepare(root, tmp_path / "cache")
+    staged = (bundle / relative).read_text()
+    assert source.read_text() == original
+    assert "const auto [" not in staged
+    assert staged.count("x0 = xy.x, x1 = xy.y") == 2
+    assert staged.count("w0 = weights.x, w1 = weights.y") == 2
+    assert staged.count("shfl_idx32(") == 2
+    assert staged.count("device.set_options<kDLGPU>();") == 3
+    assert any(relative in record["target"] for _, record in manifest["records"])
+
+
 def test_dsv4_q_rope_takes_the_order_triton_emits_on_hcu(tmp_path):
     """kBatchedRopeOrder: the batched Triton kernel it replaces rounds both products."""
     from hcu_adapter.features.jit import jit_dpskmeta
@@ -173,6 +205,240 @@ def test_mamba_causal_conv1d_accepts_hcu_tensors(tmp_path):
     assert not [r for _, r in manifest["records"] if relative_path in r["target"]]
 
 
+def _jit_stage(tmp_path, files):
+    """A private compiler-input stage carrying only ``files`` ({relative path: text})."""
+    root = tmp_path / "stage"
+    for rel, text in files.items():
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(text.encode("utf-8"))
+    return root
+
+
+def _synthetic_root(tmp_path):
+    root = tmp_path / "community" / "jit"
+    root.mkdir(parents=True)
+    _synthetic(root)
+    return root
+
+
+def _applied(module, root):
+    """Run one transform on ``root`` and return the records it registered."""
+    records = []
+    module._apply(root, lambda *args, **kwargs: records.append(kwargs))
+    return records
+
+
+def _store_cache_v101():
+    """v1.0.1 dsa/fused_store_index_cache.cuh: shared packer imported, float2 binds kept."""
+    from hcu_adapter.features.jit import jit_store_cache
+
+    return (
+        "#include <sgl_kernel/vec.cuh>\n#include <sgl_kernel/warp.cuh>\n"
+        "#include <sgl_kernel/quantization/fp8.cuh>\n\n"
+        + jit_store_cache._SELF_HEAL_PACK_FP8 + "\n\n"
+        + jit_store_cache._PATCHES[2][0] + "\n"
+        + jit_store_cache._PATCHES[3][0] + "\n"
+    )
+
+
+def test_store_cache_leaves_pack_fp8_to_the_packer_upstream_now_imports(tmp_path):
+    """v1.0.1 self-heal: the delegate and its include stay out, the binds are patched."""
+    from hcu_adapter.features.jit import jit_store_cache
+
+    path = "csrc/" + jit_store_cache._RELPATH
+    root = _jit_stage(tmp_path, {path: _store_cache_v101()})
+    records = _applied(jit_store_cache, root)
+    text = (root / path).read_text()
+    assert text.count(jit_store_cache._SELF_HEAL_PACK_FP8) == 1
+    assert "fp8_utils.cuh" not in text
+    for _, repl in jit_store_cache._PATCHES[2:]:
+        assert repl in text
+    assert [r["detail"] for r in records] == [n for n, _ in jit_store_cache._PATCHES[2:]]
+
+
+def test_store_cache_refuses_a_file_that_imports_and_still_defines_pack_fp8(tmp_path):
+    from hcu_adapter.features.jit import jit_store_cache
+
+    path = "csrc/" + jit_store_cache._RELPATH
+    root = _jit_stage(tmp_path, {path: _store_cache_v101() + jit_store_cache._PATCHES[1][0]})
+    with pytest.raises(RuntimeError, match="both imports the shared pack_fp8"):
+        _applied(jit_store_cache, root)
+
+
+def _quant_v2_path(root):
+    from hcu_adapter.features.jit import jit_quant_fp8
+
+    return root / "csrc" / jit_quant_fp8._PATCHES_V2[0][0]
+
+
+def test_quant_fp8_leaves_the_v2_store_to_its_own_hip_branch(tmp_path):
+    """v1.0.1 self-heal: upstream converts via cvt_f32x2_to_fp8x2_e4m3; no __nv -> __hip edits."""
+    from hcu_adapter.features.jit import jit_quant_fp8
+
+    root = _synthetic_root(tmp_path)
+    healed = "store = " + jit_quant_fp8._V2_SELF_HEAL + ";\n"
+    _quant_v2_path(root).write_bytes(healed.encode("utf-8"))
+    records = _applied(jit_quant_fp8, root)
+    assert _quant_v2_path(root).read_text() == healed
+    v2 = {needle for _, needle, _ in jit_quant_fp8._PATCHES_V2}
+    assert not [r for r in records if r["detail"] in v2]
+
+
+def test_quant_fp8_refuses_a_healed_marker_beside_the_old_nv_sites(tmp_path):
+    from hcu_adapter.features.jit import jit_quant_fp8
+
+    root = _synthetic_root(tmp_path)
+    path = _quant_v2_path(root)
+    path.write_bytes((path.read_text() + jit_quant_fp8._V2_SELF_HEAL + ";\n").encode("utf-8"))
+    with pytest.raises(RuntimeError, match="upstream needles changed"):
+        _applied(jit_quant_fp8, root)
+
+
+def test_quant_fp8_finds_the_arch_conditional_in_the_header_the_helpers_moved_to(tmp_path):
+    """v1.0.1: the conditional left deepseek_v4/fp8_utils.cuh for quantization/fp8.cuh."""
+    from hcu_adapter.features.jit import jit_quant_fp8
+
+    root = _synthetic_root(tmp_path)
+    old, shared = (root / "include/sgl_kernel" / name for name in jit_quant_fp8._DSV4_CVT_HEADERS)
+    old.write_text("// forwards to sgl_kernel/quantization/fp8.cuh\n")
+    records = _applied(jit_quant_fp8, root)
+    assert shared.read_text().count(jit_quant_fp8._REPL_DSV4_CVT) == 1
+    targets = [r["target"] for r in records if r["detail"] == jit_quant_fp8._NEEDLE_DSV4_CVT]
+    assert targets == ["text:sglang/kernels/jit/include/sgl_kernel/quantization/fp8.cuh"]
+
+
+def test_quant_fp8_raises_when_no_header_carries_the_arch_conditional(tmp_path):
+    from hcu_adapter.features.jit import jit_quant_fp8
+
+    root = _synthetic_root(tmp_path)
+    for name in jit_quant_fp8._DSV4_CVT_HEADERS:
+        (root / "include/sgl_kernel" / name).write_text("#pragma once\n")
+    with pytest.raises(RuntimeError, match="upstream needles changed: deepseek_v4/fp8_utils.cuh"):
+        _applied(jit_quant_fp8, root)
+
+
+def _per_tensor_v101():
+    """v1.0.1 gemm/per_tensor_quant_fp8.cuh: the clamp sits in the cast argument."""
+    from hcu_adapter.features.jit import jit_quant_fp8
+
+    cast = jit_quant_fp8._TENSOR_CASTS[1][0]
+    return (
+        jit_quant_fp8._NEEDLE_TOKEN_INCLUDE + "\n#include <sgl_kernel/atomic.cuh>\n"
+        "output_vec[i] = " + cast + ";\n"
+        "output[gid] = " + cast + ";\n"
+    )
+
+
+def _tensor_details(records):
+    from hcu_adapter.features.jit import jit_quant_fp8
+
+    return [r["detail"] for r in records if r["target"].endswith(jit_quant_fp8._TENSOR_FILE)]
+
+
+def test_quant_fp8_per_tensor_cast_hands_the_conversion_the_argument_v1_0_1_writes(tmp_path):
+    from hcu_adapter.features.jit import jit_quant_fp8
+
+    root = _synthetic_root(tmp_path)
+    path = root / "csrc" / jit_quant_fp8._TENSOR_FILE
+    path.write_bytes(_per_tensor_v101().encode("utf-8"))
+    records = _applied(jit_quant_fp8, root)
+    text = path.read_text()
+    assert text.count(jit_quant_fp8._TENSOR_CASTS[1][1]) == 2
+    assert "math::FP8_E4M3_MAX" not in text
+    assert jit_quant_fp8._TENSOR_CASTS[0][1] not in text
+    assert _tensor_details(records) == [
+        "#include <sgl_kernel/tensor.h>", "#include <sgl_kernel/atomic.cuh>",
+        jit_quant_fp8._TENSOR_CASTS[1][0]]
+
+
+def test_quant_fp8_per_tensor_cast_keeps_the_pre_v1_0_1_argument_on_the_old_trees(tmp_path):
+    from hcu_adapter.features.jit import jit_quant_fp8
+
+    root = _synthetic_root(tmp_path)
+    path = root / "csrc" / jit_quant_fp8._TENSOR_FILE
+    text = _per_tensor_v101().replace(
+        jit_quant_fp8._TENSOR_CASTS[1][0], jit_quant_fp8._TENSOR_CASTS[0][0])
+    path.write_bytes((text + "clip = math::FP8_E4M3_MAX;\n").encode("utf-8"))
+    records = _applied(jit_quant_fp8, root)
+    patched = path.read_text()
+    assert patched.count(jit_quant_fp8._TENSOR_CASTS[0][1]) == 2
+    assert "math::FP8_E4M3_MAX" not in patched and "clip = 448.0f;" in patched
+    assert jit_quant_fp8._TENSOR_CASTS[1][1] not in patched
+    assert _tensor_details(records) == [
+        "#include <sgl_kernel/tensor.h>", "#include <sgl_kernel/atomic.cuh>",
+        jit_quant_fp8._TENSOR_CASTS[0][0], "math::FP8_E4M3_MAX"]
+
+
+def test_quant_fp8_raises_when_the_per_tensor_cast_takes_a_third_form(tmp_path):
+    from hcu_adapter.features.jit import jit_quant_fp8
+
+    root = _synthetic_root(tmp_path)
+    path = root / "csrc" / jit_quant_fp8._TENSOR_FILE
+    text = _per_tensor_v101().replace(jit_quant_fp8._TENSOR_CASTS[1][0], "cvt(value)")
+    path.write_bytes(text.encode("utf-8"))
+    with pytest.raises(RuntimeError, match=r"upstream needles changed: .*gemm/per_tensor_quant_fp8\.cuh"):
+        _applied(jit_quant_fp8, root)
+
+
+def _concat_mla_v101(device_option=True, launch=None):
+    """v1.0.1 elementwise/concat_mla.cuh, reduced to what the transform anchors on."""
+    from hcu_adapter.features.jit import jit_concat_mla
+
+    text = "\n".join(needle for needle, _ in jit_concat_mla._PATCHES) + "\n"
+    for suffix in ("a", "b"):
+        text += "auto device = SymbolicDevice{};\n"
+        if device_option:
+            text += "    " + jit_concat_mla._DLDEVICE_NEEDLE_V101 + "\n"
+        text += "verify(" + suffix + ");\n"
+    # The k-rope launcher next door spells the same LaunchKernel call without
+    # the .enable_pdl line.
+    text += ("    LaunchKernel(grid_size, kNumWarpsPerBlock * 32, device.unwrap())(\n"
+             "        concat_mla_k_kernel,\n")
+    text += jit_concat_mla._Q_KERNEL_NEEDLE + "const bf16_t* a);\n"
+    text += launch or jit_concat_mla._Q_LAUNCH_NEEDLE_V101
+    return text + "\n            concat_mla_absorb_q_kernel<kUsePDL>, a.stride(0));\n"
+
+
+def test_concat_mla_redirects_the_device_option_v1_0_1_sets_on_the_symbolic_device(tmp_path):
+    from hcu_adapter.features.jit import jit_concat_mla
+
+    path = "csrc/" + jit_concat_mla._RELPATH
+    root = _jit_stage(tmp_path, {path: _concat_mla_v101()})
+    records = _applied(jit_concat_mla, root)
+    text = (root / path).read_text()
+    assert text.count(jit_concat_mla._DLDEVICE_REPL_V101) == 2
+    assert jit_concat_mla._DLDEVICE_NEEDLE_V101 not in text
+    assert text.count(jit_concat_mla._NATIVE_Q_KERNEL) == 1
+    assert text.count(jit_concat_mla._NATIVE_Q_LAUNCH_V101) == 1
+    assert text.index(jit_concat_mla._NATIVE_Q_LAUNCH_V101) < text.index(jit_concat_mla._Q_LAUNCH_NEEDLE_V101)
+    assert "LaunchKernel(grid_size, kNumWarpsPerBlock * 32, device.unwrap())(\n        concat_mla_k_kernel," in text
+    assert "a.stride(0), a.stride(1),\n          b.stride(0), b.stride(1), out.stride(0), out.stride(1));" in text
+    assert [r["detail"] for r in records] == (
+        [needle for needle, _ in jit_concat_mla._PATCHES]
+        + [jit_concat_mla._DLDEVICE_NEEDLE_V101] * 2
+        + [jit_concat_mla._Q_LAUNCH_NEEDLE_V101, jit_concat_mla._Q_KERNEL_NEEDLE])
+
+
+def test_concat_mla_raises_when_the_device_option_is_spelled_a_third_way(tmp_path):
+    from hcu_adapter.features.jit import jit_concat_mla
+
+    path = "csrc/" + jit_concat_mla._RELPATH
+    root = _jit_stage(tmp_path, {path: _concat_mla_v101(device_option=False)})
+    with pytest.raises(RuntimeError, match="TensorMatcher device option not found"):
+        _applied(jit_concat_mla, root)
+
+
+def test_concat_mla_raises_when_the_absorb_q_launcher_drifts_again(tmp_path):
+    from hcu_adapter.features.jit import jit_concat_mla
+
+    path = "csrc/" + jit_concat_mla._RELPATH
+    drifted = "    LaunchKernel(grid, block, device.unwrap())\n        .enable_pdl(kUsePDL)("
+    root = _jit_stage(tmp_path, {path: _concat_mla_v101(launch=drifted)})
+    with pytest.raises(RuntimeError, match="absorb Q launch contract changed"):
+        _applied(jit_concat_mla, root)
+
+
 @pytest.fixture(params=["offline", "community-git"])
 def source(tmp_path, request):
     root = tmp_path / "community" / "jit"
@@ -217,7 +483,8 @@ def test_complete_bundle_preserves_sources_and_all_transforms(source, tmp_path):
 
     concat = (bundle / "csrc" / jit_concat_mla._RELPATH).read_text()
     assert jit_concat_mla._NATIVE_Q_KERNEL in concat
-    assert jit_concat_mla._NATIVE_Q_LAUNCH in concat
+    # The launcher insert follows the spelling the tree's launcher has.
+    assert any(launcher in concat for _, launcher in jit_concat_mla._Q_LAUNCHES)
     assert (bundle / "cuda-headers/cuda_fp8.h").is_file()
     for primitive in ("load", "store", "scan"):
         body = (bundle / f"cuda-headers/cub/block/block_{primitive}.cuh").read_text()
@@ -562,12 +829,13 @@ def _functions(root, tree):
                  for p in map(pathlib.Path, files or []))
 """
     loader_text = """def load_jit(*args, cpp_files=None, cuda_files=None, extra_include_paths=None,
-                  extra_dependencies=None):
+                  extra_dependencies=None, extra_cuda_cflags=None):
     includes = list(DEFAULT_INCLUDE) + (extra_include_paths or [])
     for dep in extra_dependencies or []:
         includes += REGISTERED_DEPENDENCIES[dep]()
     spec = BuildSpec(cpp_files=resolve_sources(cpp_files),
                      cuda_files=resolve_sources(cuda_files),
+                     cuda_cflags=tuple(extra_cuda_cflags or ()),
                      include_paths=tuple(includes))
     return ninja.generate(spec)
 """
@@ -682,6 +950,31 @@ def test_include_entries_prepended_after_binding_keep_priority(source, tmp_path)
     assert captured[-1].include_paths == (
         str(overlay), str(bundle / "include"), str(bundle / "cuda-headers"), str(tmp_path),
     )
+
+
+def test_nvcc_denormal_switch_is_dropped_from_the_device_flags(source, tmp_path, caplog):
+    # sglang's kernel specs name nvcc's --ftz=false (rope.py, deep_select.py). The DTK
+    # driver stops on it ("dcc: error: unsupported option '--ftz=false'", the
+    # sgl_kernel_jit_bf16_rope_scale_store build in the 1.0.0 image) and keeps
+    # denormals by default. Asking to flush them is left alone: dropping that
+    # would change numerics instead of failing the build.
+    root, tree = source
+    bundle, _ = bridge.prepare(root, tmp_path / "cache")
+    resolver, loader, captured = _functions(root, tree)
+    bridge.bind(resolver, loader, root, bundle)
+    caplog.clear()
+    with pytest.raises(_SpecCaptured):
+        loader("ftz", extra_cuda_cflags=["--ftz=false", "-O3", "--ftz=true"])
+    assert captured[-1].cuda_cflags == ("-O3", "--ftz=true")
+    # Each build that names the switch says so; a build that does not name it is silent.
+    reported = [r.getMessage() for r in caplog.records if r.name == "hcu.adapter"]
+    assert reported == [
+        "HCU adapter: jit: dropping the nvcc denormal switch the DTK driver rejects: ['--ftz=false']"
+    ]
+    with pytest.raises(_SpecCaptured):
+        loader("plain", extra_cuda_cflags=["-O3"])
+    assert captured[-1].cuda_cflags == ("-O3",)
+    assert [r.getMessage() for r in caplog.records if r.name == "hcu.adapter"] == reported
 
 
 def test_preflight_failure_leaves_both_entries_unmodified(source, tmp_path):
@@ -874,3 +1167,32 @@ def test_gpu_original_quant_compilation_and_variable_graph_replay(group_size, ba
         torch.testing.assert_close(dequant, want, atol=magnitude * .02, rtol=.13)
         assert torch.nn.functional.cosine_similarity(dequant, want, dim=0) >= .9999
         assert torch.nn.functional.cosine_similarity(dequant, groups.flatten(), dim=0) >= .999
+
+
+def test_cached_bundle_rechecks_transform_approval(tmp_path, monkeypatch):
+    from hcu_adapter.infra import registry
+
+    root = tmp_path / "jit"
+    root.mkdir()
+    _synthetic(root)
+    cache = tmp_path / "cache"
+    bundle, manifest = bridge.prepare(root, cache)
+    assert bridge.prepare(root, cache)[0] == bundle
+    args, kwargs = manifest["records"][0]
+    revoked = (args[0], kwargs["detail"])
+    monkeypatch.setattr(
+        registry, "TEXT_PATCH_ALLOWLIST", set(registry.TEXT_PATCH_ALLOWLIST) - {revoked}
+    )
+    with pytest.raises(RuntimeError, match="unreviewed compiler transformation"):
+        bridge.prepare(root, cache)
+    with pytest.raises(RuntimeError, match="unreviewed compiler transformation"):
+        bridge.prepare(root, tmp_path / "cold")
+
+
+def test_qwen4_transform_catalog_is_complete():
+    from hcu_adapter.features.jit import jit_qwen4
+    from hcu_adapter.infra import registry
+
+    for pairs in jit_qwen4._PATCHES.values():
+        for needle, _ in pairs:
+            assert ("rms_norm", needle.splitlines()[0]) in registry.TEXT_PATCH_ALLOWLIST

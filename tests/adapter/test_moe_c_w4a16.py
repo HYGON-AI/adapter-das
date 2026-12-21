@@ -24,6 +24,8 @@ Run: python tests/adapter/test_moe_c_w4a16.py  (或 pytest)
 import os
 import pathlib
 import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -159,10 +161,47 @@ def test_sglang_bridge_wiring_outermost():
         "moe_c_w4a16 as _mcw")
 
 
-def test_mode_gate_default_off():
-    os.environ.pop("HCU_W4A16_MOE_IMPL", None)
-    v, _src = hcu_env.resolve("HCU_W4A16_MOE_IMPL")
-    assert (v or "auto").strip().lower() not in moe_c_w4a16._MODE_MOEC
+def test_cookbook_mode_priority():
+    flag = "SGLANG_USE_MARLIN_W4A16_MOE"
+    with patch.dict(os.environ), patch.object(hcu_env, "resolve") as resolve:
+        resolve.return_value = ("auto", "default")
+        os.environ.pop(flag, None)
+        assert moe_c_w4a16._mode() == "auto"
+        os.environ[flag] = "0"
+        assert moe_c_w4a16._mode() == "auto"
+        os.environ[flag] = "1"
+        assert moe_c_w4a16._mode() == "moe_c"
+        for source in ("explicit", "config"):
+            for impl in ("auto", "triton", "deepgemm", "moe_c"):
+                resolve.return_value = (impl, source)
+                assert moe_c_w4a16._mode() == impl
+
+
+def test_kimi_marlin_modes():
+    runtime = SimpleNamespace(w4a16_spec=True, encode_channel_mode=lambda *args: args)
+    for tokens, family, bm in ((1, 0, 16), (64, 0, 16), (8192, 1, 64)):
+        assert moe_c_w4a16._gemm_modes(runtime, tokens * 8, 384) == (
+            bm, (1, 1, family, bm, 101), (2, 1, family, bm, 101))
+    assert moe_c_w4a16._gemm_modes(SimpleNamespace(), 8, 384) == (16, 4, 2)
+
+
+def test_channel_mode_reorders_both_weights_once():
+    shuffle = SimpleNamespace(
+        w4a16_marlin_scale=lambda s: s,
+        w4a16_marlin_weight_1=lambda w: (w + 1).view(torch.uint32),
+        w4a16_marlin_weight_2=lambda w: (w + 2).view(torch.uint32),
+    )
+    with patch.dict(sys.modules, {"aiter.ops.shuffle": shuffle}), \
+            patch.object(moe_c_w4a16, "_ZEROS", {}):
+        for tiled in (False, True):
+            runtime = SimpleNamespace(w4a16_spec=True) if tiled else SimpleNamespace()
+            w1 = torch.zeros(1, 512, 256, dtype=torch.uint8)
+            w2 = torch.zeros(1, 512, 128, dtype=torch.uint8)
+            args = w1, w2, torch.ones(1, 512, 16), torch.ones(1, 512, 8), runtime
+            first = moe_c_w4a16._prep(*args)
+            assert moe_c_w4a16._prep(*args) is first
+            assert (w1 == (1 if tiled else 0)).all()
+            assert (w2 == (2 if tiled else 0)).all()
 
 
 if __name__ == "__main__":

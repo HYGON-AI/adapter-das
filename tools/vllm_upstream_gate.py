@@ -59,7 +59,13 @@ def validate_manifest(data):
             if not isinstance(node, str) or not node.startswith("tests/") or "::" not in node or node.split("::", 1)[0] not in files or node in nodes:
                 raise GateError(f"unsafe, unbound or duplicate nodeid: {node!r}")
             nodes.add(node)
+        if not isinstance(case.get("check_fallback", False), bool):
+            raise GateError(f"invalid check_fallback: {cid}")
         ids.add(cid)
+        if case.get("check_fallback"):
+            if cid + "-fallback" in ids:
+                raise GateError(f"duplicate fallback id: {cid}")
+            ids.add(cid + "-fallback")
     return data
 
 
@@ -151,6 +157,20 @@ def execution_environment(view):
     return env
 
 
+def trials(cases, env):
+    """Paired checks use separate processes and the same upstream assertions."""
+    for case in cases:
+        if not case.get("check_fallback"):
+            yield case, env
+            continue
+        default = env.copy()
+        default.pop("VLLM_HCU_USE_CUSTOM_OPS", None)
+        yield case, default
+        yield {**case, "id": case["id"] + "-fallback"}, {
+            **default, "VLLM_HCU_USE_CUSTOM_OPS": "0",
+        }
+
+
 def run(data, upstream, output, *, collect_only=False):
     validate_manifest(data)
     upstream, output = Path(upstream).resolve(), Path(output).resolve()
@@ -166,7 +186,7 @@ def run(data, upstream, output, *, collect_only=False):
             inventory = runtime_inventory(data["version"], env, output)
             summary["runtime"] = inventory
             summary["upstream_commit"] = data["commit"]
-            for case in data["cases"]:
+            for case, trial_env in trials(data["cases"], env):
                 cid = case["id"]
                 report = output / f"{cid}.json"
                 report.unlink(missing_ok=True)
@@ -178,7 +198,7 @@ def run(data, upstream, output, *, collect_only=False):
                 if collect_only:
                     command.append("--collect-only")
                 with (output / f"{cid}.log").open("w", encoding="utf-8") as log:
-                    rc = execute(command, view, env, log, case["timeout"])
+                    rc = execute(command, view, trial_env, log, case["timeout"])
                 try:
                     observed = json.loads(report.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
@@ -187,7 +207,8 @@ def run(data, upstream, output, *, collect_only=False):
                 if collect_only:
                     value["verdict"] = "COLLECTED" if (rc == 0 and not observed.get("errors") and
                         sorted(observed.get("collected", [])) == sorted(case["nodeids"])) else "FAIL"
-                value.update(command=command, mode=case["mode"], returncode=rc)
+                value.update(command=command, mode=case["mode"], returncode=rc,
+                             custom_ops=trial_env.get("VLLM_HCU_USE_CUSTOM_OPS"))
                 summary["cases"][cid] = value
                 summary["items"][cid] = value["verdict"]
                 print(f"VLLM-L15: {cid} {value['verdict']} mode={case['mode']}", flush=True)
@@ -199,7 +220,10 @@ def run(data, upstream, output, *, collect_only=False):
     finally:
         write_json(output / "summary.json", summary)
     # Observe changes exit status only; the artifact never calls a red case green.
-    failed_blocking = any(c["mode"] == "blocking" and summary["items"].get(c["id"]) == "FAIL" for c in data["cases"])
+    failed_blocking = any(
+        result["mode"] == "blocking" and result["verdict"] == "FAIL"
+        for result in summary["cases"].values()
+    )
     return int(bool(summary.get("error")) or failed_blocking)
 
 

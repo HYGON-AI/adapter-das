@@ -132,6 +132,15 @@ with_cfg("version: 1\nops:\n  rms_norm: aiter\n")
 v, src = hcu_env.resolve("HCU_RMS_NORM_IMPL")
 ok("rms-config", (v, src) == ("aiter", "config"), f"{v}({src})")
 
+# 9b. every status the catalog carries is one the wizard names: a status it
+# did not know took --list down with a KeyError (experimental, 2026-12-18)
+from tools import hcu_config_wizard  # noqa: E402
+
+statuses = {m["status"] for spec in hcu_config.BACKEND_CATALOG.values()
+            for m in spec["backends"].values()}
+unnamed = sorted(statuses - set(hcu_config_wizard._STATUS_TAG))
+ok("wizard-statuses", not unnamed, f"statuses the wizard does not name: {unnamed}")
+
 # 10. wizard modes (catalog listing + file check) as subprocesses
 root = os.path.join(os.path.dirname(__file__), "..", "..")
 r = subprocess.run(

@@ -133,7 +133,7 @@ def chat(base, name, prompt):
 
 
 def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=None,
-             _command_builder=server_argv):
+             _command_builder=server_argv, observe=False, baseline=None, gsm8k=None):
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=True)
     result = {"id": case["id"], "gates": dict.fromkeys(GATES, "FAIL"), "verdict": "FAIL",
@@ -177,9 +177,37 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                     result["gates"][gate] = "PASS" if judge(response) else "FAIL"
                 except (OSError, ValueError, TypeError) as exc:
                     result.setdefault("errors", {})[gate] = str(exc)
+            if observe:
+                from tools import vllm_observation
+
+                result["custom_ops"] = os.environ.get("VLLM_HCU_USE_CUSTOM_OPS")
+
+                def ask(prompt):
+                    response = chat(base, name, prompt)
+                    return completion_text(response), response["usage"]
+
+                try:
+                    result["observation"] = vllm_observation.observe(ask)
+                    if gsm8k is not None:
+                        def complete(prompt):
+                            response = http_json(base, "/v1/completions", {
+                                "model": name, "prompt": prompt, "max_tokens": 512,
+                                "temperature": 0, "add_special_tokens": False,
+                            }, timeout=600)
+                            return response["choices"][0]
+
+                        result["observation"]["gsm8k"] = vllm_observation.gsm8k(gsm8k, complete)
+                except (OSError, ValueError, TypeError, KeyError, IndexError, ZeroDivisionError) as exc:
+                    result["observation_error"] = str(exc)
             if server.process.poll() is not None:
                 raise SuiteError("server exited before validation finished")
         result["verdict"] = "PASS" if all(state == "PASS" for state in result["gates"].values()) else "FAIL"
+        if observe and baseline is not None and "observation_error" not in result:
+            try:
+                previous = json.loads((baseline / case["id"] / "result.json").read_text())
+                result["comparison"] = vllm_observation.compare(previous, result)
+            except (OSError, ValueError, TypeError, OverflowError) as exc:
+                result["observation_error"] = str(exc)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         result["error"] = str(exc)
     finally:
@@ -211,7 +239,14 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, default=Path("results/vllm-l2"))
     parser.add_argument("--devices", default="0")
     parser.add_argument("--startup-timeout", type=int, default=1500)
+    parser.add_argument("--observe", action="store_true", help="record accuracy and latency canaries")
+    parser.add_argument("--baseline", type=Path, help="previous observation output directory")
+    parser.add_argument("--gsm8k", type=Path, help="local main/test JSONL for --observe")
     args = parser.parse_args(argv)
+    if args.gsm8k and not args.observe:
+        parser.error("--gsm8k requires --observe")
+    if args.baseline and (not args.observe or args.baseline.resolve() == args.out.resolve()):
+        parser.error("--baseline requires --observe and a separate previous output directory")
     cases = load_models(args.manifest)
     ids = args.models or [case["id"] for case in cases]
     if len(ids) != len(set(ids)) or set(ids) - {case["id"] for case in cases}:
@@ -224,7 +259,13 @@ def main(argv=None):
         summary["packages"] = {key: importlib.metadata.version(key) for key in ("vllm", "hcu-adapter", "torch")}
         for mid in ids:
             case = next(case for case in cases if case["id"] == mid)
-            result = run_case(case, args.model_root, args.out/mid, devices=devices, startup_timeout=args.startup_timeout)
+            result = run_case(case, args.model_root, args.out/mid, devices=devices, startup_timeout=args.startup_timeout,
+                              observe=args.observe, baseline=args.baseline, gsm8k=args.gsm8k)
+            if args.observe:
+                recorded = "observation" in result and "observation_error" not in result
+                status = "RECORDED" if recorded else "FAIL"
+                summary.setdefault("observations", {})[mid] = status
+                print(f"VLLM-OBSERVE: {mid} {status}", flush=True)
             summary["models"][mid] = result["gates"]
             summary["items"][mid] = result["verdict"]
             print(f"VLLM-L2: {mid} {result['verdict']}", flush=True)
@@ -232,6 +273,9 @@ def main(argv=None):
     except (OSError, ValueError, importlib.metadata.PackageNotFoundError) as exc:
         summary["error"] = str(exc)
     finally:
+        # Missing observation evidence fails the job while keeping L2 items intact.
+        if args.observe and any(summary.get("observations", {}).get(mid) != "RECORDED" for mid in ids):
+            summary["verdict"] = "FAIL"
         write_json(args.out/"summary.json", summary)
     return int(summary["verdict"] != "PASS")
 

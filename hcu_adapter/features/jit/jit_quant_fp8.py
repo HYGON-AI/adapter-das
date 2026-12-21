@@ -89,10 +89,24 @@ SGL_DEVICE float max(float* addr, float value) {
 _PATCHES += (
     ("gemm/per_tensor_quant_fp8.cuh", _NEEDLE_TOKEN_INCLUDE, _REPL_TOKEN_INCLUDE),
     ("gemm/per_tensor_quant_fp8.cuh", "#include <sgl_kernel/atomic.cuh>", _TENSOR_ATOMIC),
-    ("gemm/per_tensor_quant_fp8.cuh", "static_cast<DST_DTYPE>(value)",
-     "__hip_cvt_float_to_fp8(value, __HIP_SATFINITE, __HIP_E4M3)"),
-    ("gemm/per_tensor_quant_fp8.cuh", "math::FP8_E4M3_MAX", "448.0f"),
 )
+
+# anchor-baseline(③): per-tensor fp8 cast — v0.5.22..v1.0.0: fp8_e4m3_clip()
+# clamps first and the cast sees `value`; v1.0.1: the helper is gone and the cast
+# argument is fminf(value, math::FP8_E4M3_MAX) ("the fp8 cast saturates; the min
+# only maps NaN to +448"). Each arm hands the DTK conversion the argument its
+# tree hands the CUDA cast, so the NaN mapping stays upstream's; the needle the
+# file carries is the discriminator. One arm must apply. The cast arm's constant
+# is already the literal; every other community FP8_E4M3_MAX in this input is
+# rewritten as before.
+_TENSOR_FILE = "gemm/per_tensor_quant_fp8.cuh"
+_TENSOR_CASTS = (
+    ("static_cast<DST_DTYPE>(value)",
+     "__hip_cvt_float_to_fp8(value, __HIP_SATFINITE, __HIP_E4M3)"),
+    ("static_cast<DST_DTYPE>(fminf(value, math::FP8_E4M3_MAX))",
+     "__hip_cvt_float_to_fp8(fminf(value, 448.0f), __HIP_SATFINITE, __HIP_E4M3)"),
+)
+_TENSOR_CONSTANT = ("math::FP8_E4M3_MAX", "448.0f")
 
 # v0.5.22 added a second-generation kernel file whose fp8 store path calls
 # the CUDA conversion family by its __nv spelling (per_token_group_quant_
@@ -104,6 +118,13 @@ _NEEDLE_V2_PACKED = "reinterpret_cast<__nv_fp8x2_storage_t*>(&output_buf)"
 _REPL_V2_PACKED = "reinterpret_cast<__hip_fp8x2_storage_t*>(&output_buf)"
 _NEEDLE_V2_CVT = "__nv_cvt_float2_to_fp8x2(outputx2, __NV_SATFINITE, __NV_E4M3)"
 _REPL_V2_CVT = "__hip_cvt_float2_to_fp8x2(outputx2, __HIP_SATFINITE, __HIP_E4M3)"
+
+# anchor-baseline(①): the v2 kernel's fp8 store — v0.5.22..v1.0.0: two __nv-spelled
+# sites (the patches below); v1.0.1: upstream has its own USE_ROCM branch
+# (fp8x2_storage_t = __hip_fp8x2_storage_t, cvt_f32x2_to_fp8x2_e4m3 with
+# SATFINITE and E4M3 off the FNUZ arches) = upstream self-heal, both patches are
+# skipped loudly.
+_V2_SELF_HEAL = "cvt_f32x2_to_fp8x2_e4m3(outputx2)"
 
 _PATCHES_V2 = (
     ("gemm/per_token_group_quant_8bit_v2.cuh", _NEEDLE_V2_PACKED, _REPL_V2_PACKED),
@@ -133,10 +154,15 @@ _REPL_BF16_FAST = (
 # the valid OCP top segment [256, 448] to 448. On verified gfx938, use
 # DTK's OCP conversion branch, as already used by generic/v2 quantization.
 # Keep other architectures (especially gfx942/FNUZ) on their original path.
+# anchor-baseline(①): where the helpers' arch conditional lives — v0.5.22..v1.0.0:
+# sgl_kernel/deepseek_v4/fp8_utils.cuh; v1.0.1: sgl_kernel/quantization/fp8.cuh
+# (fp8_utils.cuh only forwards to it). Exactly one header carries the needle;
+# none does = raise.
 _NEEDLE_DSV4_CVT = "#elif defined(__gfx950__) || defined(__gfx1200__) || defined(__gfx1201__)"
 _REPL_DSV4_CVT = _NEEDLE_DSV4_CVT + " || defined(__gfx938__)"
-_PATCHES_INCLUDE = (
-    ("deepseek_v4/fp8_utils.cuh", _NEEDLE_DSV4_CVT, _REPL_DSV4_CVT),
+_DSV4_CVT_HEADERS = ("deepseek_v4/fp8_utils.cuh", "quantization/fp8.cuh")
+_PATCHES_INCLUDE = tuple(
+    (name, _NEEDLE_DSV4_CVT, _REPL_DSV4_CVT) for name in _DSV4_CVT_HEADERS
 )
 
 # HIP: __hip_bfloat162 has no __shfl_xor overload (reduce<double/bf162> in
@@ -178,32 +204,67 @@ _PATCHES_WARP = (
 def _apply(root, register):
     """Transform adapter-owned staging files; never pass a community root."""
 
+    import hcu_adapter.infra.registry as _reg
+    from hcu_adapter.infra.atomic_io import atomic_write
+
     csrc = root / "csrc"
     inc = root / "include" / "sgl_kernel"
     applied = 0
+    registered = []  # needles applied now, keyed by the file they patch
     missing = []
-    for base, rel, needle, repl in (
-        [(csrc, r, n, rp) for (r, n, rp) in _PATCHES + _PATCHES_V2]
-        + [(inc, r, n, rp) for (r, n, rp) in _PATCHES_WARP + _PATCHES_INCLUDE]
-    ):
-        # _PATCHES_WARP rel paths are already relative to inc
-        p = base / rel
-        text = p.read_text(encoding="utf-8")
-        if repl in text:
-            applied += 1
-            continue
-        if needle not in text:
-            missing.append(rel)
-            continue
-        from hcu_adapter.infra.atomic_io import atomic_write
 
-        atomic_write(p, text.replace(needle, repl))
+    def read(path):
+        return path.read_text(encoding="utf-8") if path.is_file() else ""
+
+    def patch(base, rel, needle, repl, optional=False):
+        """Apply one needle; False when this tree does not carry it."""
+        nonlocal applied
+        path = base / rel
+        text = read(path)
+        if repl in text:
+            applied += 1  # already patched (spawn'd child / second install)
+            return True
+        if needle not in text:
+            if not optional:
+                missing.append(rel)
+            return False
+        atomic_write(path, text.replace(needle, repl))
         applied += 1
+        registered.append((rel, needle))
+        return True
+
+    # _PATCHES_WARP and _PATCHES_INCLUDE rel paths are already relative to inc
+    for rel, needle, repl in _PATCHES:
+        patch(csrc, rel, needle, repl)
+
+    v2 = read(csrc / _PATCHES_V2[0][0])
+    if _V2_SELF_HEAL in v2:
+        LOG.info(
+            "jit_quant_fp8: v2 kernel fp8 store carries its own HIP branch "
+            "upstream (self-healed); __nv -> __hip patch skipped"
+        )
+        for rel, needle, repl in _PATCHES_V2:
+            if needle in read(csrc / rel):
+                raise RuntimeError(
+                    "jit_quant_fp8: upstream needles changed: " + rel
+                )
+    else:
+        for rel, needle, repl in _PATCHES_V2:
+            patch(csrc, rel, needle, repl)
+
+    for rel, needle, repl in _PATCHES_WARP:
+        patch(inc, rel, needle, repl)
+    if not [True for rel, needle, repl in _PATCHES_INCLUDE
+            if patch(inc, rel, needle, repl, optional=True)]:
+        missing.append(_DSV4_CVT_HEADERS[0])
+    # Cast arm first: the v1.0.1 arm's needle contains the constant.
+    if not [True for needle, repl in _TENSOR_CASTS
+            if patch(csrc, _TENSOR_FILE, needle, repl, optional=True)]:
+        missing.append(_TENSOR_FILE)
+    patch(csrc, _TENSOR_FILE, *_TENSOR_CONSTANT, optional=True)
 
     if missing:
         raise RuntimeError("jit_quant_fp8: upstream needles changed: " + ",".join(missing))
-
-    import hcu_adapter.infra.registry as _reg
 
     # v0.5.23+ only: the bf16 packed fast-path store (see _NEEDLE_BF16_FAST).
     # Pre-v0.5.23 trees legitimately lack the path, so tolerate absence (one
@@ -214,8 +275,6 @@ def _apply(root, register):
     if _REPL_BF16_FAST in _text_fast:
         pass  # already applied (re-run over a patched staging copy)
     elif _NEEDLE_BF16_FAST in _text_fast:
-        from hcu_adapter.infra.atomic_io import atomic_write
-
         atomic_write(_p_fast, _text_fast.replace(_NEEDLE_BF16_FAST, _REPL_BF16_FAST))
         register(
             "per_token_quant",
@@ -228,9 +287,10 @@ def _apply(root, register):
         LOG.info("jit_quant_fp8: bf16 packed fast path absent (pre-v0.5.23 cuh)")
 
     # TEXT_PATCH_ALLOWLIST keys are (op, exact needle); the registry gate
-    # fingerprints a text patch by its detail, so each needle registers as
-    # its own record (same op on the same file target is not a conflict).
-    for r, n, _rp in _PATCHES + _PATCHES_V2 + _PATCHES_WARP + _PATCHES_INCLUDE:
+    # fingerprints a text patch by its detail, so each needle registers as its
+    # own record (same op on the same file target is not a conflict). Only the
+    # needles live on this tree are registered.
+    for r, n in registered:
         register(
             "per_token_quant",
             "gfx936-hipcc-fp8-cvt",

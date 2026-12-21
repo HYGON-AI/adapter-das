@@ -305,6 +305,10 @@ REGISTRY = {
                  "专用，会打 DEGRADED 汇总）",
     },
     # serve-time AOT requirement (bridges/sglang_native_ops_gate.py)
+    "HCU_USE_INSTALLED_NATIVE": {
+        "env": "HCU_USE_INSTALLED_NATIVE", "default": "0",
+        "about": "源码调试：仅在源码目录没有 native_ops 时使用当前 Python 环境的同 ABI 扩展",
+    },
     "HCU_REQUIRE_NATIVE": {
         "env": "HCU_REQUIRE_NATIVE", "default": "1",
         "about": "serve 硬门：无 native sgl_kernel 算子注册时 ModelRunner 启动"
@@ -663,8 +667,8 @@ REGISTRY = {
     "HCU_LINEAR_ATTN_GDN_VERIFY": {
         "env": "HCU_LINEAR_ATTN_GDN_VERIFY", "default": "auto",
         "about": "GDN target_verify: auto=qualified gfx936/DTK2610 build and packed "
-                 "BF16 H8/HV24 N<=18/draft4 with FP32 state/snapshots -> AITER; "
-                 "others upstream. triton=upstream rollback, aiter=manual provider. "
+                 "BF16 H8/HV24 draft4 with FP32 state/snapshots -> AITER; "
+                 "others upstream. triton=upstream rollback, aiter=manual provider, aiter_hip=native HIP draft4. "
                  "Independent of prefill/packed decode; startup/capture policy",
     },
     "HCU_DSA_PRESHUFFLE": {
@@ -847,6 +851,20 @@ REGISTRY = {
                  "词汤签名）。emu 为 hyperconnection.py 同文件参考数学的 fp32 "
                  "转录。=0 走官方内核（注：glm5_next 实际不消费这两个内核，"
                  "该开关是无效操作，留作其他 mHC 模型用）",
+    },
+    "HCU_DSA_ORDERED_SHORT_TOPK": {
+        "env": "HCU_DSA_ORDERED_SHORT_TOPK", "default": "0",
+        "about": "Use fixed KPool projections and stable logical-order DSA selection on HIP.",
+    },
+    "HCU_DSA_SPARSE_TRITON": {
+        "env": "HCU_DSA_SPARSE_TRITON", "default": "1",
+        "about": "HIP 上单 KV 头 DSA 稀疏 MQA 使用固定分块 Triton 核。"
+                 "默认让位于 hcu 插件和 HCU_FA_IMPL=emu，0 回退 PyTorch，force 跳过让位判断",
+    },
+    "HCU_TILELANG_MHC": {
+        "env": "HCU_TILELANG_MHC", "default": "1",
+        "about": "HIP 上为 SGLang 的 TileLang mHC 路径适配 Wave64。"
+                 "仅适配显式启用的前后处理或 fixed 模式，默认让位于 hcu 插件，0 关闭，force 跳过上述判断",
     },
     "HCU_MHC_UNFUSE": {
         "env": "HCU_MHC_UNFUSE", "default": "1",

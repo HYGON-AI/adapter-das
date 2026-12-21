@@ -107,24 +107,34 @@ for f in tests/adapter/cases/vllm_*.py;  do [ -f "$f" ] && FILES+=("$f"); done
 [ -f tests/adapter/test_model_mutation.py ] && FILES+=("tests/adapter/test_model_mutation.py")
 [ ${#FILES[@]} -gt 0 ] || { echo "VLLM-LANE: no vllm-host files found"; exit 1; }
 
+# L0 already enforces exhaustive CPU/GPU classification. Reuse the GPU
+# inventory so newly classified vLLM kernels cannot miss this host lane.
+kernels="$(HCU_ADAPTER_HOST=none python3 -m tools.vllm_lane)" || exit 1
+[ -n "$kernels" ] || { echo "VLLM-LANE: missing kernel inventory"; exit 1; }
+while IFS= read -r f; do FILES+=("$f"); done <<< "$kernels"
+
 FAILS=()
 for f in "${FILES[@]}"; do
     log="/tmp/l1_vllm_$(basename "$f" .py).log"
     timeout $((300 * TSCALE)) env HCU_ADAPTER_HOST=vllm \
-        python3 -m pytest "$f" -q --no-header > "$log" 2>&1
+        python3 -m pytest -p tools.vllm_lane "$f" -q --no-header > "$log" 2>&1
     rc=$?
-    summary="$(grep -E '= .*(passed|failed|no tests ran)' "$log" | tail -1)"
-    if [ "$rc" = 0 ]; then
-        echo "VLLM-LANE: $f PASS  ${summary:+-- $summary}"
-    elif [ "$rc" = 5 ]; then
-        # helper/case modules importable by pytest but defining no tests:
-        # collection itself already exercised their import path
-        echo "VLLM-LANE: $f EMPTY (no tests collected -- import-only module)"
-    else
-        echo "VLLM-LANE: $f FAIL (rc=$rc) -- tail:"
-        tail -n 12 "$log" | sed 's/^/    /'
-        FAILS+=("$f")
+    summary="$(grep -E '^VLLM-RESULT passed=[0-9]+ incomplete=[0-9]+$' "$log" | tail -1)"
+    if [[ "$rc" == 0 && "$summary" == "VLLM-RESULT passed="[1-9]* ]]; then
+        if [[ "$f" != tests/kernels/* || "$summary" == *" incomplete=0" ]]; then
+            echo "VLLM-LANE: $f PASS -- $summary"
+            continue
+        fi
+    elif [[ "$f" != tests/kernels/* ]] && {
+        [[ "$rc" == 5 ]] || [[ "$rc" == 0 && "$summary" == "VLLM-RESULT passed=0 "* ]]
+    }; then
+        # Legacy host helpers and conditional suites may have no runnable tests.
+        echo "VLLM-LANE: $f EMPTY -- $summary"
+        continue
     fi
+    echo "VLLM-LANE: $f FAIL (rc=$rc, $summary) -- tail:"
+    tail -n 12 "$log" | sed 's/^/    /'
+    FAILS+=("$f")
 done
 
 if [ ${#FAILS[@]} -gt 0 ]; then

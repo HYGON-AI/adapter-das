@@ -27,10 +27,14 @@ _LOCK = threading.RLock()
 _TRANSFORMS = (
     "jit_rope", "jit_store_cache", "jit_ptgq", "jit_dpskmeta",
     "jit_quant_fp8", "jit_warp", "jit_concat_mla", "jit_dot_product",
-    "jit_mamba_conv",
+    "jit_mamba_conv", "jit_qwen4",
 )
 _MARKER = "_hcu_jit_input_binding"
 _DISPATCH = "_hcu_jit_input_dispatch"
+# nvcc's denormal switch, as sglang's kernel specs name it (rope.py, deep_select.py). The
+# DTK driver stops on it ("dcc: error: unsupported option '--ftz=false'"), and keeping
+# denormals is its default: the switch asks for nothing the build would not do without it.
+_NVCC_KEEP_DENORMALS = ("--ftz=false", "-ftz=false")
 
 
 def _digest(data):
@@ -106,8 +110,17 @@ def _verify(bundle, expected):
             raise RuntimeError("content mismatch")
         if any(p.is_symlink() for p in bundle.rglob("*")):
             raise RuntimeError("symbolic bundle asset")
+        from ...infra import hcu_config, registry
+
+        for args, kwargs in manifest["records"]:
+            op, detail = args[0], kwargs["detail"]
+            if (op not in hcu_config.BACKEND_CATALOG
+                    or (op, detail) not in registry.TEXT_PATCH_ALLOWLIST):
+                raise RuntimeError(
+                    f"unreviewed compiler transformation: op={op!r} detail={str(detail)[:80]!r}"
+                )
         return manifest
-    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+    except (OSError, ValueError, KeyError, IndexError, TypeError, RuntimeError) as exc:
         raise RuntimeError(f"jit_sources: invalid compiler bundle {bundle}: {exc}") from exc
 
 
@@ -155,13 +168,6 @@ def prepare(root, cache_root=None):
             target.write_bytes(data)
         for module in modules:
             module._apply(stage, record)
-        # Check allowlists/ops before publishing or binding a compiler entry.
-        from ...infra import registry
-        from ...infra import hcu_config
-        for args, kwargs in records:
-            if (args[0] not in hcu_config.BACKEND_CATALOG
-                    or (args[0], kwargs["detail"]) not in registry.TEXT_PATCH_ALLOWLIST):
-                raise RuntimeError("jit_sources: unreviewed compiler transformation")
         forwarders = {}
         for name, lines in jit_compat._FORWARDS.items():
             target = stage / "cuda-headers" / name
@@ -289,6 +295,13 @@ def bind(resolver, loader, source_root, bundle):
             if root_include in includes:
                 includes.insert(includes.index(root_include) + 1, str(bundle / "cuda-headers"))
             fields["include_paths"] = tuple(includes)
+            kept = tuple(flag for flag in fields["cuda_cflags"] if flag not in _NVCC_KEEP_DENORMALS)
+            if len(kept) != len(fields["cuda_cflags"]):
+                LOG.warning(
+                    "HCU adapter: jit: dropping the nvcc denormal switch the DTK driver rejects: %s",
+                    sorted(set(fields["cuda_cflags"]) - set(kept)),
+                )
+            fields["cuda_cflags"] = kept
             return build_spec(**fields)
 
         load = _original(loader, dict(

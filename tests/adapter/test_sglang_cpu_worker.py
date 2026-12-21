@@ -7,6 +7,7 @@ import contextlib
 import json
 import multiprocessing
 import os
+import pathlib
 import subprocess
 import sys
 import types
@@ -330,12 +331,27 @@ def test_a_process_of_the_default_context_follows_the_start_method_in_force(monk
     assert hint() is None
 
 
-def _spawn_and_report(tmp_path, monkeypatch, new_process):
-    """Start one real spawn of `new_process` through the wrapper; what its child started with."""
+def _spawn_and_report(tmp_path, monkeypatch, new_process, host=None):
+    """Start one real spawn of `new_process` through the wrapper; what its child started with.
+
+    ``host`` is what the parent tells the child it is. None: the child is no host and
+    the target sees what the parent handed over. "sglang": as the L1 gate exports it
+    (ci/l1_gpu_gate.sh), with the repo's sitecustomize importable -- the child's own
+    bootstrap then consumes the hint before the target runs.
+    """
+    from hcu_adapter.infra import bootstrap
+
     opt_in(monkeypatch, "1")
     monkeypatch.delenv(subject.HINT_ENV, raising=False)
     monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv(bootstrap.ACTIVE_HOST_ENV, raising=False)
+    if host is None:
+        monkeypatch.delenv(bootstrap.HOST_ENV, raising=False)
+    else:
+        monkeypatch.setenv(bootstrap.HOST_ENV, host)
+        root = str(pathlib.Path(__file__).resolve().parents[2])
+        monkeypatch.setenv("PYTHONPATH", root + os.pathsep + os.environ.get("PYTHONPATH", ""))
     report = tmp_path / "child.json"
     child = new_process(_carry, (str(report),))
     role = subject.cpu_worker_role
@@ -366,6 +382,19 @@ def test_a_real_spawn_of_the_default_context_hands_the_hint_to_its_child(tmp_pat
         tmp_path, monkeypatch, lambda target, args: multiprocessing.Process(target=target, args=args)) == {
         "hint": json.dumps({"parent_pid": os.getpid(), "role": "detokenizer"}),
         "hidden": {name: None for name in subject.HIDDEN_ENV}}
+
+
+def test_a_real_spawn_under_the_gate_leaves_the_worker_off_the_cards(tmp_path, monkeypatch):
+    """With the host the L1 gate exports, the child's own bootstrap consumes the hint.
+
+    The two tests above take the host away from the child to see what the parent handed
+    over. Under the gate (HCU_ADAPTER_HOST=sglang, 2026-12-18 nightly 50368914466) the
+    child is a host: its sitecustomize hides the cards and leaves the bridges out, which
+    is the isolation working, not a start that lost the hint.
+    """
+    assert _spawn_and_report(
+        tmp_path, monkeypatch, lambda target, args: multiprocessing.Process(target=target, args=args),
+        host="sglang") == {"hint": None, "hidden": dict(subject.HIDDEN_ENV)}
 
 
 def test_install_patches_nothing_while_the_opt_in_is_off(monkeypatch):

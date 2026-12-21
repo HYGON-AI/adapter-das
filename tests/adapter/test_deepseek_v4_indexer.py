@@ -300,3 +300,23 @@ def test_missing_core_operator_uses_unchanged_core_implementation(monkeypatch):
         fake_impl=official.rocm_aiter_sparse_attn_indexer_fake,
         dispatch_key=current_platform.dispatch_key,
     )]
+
+
+@pytest.mark.parametrize("tp,dp,ep,hidden,topk,dtype", [
+    (4, 4, True, 4096, 512, "fp8_e4m3"),
+    (4, 4, True, 4096, 512, "fp8_ds_mla"),
+    (16, 1, False, 7168, 1024, "fp8_ds_mla"),
+])
+def test_dual_node_c4_routes(tp, dp, ep, hidden, topk, dtype, monkeypatch):
+    from hcu_adapter.bridges import vllm
+    monkeypatch.setattr(vllm, "detect_hcu", lambda: NS(detected=True, architecture="gfx936"))
+    cfg = config()
+    cfg.model_config.hf_config.hidden_size = hidden
+    cfg.model_config.hf_config.index_topk = topk
+    cfg.cache_config.cache_dtype = dtype
+    cfg.parallel_config.tensor_parallel_size = tp
+    cfg.parallel_config.data_parallel_size = dp
+    cfg.parallel_config.enable_expert_parallel = ep
+    assert owner.matches(cfg)
+    cfg.parallel_config.enable_expert_parallel = not ep
+    assert not owner.matches(cfg)

@@ -1,4 +1,4 @@
-"""Private C4 prefill bindings and DP8-only paged scoring and workspace."""
+"""Private C4 scoring bindings and DP8-only workspace reduction."""
 
 from threading import Lock
 from types import FunctionType
@@ -43,6 +43,38 @@ def _c4_paged_logits(q_fp8, cache, weights, lengths, tables, metadata,
     return kernel(q_fp8, cache, weights, lengths, tables, max_model_len)
 
 
+def _has_aiter_paged_mqa(core):
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    if not (rocm_aiter_ops.is_enabled() or rocm_aiter_ops.is_rdna_aiter_enabled()):
+        return False
+    try:
+        return core.paged_mqa_logits_module() is not None
+    except ModuleNotFoundError as error:
+        # find_spec can raise if an optional AITER parent package is absent.
+        if error.name in ('aiter', 'aiter.ops', 'aiter.ops.triton', 'aiter.ops.triton.attention'):
+            return False
+        raise
+
+
+def _tp_paged_logits(q_fp8, kv_cache_fp8, weights, context_lens, block_tables,
+                     schedule_metadata, max_model_len, *, compress_ratio=1):
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as core
+
+    # Core's Torch fallback reads lengths on the host for single rows (including
+    # flattened speculative batches), and assumes interleaved scales for pairs.
+    if compress_ratio == 4 and (
+        q_fp8.shape[1] == 2 or (q_fp8.shape[1] == 1 and not _has_aiter_paged_mqa(core))
+    ):
+        if kv_cache_fp8.shape[1] % 64:
+            raise ValueError('C4 Triton decode requires 64-aligned pages')
+        return core.rocm_fp8_paged_mqa_logits_triton(
+            q_fp8, kv_cache_fp8, weights, context_lens, block_tables, max_model_len)
+    return core.rocm_fp8_paged_mqa_logits(
+        q_fp8, kv_cache_fp8, weights, context_lens, block_tables,
+        schedule_metadata, max_model_len, compress_ratio=compress_ratio)
+
+
 def _bounded_prefill(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke):
     """Bound each FP32 [heads, rows, keys] temporary, not just reduced logits."""
     import torch
@@ -72,18 +104,18 @@ def _native_operator(*, tp=False):
 
     require_indexer_abi(original)
     require_prefill_abi(core.rocm_fp8_mqa_logits)
-    required = {'rocm_fp8_mqa_logits'}
+    required = {'rocm_fp8_mqa_logits', 'rocm_fp8_paged_mqa_logits'}
     if not tp:
-        required.update(('rocm_fp8_paged_mqa_logits', 'current_workspace_manager'))
+        required.add('current_workspace_manager')
     if not isinstance(original, FunctionType) or not required <= set(original.__code__.co_names):
         raise RuntimeError('Core sparse indexer no longer exposes the inspected C4 call sites')
     bindings = {
+        'rocm_fp8_paged_mqa_logits': _tp_paged_logits if tp else _c4_paged_logits,
         'rocm_fp8_mqa_logits': bind_native(core.rocm_fp8_mqa_logits, {
             'fp8_mqa_logits_torch': _bounded_prefill,
         }),
     }
     if not tp:
-        bindings['rocm_fp8_paged_mqa_logits'] = _c4_paged_logits
         bindings['current_workspace_manager'] = lambda: _C4Workspace(core.current_workspace_manager())
     implementation = bind_native(original, bindings)
     return eager_break_during_capture(implementation)

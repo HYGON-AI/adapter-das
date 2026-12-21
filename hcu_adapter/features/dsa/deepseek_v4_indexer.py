@@ -34,21 +34,28 @@ def _matches_tp(config):
     if not (
         not op_disabled('vllm_sparse_indexer')
         and getattr(model, 'model_type', None) == 'deepseek_v4'
-        and getattr(model, 'hidden_size', None) == 4096
         and getattr(model, 'index_n_heads', None) == 64
         and getattr(model, 'index_head_dim', None) == 128
-        and getattr(model, 'index_topk', None) == 512
     ):
         return False
     parallel = getattr(config, 'parallel_config', None)
     cache = getattr(config, 'cache_config', None)
+    tp = getattr(parallel, 'tensor_parallel_size', None)
+    dp = getattr(parallel, 'data_parallel_size', 1)
+    ep = getattr(parallel, 'enable_expert_parallel', False)
+    dtype = getattr(cache, 'cache_dtype', None)
+    shape = (getattr(model, 'hidden_size', None), getattr(model, 'index_topk', None))
+    # The C4 indexer operates on the local batch, independent of EP routing.
+    flash = shape == (4096, 512) and ep and (
+        (tp == 8 and dp == 1 and dtype == 'fp8_ds_mla')
+        or (tp == 4 and dp == 4 and dtype in ('fp8_e4m3', 'fp8_ds_mla'))
+    )
+    pro = (shape == (7168, 1024) and tp == 16 and dp == 1 and not ep
+           and dtype == 'fp8_ds_mla')
     if not (
-        getattr(parallel, 'tensor_parallel_size', None) == 8
-        and getattr(parallel, 'data_parallel_size', 1) == 1
-        and getattr(parallel, 'enable_expert_parallel', False)
+        (flash or pro)
         and getattr(parallel, 'prefill_context_parallel_size', None) == 1
         and getattr(parallel, 'decode_context_parallel_size', None) == 1
-        and getattr(cache, 'cache_dtype', None) == 'fp8_ds_mla'
     ):
         return False
     from hcu_adapter.bridges.vllm import detect_hcu
@@ -102,14 +109,14 @@ def prepare(layer, config):
     if (
         layer.compress_ratio != 4 or layer.use_fp4_cache
         or not layer.skip_k_cache_insert or layer.head_dim != 128
-        or layer.topk_tokens != 512 or layer.quant_block_size != 128
+        or layer.topk_tokens != config.model_config.hf_config.index_topk or layer.quant_block_size != 128
         or layer.scale_fmt != 'ue8m0' or layer.candidate_blocks is not None
         or layer.candidate_block_size or layer.candidate_write
         or parallel.prefill_context_parallel_size != 1
         or parallel.decode_context_parallel_size != 1
         or not _matches_tp(config)
     ):
-        raise ValueError('DeepSeek-V4 C4 indexer requires FP8 source-owned K, TP8/EP, PCP1/DCP1 and no candidates')
+        raise ValueError('DeepSeek-V4 C4 indexer requires FP8 source-owned K, TP8/EP, TP4/DP4/EP or TP16, PCP1/DCP1 and no candidates')
     import inspect
     from vllm.v1.attention.ops.rocm_aiter_mla_sparse import rocm_aiter_sparse_attn_indexer
     from hcu_adapter.features.dsa.sparse_indexer_abi import require_indexer_abi

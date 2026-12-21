@@ -92,10 +92,12 @@ class PrefillWindows:
         self.ops = ops
         self.current = ContextVar('hy4_prefill_windows', default=None)
 
-    def scope(self, body):
+    def scope(self, body, resolve_name=None):
         parameters = inspect.signature(body).parameters
         positions = {name: i for i, name in enumerate(parameters)}
         names = ('dcp_world_size', 'candidate_blocks', 'use_fp4_cache')
+        if resolve_name is not None:
+            names += ('k_cache_prefix',)
         if any(name not in positions for name in names):
             raise RuntimeError('native indexer window-policy anchors changed')
 
@@ -108,19 +110,33 @@ class PrefillWindows:
             enabled = (value('dcp_world_size') == 1
                        and value('candidate_blocks') is None
                        and not value('use_fp4_cache'))
-            token = self.current.set(NS(enabled=enabled, pending=None))
+            layer_name = (resolve_name(value('k_cache_prefix'))
+                          if enabled and resolve_name is not None else None)
+            token = self.current.set(NS(enabled=enabled, pending=None, layer_name=layer_name))
             try:
                 return body(*args, **kwargs)
             finally:
                 self.current.reset(token)
         return scoped
 
-    def try_prefill(self, provider, query, keys, scales, weights, starts, ends):
+    def try_prefill(self, provider, query, keys, scales, weights, starts, ends,
+                    *, requires_single_chunk):
         state = self.current.get()
         if state is None or not state.enabled:
             return None
         if state.pending is not None:
             raise RuntimeError('native indexer has an unconsumed logit window')
+        if requires_single_chunk:
+            from vllm.forward_context import get_forward_context
+
+            # Core can retain this result through the next logits allocation.
+            # Use the compact output's budget only for a lone score allocation.
+            metadata = (get_forward_context().attn_metadata
+                        if state.layer_name is not None else None)
+            layer = metadata.get(state.layer_name) if isinstance(metadata, dict) else None
+            if (layer is None or layer.num_decodes or layer.num_decode_tokens
+                    or layer.prefill is None or len(layer.prefill.chunks) != 1):
+                return None
         scores = provider(query, keys, scales, weights, starts, ends)
         import torch
         if (scores.shape != (query.shape[0], keys.shape[0])
@@ -154,11 +170,17 @@ def make_prefill(provider, compact, temporary_bytes, *, windows=None):
                 or keys.dtype != query.dtype or scales.dtype != torch.float32):
             raise ValueError('HY4 indexer requires FP8 Q/K, folded Q scale and FP32 K scale')
         rows, columns = query.shape[0], keys.shape[0]
-        if rows and max_seqlen_k and 4 * columns > temporary_bytes:
+        row_bytes = 4 * columns
+        step = temporary_bytes // row_bytes if columns else 0
+        if rows and max_seqlen_k and columns and not step:
             raise ValueError('HY4 vendor full-logit row exceeds the temporary memory budget')
+        # A single chunk can use the compact output's budget as well as the tile.
+        compact_peak_bytes = 4 * rows * max_seqlen_k + step * row_bytes
+        full_bytes = rows * row_bytes
         if (windows is not None and rows and max_seqlen_k and columns
-                and 4 * rows * columns <= temporary_bytes):
-            scores = windows.try_prefill(provider, query, keys, scales, weights, starts, ends)
+                and full_bytes <= compact_peak_bytes):
+            scores = windows.try_prefill(provider, query, keys, scales, weights, starts, ends,
+                                         requires_single_chunk=full_bytes > temporary_bytes)
             if scores is not None:
                 return scores
         output = torch.empty((rows, max_seqlen_k), dtype=torch.float32, device=query.device)
@@ -166,7 +188,6 @@ def make_prefill(provider, compact, temporary_bytes, *, windows=None):
             return output
         if not columns:
             return output.fill_(-float('inf'))
-        step = max(1, temporary_bytes // (4 * columns))
         for begin in range(0, rows, step):
             stop = min(rows, begin + step)
             scores = provider(query[begin:stop], keys, scales, weights[begin:stop],
@@ -322,7 +343,7 @@ def _build():
         'fp8_fp4_paged_mqa_logits': make_paged(rocm_fp8_paged_mqa_logits_triton, layout),
         'pack_seq_triton': layout.pack, 'unpack_seq_triton': layout.unpack,
         'ops': windows})
-    body = windows.scope(body)
+    body = windows.scope(body, native._resolve_layer_name)
     body = layout.scope(body, native._resolve_layer_name)
     direct_register_custom_op(op_name=OP_NAME,
         op_func=eager_break_during_capture(_guard_execution(reserve_profile_temporary(body, budget))),

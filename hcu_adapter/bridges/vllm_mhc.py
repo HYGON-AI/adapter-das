@@ -569,6 +569,41 @@ def _declare_mega(runtime, mega_provider=None):
     return seam, runtime.seam_meta
 
 
+def _torch_post(mhc, kernels):
+    # The final residual has no following pre operation to fuse with.
+    class HcuTorchMHCPostOp(mhc.MHCPostOp):
+        def forward_hip(self, x, residual, post_layer_mix, comb_res_mix):
+            return kernels.mhc_post_torch(x, residual, post_layer_mix, comb_res_mix)
+
+    return HcuTorchMHCPostOp
+
+
+def _triton_head(mhc):
+    import torch
+
+    class HcuHCHeadOp(mhc.HCHeadOp):
+        def forward_hip(self, hidden_states, hc_fn, hc_scale, hc_base, rms_norm_eps, hc_eps):
+            mult, width = hidden_states.shape[-2:]
+            flat = hidden_states.view(-1, mult, width)
+            out = hidden_states.new_empty((flat.shape[0], width), dtype=torch.bfloat16)
+            torch.ops.vllm.hc_head_triton(
+                flat, hc_fn, hc_scale, hc_base, out, width, rms_norm_eps, hc_eps, mult,
+            )
+            return out.view(*hidden_states.shape[:-2], width)
+
+    return HcuHCHeadOp
+
+
+def _provider_for_arch(provider, arch):
+    # TileLang's packed BF16 conversion needs gfx938 or gfx92a instructions.
+    # Keep TileLang requested but unavailable so both Pre paths use Torch
+    # instead of the legacy big_fuse kernel on odd token counts.
+    if arch == "gfx936" and provider.tilelang_enabled and provider.tilelang_pre is not None:
+        return replace(provider, tilelang_pre=None, tilelang_module=None,
+                       tilelang_source_digest="unsupported-gfx936")
+    return provider
+
+
 def _load_aiter_provider():
     """Probe the real HIP provider; absent capability is documented fallback.
 
@@ -669,13 +704,19 @@ def install() -> bool:
             mega = mega_backend.MhcMegaRuntime(
                 mega_provider, import_module('torch').ops.vllm.hc_collapse_triton)
         if aiter_mode:
-            provider = _load_aiter_provider()
+            provider = _provider_for_arch(_load_aiter_provider(), detected.architecture)
             split_k = selected_split_k(mode)
         else:
             provider = None
             split_k = '1'
         owners = ((mhc.MHCPreOp, mhc.MHCFusedPostPreOp, mhc.MHCPreDelayedOp, mhc.MHCPostOp)
                   if aiter_mode else (mhc.MHCPreOp, mhc.MHCFusedPostPreOp))
+        triton_head = detected.architecture == "gfx936" and getattr(mhc, "HAS_TILELANG_MHC", False)
+        torch_post = triton_head and not aiter_mode
+        if torch_post:
+            owners += (mhc.MHCPostOp,)
+        if triton_head:
+            owners += (mhc.HCHeadOp,)
         for original in owners:
             if type(original.__new__(original)) is not original:
                 raise MhcCompatibilityError('another owner already selects an mHC OOT implementation')
@@ -700,7 +741,13 @@ def install() -> bool:
             source_dir = Path(__file__).parent.parent / 'kernels'
             files += (source_dir / 'mhc_aiter.py', source_dir / 'mhc_post_5120_triton.py',
                       source_dir / 'mhc_boundary_triton.py')
-        content = dict(sources=[hashlib.sha256(p.read_bytes()).hexdigest() for p in files],
+        # Boundary operations are registered functions, not OOT classes.
+        replacements = tuple(item[2] for item in declarations[:4 if aiter_mode else 2])
+        if torch_post:
+            replacements += (_torch_post(mhc, kernels),)
+        if triton_head:
+            replacements += (_triton_head(mhc),)
+        content = dict(triton_head=triton_head, sources=[hashlib.sha256(p.read_bytes()).hexdigest() for p in files],
                        torch=torch.__version__, hip=torch.version.hip,
                        mode=mode, split_k=split_k,
                        delayed_fusion_requested=delayed_fusion_requested,
@@ -742,11 +789,11 @@ def install() -> bool:
             def factor_getter():
                 return factor
 
-            for owner, (_, _, replacement) in zip(owners, declarations):
+            for owner, replacement in zip(owners, replacements, strict=True):
                 owner.register_oot(replacement)
             envs.environment_variables[COMPILE_FACTOR] = factor_getter
             _publication = _Publication(os.getpid(), owners,
-                tuple(item[2] for item in declarations[:len(owners)]), envs, factor_getter, factor,
+                replacements, envs, factor_getter, factor,
                 mode, split_k, delayed_fusion_requested, provider, mega_provider, mega,
                 mega_requires_pcp)
             _check_publication(_publication)

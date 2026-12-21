@@ -400,7 +400,7 @@ def local_serve(monkeypatch, provider):
     return provider
 
 
-@pytest.mark.parametrize("tp", [2, 4])
+@pytest.mark.parametrize("tp", [2, 4, 8])
 def test_serve_selects_once_at_dispatch_not_parser_construction(monkeypatch, local_serve, tp):
     import argparse
     from hcu_adapter.bridges import vllm_cli
@@ -419,6 +419,7 @@ def test_serve_selects_once_at_dispatch_not_parser_construction(monkeypatch, loc
         assert "AITER_AR_MAX_SIZE_MB" not in os.environ
         assert platform.use_custom_allreduce()
         assert compat.state().selected
+        assert compat.requested_policy().admission_bytes == 8 * 1024**2
         return "served"
 
     dispatch.__module__ = "vllm.entrypoints.cli.serve"
@@ -430,7 +431,10 @@ def test_serve_selects_once_at_dispatch_not_parser_construction(monkeypatch, loc
 
 
 @pytest.mark.parametrize("options", [
-    {"tensor_parallel_size": 1}, {"tensor_parallel_size": 8}, {"nnodes": 2},
+    {"tensor_parallel_size": 1}, {"tensor_parallel_size": 6}, {"tensor_parallel_size": 16},
+    {"tensor_parallel_size": 8, "disable_custom_all_reduce": True},
+    {"tensor_parallel_size": 8, "enable_expert_parallel": True},
+    {"tensor_parallel_size": 8, "nnodes": 2}, {"nnodes": 2},
     {"disable_custom_all_reduce": True}, {"enable_expert_parallel": True},
     {"pipeline_parallel_size": 2}, {"data_parallel_size": 2}, {"data_parallel_rank": 0},
     {"prefill_context_parallel_size": 2}, {"decode_context_parallel_size": 2},
@@ -479,6 +483,11 @@ def test_serve_auto_clean_failure_preserves_official_path(monkeypatch, local_ser
 @pytest.mark.parametrize("ids,arch,cu,connected,expected", [
     ([2, 0], "gfx936", 80, True, True),
     ([3, 0, 2, 1], "gfx936", 80, True, True),
+    ([7, 5, 3, 1, 6, 4, 2, 0], "gfx936", 80, True, True),
+    (list(range(8)), "gfx938", 80, True, False),
+    (list(range(8)), "gfx936", 64, True, False),
+    (list(range(8)), "gfx936", 80, False, False),
+    ([0, 1, 2, 3, 4, 5, 6, 6], "gfx936", 80, True, False),
     ([1, 1], "gfx936", 80, True, False),
     ([0, 1], "gfx938", 80, True, False),
     ([0, 1, 2, 3], "gfx936", 64, True, False),
@@ -497,7 +506,7 @@ def test_serve_checks_every_visible_device_by_bus_id(
     monkeypatch.setitem(sys.modules, "vllm.platforms.rocm", SimpleNamespace(
         RocmPlatform=Platform, with_amdsmi_context=lambda fn: fn))
     monkeypatch.setitem(sys.modules, "amdsmi", SimpleNamespace(
-        amdsmi_get_processor_handles=lambda: range(4),
+        amdsmi_get_processor_handles=lambda: range(8),
         amdsmi_get_gpu_device_bdf=lambda i: f"0000:A{i}:00.0",
         amdsmi_get_gpu_asic_info=lambda i: {
             "target_graphics_version": arch if i == ids[-1] else "gfx936"

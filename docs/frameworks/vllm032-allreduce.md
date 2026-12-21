@@ -40,7 +40,7 @@ introduced. Controls and source provenance are exposed by framework-free
 
 For vLLM 0.33, the CLI makes one decision at `vllm serve` dispatch, after
 argument validation and before Core creates ParallelConfig. With no explicit
-selection, local MP on two or four gfx936 80-CU devices connected by one-hop
+selection, local MP on two, four or eight gfx936 80-CU devices connected by one-hop
 HSL selects AITER IPC. Visible HIP ordinals are mapped to SMI devices by PCI
 address. This applies across models. It requires one node, PP/DP/PCP/DCP of
 one, no EP, no batch invariance, and the standard copy-in IPC policy. An
@@ -49,6 +49,8 @@ missing provider leaves the official fallback in place. The parent supplies
 `HCU_AITER_AR=1` to spawned workers only after the CLI checks. The provider
 performs its own group checks. Partial registration failures remain fatal.
 Library calls and other CLI commands retain their existing defaults.
+TP8 inherits the 8 MiB limit. Its admission has CPU test coverage, and
+eight-device performance and numerical validation remain outstanding.
 
 Full-model admission also uses the public HcuPlatform.use_custom_allreduce
 method. Official super behavior is retained. On otherwise unsupported HCU it

@@ -296,7 +296,7 @@ def prepare_serve(args):
     from .vllm import LOG, _installed_vllm_version
 
     tp = getattr(args, "tensor_parallel_size", None)
-    if (tp not in (2, 4)
+    if (tp not in (2, 4, 8)
             or any(getattr(args, key, None) != 1 for key in (
                 "nnodes", "pipeline_parallel_size", "data_parallel_size",
                 "prefill_context_parallel_size", "decode_context_parallel_size"))

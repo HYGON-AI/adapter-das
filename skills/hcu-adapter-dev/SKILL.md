@@ -53,9 +53,10 @@ staging 和显式异步 HIP 方向，选择性唤醒必须保留尚未恢复的�
 ## vLLM 0.33 本机 AllReduce
 
 验证普通 `vllm serve` 时，先移除 `HCU_AITER_AR` 与 `AITER_AR_MAX_SIZE_MB`。
-gfx936 80 CU 单机 TP2、TP4 的 IPC 准入条件见
+gfx936 80 CU 单机 TP2、TP4、TP8 的 IPC 准入条件见
 [`references/kill-switches.md`](references/kill-switches.md)。检查所有 worker
 实装的通信器、8 MiB 边界及回退路径。启动成功不能证明选中了 AITER。
+TP8 沿用 8 MiB 默认上限。报告时区分 CPU 准入测试与八卡通信实测。
 
 ## vLLM 0.33 MiniMax / GLM 迁移案例
 

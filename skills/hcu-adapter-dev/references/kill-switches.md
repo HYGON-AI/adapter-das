@@ -11,7 +11,7 @@
 靠压测+serving 双证据，出问题先快关二分再定罪。
 
 上段生产结论仅指历史 **SGLang** 路径。**vLLM** AR 兼容仍为 candidate，
-0.33 的 `vllm serve` 仅在单机 MP、TP2/4、各卡 gfx936 80 CU、单跳 HSL
+0.33 的 `vllm serve` 仅在单机 MP、TP2/4/8、各卡 gfx936 80 CU、单跳 HSL
 全互连、其他并行维度为 1 且未启用 EP 时自动选择 IPC。两个变量都可省略。
 先检查总开关、子开关、批次不变模式和 `--disable-custom-all-reduce`，
 由父进程在 ParallelConfig 构造前统一决定，禁止各 rank 单独选路。

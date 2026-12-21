@@ -28,7 +28,8 @@ SGLang cookbook 兼容：未通过环境或配置文件指定 `HCU_W4A16_MOE_IMP
 
 下表 HCU_AITER_AR 的历史生产/GraphSafe 与纯 NCCL 说明仅指 SGLang。
 vLLM 0.33 的 `vllm serve` 对单机 MP、gfx936 80 CU、单跳 HSL 全互连的
-TP2/TP4 自动选择 AITER IPC，要求 PP、DP、PCP、DCP 均为 1 且未启用 EP。
+TP2/TP4/TP8 自动选择 AITER IPC，要求 PP、DP、PCP、DCP 均为 1 且未启用 EP。
+普通 AllReduce 的默认上限为 8 MiB。TP8 沿用此默认值，尚未做八卡性能验证。
 无需设置 `HCU_AITER_AR` 或 `AITER_AR_MAX_SIZE_MB`。其他场景沿用原选路。
 vLLM 不调用 SGLang 探测。显式设置和自动选择均受
 HCU_DISABLE_OPS=aiter_ar 优先 veto。OFF保留官方 fallback 链，不声称纯RCCL。

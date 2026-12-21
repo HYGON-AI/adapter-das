@@ -1262,6 +1262,46 @@ def test_tp_receive_failure_blocks_peer_until_full_reload(worker_pair, failed):
     assert peer.execute_model(None) == worker.execute_model(None) == "dispatched"
 
 
+@pytest.mark.parametrize("m3_worker", ["tp", "ep"], indirect=True)
+@pytest.mark.parametrize("fail", [False, True])
+def test_tensorizer_keeps_live_w13_and_leaves_sharded_export_clean(
+    candidate, m3_worker, monkeypatch, fail,
+):
+    worker, layers = m3_worker
+    model = torch.nn.ModuleList(layers)
+    worker.model_runner = SimpleNamespace(model=model, get_model=lambda: model)
+    logical = torch.arange(64, dtype=torch.bfloat16).reshape(2, 8, 4)
+    live, _ = candidate.provider.convert_weights(
+        candidate.moe, logical, torch.zeros(2, 4, 4, dtype=torch.bfloat16),
+    )
+    assert not torch.equal(live, logical)
+    for layer in layers:
+        layer.w13_weight = torch.nn.Parameter(live.clone(), requires_grad=False)
+    saved = {}
+
+    def write_module(self, config):
+        # vLLM 0.33 registers a meta marker and writes live parameters.
+        model.register_parameter("vllm_tensorized_marker", torch.nn.Parameter(
+            torch.ones(1, device="meta"), requires_grad=False,
+        ))
+        saved.update((name, p.detach().clone()) for name, p in model.named_parameters())
+        if fail:
+            raise OSError("write failed")
+
+    monkeypatch.setattr(type(worker).__base__, "save_tensorized_model", write_module)
+    if fail:
+        with pytest.raises(OSError, match="write failed"):
+            worker.save_tensorized_model({})
+    else:
+        worker.save_tensorized_model({})
+    assert saved["vllm_tensorized_marker"].is_meta
+    assert torch.equal(saved["0.w13_weight"], live)
+    assert torch.equal(layers[0].w13_weight, live)
+    shard = worker.save_sharded_state("unused")
+    assert "vllm_tensorized_marker" not in shard
+    assert torch.equal(shard["0.w13_weight"], logical)
+
+
 @pytest.mark.parametrize("ep", [False, True])
 def test_m3_sharded_state_round_trip_keeps_runtime_w13(candidate, m3_worker, ep):
     worker, layers = m3_worker

@@ -170,10 +170,25 @@ class Worker(OfficialWorker):
                 return super().save_sharded_state(path, pattern=pattern, max_size=max_size)
 
     def save_tensorized_model(self, tensorizer_config) -> None:
-        # Tensorizer saves the live module directly, bypassing save_sharded_state.
         with self._m3_update_stage("tensorized export"):
             self._require_m3_ready()
-            return super().save_tensorized_model(tensorizer_config)
+            if not self._m3_aiter_loaded:
+                return super().save_tensorized_model(tensorizer_config)
+            # Tensorizer reloads live W13 directly, without a second conversion.
+            # Its meta marker belongs in the file only. Core 0.33 can leave it
+            # in state_dict() even on failure, breaking later sharded saves.
+            model = self.model_runner.get_model()
+            marker = "vllm_tensorized_marker"
+            missing = object()
+            previous = getattr(model, marker, missing)
+            try:
+                return super().save_tensorized_model(tensorizer_config)
+            finally:
+                if getattr(model, marker, missing) is not previous:
+                    if previous is missing:
+                        delattr(model, marker)
+                    else:
+                        setattr(model, marker, previous)
 
     def init_weight_transfer_engine(self, init_info: dict) -> None:
         # No rank may enter the trainer rendezvous while a peer still has

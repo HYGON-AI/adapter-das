@@ -202,3 +202,24 @@ def test_qwen4_native_config_wins(qwen4_call, solution):
     native = SimpleNamespace(solution_type=solution)
     vendor.get_aiter_moe_config = lambda **kw: (True, native)
     assert aiter_moe.try_aiter_fused_moe(**args) is native
+
+
+@pytest.mark.parametrize("solution", [None, "triton", "asm", "moe_c"])
+def test_qwen4_tp4_uses_only_native_config(qwen4_call, solution, monkeypatch):
+    args, vendor, _ = qwen4_call
+    args["w1"].shape = (256, 256, 2048)
+    args["w2"].shape = (256, 2048, 128)
+    args["w1_scale"].shape = (256, 2, 16)
+    args["w2_scale"].shape = (256, 16, 1)
+    native = SimpleNamespace(solution_type=solution) if solution else None
+    queries = []
+
+    def lookup(**kwargs):
+        queries.append(kwargs)
+        return native is not None, native
+
+    monkeypatch.setattr(vendor, "get_aiter_moe_config", lookup)
+    monkeypatch.setattr(aiter_moe, "_qwen4_asm_config", lambda *a, **kw: pytest.fail("TP1 schedule"))
+    result = aiter_moe.try_aiter_fused_moe(**args)
+    assert [q["N1"] for q in queries] == [256]
+    assert result is (native if solution in ("asm", "moe_c") else None)

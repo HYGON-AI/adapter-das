@@ -32,16 +32,17 @@ def _aicc_available(path_env):
     return get_hcu_compiler() == "aicc"
 
 
-def _is_hcu_gfx938(target, target_get_mcpu):
-    return target.kind.name == "hcu" and target_get_mcpu(target) == "gfx938"
+def _hcu_arch(target, target_get_mcpu):
+    return target_get_mcpu(target) if target.kind.name == "hcu" else None
 
 
 @cache
-def _auto_is_hcu_gfx938(determine_target, target_get_mcpu):
-    return _is_hcu_gfx938(determine_target(return_object=True), target_get_mcpu)
+def _auto_hcu_arch(determine_target, target_get_mcpu, device_index):
+    # TileLang infers the target from the current device. Cache it per device.
+    return _hcu_arch(determine_target(return_object=True), target_get_mcpu)
 
 
-def _uses_hcu_aicc():
+def _uses_hcu_aicc(arch):
     try:
         from tilelang.backend.target import determine_target
         from tilelang.env import env
@@ -54,11 +55,11 @@ def _uses_hcu_aicc():
 
     default = env.get_default_target()
     if default == "auto" and Target.current(allow_none=True) is None:
-        is_hcu_gfx938 = _auto_is_hcu_gfx938(determine_target, target_get_mcpu)
+        target_arch = _auto_hcu_arch(determine_target, target_get_mcpu, hip_metadata.current_device())
     else:
         target = determine_target(default, return_object=True)
-        is_hcu_gfx938 = _is_hcu_gfx938(target, target_get_mcpu)
-    return is_hcu_gfx938 and _aicc_available(os.environ.get("PATH", ""))
+        target_arch = _hcu_arch(target, target_get_mcpu)
+    return target_arch == arch and _aicc_available(os.environ.get("PATH", ""))
 
 
 def _cov5_pass_configs(pass_configs, compile_flags):
@@ -84,7 +85,14 @@ def _cov5_jit(func=None, *, pass_configs=None, compile_flags=None, **kwargs):
     )
 
 
-def _rebuild_jit(jit):
+def _rebuild_jit(jit, *, disable_vectorize=False):
+    pass_configs = jit.pass_configs
+    if disable_vectorize:
+        from tilelang import PassConfigKey
+
+        # DTK 26.10 emits a packed FP32-to-BF16 conversion unsupported on gfx936.
+        # Keep the override local to the private mHC pre/post JITs.
+        pass_configs = {**(pass_configs or {}), PassConfigKey.TIR_DISABLE_VECTORIZE: True}
     return _cov5_jit(
         jit.func.orig_func,
         out_idx=jit.out_idx,
@@ -92,7 +100,7 @@ def _rebuild_jit(jit):
         target_host=jit.target_host,
         execution_backend=jit.execution_backend,
         verbose=jit.verbose,
-        pass_configs=jit.pass_configs,
+        pass_configs=pass_configs,
         debug_root_path=jit.debug_root_path,
         compile_flags=jit.compile_flags,
     )
@@ -115,22 +123,22 @@ def _cov5_splitk(factory):
 
 
 @cache
-def _cov5_functions(pid, pre, post):
+def _cov5_functions(pid, arch, pre, post):
     # Rebuild the JITs so an earlier AITER call cannot reuse its in-memory kernel here.
     pre_symbols = pre.__globals__
     pre = _with_globals(
         pre,
         mhc_pre_gemm_sqrsum_splitk_kernel=_cov5_splitk(pre_symbols["mhc_pre_gemm_sqrsum_splitk_kernel"]),
         _mhc_pre_norm_fn_fwd_mul=_rebuild_jit(pre_symbols["_mhc_pre_norm_fn_fwd_mul"]),
-        _mhc_pre_big_fuse=_rebuild_jit(pre_symbols["_mhc_pre_big_fuse"]),
+        _mhc_pre_big_fuse=_rebuild_jit(pre_symbols["_mhc_pre_big_fuse"], disable_vectorize=arch == "gfx936"),
     )
     post = _with_globals(post, **{
-        name: _rebuild_jit(post.__globals__[name])
+        name: _rebuild_jit(post.__globals__[name], disable_vectorize=arch == "gfx936")
         for name in ("_mhc_post_fwd", "_mhc_post_fwd_split_h", "_mhc_post_fwd_wo_shmem")
     })
     logging.getLogger("hcu.adapter").warning(
-        "AITER TileLang mHC COv5 fallback enabled: gfx938, %s (HIP runtime %d), worker PID %d",
-        *_AFFECTED_RUNTIME, pid,
+        "AITER TileLang mHC COv5 fallback enabled: %s, %s (HIP runtime %d), worker PID %d",
+        arch, *_AFFECTED_RUNTIME, pid,
     )
     return pre, post
 
@@ -143,9 +151,10 @@ def native_mhc_functions(device, pre, post):
     index = device.index
     if index is None:
         index = hip_metadata.current_device()
-    if _architecture(index) != "gfx938":
+    arch = _architecture(index)
+    if arch not in ("gfx936", "gfx938"):
         return pre, post
-    if hip_metadata.runtime_identity() != _AFFECTED_RUNTIME or not _uses_hcu_aicc():
+    if hip_metadata.runtime_identity() != _AFFECTED_RUNTIME or not _uses_hcu_aicc(arch):
         return pre, post
 
     # Check the target before consulting the cache because it can be scoped.
@@ -156,7 +165,7 @@ def native_mhc_functions(device, pre, post):
         with _COV5_LOCK:
             functions = _NATIVE_COV5_FUNCTIONS.get(key)
             if functions is None:
-                functions = _cov5_functions(pid, pre, post)
+                functions = _cov5_functions(pid, arch, pre, post)
                 _NATIVE_COV5_FUNCTIONS[key] = functions
     return functions
 
@@ -167,7 +176,7 @@ def _reset_cov5_lock():
     _NATIVE_COV5_FUNCTIONS.clear()
     _architecture.cache_clear()
     _aicc_available.cache_clear()
-    _auto_is_hcu_gfx938.cache_clear()
+    _auto_hcu_arch.cache_clear()
 
 
 if hasattr(os, "register_at_fork"):

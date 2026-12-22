@@ -16,6 +16,13 @@
 - HYGON 修改：包内 import 重写到本适配层包；携带 fork 的 gfx938 修正
   （清单见 `hcu_adapter/fla_hcu/__init__.py`）。原文件内版权与许可声明原样保留。
 
+### Qwen4 推理与工具解析器（Apache-2.0）
+
+- `hcu_adapter/bridges/_sglang/qwen4_reasoning.py` 从 [SGLang Team 的 Qwen4ReasoningDetector](https://github.com/sgl-project/sglang/blob/3529043266d40a137ab6b031a0f20283f031e430/python/sglang/srt/parser/reasoning_parser.py#L630-L713) 提取，改用宿主的基类和结果类型。
+- `hcu_adapter/bridges/_sglang/qwen4_tools.py` 沿用 [Qwen 团队 XML 检测器](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/qwen4_detector.py) 的参数解码逻辑，移植了 [SGLang 的增量扫描器和分段输出逻辑](https://github.com/sgl-project/sglang/blob/5a035f770d05384acb2df7b29459a6479859d50f/python/sglang/srt/function_call/qwen4_detector.py#L817-L1044)。适配旧版宿主的返回类型与截断告警，保留工具调用之间和末尾的正文。
+- `tests/adapter/test_sglang_qwen4_parsers.py` 的混合输出场景和分块检查参考 [SGLang 的 Qwen4 检测器测试](https://github.com/sgl-project/sglang/blob/5a035f770d05384acb2df7b29459a6479859d50f/test/registered/unit/function_call/test_qwen4_detector.py)。
+- 两份源码均适用仓库根目录的 [Apache-2.0 许可证](LICENSE)。
+
 ### vLLM（Apache-2.0）
 
 - 项目：vLLM，Copyright contributors to the vLLM project
@@ -122,3 +129,10 @@
 - 本地路径：`hcu_adapter/kernels/mamba_state_scatter_triton.py`。
 - 修改：仅将 request / element-block 的 CTA 映射展平到 grid x；保留 source-row、
   step/destination/source bounds、64-bit offsets、masked read/write 与原函数参数 ABI。
+
+### SGLang TileLang mHC（Apache-2.0）
+
+- 来源为 SGLang 0.5.22 的 `python/sglang/kernels/ops/layernorm/mhc.py` 和
+  HYGON-AI/sglang-plugin-das 的 `hcu_sglang/kernels/mhc.py`（提交 `7d11ad2`）。
+- 本仓在 `sgl_kernel/mhc_tilelang.py` 中适配 Wave64 归约、线程布局和二维网格，
+  在 `hcu_adapter/sglang_tilelang_mhc.py` 中适配入口和调用参数。

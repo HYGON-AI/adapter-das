@@ -19,3 +19,9 @@ nul
 # setuptools strict editable install trees
 /build/
 /packaging/hcu-adapter/build/
+
+# hipify and wheel build products
+csrc/**/*.hip
+sgl_kernel/csrc/*.hip
+/dist/
+*.egg-info/

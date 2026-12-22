@@ -139,7 +139,10 @@ class Worker(OfficialWorker):
             vllm_m3_aiter.configure(self.vllm_config)
             with set_current_vllm_config(self.vllm_config):
                 _check_optimized_owners()
-            super().load_model(load_dummy_weights=load_dummy_weights)
+            with vllm_m3_aiter.track_initial_experts(
+                self.vllm_config, enabled=aiter and not load_dummy_weights,
+            ):
+                super().load_model(load_dummy_weights=load_dummy_weights)
             with set_current_vllm_config(self.vllm_config):
                 _check_optimized_owners()
                 dispatch_post_model_load(self, load_dummy_weights=load_dummy_weights)

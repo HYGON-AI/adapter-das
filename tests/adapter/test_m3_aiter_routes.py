@@ -1111,6 +1111,57 @@ def test_mp_initialization_failure_cannot_poison_export(worker_pair, failed):
 
 
 @pytest.mark.parametrize("m3_worker", ["tp", "ep"], indirect=True)
+@pytest.mark.parametrize("fault", [None, "w1", "w2", "w3", "failed", "duplicate", "absent"])
+def test_initial_checkpoint_requires_successful_local_experts(
+    m3_worker, candidate, monkeypatch, fault,
+):
+    worker, layers = m3_worker
+    layer = layers[0]
+    ep = layer.expert_map is not None
+    local = [1, 3] if ep else [0, 1]
+    layer.w13_weight = torch.nn.Parameter(torch.zeros(2, 8, 4), requires_grad=False)
+    layer.w2_weight = torch.nn.Parameter(torch.zeros(2, 4, 4), requires_grad=False)
+
+    def load(param, loaded_weight, weight_name, shard_id, expert_id, return_success):
+        assert return_success
+        return expert_id in local and not (
+            fault == "failed" and expert_id == local[0] and shard_id == "w2"
+        )
+
+    for param in layer.parameters():
+        param.weight_loader = load
+
+    def load_model(self, **kwargs):
+        runner = torch.nn.Module()
+        runner.routed_experts = layer
+        runner.alias = layer
+        records = [(i, s) for i in range(4 if ep else 2) for s in ("w1", "w2", "w3")]
+        if fault == "absent":
+            records.clear()
+        if fault in ("w1", "w2", "w3"):
+            records.remove((local[-1], fault))
+        if fault == "duplicate":
+            records.append((local[0], "w1"))
+        for i, shard in records:
+            param = layer.w2_weight if shard == "w2" else layer.w13_weight
+            assert param.weight_loader(param, None, "weight", shard, i) is None
+        candidate.m3.convert(layer.w13_weight, layer.w2_weight)
+
+    monkeypatch.setattr(type(worker).__base__, "load_model", load_model)
+    if fault:
+        with pytest.raises(RuntimeError, match="expert shard"):
+            worker.load_model()
+        assert worker._m3_update_incomplete
+    else:
+        worker.load_model()
+        assert not worker._m3_update_incomplete
+    for param in layer.parameters():
+        assert param.weight_loader is load
+        assert not hasattr(param, "_m3_keys") and not hasattr(param, "_m3_loader")
+    assert candidate.m3._VALIDATE_EXPERT_CONVERSION.get() is None
+
+
+@pytest.mark.parametrize("m3_worker", ["tp", "ep"], indirect=True)
 @pytest.mark.parametrize("operation", ["reload", "receive", "transfer"])
 @pytest.mark.parametrize("fault", [None, "w1", "w2", "w3", "duplicate", "short", "absent"])
 def test_checkpoint_expert_coverage_before_commit(

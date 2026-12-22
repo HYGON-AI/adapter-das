@@ -328,7 +328,7 @@ def validate_loaded_expert_maps(worker, *, expected=None):
 _VALIDATE_EXPERT_CONVERSION = ContextVar("m3_validate_expert_conversion", default=None)
 
 
-def _validate_expert_shards(layer, info):
+def _validate_expert_keys(layer, records):
     # Core can finalize a short layer (e.g. padding), and a duplicate shard
     # can satisfy its element count. M3 AITER admits only unpadded weights.
     m = layer.moe_config
@@ -341,13 +341,9 @@ def _validate_expert_shards(layer, info):
     if len(local) != m.num_local_experts:
         raise RuntimeError(f"{name}: invalid local expert count during reload")
     required = {(expert, shard) for expert in local for shard in ("w1", "w2", "w3")}
-    for param_name, args in info.loaded_weights:
-        if param_name not in ("w13_weight", "w2_weight"):
-            continue
-        expert = args.arguments["expert_id"]
+    for param_name, expert, shard in records:
         if expert not in local:
             continue
-        shard = args.arguments["shard_id"]
         expected = "w2_weight" if shard == "w2" else "w13_weight"
         if param_name != expected or (expert, shard) not in required:
             raise RuntimeError(f"{name}: duplicate or invalid expert shard {expert}/{shard}")
@@ -355,8 +351,88 @@ def _validate_expert_shards(layer, info):
     if required:
         expert, shard = min(required)
         raise RuntimeError(f"{name}: missing expert shard {expert}/{shard}")
+
+
+def _validate_expert_shards(layer, info):
+    _validate_expert_keys(layer, (
+        (name, args.arguments["expert_id"], args.arguments["shard_id"])
+        for name, args in info.loaded_weights if name in ("w13_weight", "w2_weight")
+    ))
     if info.load_numel != info.load_numel_total:
-        raise RuntimeError(f"{name}: incomplete unpadded expert weights")
+        raise RuntimeError(f"{getattr(layer, 'layer_name', 'M3 AITER')}: incomplete unpadded expert weights")
+
+
+def _initial_expert_loader(param, loaded_weight, weight_name, shard_id, expert_id,
+                           return_success=False):
+    # Keep the bound loader on the parameter so Core's meta snapshot can
+    # detach its layer reference. Never capture the layer in a closure.
+    success = param._m3_loader(
+        param=param, loaded_weight=loaded_weight, weight_name=weight_name,
+        shard_id=shard_id, expert_id=expert_id, return_success=True,
+    )
+    if success and not param.is_meta:
+        # Core snapshots parameter attributes before loading. A list created
+        # at registration could be shared by future reloads.
+        if not hasattr(param, "_m3_keys"):
+            param._m3_keys = []
+        param._m3_keys.append((expert_id, shard_id))
+    return success if return_success else None
+
+
+@contextmanager
+def track_initial_experts(config, *, enabled):
+    # Full tensor formats don't go through RoutedExperts.weight_loader.
+    load_format = getattr(getattr(config, "load_config", None), "load_format", None)
+    if not enabled or load_format in ("dummy", "sharded_state", "tensorizer"):
+        yield
+        return
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+    pending = {}
+
+    def register(parent, name, layer):
+        # MoERunner registers its RoutedExperts after create_weights. Scope
+        # the process-wide registration hook to this worker's load context.
+        if (_VALIDATE_EXPERT_CONVERSION.get() is not validate
+                or not isinstance(layer, RoutedExperts) or layer in pending
+                or not matches(layer.moe_config)):
+            return
+        pending[layer] = []
+        for key in ("w13_weight", "w2_weight"):
+            param = getattr(layer, key)
+            param._m3_loader = param.weight_loader
+            param.weight_loader = _initial_expert_loader
+            pending[layer].append((key, param))
+
+    def restore(params):
+        for _, param in params:
+            param.weight_loader = param._m3_loader
+            del param._m3_loader
+            if hasattr(param, "_m3_keys"):
+                del param._m3_keys
+
+    def validate(w13):
+        for layer, params in pending.items():
+            if layer.w13_weight is w13 or layer.w13_weight.is_set_to(w13):
+                _validate_expert_keys(layer, (
+                    (key, expert, shard) for key, param in params
+                    for expert, shard in getattr(param, "_m3_keys", ())
+                ))
+                restore(pending.pop(layer))
+                return
+        raise RuntimeError("Untracked M3 AITER expert conversion during initial load")
+
+    hook = torch.nn.modules.module.register_module_module_registration_hook(register)
+    token = _VALIDATE_EXPERT_CONVERSION.set(validate)
+    try:
+        yield
+        if pending:
+            raise RuntimeError("Incomplete M3 AITER expert conversion during initial load")
+    finally:
+        _VALIDATE_EXPERT_CONVERSION.reset(token)
+        hook.remove()
+        for params in pending.values():
+            restore(params)
 
 
 class ExpertReload:

@@ -919,6 +919,55 @@ def test_failed_final_vote_cannot_resume_dispatch(worker_pair, monkeypatch):
             rank.execute_model(None)
 
 
+@pytest.mark.parametrize("m3_worker", ["tp", "ep"], indirect=True)
+@pytest.mark.parametrize("source", ["config", "one_engine"])
+def test_sparse_nccl_rejected_before_connect_or_update(worker_pair, source):
+    peer, worker, layers, run = worker_pair
+    worker.vllm_config.weight_transfer_config = SimpleNamespace(
+        backend="sparse_nccl" if source == "config" else "nccl",
+    )
+    if source == "one_engine":
+        # One rank still has a sparse engine after a config change.
+        class SparseNCCLWeightTransferEngine(SimpleNamespace):
+            pass
+
+        worker.weight_transfer_engine = SparseNCCLWeightTransferEngine()
+    connected = []
+    for rank in (peer, worker):
+        rank.weight_transfer_engine.init_transfer_engine = connected.append
+    params = []
+    for layer in layers:
+        layer.w13_weight = torch.nn.Parameter(
+            torch.arange(64, dtype=torch.bfloat16).reshape(2, 8, 4), requires_grad=False,
+        )
+        params.append((layer.w13_weight.data_ptr(), layer.w13_weight.clone()))
+
+    for method, args in (("init_weight_transfer_engine", ({},)), ("_start_weight_update", ())):
+        remote, local = run(method, *args)
+        assert "sparse_nccl" in str(local)
+        assert ("another rank" if source == "one_engine" else "sparse_nccl") in str(remote)
+        assert not connected
+        for rank in (peer, worker):
+            assert not rank._weight_update_active and not rank._m3_update_incomplete
+            assert not rank._m3_init_failed
+            assert rank.execute_model(None) == "dispatched"
+        for layer, (address, values) in zip(layers, params):
+            assert layer.w13_weight.data_ptr() == address
+            assert torch.equal(layer.w13_weight, values)
+
+
+@pytest.mark.parametrize("m3_worker", ["other"], indirect=True)
+def test_sparse_nccl_unrelated_model_is_unchanged(m3_worker):
+    worker, _ = m3_worker
+    worker.vllm_config.weight_transfer_config = SimpleNamespace(backend="sparse_nccl")
+    calls = []
+    worker.weight_transfer_engine.init_transfer_engine = calls.append
+    worker.init_weight_transfer_engine({"ok": True})
+    assert calls == [{"ok": True}]
+    worker._start_weight_update()
+    assert worker._weight_update_active
+
+
 @pytest.mark.parametrize("active", [False, True])
 def test_transfer_preflight_rejection_keeps_all_workers_ready(worker_pair, active):
     peer, worker, _, run = worker_pair

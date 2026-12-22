@@ -193,13 +193,29 @@ class Worker(OfficialWorker):
                     else:
                         setattr(model, marker, previous)
 
+    def _check_m3_transfer_engine(self):
+        self._check_weight_transfer_engine()
+        # Sparse checkpoint patches address the two logical halves of W13.
+        # The live AITER parameter already interleaves gate and up rows.
+        transfer = getattr(self.vllm_config, "weight_transfer_config", None)
+        # An engine can outlive a config change. Check its actual type as
+        # well, without importing optional distributed backends on startup.
+        if getattr(transfer, "backend", None) == "sparse_nccl" or any(
+            cls.__name__ == "SparseNCCLWeightTransferEngine"
+            for cls in type(self.weight_transfer_engine).__mro__
+        ):
+            raise RuntimeError(
+                "M3 AITER does not support sparse_nccl updates to interleaved W13. "
+                "Use a full checkpoint reload instead."
+            )
+
     def init_weight_transfer_engine(self, init_info: dict) -> None:
         # No rank may enter the trainer rendezvous while a peer still has
         # an incomplete update or lacks the configured transfer engine.
         with self._m3_update_stage("transfer initialization") as preflight:
             self._require_m3_ready()
             if self._m3_aiter_loaded:
-                self._check_weight_transfer_engine()
+                self._check_m3_transfer_engine()
                 if self._weight_update_active:
                     raise RuntimeError("Cannot initialize a trainer connection during a weight update")
         if not preflight.succeeded:
@@ -250,7 +266,7 @@ class Worker(OfficialWorker):
             if guarded and operation == "start_weight_update":
                 # Core performs these checks before touching the target. A
                 # rejected request must leave the previous model usable.
-                self._check_weight_transfer_engine()
+                self._check_m3_transfer_engine()
                 if self._m3_init_failed:
                     raise RuntimeError("M3 AITER transfer initialization failed. Reinitialize the connection.")
                 if is_draft and not self.weight_transfer_engine.supports_draft_weight_update:

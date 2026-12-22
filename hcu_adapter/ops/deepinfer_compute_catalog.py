@@ -658,4 +658,11 @@ BACKEND_CATALOG = {'deep_gemm.cublaslt_gemm_nt': {'native': {'status': 'candidat
                                                                                        'permutation only; no '
                                                                                        'fused attention or '
                                                                                        'model '
-                                                                                       'qualification'}}}
+                                                                                       'qualification'}},
+ 'flash_mla.flash_mla_with_kvcache': {'torch': {'status': 'candidate',
+                                               'implementation': 'hcu_adapter.kernels.mla_v41_decode_emu.wrap_flash_mla_with_kvcache',
+                                               'limitations': 'V4.1 528/288-byte paged caches use Torch '
+                                                              'sparse decode; other widths keep the vendor '
+                                                              'kernel; unknown kwargs such as '
+                                                              'enable_batch_invariant are dropped; no '
+                                                              'model/performance qualification'}}}

@@ -35,8 +35,9 @@ BACKEND_CATALOG = {'deep_ep.BucketBuffer': {'rccl': {'status': 'candidate',
                                                                         'pending'}},
  'deep_ep.EngramBuffer': {'rccl_gpu': {'status': 'candidate',
                                        'implementation': 'hcu_adapter.kernels.deepep_dtk.EngramBuffer',
-                                       'limitations': 'GPU tables, eager, byte-exact collective lookup; no '
-                                                      'CPU RDMA/graph/e2e qualification'},
+                                       'limitations': 'GPU or host tables, eager, byte-exact collective '
+                                                      'lookup; host tables copy payloads back to GPU; no '
+                                                      'graph/e2e qualification'},
                           'rccl_gpu_graph': {'status': 'candidate',
                                              'implementation': 'hcu_adapter.kernels.deepep_dtk.GraphEngramBuffer',
                                              'limitations': 'Explicit graph candidate for GPU tables and '

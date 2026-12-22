@@ -13,6 +13,10 @@ DSV4.1 INT8 投影的 native ABI、预热/Graph 与 plugin 消费者边界见
 路由到 triton / vendor / torch 三档实现，并对全部出口 API 做统一质量验证**。
 "adapter 测试全绿 ⇒ 官方 sglang 无大问题" 是本仓库的验收标准。
 
+## SGLang 0.5.22 的 Qwen4 解析器
+
+`--reasoning-parser auto --tool-call-parser auto` 由 `bridges/sglang_qwen4_parsers.py` 按模型配置或官方 Jinja 模板识别。调度进程和 HTTP worker 各自注册检测器，OpenAI Chat 请求保留推理和工具边界。不要按权重目录名匹配。升级宿主时用 `tests/adapter/test_sglang_qwen4_parsers.py` 核对原生注册、导入顺序和流式解析。
+
 ## 黄金法则（历史 bug 换来的，违反必踩坑）
 
 当前 SGLang 迭代（2026-11-03 用户要求）：社区源码文件不改写；

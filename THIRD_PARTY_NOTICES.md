@@ -16,6 +16,13 @@
 - HYGON 修改：包内 import 重写到本适配层包；携带 fork 的 gfx938 修正
   （清单见 `hcu_adapter/fla_hcu/__init__.py`）。原文件内版权与许可声明原样保留。
 
+### Qwen4 推理与工具解析器（Apache-2.0）
+
+- `hcu_adapter/bridges/_sglang/qwen4_reasoning.py` 从 [SGLang Team 的 Qwen4ReasoningDetector](https://github.com/sgl-project/sglang/blob/3529043266d40a137ab6b031a0f20283f031e430/python/sglang/srt/parser/reasoning_parser.py#L630-L713) 提取，改用宿主的基类和结果类型。
+- `hcu_adapter/bridges/_sglang/qwen4_tools.py` 沿用 [Qwen 团队 XML 检测器](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/qwen4_detector.py) 的参数解码逻辑，移植了 [SGLang 的增量扫描器和分段输出逻辑](https://github.com/sgl-project/sglang/blob/5a035f770d05384acb2df7b29459a6479859d50f/python/sglang/srt/function_call/qwen4_detector.py#L817-L1044)。适配旧版宿主的返回类型与截断告警，保留工具调用之间和末尾的正文。
+- `tests/adapter/test_sglang_qwen4_parsers.py` 的混合输出场景和分块检查参考 [SGLang 的 Qwen4 检测器测试](https://github.com/sgl-project/sglang/blob/5a035f770d05384acb2df7b29459a6479859d50f/test/registered/unit/function_call/test_qwen4_detector.py)。
+- 两份源码均适用仓库根目录的 [Apache-2.0 许可证](LICENSE)。
+
 ### vLLM（Apache-2.0）
 
 - 项目：vLLM，Copyright contributors to the vLLM project

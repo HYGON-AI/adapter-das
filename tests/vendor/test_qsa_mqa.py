@@ -20,6 +20,27 @@ def test_qsa_mqa_supported_device(monkeypatch, arch, expected):
     assert qsa_mqa_boltops._supported_device(object()) is expected
 
 
+@pytest.mark.parametrize("heads", [1, 2])
+def test_qsa_mqa_local_head_mismatch_keeps_reference(monkeypatch, heads):
+    from hcu_adapter.kernels import qsa_mqa_boltops as mqa
+
+    monkeypatch.setattr(mqa, "op_disabled", lambda name: False)
+    monkeypatch.setattr(mqa, "_supported_device", lambda device: True)
+    monkeypatch.setattr(mqa, "_kernels", lambda: pytest.fail("unexpected BoltOPs lookup"))
+
+    def tensor(*shape):
+        return SimpleNamespace(is_cuda=True, device=0, dtype=torch.bfloat16, ndim=len(shape), shape=shape)
+
+    def reference(*args, **kwargs):
+        return args, kwargs
+
+    q = tensor(1, heads, 128)
+    prefill = (q, tensor(64, 1, 128), object(), object(), 0.5)
+    decode = (q, tensor(1, 64, 1, 128), object(), object(), 64, 0.5)
+    assert mqa.prefill(reference, *prefill) == (prefill, {})
+    assert mqa.decode(reference, *decode, min_scored_len=8) == (decode, {"min_scored_len": 8})
+
+
 def assert_logits(actual, expected):
     assert torch.equal(torch.isneginf(actual), torch.isneginf(expected))
     valid = torch.isfinite(expected)

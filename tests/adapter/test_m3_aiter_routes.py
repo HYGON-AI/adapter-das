@@ -315,7 +315,11 @@ def test_loaded_ep_checks_core_policy_and_actual_map(candidate, monkeypatch):
     ("mp", "custom.Worker", None, "ep", False),
     ("mp", "auto", "extension.Worker", "ep", False),
     ("mp", "auto", None, "elastic", False),
-    ("ray", "auto", None, "tp", True),
+    ("mp", "auto", None, "tp", True),
+    ("uni", "auto", None, "tp", True),
+    ("ray", "auto", None, "tp", False),
+    ("mp", "custom.Worker", None, "tp", False),
+    ("mp", "auto", "extension.Worker", "tp", False),
     ("mp", "custom.Worker", None, "other", True),
     ("ray", "auto", None, "triton", True),
 ])
@@ -358,10 +362,11 @@ def test_m3_map_admission_uses_final_worker(candidate, monkeypatch, executor,
         cfg.kernel_config.moe_backend = "triton"
     if allowed:
         cls.check_and_update_config(cfg)
-        if mode == "ep":
+        if mode in ("ep", "tp"):
             assert cfg.parallel_config.worker_cls == host.POST_MODEL_LOAD_WORKER
     else:
-        with pytest.raises(RuntimeError, match="M3 AITER EP.*--distributed-executor-backend mp.*triton"):
+        kind = "TP" if mode == "tp" else "EP"
+        with pytest.raises(RuntimeError, match=f"M3 AITER {kind}.*--distributed-executor-backend mp.*triton"):
             cls.check_and_update_config(cfg)
         assert not candidate.calls
 

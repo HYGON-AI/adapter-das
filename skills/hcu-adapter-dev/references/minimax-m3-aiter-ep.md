@@ -13,6 +13,8 @@
   使用 BF16、OAI SwiGLU
   (`alpha=1.702, beta=1, limit=7`) 和独立、未填充的专家。把 W13 的两段 gate/up
   转成逐通道交错布局，不能再次做 ASM shuffle。不要把该布局用于其他模型。
+- 纯 TP 和 EP 都需要 Adapter Worker 保护 W13 分片导出和更新。建议使用默认 Worker
+  和 `--distributed-executor-backend mp`。需要 Ray 时可选 `--moe-backend triton`。
 
 ## 路由异常排查
 

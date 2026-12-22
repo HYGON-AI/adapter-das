@@ -22,10 +22,11 @@ if policy is not None:
 ## 隔离 M3 AITER MoE
 
 部署 EP8 前确认 Core 构建已包含上面的接口，单独安装 Adapter 无法补齐它。
-M3 AITER EP 还要求最终选中的 Worker 在权重加载和更新时校验专家映射。
-推荐使用 `--distributed-executor-backend mp` 和默认 Worker。同步 `uni` 或
-`mp` 以外的执行器、缺少校验能力的自定义 Worker 和弹性 EP 会在配置阶段被拒绝。
-如需保留这些配置，可改用 `--moe-backend triton`。纯 TP 不受这项映射检查限制。
+M3 AITER 的纯 TP 和 EP 都需要 Adapter Worker 在分片导出前还原 W13 的 gate/up 顺序，
+并在权重更新时校验分片。EP 还需要在加载和更新时校验专家映射。
+推荐使用 `--distributed-executor-backend mp` 和默认 Worker。仅支持同步 `uni` 或
+`mp` 执行器。Ray、未覆盖这些操作的自定义 Worker 和弹性 EP 会在配置阶段被拒绝。
+如需保留这些配置，可改用 `--moe-backend triton`。
 
 静态 EP 按每层实际生效的 linear 或 round_robin 策略、EP rank 和组大小核对专家归属及
 本地编号顺序，在加载时保存已校验的编号表副本。原地改写 Core 的推理张量不会直接改变

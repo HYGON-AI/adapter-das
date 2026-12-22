@@ -35,6 +35,7 @@ LOG = logging.getLogger("hcu.adapter")
 SWITCHES = {
     "vllm_tokenizer_aliases": ("Hygon DeepSeek 70B W8A8 tokenizer mirror aliases; fresh-process upstream routing", None),
     "glm4_linear_nn": ("GLM4 BF16 Linear NN layout; fresh-process Core fallback", None),
+    "diffusion_bf16_gemm": ("DTK rocBLAS BF16 GEMM; native PyTorch fallback", None),
     "vllm_hisparse": ("Explicit Core033 HiSparse provider; startup refusal without fallback", None),
     "hy4_mooncake_grouping_reuse": ("Plugin invocation-local Mooncake grouping; native builder fallback", None),
     "hy4_prefill_workspace": ("Plugin PCP KV workspace coalescing; startup-only native builder fallback", None),

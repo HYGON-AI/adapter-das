@@ -195,26 +195,34 @@ def matches(config):
     from hcu_adapter.bridges.vllm import detect_hcu
 
     detected = detect_hcu()
-    return detected.detected and detected.architecture == 'gfx938'
+    if not detected.detected:
+        return False
+    if detected.architecture == 'gfx938':
+        return True
+
+    # BW1000 uses the same Core FP8 C4 layout for the Flash SlimQuant
+    # checkpoint. Keep this admission independent of the TP8 provider.
+    from hcu_adapter.infra.hcu_env import vllm_custom_ops_allowed
+
+    return (
+        detected.architecture == 'gfx936'
+        and getattr(config.model_config, 'quantization', None) == 'hcu_dsv4_slimquant_w4a8'
+        and getattr(parallel, 'pipeline_parallel_size', None) == 1
+        and getattr(model, 'n_routed_experts', None) == 256
+        and getattr(model, 'num_experts_per_tok', None) == 6
+        and getattr(model, 'moe_intermediate_size', None) == 2048
+        and vllm_custom_ops_allowed()
+    )
 
 
 def prepare(layer, config):
-    from hcu_adapter.bridges.vllm import detect_hcu
-
-    detected = detect_hcu()
-    parallel = config.parallel_config
-    if not detected.detected or detected.architecture != 'gfx938':
-        raise ValueError('DeepSeek-V4 C4 indexer requires genuine gfx938')
     if (
-        layer.compress_ratio != 4 or layer.use_fp4_cache
+        not matches(config)
+        or layer.compress_ratio != 4 or layer.use_fp4_cache
         or not layer.skip_k_cache_insert or layer.head_dim != 128
         or layer.topk_tokens != 512 or layer.quant_block_size != 128
         or layer.scale_fmt != 'ue8m0' or layer.candidate_blocks is not None
         or layer.candidate_block_size or layer.candidate_write
-        or parallel.prefill_context_parallel_size != 1
-        or parallel.decode_context_parallel_size != 1
-        or parallel.tensor_parallel_size != 1 or parallel.data_parallel_size != 8
-        or not parallel.enable_expert_parallel or not matches(config)
     ):
         raise ValueError('DeepSeek-V4 C4 requires source-owned FP8 K, TP1/DP8/EP, PCP1/DCP1 and no candidates')
     ensure_native_operator()

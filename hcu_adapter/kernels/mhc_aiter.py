@@ -254,6 +254,7 @@ class MhcAiterRuntime:
         if split_k not in ('auto', '1', '2', '4', '8', '16', '32'):
             raise ValueError('mHC split-K must be auto or 1/2/4/8/16/32')
         self.provider = provider
+        self.architecture = None
         self.kernels = kernels
         self.rms_norm = rms_norm
         self.pre_mix = pre_mix
@@ -342,6 +343,16 @@ class MhcAiterRuntime:
                                    rms_eps, pre_eps, sinkhorn_eps, post_mult, repeat)
         return post, comb, layer, gemm, sqrsum
 
+    def _requires_torch_pre(self, residual):
+        if self.provider.tilelang_enabled:
+            return self.provider.tilelang_pre is None
+        # Legacy AITER big_fuse corrupts the H4096 mixing matrix on odd
+        # gfx936 batches, also when called indirectly through mhc_pre.
+        return residual.shape[0] == 1 or (
+            self.architecture == 'gfx936' and residual.shape[1:] == (4, 4096)
+            and residual.shape[0] % 2 != 0
+        )
+
     def pre(self, residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
             hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat, n_splits=1,
             norm_weight=None, norm_eps=0.0):
@@ -349,15 +360,14 @@ class MhcAiterRuntime:
                 hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat)
         if residual.numel() == 0:
             return self._empty_pre(residual)[:3]
-        supported = self._pre_supported(residual, fn, hc_scale, hc_base)
-        tilelang_ready = self.provider.tilelang_enabled and self.provider.tilelang_pre is not None
-        t1_fallback = residual.shape[0] == 1 and not tilelang_ready
+        supported = (not self._requires_torch_pre(residual)
+                     and self._pre_supported(residual, fn, hc_scale, hc_base))
         # Enabling TileLang rejects every legacy Pre route, including mhc_pre
         # which can call big_fuse internally. Missing project/stage2 capability
         # must select Torch before execution, exactly as delayed() does.
-        native = (supported and not t1_fallback and not self.provider.tilelang_enabled
+        native = (supported and not self.provider.tilelang_enabled
                   and self.provider.pre is not None and n_splits == 1)
-        staged = (supported and not t1_fallback and not native
+        staged = (supported and not native
                   and self.provider.project is not None and self.provider.stage2_ready)
         if native:
             with torch.device(residual.device):
@@ -422,9 +432,7 @@ class MhcAiterRuntime:
                 hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat)
         if residual.numel() == 0:
             return self._empty_pre(residual)
-        tilelang_ready = self.provider.tilelang_enabled and self.provider.tilelang_pre is not None
-        t1_fallback = residual.shape[0] == 1 and not tilelang_ready
-        staged = (not t1_fallback and self.provider.project is not None
+        staged = (not self._requires_torch_pre(residual) and self.provider.project is not None
                   and self.provider.stage2_ready
                   and self._pre_supported(residual, fn, hc_scale, hc_base, pre_mix, x))
         if staged:

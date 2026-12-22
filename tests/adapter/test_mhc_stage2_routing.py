@@ -79,6 +79,43 @@ def test_explicit_tilelang_opt_out_keeps_legacy_native_pre(monkeypatch):
     native.assert_called_once()
 
 
+@pytest.mark.parametrize('entry', ['pre', 'delayed', 'fused'])
+@pytest.mark.parametrize('tokens', [3, 7, 127, 129])
+def test_gfx936_legacy_odd_h4096_uses_reference(monkeypatch, tokens, entry):
+    monkeypatch.setattr(mhc, '_gpu_tensors', lambda tensors: True)
+    residual = torch.ones(tokens, 4, 4096, dtype=torch.bfloat16)
+    provider = mhc.MhcAiterProvider(pre=Mock(), project=Mock(), big_fuse=Mock(),
+                                    tilelang_enabled=False)
+    outputs = (torch.ones(tokens, 4, 1), torch.ones(tokens, 4, 4), residual[:, 0])
+    kernels = NS(mhc_pre_torch=Mock(return_value=outputs),
+                 mhc_pre_delayed_torch=Mock(return_value=(*outputs, torch.ones(tokens, 4))),
+                 mhc_post_torch=lambda x, r, *args: r.clone())
+    runtime = mhc.MhcAiterRuntime(provider, kernels, None, None, None)
+    runtime.architecture = 'gfx936'
+    args = (torch.ones(24, 16384), torch.ones(3), torch.ones(24), 1e-5, 1e-6, 1e-6, 2., 20)
+    if entry == 'fused':
+        runtime.fused(residual[:, 0], residual, *outputs[:2], *args)
+    else:
+        getattr(runtime, entry)(residual, *args)
+    assert kernels.mhc_pre_torch.call_count == int(entry != 'delayed')
+    assert kernels.mhc_pre_delayed_torch.call_count == int(entry == 'delayed')
+    provider.pre.assert_not_called()
+    provider.project.assert_not_called()
+    provider.big_fuse.assert_not_called()
+
+
+@pytest.mark.parametrize('architecture,tokens', [('gfx936', 8), ('gfx938', 7)])
+def test_legacy_native_pre_outside_gfx936_odd_guard(monkeypatch, architecture, tokens):
+    monkeypatch.setattr(mhc, '_gpu_tensors', lambda tensors: True)
+    r = torch.ones(tokens, 4, 4096, dtype=torch.bfloat16)
+    native = Mock(return_value=(torch.ones(tokens, 4, 1), torch.ones(tokens, 4, 4), r[:, 0]))
+    runtime = mhc.MhcAiterRuntime(mhc.MhcAiterProvider(pre=native), None, None, None, None)
+    runtime.architecture = architecture
+    runtime.pre(r, torch.ones(24, 16384), torch.ones(3), torch.ones(24),
+                1e-5, 1e-6, 1e-6, 2., 20)
+    native.assert_called_once()
+
+
 def test_routing_never_initialises_cuda_in_an_isolated_process():
     """The isolation guarantee cannot live in the shared pytest process.
 

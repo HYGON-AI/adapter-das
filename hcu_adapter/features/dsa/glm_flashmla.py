@@ -30,6 +30,26 @@ def _require_provider():
     require_available()
 
 
+def _channel_int4(config, architecture, hf):
+    # The explicit Plugin provider owns the CT schema and expert math. Both
+    # W4A8 and W4A16 require the same CLI-aware packed MLA writer and reader.
+    from hcu_adapter.infra.hcu_env import vllm_custom_ops_allowed
+
+    parallel = config.parallel_config
+    return (
+        architecture == "gfx936"
+        and vllm_custom_ops_allowed()
+        and config.speculative_config is None
+        and parallel.tensor_parallel_size == 8
+        and parallel.pipeline_parallel_size == 1
+        and not parallel.enable_expert_parallel
+        and getattr(hf, "num_hidden_layers", None) == 78
+        and getattr(hf, "hidden_size", None) == 6144
+        and getattr(hf, "n_routed_experts", None) == 256
+        and getattr(hf, "moe_intermediate_size", None) == 2048
+    )
+
+
 def configure(config, architecture):
     model = getattr(config, "model_config", None)
     hf = getattr(model, "hf_text_config", None)
@@ -37,8 +57,12 @@ def configure(config, architecture):
     if (
         architecture not in SUPPORTED_ARCHES
         or getattr(hf, "model_type", None) != "glm_moe_dsa"
-        or getattr(model, "quantization", None) != "slimquant_w4a8"
         or getattr(backend, "name", backend) != "FLASHMLA_SPARSE"
+    ):
+        return
+    quant = getattr(model, "quantization", None)
+    if quant != "slimquant_w4a8" and not (
+        quant == "glm53-channel-int4" and _channel_int4(config, architecture, hf)
     ):
         return
     if (

@@ -21,6 +21,62 @@ def config(backend="FLASHMLA_SPARSE", model_type="glm_moe_dsa"):
     )
 
 
+def _channel_int4_config():
+    cfg = config()
+    cfg.model_config.quantization = "glm53-channel-int4"
+    hf = cfg.model_config.hf_text_config
+    hf.hidden_size, hf.n_routed_experts, hf.moe_intermediate_size = 6144, 256, 2048
+    hf.num_hidden_layers = 78
+    cfg.parallel_config.tensor_parallel_size = 8
+    cfg.parallel_config.pipeline_parallel_size = 1
+    return cfg
+
+
+def test_glm53_channel_int4_routes_to_core_with_hcu_indexer(monkeypatch):
+    from hcu_adapter.features.dsa import glm_sparse_indexer
+
+    monkeypatch.setattr(glm_flashmla, "_require_provider", lambda: None)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.delenv("VLLM_DISABLE_COMPILE_CACHE", raising=False)
+    cfg = _channel_int4_config()
+    original = cfg.model_config.hf_config
+    glm_flashmla.configure(cfg, "gfx936")
+    assert glm_sparse_indexer.matches(cfg)
+    assert cfg.model_config.hf_text_config is cfg.model_config.hf_config
+    assert original.architectures == ["GlmMoeDsaForCausalLM"]
+    assert cfg.model_config.quantization == "glm53-channel-int4"
+    assert cfg.load_config.safetensors_load_strategy == "eager"
+
+
+@pytest.mark.parametrize("case", [
+    "master", "architecture", "other_quant", "flash", "mtp", "tp", "ep", "pp",
+    "layers", "hidden", "experts", "intermediate", "backend",
+])
+def test_glm53_channel_int4_exclusions_preserve_core(monkeypatch, case):
+    monkeypatch.setattr(glm_flashmla, "_require_provider", lambda: pytest.fail("unexpected binding"))
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if case == "master" else "1")
+    cfg = _channel_int4_config()
+    hf = cfg.model_config.hf_config
+    if case not in ("master", "architecture"):
+        obj, name, value = {
+            "other_quant": (cfg.model_config, "quantization", "compressed-tensors"),
+            "flash": (hf, "model_type", "glm5_next_text"),
+            "mtp": (cfg, "speculative_config", object()),
+            "tp": (cfg.parallel_config, "tensor_parallel_size", 4),
+            "ep": (cfg.parallel_config, "enable_expert_parallel", True),
+            "pp": (cfg.parallel_config, "pipeline_parallel_size", 2),
+            "layers": (hf, "num_hidden_layers", 45),
+            "hidden": (hf, "hidden_size", 4096),
+            "experts": (hf, "n_routed_experts", 288),
+            "intermediate": (hf, "moe_intermediate_size", 512),
+            "backend": (cfg.attention_config, "backend", "ROCM_AITER_MLA_SPARSE"),
+        }[case]
+        setattr(obj, name, value)
+    glm_flashmla.configure(cfg, "gfx938" if case == "architecture" else "gfx936")
+    assert cfg.model_config.hf_config is hf
+    assert cfg.load_config.safetensors_load_strategy is None
+
+
 @pytest.mark.parametrize("arch", ["gfx936", "gfx938"])
 def test_only_matching_glm_uses_packaged_flashmla_route(monkeypatch, arch):
     calls = []

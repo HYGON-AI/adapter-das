@@ -3,8 +3,8 @@
 
 """Opt-in vLLM 0.33 mHC compatibility via public OOT and official Torch math.
 
-This host bridge owns registration/ABI only. Official post/head stay unchanged;
-no vendor implementation, framework source rewrite or private registry is used.
+This host bridge owns registration and ABI checks. On gfx936 it selects Core's
+Triton head and, in Torch mode, the native residual post operation.
 """
 from __future__ import annotations
 
@@ -579,7 +579,7 @@ def _torch_post(mhc, kernels):
 
 
 def _triton_head(mhc):
-    import torch
+    torch = import_module('torch')
 
     class HcuHCHeadOp(mhc.HCHeadOp):
         def forward_hip(self, hidden_states, hc_fn, hc_scale, hc_base, rms_norm_eps, hc_eps):
@@ -716,6 +716,11 @@ def install() -> bool:
         if torch_post:
             owners += (mhc.MHCPostOp,)
         if triton_head:
+            _require_parameters(mhc.HCHeadOp.forward_hip,
+                                ('self', 'hidden_states', 'hc_fn', 'hc_scale', 'hc_base',
+                                 'rms_norm_eps', 'hc_eps'), {})
+            if not callable(getattr(import_module('torch').ops.vllm, 'hc_head_triton', None)):
+                raise MhcCompatibilityError('official mHC hc_head_triton is unavailable')
             owners += (mhc.HCHeadOp,)
         for original in owners:
             if type(original.__new__(original)) is not original:
@@ -727,6 +732,7 @@ def install() -> bool:
             declarations, runtime = _declare_aiter(
                 mhc, kernels, ir, backend, provider, split_k, mega,
                 mega_provider=mega_provider, mega_requires_pcp=mega_requires_pcp)
+            runtime.architecture = detected.architecture
             names = ('hcu_adapter_mhc_pre','hcu_adapter_mhc_fused',
                      'hcu_adapter_mhc_delayed','hcu_adapter_mhc_post',
                      'hcu_adapter_mhc_boundary','hcu_adapter_mhc_boundary_pre')
@@ -805,7 +811,9 @@ def install() -> bool:
                       f'gfx938 W4A8 eager validated; Graph and other models pending'
                       if aiter_mode else
                       f'candidate {detected.architecture}/v0.33 official Torch pre/post and '
-                      f'public IR RMS via public OOT; post/head unchanged')
+                      f'public IR RMS via public OOT')
+            if triton_head:
+                detail += '; HC head via Core Triton'
             registry.register(op='vllm_mhc', impl=impl,
                 target='vllm.model_executor.layers.mhc.MHCPreOp',
                 mechanism=registry.MECH_SEAM, source=__name__, detail=detail)

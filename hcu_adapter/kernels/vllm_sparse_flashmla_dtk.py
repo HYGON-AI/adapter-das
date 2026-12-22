@@ -15,6 +15,36 @@ from copy import copy
 from hcu_adapter.infra.native_namespace import bind_native
 
 
+def _glm5next_packed_nope(cfg, architecture):
+    """Core pads the absent RoPE slot for packed KV and the DTK D576 reader."""
+    import torch
+
+    from hcu_adapter.infra.hcu_env import vllm_custom_ops_allowed
+
+    model = getattr(cfg, 'model_config', None)
+    text = getattr(model, 'hf_text_config', None)
+    if architecture != 'gfx936' or getattr(text, 'model_type', None) != 'glm5_next_text':
+        return False
+    parallel = cfg.parallel_config
+    attention = cfg.attention_config
+    return (
+        vllm_custom_ops_allowed()
+        and getattr(attention.backend, 'name', attention.backend) == 'FLASHMLA_SPARSE'
+        and cfg.cache_config.cache_dtype == 'fp8_ds_mla'
+        and model.dtype == torch.bfloat16 and cfg.speculative_config is None
+        and attention.hisparse_config is None
+        and parallel.tensor_parallel_size == 8
+        and parallel.pipeline_parallel_size == parallel.data_parallel_size == 1
+        and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
+        and (text.kv_lora_rank, text.qk_rope_head_dim, text.num_attention_heads) == (512, 0, 64)
+        # Only qualify the compressed index layout exercised with the HCU
+        # Kpool indexer. Core's HIP fallback can require global AITER.
+        and getattr(text, 'index_n_heads', None) == 32
+        and getattr(text, 'index_kpool_compress', False)
+        and (text.index_kpool, text.index_head_dim, text.index_topk) == (4, 128, 2048)
+    )
+
+
 def sparse_entry(provider):
     """Older DTK providers lack Core's optional destination-buffer argument."""
     def sparse(q, kv, indices, sm_scale, d_v=512, attn_sink=None,
@@ -116,9 +146,18 @@ def build_backend(vendor):
 
     class HcuSparseFlashMLAImpl(NativeImpl, HcuQueryCapacityImpl, HcuIndexCapacityImpl):
         def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
             from vllm.config import get_current_vllm_config
             cfg = get_current_vllm_config()
+            # Core's selector cache does not distinguish ordinary MTP from
+            # no speculation. Recheck before allocating any native workspace.
+            head_size = args[1] if len(args) > 1 else kwargs.get('head_size')
+            if head_size == 512:
+                from hcu_adapter.bridges.vllm import detect_hcu
+
+                dtype = args[6] if len(args) > 6 else kwargs.get('kv_cache_dtype')
+                if dtype != 'fp8_ds_mla' or not _glm5next_packed_nope(cfg, detect_hcu().architecture):
+                    raise ValueError('HCU GLM5Next NoPE D512 requires qualified packed KV without MTP')
+            super().__init__(*args, **kwargs)
             parallel = cfg.parallel_config
             self._glm_current_stream = (
                 cfg.model_config is not None
@@ -191,7 +230,24 @@ def build_backend(vendor):
     class HcuSparseFlashMLABackend(NativeBackend):
         @classmethod
         def get_supported_head_sizes(cls):
+            from vllm.config import get_current_vllm_config_or_none
+
+            from hcu_adapter.bridges.vllm import detect_hcu
+
+            cfg = get_current_vllm_config_or_none()
+            if (getattr(getattr(cfg, 'cache_config', None), 'cache_dtype', None) == 'fp8_ds_mla'
+                    and 512 in super().get_supported_head_sizes()
+                    and _glm5next_packed_nope(cfg, detect_hcu().architecture)):
+                return [576, 512]
             return [576]
+
+        @classmethod
+        def supports_combination(cls, head_size, dtype, kv_cache_dtype, *args, **kwargs):
+            # Core resolves skipped layers to 'auto' even if the global cache
+            # uses the packed D576 layout. Only that layout pads NoPE queries.
+            if head_size == 512 and kv_cache_dtype != 'fp8_ds_mla':
+                return 'HCU GLM5Next NoPE D512 requires fp8_ds_mla for this layer'
+            return super().supports_combination(head_size, dtype, kv_cache_dtype, *args, **kwargs)
 
         @staticmethod
         def get_impl_cls():

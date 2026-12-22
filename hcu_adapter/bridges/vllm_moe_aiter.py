@@ -172,11 +172,14 @@ class HcuUnquantizedAiterCompatibility:
         if self.architecture == "gfx936":
             return (
                 parallel.use_ep
-                and (parallel.ep_size, num_experts, hidden_size, intermediate_size) in (
-                    (2, 128, 2048, 768),
-                    (8, 256, 3072, 1536),
+                and (parallel.ep_size, num_experts, hidden_size, intermediate_size, topk) in (
+                    (2, 128, 2048, 768, 8),
+                    (2, 256, 2048, 512, 8),
+                    (8, 256, 3072, 1536, 8),
+                    (8, 256, 3072, 1024, 8),
+                    (8, 128, 4096, 1536, 8),
+                    (8, 512, 2560, 640, 10),
                 )
-                and topk == 8
                 and 0 <= parallel.ep_rank < parallel.ep_size
                 and parallel.tp_size == parallel.dp_size == parallel.pcp_size == parallel.sp_size == 1
                 and not parallel.enable_eplb

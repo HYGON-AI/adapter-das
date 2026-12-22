@@ -24,6 +24,15 @@ MLA 覆盖非等长序列及带偏移的非对齐 CP gather，MoE 覆盖无效�
 共 48 个唯一节点、76 次调用。回退结果按 `-fallback` 单独留存。
 这只验证对应配置的结果，特定 provider 的实际调用需要独立证据。
 
+CI 只检出固定提交的 `tests/` 和根目录文件。拉取和检出各限时 5 分钟，
+任一步传输失败都换新目录重试，总共最多 3 次。失败不跳过门禁。
+每次 CI 执行使用独立临时目录，只汇总和上传本次的 `vllm-l15/`。
+执行中取消时保留已完成的分组，标记 `interrupted: true` 和 `verdict: FAIL`；
+没有报告时不推断测试从未执行，也不把中断计为一组测试。
+`vllm-l15/workflow-summary.json` 和飞书区分准备阶段（`setup`）、
+上游拉取（`upstream-checkout`）、测试依赖（`upstream-dependencies`）和执行后缺少报告（`execution`）。
+这些状态不是算子用例结果。
+
 测试、配置及 conftest 有 SHA256 绑定，执行前后均校验；tracked 上游源码修改会被拒绝。上游只提供原始 tests 和 fixtures，运行时仍加载安装版 DTK Core，不把 upstream/vllm 加入模块路径。每组独立进程，记录版本、路径、架构、精确节点、argv、JSON、JUnit 和原始日志。
 
 组件用例直接构造 `VllmConfig`，不会进入服务/Worker 的初始化入口。门禁在 pytest 配置阶段先调用官方 `vllm.plugins.load_general_plugins()`，确保公开插件生命周期早于上游 fixture；初始化错误直接使该组失败，不关闭 Adapter 的健康检查。

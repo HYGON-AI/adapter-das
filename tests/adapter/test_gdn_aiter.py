@@ -226,14 +226,14 @@ def auto_inputs():
     return p
 
 
-def hip_inputs(n=4, hv=48):
+def hip_inputs(n=4, hv=48, heads=16):
     p = auto_inputs()
     tokens = n * 4
-    width = (32 + hv) * 128
+    width = (2 * heads + hv) * 128
     qkv_strides = (tokens * width, width, 128, 1)
     p.update(
-        q=TensorMetadata((1, tokens, 16, 128), strides=qkv_strides),
-        k=TensorMetadata((1, tokens, 16, 128), strides=qkv_strides),
+        q=TensorMetadata((1, tokens, heads, 128), strides=qkv_strides),
+        k=TensorMetadata((1, tokens, heads, 128), strides=qkv_strides),
         v=TensorMetadata((1, tokens, hv, 128), strides=qkv_strides),
         a=TensorMetadata((tokens, hv), strides=(2 * hv, 1)),
         b=TensorMetadata((tokens, hv), strides=(2 * hv, 1)),
@@ -320,6 +320,16 @@ def test_hip_verify_uses_native_with_packed_tp2_metadata(arch):
     fn = bridge._bind_target_verify_aiter(ns["face"], vendor["vendor"], torch, policy="aiter_hip")
     assert fn(**auto_inputs()) == "aiter"
     assert probes == [0]
+
+
+@pytest.mark.parametrize("policy", ["auto", "aiter_hip"])
+def test_qwen4_tp4_verify_keeps_upstream(policy):
+    ns, vendor = faces()
+    torch, probes = auto_torch("gfx938")
+    fn = bridge._bind_target_verify_aiter(ns["face"], vendor["vendor"], torch, policy=policy)
+    assert fn(**hip_inputs(heads=4, hv=8)) == "upstream"
+    assert not probes
+    assert [backend for backend, _ in ns["calls"]] == ["upstream"]
 
 
 def test_hip_verify_leaves_unqualified_head_pair_on_upstream():

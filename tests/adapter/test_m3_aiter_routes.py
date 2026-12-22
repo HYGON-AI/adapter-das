@@ -1291,7 +1291,14 @@ def test_checkpoint_expert_coverage_before_commit(
         records.remove((local[-1], fault))
     if fault == "duplicate":
         records[-1] = (local[-1], "w1")
+    owners = {
+        name: torch.nn.Parameter(torch.zeros(2, rows, 4), requires_grad=False)
+        for name, rows in (("w13_weight", 8), ("w2_weight", 4))
+    }
+    for owner in owners.values():
+        owner.weight_loader = lambda param, *a, **kw: param.fill_(42)
     info = SimpleNamespace(
+        kernel_tensors=(owners, {}),
         load_numel=95 if fault == "short" else 96, load_numel_total=96,
         loaded_weights=[
             ("w2_weight" if shard == "w2" else "w13_weight",
@@ -1348,12 +1355,69 @@ def test_checkpoint_expert_coverage_before_commit(
     if fault is None:
         assert last is None
         assert peer.execute_model(None) == worker.execute_model(None) == "dispatched"
+        # Once this layer finishes, Core routes subsequent tensors directly
+        # to these owners. Remote experts are still legal after local packing.
+        for name, owner in owners.items():
+            shard = "w2" if name == "w2_weight" else "w1"
+            value = _raw_projection(shard, ep, None)
+            if ep:
+                assert owner.weight_loader(owner, value, name, shard, 0, True) is False
+                assert owner.weight_loader(owner, value, name, shard, 0) is None
+            with pytest.raises(RuntimeError, match="already packed"):
+                owner.weight_loader(owner, value, name, shard, local[0], True)
+            assert not owner.count_nonzero()
     else:
         assert isinstance(last, RuntimeError) and "expert" in str(last)
         for rank in (peer, worker):
             with pytest.raises(RuntimeError, match="update incomplete"):
                 rank.execute_model(None)
         assert "update incomplete" in str(run("save_tensorized_model", {})[-1])
+
+
+@pytest.mark.parametrize("failed", [0, 1])
+def test_receive_drains_after_early_loader_error(worker_pair, monkeypatch, failed):
+    peer, worker, _, run = worker_pair
+    worker.vllm_config.parallel_config.enable_fault_tolerance = False
+    broadcast = Barrier(2, timeout=3)
+    calls = [0, 0]
+    received = [0, 0]
+
+    class Model(torch.nn.Module):
+        def __init__(self, rank):
+            super().__init__()
+            self.rank = rank
+
+        def load_weights(self, weights):
+            calls[self.rank] += 1
+            if self.rank == failed:
+                # Core counts copies on meta before reaching m3.convert.
+                # Only the rank owning this expert attempts the copy.
+                torch.empty(4, 4, device="meta").copy_(weights[0][1])
+            return set()
+
+    def receive(rank, info):
+        for width in (5, 4):
+            broadcast.wait()
+            received[rank.rank] += 1
+            rank.weight_transfer_engine.model.load_weights([("w1", torch.empty(4, width))])
+
+    monkeypatch.setattr(type(worker).__base__, "update_weights", receive)
+    for rank in (peer, worker):
+        rank.weight_transfer_engine.model = Model(rank.rank)
+    # Instance overrides and class methods must both survive a failed RPC.
+    override = peer.weight_transfer_engine.model.load_weights
+    peer.weight_transfer_engine.model.load_weights = override
+    assert run("_start_weight_update") == [None, None]
+    first, last = run("update_weights", {})
+    assert first is None and isinstance(last, RuntimeError)
+    assert received == [2, 2]
+    assert calls[failed] == 1 and calls[1 - failed] == 2
+    assert peer.weight_transfer_engine.model.load_weights is override
+    assert "load_weights" not in vars(worker.weight_transfer_engine.model)
+    for rank in (peer, worker):
+        assert rank._m3_transfer_failed
+        with pytest.raises(RuntimeError, match="update incomplete"):
+            rank.execute_model(None)
 
 
 def test_unsupported_draft_does_not_block_inference(worker_pair):

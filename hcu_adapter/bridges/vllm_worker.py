@@ -354,7 +354,9 @@ class Worker(OfficialWorker):
             if self._m3_transfer_failed:
                 self._require_m3_ready()
             try:
-                with vllm_m3_aiter.track_expert_reload(self._m3_expert_reload, receiving=True):
+                reload = self._m3_expert_reload
+                model = self.weight_transfer_engine.model if reload is not None else None
+                with vllm_m3_aiter.track_expert_reload(reload, receiving=True, model=model):
                     return super().update_weights(update_info)
             except BaseException:
                 if getattr(self, "_ple_update", None) is not None:

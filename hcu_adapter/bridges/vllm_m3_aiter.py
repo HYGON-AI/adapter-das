@@ -371,10 +371,11 @@ def _validate_expert_keys(layer, records):
     if required:
         expert, shard = min(required)
         raise RuntimeError(f"{name}: missing expert shard {expert}/{shard}")
+    return local
 
 
 def _validate_expert_shards(layer, info):
-    _validate_expert_keys(layer, (
+    local = _validate_expert_keys(layer, (
         (name, args.arguments["expert_id"], args.arguments["shard_id"])
         for name, args in info.loaded_weights if name in ("w13_weight", "w2_weight")
     ))
@@ -386,6 +387,24 @@ def _validate_expert_shards(layer, info):
         if name in ("w13_weight", "w2_weight"):
             _check_expert_tensor(name, args.arguments["loaded_weight"],
                                  _projection_shape(layer.moe_config, name))
+
+    # Core immediately restores these live parameters after packing. The
+    # next checkpoint starts from separate meta tensors with the raw loader.
+    # Capture only local IDs, never the layer or the checkpoint tensors.
+    global_experts = layer.moe_config.num_experts
+
+    def packed_loader(param, loaded_weight, weight_name, shard_id, expert_id,
+                      return_success=False):
+        if 0 <= expert_id < global_experts and expert_id not in local:
+            return False if return_success else None
+        raise RuntimeError(
+            f"M3 AITER expert layer already packed: unexpected {weight_name} "
+            f"shard {expert_id}/{shard_id}"
+        )
+
+    owners = info.kernel_tensors[0]
+    for name in ("w13_weight", "w2_weight"):
+        owners[name].weight_loader = packed_loader
 
 
 def _initial_expert_loader(param, loaded_weight, weight_name, shard_id, expert_id,
@@ -557,7 +576,7 @@ class ExpertReload:
 
 
 @contextmanager
-def track_expert_reload(reload, *, receiving=False):
+def track_expert_reload(reload, *, receiving=False, model=None):
     error = None
 
     def validate(w13):
@@ -574,6 +593,27 @@ def track_expert_reload(reload, *, receiving=False):
             # without retaining the traceback and its weight tensors.
             error = f"{type(exc).__name__}: {exc}"
 
+    # NCCL calls model.load_weights between broadcasts. Core may reject a
+    # copy on just the owning EP rank, even before the conversion callback.
+    # Drain the rest of this RPC without writing more weights on that rank.
+    guard = receiving and reload is not None and model is not None
+    if guard:
+        load = model.load_weights
+        had_override = "load_weights" in vars(model)
+
+        @wraps(load)
+        def receive(*args, **kwargs):
+            nonlocal error
+            if error is None:
+                try:
+                    return load(*args, **kwargs)
+                except Exception as exc:
+                    if error is None:
+                        error = f"{type(exc).__name__}: {exc}"
+            return set()
+
+        model.load_weights = receive
+
     token = _VALIDATE_EXPERT_CONVERSION.set(validate if reload is not None else None)
     try:
         yield
@@ -581,6 +621,11 @@ def track_expert_reload(reload, *, receiving=False):
             raise RuntimeError(f"M3 AITER expert validation failed: {error}")
     finally:
         _VALIDATE_EXPERT_CONVERSION.reset(token)
+        if guard:
+            if had_override:
+                model.load_weights = load
+            else:
+                del model.load_weights
 
 
 def convert(w1, w2):

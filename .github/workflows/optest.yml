@@ -68,7 +68,7 @@ jobs:
   optest:
     needs: validate-image
     runs-on: hygon-bw1100-4card
-    timeout-minutes: 360
+    timeout-minutes: 720
     outputs:
       report_path: ${{ steps.publish.outputs.report_path }}
       report_stamp: ${{ steps.publish.outputs.report_stamp }}

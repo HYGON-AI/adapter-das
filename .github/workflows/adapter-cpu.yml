@@ -15,13 +15,56 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  triage:
+    name: Triage (draft / behind base)
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.decide.outputs.skip }}
+    steps:
+      # pull_request events default to the test-merge ref; pin the PR head for
+      # the ancestry check. Draft PRs need no checkout at all.
+      - uses: actions/checkout@v4
+        if: github.event.pull_request.draft != true
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - id: decide
+        run: |
+          # Label-driven runs are explicit requests: never gate them.
+          if [ "${{ github.event.action }}" = "labeled" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Drafts wait for "Ready for review".
+          if [ "${{ github.event.pull_request.draft }}" = "true" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Runs outside a pull request (push to main, manual dispatch) always run.
+          if [ -z "${{ github.event.pull_request.number }}" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A head that does not contain the base tip (conflicted or behind)
+          # cannot be merged yet; run when the update/resolve push lands.
+          BASE="${{ github.event.pull_request.base.ref }}"
+          git fetch -q origin "+refs/heads/$BASE:refs/remotes/origin/$BASE"
+          if git merge-base --is-ancestor \
+              "origin/$BASE" "${{ github.event.pull_request.head.sha }}"; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
   cpu:
     name: Structure and CPU contracts
     # Common contracts accompany either host label; unrelated labels do not
     # restart this job or cancel its automatic run.
+    needs: triage
     if: >-
-      github.event.action != 'labeled' ||
-      contains(fromJSON('["sglang", "vllm", "ci-sglang", "ci-vllm", "ci-hcu", "ci-all"]'), github.event.label.name)
+      needs.triage.outputs.skip != 'true' &&
+      (github.event.action != 'labeled' ||
+       contains(fromJSON('["sglang", "vllm", "ci-sglang", "ci-vllm", "ci-hcu", "ci-all"]'), github.event.label.name))
     runs-on: ubuntu-latest
     # 150 个文件各起一个解释器、4 路并行：托管 runner 实测 2.5 分钟，留出十倍余量
     timeout-minutes: 30
@@ -78,9 +121,11 @@ jobs:
 
   tokenizer-aliases:
     name: Mirrored checkpoint tokenizer contracts
+    needs: triage
     if: >-
-      github.event.action != 'labeled' ||
-      contains(fromJSON('["sglang", "vllm", "ci-sglang", "ci-vllm", "ci-hcu", "ci-all"]'), github.event.label.name)
+      needs.triage.outputs.skip != 'true' &&
+      (github.event.action != 'labeled' ||
+       contains(fromJSON('["sglang", "vllm", "ci-sglang", "ci-vllm", "ci-hcu", "ci-all"]'), github.event.label.name))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:

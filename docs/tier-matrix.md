@@ -1594,6 +1594,16 @@ flash_mla.fused_norm_rope_attn_rope_cast.permute_wv_proj
 
 路由变量：（auto）
 
+## flash_mla.flash_mla_with_kvcache
+
+flash_mla.flash_mla_with_kvcache
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| torch | candidate V4.1 528/288-byte paged caches use T |
+
+路由变量：（auto）
+
 ## deep_ep.BucketBuffer
 
 deep_ep.BucketBuffer
@@ -1650,7 +1660,7 @@ deep_ep.EngramBuffer
 
 | 档位 | 状态 / 备注 |
 |---|---|
-| rccl_gpu | candidate GPU tables, eager, byte-exact collec |
+| rccl_gpu | candidate GPU or host tables, eager, byte-exac |
 | rccl_gpu_graph | candidate Explicit graph candidate for GPU tab |
 
 路由变量：（auto）

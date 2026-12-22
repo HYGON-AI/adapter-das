@@ -238,7 +238,7 @@ def load_paged_kv_cache_tl(layout, block_size, fp4_value_block_stride=0, fp4_val
     from hcu_adapter.kernels.kv_cache_emu import load_paged
 
     is_quantized = layout.quantized_dtype is not None
-    if block_size <= 0 or (is_quantized and layout.bf16_elements):
+    if block_size <= 0 or (is_quantized and getattr(layout, "bf16_elements", 0)):
         raise ValueError("Unsupported paged-cache load specialization")
     mode = "cast" if layout.do_cast else ("index" if is_quantized else "bf16")
     is_fp4_cast = mode == "cast" and layout.quantized_dtype == "e2m1"

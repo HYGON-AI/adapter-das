@@ -166,5 +166,20 @@ def install(grouped_gemm_backend="torch"):
         setattr(fused, name, provider)
         op = "flash_mla.fused_norm_rope_attn_rope_cast." + name
         registry.register(op, provider.__module__ + '.fused_' + name, op, "seam")
+    current_decode = getattr(flash_mla, "flash_mla_with_kvcache", None)
+    if current_decode is not None and not getattr(current_decode, "_hcu_v41_decode", False):
+        from hcu_adapter.kernels.mla_v41_decode_emu import wrap_flash_mla_with_kvcache
+
+        wrapped = wrap_flash_mla_with_kvcache(current_decode)
+        flash_mla.flash_mla_with_kvcache = wrapped
+        interface = sys.modules.get("flash_mla.flash_mla_interface")
+        if interface is not None:
+            interface.flash_mla_with_kvcache = wrapped
+        backend = sys.modules.get("deepinfer.model_executor.layers.attention_backend")
+        if backend is not None and getattr(backend, "flash_mla_with_kvcache", None) is current_decode:
+            backend.flash_mla_with_kvcache = wrapped
+        registry.register("flash_mla.flash_mla_with_kvcache",
+                          "hcu_adapter.kernels.mla_v41_decode_emu.wrap_flash_mla_with_kvcache",
+                          "flash_mla.flash_mla_with_kvcache", "seam")
     registry.register("vendors.import_surface", "hcu_adapter.bridges._deepinfer.vendor_imports.install",
                       "flash_mla/deep_gemm/flash_attn hard imports", "seam")

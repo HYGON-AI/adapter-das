@@ -35,6 +35,7 @@ _EXTRA_VLLM_FILES = {"test_model_mutation.py"}
 # Offline mock suites under the test_vllm_ prefix that require neither a live
 # vllm package nor a CUDA device and run in the CPU contracts job.
 _OFFLINE_VLLM_CPU_FILES = {
+    "test_vllm_audio.py",
     "test_vllm_deep_ep.py",
     "test_vllm_deep_gemm.py",
     "test_vllm_mhc_bridge.py",

@@ -159,6 +159,7 @@
   "tests/adapter/test_tvmffi_warmup.py",
   "tests/adapter/test_upstream_diff.py",
   "tests/adapter/test_upstream_source.py",
+  "tests/adapter/test_vllm_audio.py",
   "tests/adapter/test_vllm_deep_ep.py",
   "tests/adapter/test_vllm_deep_gemm.py",
   "tests/adapter/test_vllm_mhc_bridge.py",

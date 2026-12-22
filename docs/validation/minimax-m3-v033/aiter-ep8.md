@@ -41,8 +41,10 @@ M3 AITER 的纯 TP 和 EP 都需要 Adapter Worker 在分片导出前还原 W13 
 
 纯 TP 和 TP8/EP8 的目标和草稿模型权重更新通过 vLLM 现有的 CPU 通信组确认各 rank 的检查结果。
 首次从原始 checkpoint 加载和完整重建模型时，转换前按层检查本地专家的 w1、w2、w3。
-只记录实际写入成功的分片，缺失或重复时终止加载。dummy、sharded_state 和 tensorizer
-使用独立加载路径，不经过这项逐专家回调校验。
+先按有效 TP 并行度检查投影的完整尺寸和 BF16 类型，只记录实际写入成功的分片。
+缺失、重复或尺寸不足时终止加载。sharded_state 和 runai_streamer_sharded 在 Core 复制前
+检查专家张量是否与本地参数形状及 BF16 类型一致，非专家参数保留 Core 的加载行为。
+dummy 和 tensorizer 使用独立加载路径，不经过这项逐专家回调校验。
 按 checkpoint 格式重载或通过 NCCL、IPC 逐层更新目标模型时，每层的每个本地专家
 都必须提供完整且唯一的 w1、w2、w3。转换前校验分片和未填充元素数，提交前确认所有专家层
 都完成了转换。若接收过程中发现专家分片校验错误，Worker 会先收完本次

@@ -266,7 +266,7 @@ def candidate(bridge, monkeypatch):
         intermediate_size_per_partition_unpadded=4, intermediate_pad=None,
         tp_shard_with_padding=False, num_local_experts=2, num_experts=4, experts_per_token=2,
         moe_parallel_config=SimpleNamespace(
-            use_ep=True, ep_size=2, ep_rank=1, enable_eplb=False, dp_size=1, pcp_size=1,
+            use_ep=True, ep_size=2, ep_rank=1, tp_size=1, enable_eplb=False, dp_size=1, pcp_size=1,
         ),
     )
     return SimpleNamespace(
@@ -481,6 +481,7 @@ def m3_worker(candidate, monkeypatch, request):
         worker.vllm_config.parallel_config.tensor_parallel_size = 2
         candidate.moe.moe_parallel_config.use_ep = False
         candidate.moe.moe_parallel_config.ep_size = 1
+        candidate.moe.moe_parallel_config.tp_size = 2
         for layer in layers:
             layer.expert_map = None
             layer.w13_weight = torch.nn.Parameter(
@@ -1110,8 +1111,20 @@ def test_mp_initialization_failure_cannot_poison_export(worker_pair, failed):
     assert not calls
 
 
+def _raw_projection(shard, ep, fault):
+    intermediate = 4 if ep else 8
+    shape = (4, intermediate) if shard == "w2" else (intermediate, 4)
+    value = torch.empty(shape, dtype=torch.bfloat16)
+    if fault == "bad_dtype":
+        return value.float()
+    if fault == "short_" + shard:
+        return value[:, :-1] if shard == "w2" else value[:-1]
+    return value
+
+
 @pytest.mark.parametrize("m3_worker", ["tp", "ep"], indirect=True)
-@pytest.mark.parametrize("fault", [None, "w1", "w2", "w3", "failed", "duplicate", "absent"])
+@pytest.mark.parametrize("fault", [None, "w1", "w2", "w3", "failed", "duplicate", "absent",
+                                   "short_w1", "short_w2", "short_w3", "bad_dtype"])
 def test_initial_checkpoint_requires_successful_local_experts(
     m3_worker, candidate, monkeypatch, fault,
 ):
@@ -1124,6 +1137,7 @@ def test_initial_checkpoint_requires_successful_local_experts(
 
     def load(param, loaded_weight, weight_name, shard_id, expert_id, return_success):
         assert return_success
+        assert fault not in ("short_" + shard_id, "bad_dtype")
         return expert_id in local and not (
             fault == "failed" and expert_id == local[0] and shard_id == "w2"
         )
@@ -1144,7 +1158,8 @@ def test_initial_checkpoint_requires_successful_local_experts(
             records.append((local[0], "w1"))
         for i, shard in records:
             param = layer.w2_weight if shard == "w2" else layer.w13_weight
-            assert param.weight_loader(param, None, "weight", shard, i) is None
+            value = _raw_projection(shard, ep, fault)
+            assert param.weight_loader(param, value, "weight", shard, i) is None
         candidate.m3.convert(layer.w13_weight, layer.w2_weight)
 
     monkeypatch.setattr(type(worker).__base__, "load_model", load_model)
@@ -1159,11 +1174,61 @@ def test_initial_checkpoint_requires_successful_local_experts(
         assert param.weight_loader is load
         assert not hasattr(param, "_m3_keys") and not hasattr(param, "_m3_loader")
     assert candidate.m3._VALIDATE_EXPERT_CONVERSION.get() is None
+    assert candidate.m3._INITIAL_SHAPES.get() is None
+
+
+@pytest.mark.parametrize("m3_worker", ["tp", "ep"], indirect=True)
+@pytest.mark.parametrize("fmt", ["sharded_state", "runai_streamer_sharded"])
+@pytest.mark.parametrize("fault", [None, "expert", "column", "dtype", "alias"])
+def test_m3_state_loader_validates_before_copy(m3_worker, candidate, monkeypatch, fmt, fault):
+    worker, layers = m3_worker
+    layer = layers[0]
+    layer.w13_weight = torch.nn.Parameter(torch.zeros(2, 8, 4, dtype=torch.bfloat16))
+    layer.w2_weight = torch.nn.Parameter(torch.zeros(2, 4, 4, dtype=torch.bfloat16))
+    model = torch.nn.ModuleList([layer])
+    model.other = torch.nn.Parameter(torch.zeros(3))
+    key = "0.w13_weight" if fault == "expert" else "0.w2_weight"
+    if fault == "alias":
+        model.tied = layer.w13_weight
+        key = "tied"
+    target = model.state_dict()[key]
+    value = torch.ones_like(target)
+    if fault in ("expert", "alias"):
+        value = value[:-1]
+    elif fault == "column":
+        value = value[:, :, :-1]
+    elif fault == "dtype":
+        value = value.float()
+
+    class Loader:
+        def iterate_over_files(self, paths):
+            yield "other", torch.ones(1)
+            yield key, value
+
+        def load_weights(self, model, model_config):
+            state = model.state_dict()
+            for name, tensor in self.iterate_over_files([]):
+                dest = state[name]
+                for dim, length in enumerate(tensor.shape):
+                    dest = dest.narrow(dim, 0, length)
+                dest.copy_(tensor)
+
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.sharded_state_loader",
+                        SimpleNamespace(ShardedStateLoader=Loader))
+    original = Loader.load_weights
+    cfg = SimpleNamespace(load_config=SimpleNamespace(load_format=fmt))
+    with pytest.raises(RuntimeError, match="invalid expert shard") if fault else nullcontext():
+        with candidate.m3.track_initial_experts(cfg, enabled=True):
+            Loader().load_weights(model, None)
+    assert Loader.load_weights is original
+    assert model.other.tolist() == [1, 0, 0]
+    assert target.count_nonzero() == (0 if fault else target.numel())
 
 
 @pytest.mark.parametrize("m3_worker", ["tp", "ep"], indirect=True)
 @pytest.mark.parametrize("operation", ["reload", "receive", "transfer"])
-@pytest.mark.parametrize("fault", [None, "w1", "w2", "w3", "duplicate", "short", "absent"])
+@pytest.mark.parametrize("fault", [None, "w1", "w2", "w3", "duplicate", "short", "absent",
+                                   "short_w3", "bad_dtype"])
 def test_checkpoint_expert_coverage_before_commit(
     worker_pair, candidate, monkeypatch, operation, fault,
 ):
@@ -1181,7 +1246,8 @@ def test_checkpoint_expert_coverage_before_commit(
         load_numel=95 if fault == "short" else 96, load_numel_total=96,
         loaded_weights=[
             ("w2_weight" if shard == "w2" else "w13_weight",
-             SimpleNamespace(arguments={"expert_id": expert, "shard_id": shard}))
+             SimpleNamespace(arguments={"expert_id": expert, "shard_id": shard,
+                                        "loaded_weight": _raw_projection(shard, ep, fault)}))
             for expert, shard in records
         ],
     )

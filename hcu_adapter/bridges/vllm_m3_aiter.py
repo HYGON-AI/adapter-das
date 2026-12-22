@@ -7,6 +7,9 @@ import logging
 import os
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import copy
+from functools import wraps
+from threading import RLock
 from weakref import WeakKeyDictionary, ref
 
 import torch
@@ -326,6 +329,23 @@ def validate_loaded_expert_maps(worker, *, expected=None):
 
 
 _VALIDATE_EXPERT_CONVERSION = ContextVar("m3_validate_expert_conversion", default=None)
+_INITIAL_SHAPES = ContextVar("m3_initial_shapes", default=None)
+
+
+def _projection_shape(m, name):
+    # RoutedExperts receives a full projection before Core slices the TP
+    # dimension. EP partitions experts instead and has effective TP size 1.
+    intermediate = m.intermediate_size_per_partition * m.moe_parallel_config.tp_size
+    return ((m.hidden_dim, intermediate) if name == "w2_weight"
+            else (intermediate, m.hidden_dim))
+
+
+def _check_expert_tensor(name, tensor, expected):
+    if tensor.shape != expected or tensor.dtype != torch.bfloat16:
+        raise RuntimeError(
+            f"M3 AITER invalid expert shard {name}: expected {expected} BF16, "
+            f"got {tuple(tensor.shape)} {tensor.dtype}"
+        )
 
 
 def _validate_expert_keys(layer, records):
@@ -360,17 +380,26 @@ def _validate_expert_shards(layer, info):
     ))
     if info.load_numel != info.load_numel_total:
         raise RuntimeError(f"{getattr(layer, 'layer_name', 'M3 AITER')}: incomplete unpadded expert weights")
+    # Keep reload checks at the conversion boundary so a receiving worker
+    # can drain its remaining broadcasts before reporting a bad projection.
+    for name, args in info.loaded_weights:
+        if name in ("w13_weight", "w2_weight"):
+            _check_expert_tensor(name, args.arguments["loaded_weight"],
+                                 _projection_shape(layer.moe_config, name))
 
 
 def _initial_expert_loader(param, loaded_weight, weight_name, shard_id, expert_id,
                            return_success=False):
     # Keep the bound loader on the parameter so Core's meta snapshot can
     # detach its layer reference. Never capture the layer in a closure.
+    shapes = _INITIAL_SHAPES.get()
+    if shapes is not None:
+        _check_expert_tensor(weight_name, loaded_weight, shapes[param])
     success = param._m3_loader(
         param=param, loaded_weight=loaded_weight, weight_name=weight_name,
         shard_id=shard_id, expert_id=expert_id, return_success=True,
     )
-    if success and not param.is_meta:
+    if shapes is not None and success and not param.is_meta:
         # Core snapshots parameter attributes before loading. A list created
         # at registration could be shared by future reloads.
         if not hasattr(param, "_m3_keys"):
@@ -379,16 +408,77 @@ def _initial_expert_loader(param, loaded_weight, weight_name, shard_id, expert_i
     return success if return_success else None
 
 
+_SHARDED_LOAD_LOCK = RLock()
+_CHECK_SHARDED = ContextVar("m3_check_sharded", default=False)
+
+
+@contextmanager
+def _guard_sharded_load():
+    """Check incoming tensors before Core narrows a destination for padding."""
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.model_loader.sharded_state_loader import ShardedStateLoader
+
+    # Core creates the loader inside load_model. Limit the override to this
+    # context and use a private loader copy so no iterator survives the load.
+    with _SHARDED_LOAD_LOCK:
+        original = ShardedStateLoader.load_weights
+
+        @wraps(original)
+        def checked(loader, model, model_config):
+            if not _CHECK_SHARDED.get():
+                return original(loader, model, model_config)
+            # Core filters tied entries by storage and can keep a name
+            # outside RoutedExperts. Cover all aliases of each expert.
+            experts = {}
+            for layer in model.modules():
+                if not isinstance(layer, RoutedExperts) or not matches(layer.moe_config):
+                    continue
+                for name in ("w13_weight", "w2_weight"):
+                    weight = getattr(layer, name)
+                    experts[weight.device, weight.data_ptr()] = weight
+
+            expected = {}
+            for key, param in model.named_parameters(remove_duplicate=False):
+                weight = experts.get((param.device, param.data_ptr()))
+                if weight is not None:
+                    if param.dtype != weight.dtype or not param.is_set_to(weight):
+                        raise RuntimeError(f"Unexpected M3 AITER expert alias: {key}")
+                    expected[key] = tuple(weight.shape)
+
+            def checked_files(paths):
+                for key, tensor in loader.iterate_over_files(paths):
+                    if key in expected:
+                        _check_expert_tensor(key, tensor, expected[key])
+                    yield key, tensor
+
+            guarded = copy(loader)
+            guarded.iterate_over_files = checked_files
+            return original(guarded, model, model_config)
+
+        token = _CHECK_SHARDED.set(True)
+        ShardedStateLoader.load_weights = checked
+        try:
+            yield
+        finally:
+            ShardedStateLoader.load_weights = original
+            _CHECK_SHARDED.reset(token)
+
+
 @contextmanager
 def track_initial_experts(config, *, enabled):
     # Full tensor formats don't go through RoutedExperts.weight_loader.
     load_format = getattr(getattr(config, "load_config", None), "load_format", None)
-    if not enabled or load_format in ("dummy", "sharded_state", "tensorizer"):
+    if not enabled or load_format in ("dummy", "tensorizer"):
         yield
+        return
+    if load_format in ("sharded_state", "runai_streamer_sharded"):
+        with _guard_sharded_load():
+            yield
         return
     from vllm.model_executor.layers.fused_moe import RoutedExperts
 
     pending = {}
+    shapes = {}
 
     def register(parent, name, layer):
         # MoERunner registers its RoutedExperts after create_weights. Scope
@@ -400,12 +490,14 @@ def track_initial_experts(config, *, enabled):
         pending[layer] = []
         for key in ("w13_weight", "w2_weight"):
             param = getattr(layer, key)
+            shapes[param] = _projection_shape(layer.moe_config, key)
             param._m3_loader = param.weight_loader
             param.weight_loader = _initial_expert_loader
             pending[layer].append((key, param))
 
     def restore(params):
         for _, param in params:
+            shapes.pop(param, None)
             param.weight_loader = param._m3_loader
             del param._m3_loader
             if hasattr(param, "_m3_keys"):
@@ -424,11 +516,13 @@ def track_initial_experts(config, *, enabled):
 
     hook = torch.nn.modules.module.register_module_module_registration_hook(register)
     token = _VALIDATE_EXPERT_CONVERSION.set(validate)
+    shape_token = _INITIAL_SHAPES.set(shapes)
     try:
         yield
         if pending:
             raise RuntimeError("Incomplete M3 AITER expert conversion during initial load")
     finally:
+        _INITIAL_SHAPES.reset(shape_token)
         _VALIDATE_EXPERT_CONVERSION.reset(token)
         hook.remove()
         for params in pending.values():

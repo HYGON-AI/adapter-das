@@ -701,6 +701,10 @@ def hcu_runtime_plugin() -> None:
         _ensure_hcu_platform_selected()
         configure_vllm_hip_runtime_path()
         _require_vllm_hip_runtime_abi()
+        if vllm_version.split(".")[:2] == ["0", "33"]:
+            from hcu_adapter.bridges.vllm_audio import install as install_audio_wav_fallback
+
+            install_audio_wav_fallback()
         from hcu_adapter.bridges.vllm_tokenizer_aliases import install as install_tokenizer_aliases
 
         install_tokenizer_aliases()

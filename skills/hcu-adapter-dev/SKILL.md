@@ -604,3 +604,31 @@ GLM4 BF16 NN uses the existing synchronous post-model-load seam, not a new platf
 vLLM 0.33 自有 all-to-all provider 经
 [平台注册桥](../../docs/frameworks/vllm033-all2all-providers.md)接入。
 保留未注册后端的官方 communicator；具体传输实现属于 Plugin，不修改 Core。
+
+## vLLM 0.33 Qwen3-ASR WAV fallback
+
+`hcu_adapter.bridges.vllm_audio` is the runtime owner for the narrow container
+compatibility case where vLLM 0.33 receives WAV `BytesIO` audio but the image
+has none of `torchcodec`, `soundfile`, or a usable PyAV decoder. The bridge is
+installed from `hcu_runtime_plugin()` before vLLM serving imports the
+transcription path. It decodes PCM WAV with the standard-library `wave` module,
+supports 8/16/24/32-bit samples and performs optional mono conversion.
+Use Core's `resample_audio_torchaudio` to retain its thread and oneDNN guards.
+For a known target rate, check the float32 output byte budget and the
+1,048,576-coefficient filter limit (4 MiB per FP32 grid) before reading PCM.
+For native-rate WAV input, carry the original byte allowance to the model's
+parser and check both limits before Core resamples the fallback tuple. Non-WAV
+inputs remain on vLLM's original loader; decode-size and duration limits remain
+fail-closed.
+
+Validated checkpoint and command:
+
+```text
+/llm-models-2/Qwen/Qwen3-ASR-1.7B
+vllm serve /llm-models-2/Qwen/Qwen3-ASR-1.7B --host 127.0.0.1 --port 8253 --trust-remote-code --tensor-parallel-size 1 --dtype bfloat16 --attention-backend FLASH_ATTN --no-enable-prefix-caching --max-num-batched-tokens 16384 --max-num-seqs 64
+```
+
+The service returned a non-empty transcription with zero request errors. The
+fixed English audio set measured WER `2/36 = 5.56%`; no Chinese audio was
+present, so CER is not applicable. This bridge does not install packages or
+modify vLLM's shared installation.

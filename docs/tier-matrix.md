@@ -811,7 +811,7 @@ SGLang GDN MTP target verification
 |---|---|
 | triton | production explicit upstream rollback; also aut |
 | aiter | validated vendor verify bridge in gdn_aiter.py |
-| aiter_hip | experimental Opt-in packed H8/HV24 or H16/HV48 BF |
+| aiter_hip | experimental Opt-in packed H8/HV24, H16/HV32 or H |
 | auto | production default policy: qualified DTK2610 st |
 
 路由变量：`HCU_LINEAR_ATTN_GDN_VERIFY`

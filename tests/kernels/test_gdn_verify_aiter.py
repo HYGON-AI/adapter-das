@@ -292,7 +292,7 @@ def native_hip_verify_face():
     (24, torch.bfloat16, torch.float32),
     (4, torch.float32, torch.float32),
 ])
-@pytest.mark.parametrize(("heads", "value_heads"), [(8, 24), (16, 48)])
+@pytest.mark.parametrize(("heads", "value_heads"), [(8, 24), (16, 48), (16, 32)])
 def test_native_hip_verify_output_and_fp32_snapshots(
     native_hip_verify_face, n, gate_dtype, bias_dtype, heads, value_heads,
 ):
@@ -309,7 +309,7 @@ def test_native_hip_verify_output_and_fp32_snapshots(
     check_result(p, meta, result, ref_out, ref_cache, written, before)
 
 
-@pytest.mark.parametrize(("heads", "value_heads"), [(8, 24), (16, 48)])
+@pytest.mark.parametrize(("heads", "value_heads"), [(8, 24), (16, 48), (16, 32)])
 def test_native_hip_verify_changing_inputs_and_state_slots(native_hip_verify_face, heads, value_heads):
     fn, upstream, calls = native_hip_verify_face
     test_verify_graph_replay_changes_values_indices_and_tree(

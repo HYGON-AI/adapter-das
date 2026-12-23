@@ -1,8 +1,44 @@
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 
 requires_hcu = pytest.mark.skipif(not torch.cuda.is_available(), reason="HCU required")
+
+
+@pytest.mark.parametrize(
+    "arch,expected",
+    [("gfx936", True), ("gfx938", True), ("gfx938:sramecc+:xnack-", True), ("gfx942", False)],
+)
+def test_qsa_mqa_supported_device(monkeypatch, arch, expected):
+    from hcu_adapter.kernels import qsa_mqa_boltops
+
+    props = SimpleNamespace(gcnArchName=arch)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
+    # A unique cache key keeps mocked properties separate from real devices.
+    assert qsa_mqa_boltops._supported_device(object()) is expected
+
+
+@pytest.mark.parametrize("heads", [1, 2])
+def test_qsa_mqa_local_head_mismatch_keeps_reference(monkeypatch, heads):
+    from hcu_adapter.kernels import qsa_mqa_boltops as mqa
+
+    monkeypatch.setattr(mqa, "op_disabled", lambda name: False)
+    monkeypatch.setattr(mqa, "_supported_device", lambda device: True)
+    monkeypatch.setattr(mqa, "_kernels", lambda: pytest.fail("unexpected BoltOPs lookup"))
+
+    def tensor(*shape):
+        return SimpleNamespace(is_cuda=True, device=0, dtype=torch.bfloat16, ndim=len(shape), shape=shape)
+
+    def reference(*args, **kwargs):
+        return args, kwargs
+
+    q = tensor(1, heads, 128)
+    prefill = (q, tensor(64, 1, 128), object(), object(), 0.5)
+    decode = (q, tensor(1, 64, 1, 128), object(), object(), 64, 0.5)
+    assert mqa.prefill(reference, *prefill) == (prefill, {})
+    assert mqa.decode(reference, *decode, min_scored_len=8) == (decode, {"min_scored_len": 8})
 
 
 def assert_logits(actual, expected):

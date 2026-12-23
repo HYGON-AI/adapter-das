@@ -8,8 +8,15 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
+
+# Children here are bare scripts. The GPU gate exports HCU_ADAPTER_HOST=sglang
+# for its own pytest (ci/l1_gpu_gate.sh); a child that inherits it boots the
+# adapter through sitecustomize, torch import included, and the 10 s budgets
+# are gone on a loaded box.
+BARE_INTERPRETER = {"HCU_ADAPTER_HOST": "none"}
 
 
 class WorkflowTests(unittest.TestCase):
@@ -80,7 +87,8 @@ class WorkflowTests(unittest.TestCase):
     def summarize(steps, root, suite, outcome, **outcomes):
         step = next(s for s in steps if s.get("id") == "summary")
         code = step["run"].split("\n", 1)[1].rsplit("\nPY", 1)[0]
-        env = {**os.environ, "SUITE": suite, "OUTCOME": outcome, "PYTHONPATH": str(ROOT), **outcomes}
+        env = {**os.environ, **BARE_INTERPRETER, "SUITE": suite, "OUTCOME": outcome,
+               "PYTHONPATH": str(ROOT), **outcomes}
         raw = subprocess.check_output([sys.executable, "-c", code], cwd=root, env=env,
                                       text=True, timeout=10)
         return dict(line.split("=", 1) for line in raw.splitlines())
@@ -109,6 +117,20 @@ class WorkflowTests(unittest.TestCase):
             if gate != "success":
                 self.assertEqual(notify.overall(states, needs)[1], "red")
             return report, notify.details_markdown(needs, states)
+
+    def test_summarize_child_is_a_bare_interpreter(self):
+        seen = {}
+
+        def check_output(cmd, cwd, env, text, timeout):
+            seen["host"] = env["HCU_ADAPTER_HOST"]
+            return "summary={}\n"
+
+        # What the GPU gate leaves in the environment of this pytest.
+        with mock.patch.dict(os.environ, {"HCU_ADAPTER_HOST": "sglang"}), \
+                mock.patch.object(subprocess, "check_output", check_output):
+            outputs = self.summarize(self.validation_steps(), ".", "upstream", "success")
+        self.assertEqual(seen["host"], "none")
+        self.assertEqual(outputs, {"summary": "{}"})
 
     def test_upstream_summary_identifies_the_failed_stage_and_preserves_cases(self):
         for checkout, deps, gate, expected in (
@@ -244,7 +266,8 @@ class WorkflowTests(unittest.TestCase):
                 if decision == expected:
                     self.assertEqual(summary["metrics"], metrics)
                 needs = {suite: {"result": "success", "outputs": outputs}}
-                env = dict(os.environ, NEEDS_JSON=json.dumps(needs), FEISHU_WEBHOOK="", FEISHU_SIGN_SECRET="")
+                env = dict(os.environ, **BARE_INTERPRETER, NEEDS_JSON=json.dumps(needs),
+                           FEISHU_WEBHOOK="", FEISHU_SIGN_SECRET="")
                 raw = subprocess.check_output(
                     [sys.executable, "-I", "-X", "utf8", str(ROOT / "ci/feishu_notify.py")],
                     cwd=temp, env=env, encoding="utf-8", timeout=10,

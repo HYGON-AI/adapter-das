@@ -4,6 +4,16 @@
 > L0 `impl-naming` 做新鲜度校验改表须随 catalog 同 commit（governance §3b）。
 > 文件命名导航规则见 governance §3b；缺档 = 该行空白——那是实现排期的直接输入。
 
+## sglang_qwen3_parsers
+
+Qwen3 non-streaming tool parsing on SGLang 1.0.0
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| qwen3-compat | candidate Keep tool examples in reasoning |
+
+路由变量：（auto）
+
 ## sglang_qwen4_parsers
 
 Qwen4 reasoning and tool parsing on legacy SGLang

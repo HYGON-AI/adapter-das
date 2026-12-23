@@ -69,6 +69,16 @@ class HcuConfigError(RuntimeError):
 # backends   selectable backend -> {status, note}
 
 BACKEND_CATALOG = {
+    "sglang_qwen3_parsers": {
+        "var": None,
+        "summary": "Qwen3 non-streaming tool parsing on SGLang 1.0.0",
+        "backends": {
+            "qwen3-compat": {
+                "status": "candidate",
+                "note": "Keep tool examples in reasoning",
+            },
+        },
+    },
     "sglang_qwen4_parsers": {
         "var": None,
         "summary": "Qwen4 reasoning and tool parsing on legacy SGLang",

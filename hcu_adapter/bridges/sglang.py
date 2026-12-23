@@ -236,6 +236,7 @@ def install() -> None:
             logging.getLogger("hcu.adapter").warning(
                 "HCU adapter: CPU-only worker isolation not installed", exc_info=True
             )
+        _install_bridge("qwen3_parsers", _he)
         _install_bridge("qwen4_parsers", _he)
         
         

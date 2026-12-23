@@ -34,6 +34,7 @@
   "tests/adapter/test_cutedsl_router_admission.py",
   "tests/adapter/test_deepep_dispatch_scale.py",
   "tests/adapter/test_deepep_w4a16.py",
+  "tests/adapter/test_deepinfer_runtime_compat.py",
   "tests/adapter/test_deepgemm_env.py",
   "tests/adapter/test_dist_bc.py",
   "tests/adapter/test_dsa_ordered_kpool.py",

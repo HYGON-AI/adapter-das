@@ -8,6 +8,7 @@ selected MNVL deployment can also use an ordered pair of four-rank nodes.
 Graph providers require fixed-capacity dispatch without CPU sync.
 """
 
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import os
 import socket
@@ -62,6 +63,21 @@ class EPHandle:
     expanded_to_received: torch.Tensor
     num_recv_tokens: int
     vendor_buffer: object = None
+
+
+def _null_sync():
+    return nullcontext()
+
+
+@contextmanager
+def _engram_host_sync():
+    try:
+        from deepinfer.utils import allow_cuda_sync
+    except ImportError:
+        yield
+        return
+    with allow_cuda_sync():
+        yield
 
 
 def _bytes(x):
@@ -302,11 +318,12 @@ class EPBuffer:
 
 
 class EngramBuffer:
-    """GPU sharded lookup using RCCL collectives, with byte-exact payloads.
+    """Sharded lookup using RCCL collectives, with byte-exact payloads.
 
     This baseline implements lookup results, not the v2 GDAKI transport or QP
     tuning. Tables stay sharded. Only query-sized buffers are communicated.
-    CPU RDMA tables are unsupported. Graph capture requires GraphEngramBuffer.
+    CPU tables are accepted when the caller disables GPU Engram storage.
+    Graph capture requires GraphEngramBuffer and GPU tables.
     """
 
     graph_capture_enabled = False
@@ -316,12 +333,11 @@ class EngramBuffer:
                  use_cpu_rdma_storage, num_allocated_qps, qp_depth,
                  restrict_rd_atomic=False, allow_hybrid_mode=True,
                  explicitly_destroy=False):
-        if use_cpu_rdma_storage:
-            raise NotImplementedError("Engram RCCL candidate needs DEEPINFER_ENGRAM_FORCE_GPU_STORAGE=1")
         self.group = group
         self.rank_idx, self.num_ranks = group.rank(), group.size()
         self.num_gpu_bytes = num_gpu_bytes
         self.num_rdma_storage_bytes = num_rdma_storage_bytes
+        self.use_cpu_rdma_storage = bool(use_cpu_rdma_storage)
         self.storages = self.sfs = None
         self.config = None
 
@@ -357,18 +373,26 @@ class EngramBuffer:
             raise ValueError("Engram layer/scale count does not match configuration")
         if sfs is not None and len(sfs) != len(entries):
             raise ValueError("Engram scaling-factor layer count mismatch")
+        tables = []
         for i, (storage, rows) in enumerate(zip(storages, entries, strict=True)):
-            if not storage.is_cuda or storage.shape != (rows, hidden) or storage.dtype != dtype:
+            if storage.shape != (rows, hidden) or storage.dtype != dtype:
+                raise ValueError("Engram tables must match configuration")
+            if self.use_cpu_rdma_storage:
+                table = storage.detach().to(device="cpu").contiguous()
+            elif not storage.is_cuda:
                 raise ValueError("Engram tables must be real GPU tensors matching configuration")
-            if sfs is not None and (sfs[i].device != storage.device
+            else:
+                table = storage
+            if sfs is not None and (not sfs[i].is_cuda
                                     or sfs[i].shape != (rows * self.num_ranks, packs)
                                     or sfs[i].dtype != torch.int32):
                 raise ValueError("Engram SF must be replicated packed int32 table")
-        if self.retain_gpu_storage:
-            self.storages = [storage.detach() for storage in storages]
+            tables.append(table)
+        if self.retain_gpu_storage and not self.use_cpu_rdma_storage:
+            self.storages = [storage.detach() for storage in tables]
             self.sfs = None if sfs is None else [sf.detach() for sf in sfs]
         else:
-            self.storages = [storage.clone() for storage in storages]
+            self.storages = [storage.clone() for storage in tables]
             self.sfs = None if sfs is None else [sf.clone() for sf in sfs]
 
     def fetch(self, indices, num_qps=0, use_tma_aligned_col_major_sf=True):
@@ -376,13 +400,16 @@ class EngramBuffer:
             raise RuntimeError("Engram write must complete before fetch")
         if num_qps not in (0, 1):
             raise NotImplementedError("Engram candidate supports default transport only")
-        if torch.cuda.is_current_stream_capturing() and not self.graph_capture_enabled:
+        if torch.cuda.is_current_stream_capturing() and (
+                not self.graph_capture_enabled or self.use_cpu_rdma_storage):
             raise NotImplementedError("Engram graph capture requires the explicit GraphEngramBuffer candidate")
         entries, hidden, max_tokens, per_token, dtype, packs = self.config
         layers, tokens, width = indices.shape
         if layers != len(entries) or tokens > max_tokens or width != per_token:
             raise ValueError("Engram query exceeds configured layer/token/entry dimensions")
-        if indices.dtype not in (torch.int32, torch.int64) or indices.device != self.storages[0].device:
+        if indices.dtype not in (torch.int32, torch.int64) or not indices.is_cuda:
+            raise ValueError("Engram indices must be int32/int64 CUDA tensors")
+        if not self.use_cpu_rdma_storage and indices.device != self.storages[0].device:
             raise ValueError("Engram indices must be int32/int64 on the table GPU")
         padded = indices.new_full((layers, max_tokens, per_token), -1)
         padded[:, :tokens].copy_(indices)
@@ -390,31 +417,36 @@ class EngramBuffer:
         dist.all_gather_into_tensor(global_queries, padded, group=self.group)
         global_queries = global_queries.view(self.num_ranks, layers, max_tokens, per_token)
         hooks = []
-        for layer, (rows, storage) in enumerate(zip(entries, self.storages, strict=True)):
-            query = global_queries[:, layer].contiguous().flatten()
-            local = query - self.rank_idx * rows
-            selected = _bytes(storage).index_select(0, local.clamp(0, rows - 1).long())
-            payload = torch.where(((local >= 0) & (local < rows))[:, None], selected, 0)
-            work = dist.all_reduce(payload, op=dist.ReduceOp.MAX, group=self.group, async_op=True)
-            sf = None
-            if packs:
-                local_query = indices[layer].flatten().long()
-                sf = self.sfs[layer].index_select(0, local_query.clamp(0, rows * self.num_ranks - 1))
-                sf = torch.where(((local_query >= 0) & (local_query < rows * self.num_ranks))[:, None], sf, 0)
-                sf = sf.reshape(tokens, per_token * packs)
-                if use_tma_aligned_col_major_sf:
-                    stride = (tokens + 127) // 128 * 128
-                    col = torch.empty((sf.shape[1], stride), dtype=sf.dtype, device=sf.device).T[:tokens]
-                    col.copy_(sf)
-                    sf = col
+        host_sync = _engram_host_sync() if self.use_cpu_rdma_storage else _null_sync()
+        with host_sync:
+            for layer, (rows, storage) in enumerate(zip(entries, self.storages, strict=True)):
+                query = global_queries[:, layer].contiguous().flatten()
+                local = query - self.rank_idx * rows
+                selected = _bytes(storage).index_select(
+                    0, local.clamp(0, rows - 1).to(device=storage.device).long())
+                payload = torch.where(((local >= 0) & (local < rows))[:, None].to(device=storage.device), selected, 0)
+                if payload.device != indices.device:
+                    payload = payload.to(device=indices.device, non_blocking=False)
+                work = dist.all_reduce(payload, op=dist.ReduceOp.MAX, group=self.group, async_op=True)
+                sf = None
+                if packs:
+                    local_query = indices[layer].flatten().long()
+                    sf = self.sfs[layer].index_select(0, local_query.clamp(0, rows * self.num_ranks - 1))
+                    sf = torch.where(((local_query >= 0) & (local_query < rows * self.num_ranks))[:, None], sf, 0)
+                    sf = sf.reshape(tokens, per_token * packs)
+                    if use_tma_aligned_col_major_sf:
+                        stride = (tokens + 127) // 128 * 128
+                        col = torch.empty((sf.shape[1], stride), dtype=sf.dtype, device=sf.device).T[:tokens]
+                        col.copy_(sf)
+                        sf = col
 
-            def wait(payload=payload, work=work, sf=sf):
-                work.wait()
-                result = payload.view(self.num_ranks, max_tokens, per_token * hidden * dtype.itemsize)
-                result = result[self.rank_idx, :tokens].view(dtype)
-                return result if sf is None else (result, sf)
+                def wait(payload=payload, work=work, sf=sf):
+                    work.wait()
+                    result = payload.view(self.num_ranks, max_tokens, per_token * hidden * dtype.itemsize)
+                    result = result[self.rank_idx, :tokens].view(dtype)
+                    return result if sf is None else (result, sf)
 
-            hooks.append(wait)
+                hooks.append(wait)
         return hooks
 
     def destroy(self):
@@ -462,5 +494,10 @@ class GraphEPBuffer(EPBuffer):
 
 class GraphEngramBuffer(EngramBuffer):
     """Opt-in GPU-table RCCL graph candidate; queries change in device buffers."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.use_cpu_rdma_storage:
+            raise NotImplementedError("GraphEngramBuffer requires GPU Engram tables")
 
     graph_capture_enabled = True

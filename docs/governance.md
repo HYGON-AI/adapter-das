@@ -92,6 +92,19 @@ import、特性探测 hasattr 恒真、dlpack/numpy 标量、JIT hipcc nvcc-isms
 支持达成，性能不设门槛。stub 每次真实触发记录为**缺口清单**条目
 （符号+调用点+频次）——这张表就是 triton 排期与向 DTK 提 vendor 需求的输入。
 
+### 0.6 SGLang diffusion 平台解析优先级
+
+多模态 diffusion 平台采用单一解析顺序，优先级固定为：
+
+1. `SGLANG_DIFFUSION_PLATFORM_OVERRIDE`。显式设置时直接选择指定平台，定位为调试和故障隔离的逃生门。
+2. adapter-das 的标准 `sglang.multimodal_gen.platforms` entry point。未设置 override 时，由 adapter 自动发现 HCU 平台并提供 HCU 设备语义。
+3. SGLang 官方 automatic probe。adapter 未命中时由官方探测提供兜底平台。
+
+Override 只改变当前进程的显式选择，不改变 adapter entry point 的唯一注册来源。
+plugin 侧维持模型 hook 与能力接线，平台解析沿上述顺序交给统一入口处理。
+平台相关变更需要记录有效 override、adapter entry point 结果、官方 probe 结果和最终
+`current_platform`。
+
 ## 1. 分工与授权边界
 
 | 层 | 仓库 | 允许 | 禁止 |

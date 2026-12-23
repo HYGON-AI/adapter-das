@@ -87,6 +87,7 @@
   "tests/adapter/test_kvcacheio_allocator_compat.py",
   "tests/adapter/test_kvcacheio_direct_transfers.py",
   "tests/adapter/test_l0_gate_ops_import_depth.py",
+  "tests/adapter/test_l0_gate_source_tree.py",
   "tests/adapter/test_l15_bindings.py",
   "tests/adapter/test_l15_checkpoint_dtype_probe.py",
   "tests/adapter/test_l15_checkpoint_reference.py",

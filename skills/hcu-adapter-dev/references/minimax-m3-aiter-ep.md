@@ -16,6 +16,9 @@
 - 纯 TP 和 EP 都需要 Adapter Worker 保护 W13 分片导出和更新。建议使用默认 Worker
   和 `--distributed-executor-backend mp`。需要 Ray 时可选 `--moe-backend triton`。
 
+- M3 AITER 不支持 `sparse_nccl` 和 `nccl_m2n` 在线更新。使用完整 checkpoint
+  重载。原生 Tensorizer 保存运行时布局，`sharded_state` 保存逻辑布局。
+
 ## 路由异常排查
 
 1. EP 必须收到长度 E 的 global-to-local 编号表；E+1 仅移除末尾的 padding sentinel。

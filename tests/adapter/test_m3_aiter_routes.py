@@ -921,17 +921,19 @@ def test_failed_final_vote_cannot_resume_dispatch(worker_pair, monkeypatch):
 
 @pytest.mark.parametrize("m3_worker", ["tp", "ep"], indirect=True)
 @pytest.mark.parametrize("source", ["config", "one_engine"])
-def test_sparse_nccl_rejected_before_connect_or_update(worker_pair, source):
+@pytest.mark.parametrize(("backend", "engine_name"), [
+    ("sparse_nccl", "SparseNCCLWeightTransferEngine"),
+    ("nccl_m2n", "M2NWeightTransferEngine"),
+])
+def test_unsafe_transfer_rejected_before_connect_or_update(worker_pair, source, backend, engine_name):
     peer, worker, layers, run = worker_pair
     worker.vllm_config.weight_transfer_config = SimpleNamespace(
-        backend="sparse_nccl" if source == "config" else "nccl",
+        backend=backend if source == "config" else "nccl",
     )
     if source == "one_engine":
-        # One rank still has a sparse engine after a config change.
-        class SparseNCCLWeightTransferEngine(SimpleNamespace):
-            pass
-
-        worker.weight_transfer_engine = SparseNCCLWeightTransferEngine()
+        # A single rank retains a wrapped engine after a config change.
+        engine = type(engine_name, (SimpleNamespace,), {})
+        worker.weight_transfer_engine = type("WrappedEngine", (engine,), {})()
     connected = []
     for rank in (peer, worker):
         rank.weight_transfer_engine.init_transfer_engine = connected.append
@@ -944,8 +946,8 @@ def test_sparse_nccl_rejected_before_connect_or_update(worker_pair, source):
 
     for method, args in (("init_weight_transfer_engine", ({},)), ("_start_weight_update", ())):
         remote, local = run(method, *args)
-        assert "sparse_nccl" in str(local)
-        assert ("another rank" if source == "one_engine" else "sparse_nccl") in str(remote)
+        assert backend in str(local)
+        assert ("another rank" if source == "one_engine" else backend) in str(remote)
         assert not connected
         for rank in (peer, worker):
             assert not rank._weight_update_active and not rank._m3_update_incomplete
@@ -957,9 +959,10 @@ def test_sparse_nccl_rejected_before_connect_or_update(worker_pair, source):
 
 
 @pytest.mark.parametrize("m3_worker", ["other"], indirect=True)
-def test_sparse_nccl_unrelated_model_is_unchanged(m3_worker):
+@pytest.mark.parametrize("backend", ["sparse_nccl", "nccl_m2n"])
+def test_transfer_unrelated_model_is_unchanged(m3_worker, backend):
     worker, _ = m3_worker
-    worker.vllm_config.weight_transfer_config = SimpleNamespace(backend="sparse_nccl")
+    worker.vllm_config.weight_transfer_config = SimpleNamespace(backend=backend)
     calls = []
     worker.weight_transfer_engine.init_transfer_engine = calls.append
     worker.init_weight_transfer_engine({"ok": True})
@@ -1531,6 +1534,17 @@ def test_tensorizer_keeps_live_w13_and_leaves_sharded_export_clean(
         worker.save_tensorized_model({})
     assert saved["vllm_tensorized_marker"].is_meta
     assert torch.equal(saved["0.w13_weight"], live)
+    if not fail:
+        # A marked Tensorizer checkpoint restores parameters directly. It
+        # bypasses the checkpoint converter used for logical sharded state.
+        restored = torch.nn.ModuleList([torch.nn.Module() for _ in layers])
+        for layer in restored:
+            layer.w13_weight = torch.nn.Parameter(torch.empty_like(live), requires_grad=False)
+        with torch.no_grad():
+            for name, param in restored.named_parameters():
+                param.copy_(saved[name])
+                assert torch.equal(param[:, 0::2], logical[:, :4])
+                assert torch.equal(param[:, 1::2], logical[:, 4:])
     assert torch.equal(layers[0].w13_weight, live)
     shard = worker.save_sharded_state("unused")
     assert "vllm_tensorized_marker" not in shard

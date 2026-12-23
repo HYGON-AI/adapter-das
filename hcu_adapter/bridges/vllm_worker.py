@@ -200,10 +200,16 @@ class Worker(OfficialWorker):
         transfer = getattr(self.vllm_config, "weight_transfer_config", None)
         # An engine can outlive a config change. Check its actual type as
         # well, without importing optional distributed backends on startup.
-        if getattr(transfer, "backend", None) == "sparse_nccl" or any(
-            cls.__name__ == "SparseNCCLWeightTransferEngine"
-            for cls in type(self.weight_transfer_engine).__mro__
-        ):
+        backend = getattr(transfer, "backend", None)
+        engines = {cls.__name__ for cls in type(self.weight_transfer_engine).__mro__}
+        # M2N mixes direct writes with lazy fallback collectives. If a loader
+        # fails, neither abandoning nor draining its iterator is safe.
+        if backend == "nccl_m2n" or "M2NWeightTransferEngine" in engines:
+            raise RuntimeError(
+                "M3 AITER does not support nccl_m2n weight transfers. "
+                "Use a full checkpoint reload instead."
+            )
+        if backend == "sparse_nccl" or "SparseNCCLWeightTransferEngine" in engines:
             raise RuntimeError(
                 "M3 AITER does not support sparse_nccl updates to interleaved W13. "
                 "Use a full checkpoint reload instead."

@@ -1,5 +1,10 @@
 # 自动化测试套件要求
 
+MiniMax-M3 CP 池接口回归见 `tests/adapter/test_minimax_cp_pools.py` 和
+`docs/minimax-m3-cp-pools.md`。使用真实宿主构造函数及 ForwardContext getter，
+覆盖缺失属性委托、池替换、上游属性优先、幂等及登记失败；不以 CP 配置字段
+或禁用 CP 的启动结果替代实际分片执行与完整生成验证。
+
 SGLang grouped-topk / sampling 的串行启动发布见
 `tests/adapter/test_sglang_leaf_publication.py`。先解析 provider 和已缓存别名，
 登记全部成功后再发布；`registry.registration_transaction` 只保护登记记录，

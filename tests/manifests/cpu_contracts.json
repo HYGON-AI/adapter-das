@@ -309,6 +309,7 @@
   "tests/vendor/test_hy4_sparse_flashmla.py": "no card: every test skips without a device",
   "tests/vendor/test_hy4_sparse_indexer_gpu.py": "no card: every test skips without a device",
   "tests/vendor/test_qsa_mqa.py": "no card: every test skips without a device",
-  "tests/adapter/test_vllm_minimax_m3_compat.py": "needs vllm 0.33 host and torch/triton native imports (absent from CPU job); includes binding the actual Core M3 decode kernel; run in vllm host lane"
+  "tests/adapter/test_vllm_minimax_m3_compat.py": "needs vllm 0.33 host and torch/triton native imports (absent from CPU job); includes binding the actual Core M3 decode kernel; run in vllm host lane",
+  "tests/adapter/test_minimax_cp_pools.py": "needs the host package 'sglang' (absent from the CPU job); uses real MiniMax backend and ForwardContext"
  }
 }

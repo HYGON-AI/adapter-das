@@ -361,7 +361,11 @@ class Worker(OfficialWorker):
                 self._require_m3_ready()
             try:
                 reload = self._m3_expert_reload
-                model = self.weight_transfer_engine.model if reload is not None else None
+                # Draft sessions also broadcast between loader calls, but do
+                # not have a target expert tracker. Use Core's active target.
+                model = None
+                if self._m3_aiter_loaded and self._weight_update_active:
+                    model = self.weight_transfer_engine.model
                 with vllm_m3_aiter.track_expert_reload(reload, receiving=True, model=model):
                     return super().update_weights(update_info)
             except BaseException:

@@ -596,7 +596,8 @@ def track_expert_reload(reload, *, receiving=False, model=None):
     # NCCL calls model.load_weights between broadcasts. Core may reject a
     # copy on just the owning EP rank, even before the conversion callback.
     # Drain the rest of this RPC without writing more weights on that rank.
-    guard = receiving and reload is not None and model is not None
+    # Draining is required even for a draft model without expert validation.
+    guard = receiving and model is not None
     if guard:
         load = model.load_weights
         had_override = "load_weights" in vars(model)
@@ -618,7 +619,8 @@ def track_expert_reload(reload, *, receiving=False, model=None):
     try:
         yield
         if error is not None:
-            raise RuntimeError(f"M3 AITER expert validation failed: {error}")
+            stage = "expert validation" if reload is not None else "draft weight loading"
+            raise RuntimeError(f"M3 AITER {stage} failed: {error}")
     finally:
         _VALIDATE_EXPERT_CONVERSION.reset(token)
         if guard:

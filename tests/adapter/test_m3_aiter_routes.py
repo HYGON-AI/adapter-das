@@ -1377,8 +1377,13 @@ def test_checkpoint_expert_coverage_before_commit(
         assert "update incomplete" in str(run("save_tensorized_model", {})[-1])
 
 
+@pytest.mark.parametrize("m3_worker", ["tp", "ep"], indirect=True)
+@pytest.mark.parametrize("draft", [False, True])
+@pytest.mark.parametrize("fail_at", [1, 2])
 @pytest.mark.parametrize("failed", [0, 1])
-def test_receive_drains_after_early_loader_error(worker_pair, monkeypatch, failed):
+def test_receive_drains_after_early_loader_error(
+    worker_pair, monkeypatch, failed, fail_at, draft,
+):
     peer, worker, _, run = worker_pair
     worker.vllm_config.parallel_config.enable_fault_tolerance = False
     broadcast = Barrier(2, timeout=3)
@@ -1392,14 +1397,13 @@ def test_receive_drains_after_early_loader_error(worker_pair, monkeypatch, faile
 
         def load_weights(self, weights):
             calls[self.rank] += 1
-            if self.rank == failed:
-                # Core counts copies on meta before reaching m3.convert.
-                # Only the rank owning this expert attempts the copy.
+            if self.rank == failed and calls[self.rank] == fail_at:
+                # Only the owner attempts the incompatible copy.
                 torch.empty(4, 4, device="meta").copy_(weights[0][1])
             return set()
 
     def receive(rank, info):
-        for width in (5, 4):
+        for width in (5, 5, 4):
             broadcast.wait()
             received[rank.rank] += 1
             rank.weight_transfer_engine.model.load_weights([("w1", torch.empty(4, width))])
@@ -1410,11 +1414,13 @@ def test_receive_drains_after_early_loader_error(worker_pair, monkeypatch, faile
     # Instance overrides and class methods must both survive a failed RPC.
     override = peer.weight_transfer_engine.model.load_weights
     peer.weight_transfer_engine.model.load_weights = override
-    assert run("_start_weight_update") == [None, None]
+    assert run("_start_weight_update", draft) == [None, None]
+    for rank in (peer, worker):
+        assert (rank._m3_expert_reload is None) == draft
     first, last = run("update_weights", {})
     assert first is None and isinstance(last, RuntimeError)
-    assert received == [2, 2]
-    assert calls[failed] == 1 and calls[1 - failed] == 2
+    assert received == [3, 3]
+    assert calls[failed] == fail_at and calls[1 - failed] == 3
     assert peer.weight_transfer_engine.model.load_weights is override
     assert "load_weights" not in vars(worker.weight_transfer_engine.model)
     for rank in (peer, worker):

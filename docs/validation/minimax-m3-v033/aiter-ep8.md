@@ -47,8 +47,8 @@ M3 AITER 的纯 TP 和 EP 都需要 Adapter Worker 在分片导出前还原 W13 
 dummy 和 tensorizer 使用独立加载路径，不经过这项逐专家回调校验。
 按 checkpoint 格式重载或通过 NCCL、IPC 逐层更新目标模型时，每层的每个本地专家
 都必须提供完整且唯一的 w1、w2、w3。转换前校验分片和未填充元素数，提交前确认所有专家层
-都完成了转换。若接收过程中发现专家分片校验错误，Worker 会先收完本次
-`update_weights` 调用中的剩余张量，再由所有 rank 一起报告失败，避免其他 rank
+都完成了转换。目标模型或草稿模型在 NCCL 广播期间加载权重失败时，出错的 Worker
+会停止写入，继续接收本次 `update_weights` 调用中的剩余张量，再由所有 rank 一起报告失败，避免其他 rank
 阻塞在后续广播。后续更新和提交会被拒绝，直到完整加载或重启。直接写入已处理的
 内核权重不经过这套 checkpoint 分片校验。
 M3 AITER 的 TP 和 EP 均不支持 `sparse_nccl` 稀疏更新。此路径按连续的 gate/up

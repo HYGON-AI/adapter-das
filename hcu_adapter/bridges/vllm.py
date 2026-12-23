@@ -515,9 +515,12 @@ def _hcu_platform_class() -> type:
             validate_config_switches(vllm_config)
             configure_cache_dtype(vllm_config)
             version = _installed_vllm_version()
-            if version is not None and Version(version).release[:2] == (0, 33):
+            is_v033 = version is not None and Version(version).release[:2] == (0, 33)
+            if is_v033:
                 from hcu_adapter.features.dsa.glm_flashmla import configure as configure_glm_flashmla
 
+                from hcu_adapter.bridges import vllm_m3_aiter
+                vllm_m3_aiter.configure(vllm_config)
                 configure_glm_flashmla(vllm_config, detect_hcu().architecture)
             _configure_indexer_kv_dtype(vllm_config)
             # Core validates the effective config and chooses its default worker.
@@ -541,6 +544,8 @@ def _hcu_platform_class() -> type:
                     and parallel.worker_cls in ("auto", OFFICIAL_MODEL_LOAD_WORKER,
                                                 POST_MODEL_LOAD_WORKER)):
                 parallel.worker_cls = cls._worker_selector(parallel.worker_cls, vllm_config)
+            if is_v033:
+                vllm_m3_aiter.validate_resolved_worker(vllm_config)
 
         @classmethod
         def support_deep_gemm(cls) -> bool:

@@ -162,6 +162,12 @@ class HcuUnquantizedAiterCompatibility:
     def __init__(self, architecture: str):
         self.architecture = architecture
 
+    def consumes_expert_mask(self, moe_config):
+        from . import vllm_m3_aiter as m3
+        # Only M3's raw public aiter.moe bridge normalizes canonical IDs.
+        # Other AITER consumers keep their original mask contract.
+        return not (m3.matches(moe_config) and moe_config.moe_backend == "aiter" and m3.scoped())
+
     def requires_expert_mask(self, num_experts, hidden_size, intermediate_size, topk, parallel):
         if self.architecture == "gfx936":
             return (
@@ -193,6 +199,11 @@ class HcuUnquantizedAiterCompatibility:
         )
 
     def supports_pre_processed_weights_for_config(self, moe):
+        from . import vllm_m3_aiter as m3
+
+        # M3 interleaves W13 during loading and requires canonical expert IDs.
+        if m3.matches(moe):
+            return False
         parallel = moe.moe_parallel_config
         if self.architecture == "gfx936" and parallel.use_ep:
             from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -210,7 +221,10 @@ class HcuUnquantizedAiterCompatibility:
         from vllm import envs
         from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
+        from . import vllm_m3_aiter as m3
+
         m = moe_config
+        is_m3 = m3.matches(m)
         if not _is_hcu_architecture(self.architecture):
             return False, "unquantized HCU AITER requires a supported HCU platform"
         if m.moe_backend != "aiter" and not (
@@ -221,17 +235,18 @@ class HcuUnquantizedAiterCompatibility:
             return False, "HCU AITER requires startup normalization of padded routes"
         if m.in_dtype not in (torch.bfloat16, torch.float16):
             return False, "HCU AITER requires BF16/FP16 activations and weights"
-        if m.activation not in (MoEActivation.SILU, MoEActivation.GELU):
+        if not is_m3 and m.activation not in (MoEActivation.SILU, MoEActivation.GELU):
             return False, "HCU AITER supports gated SiLU/GELU only"
         if m.has_bias or m.is_lora_enabled:
             return False, "HCU AITER does not support expert bias or LoRA"
         if getattr(m, "apply_router_weight_on_input", False):
             return False, "HCU AITER router-weight-on-input is unsupported"
         p = m.moe_parallel_config
-        ep_supported = self.supports_pre_processed_weights_for_config(m)
-        if (p.use_ep and not ep_supported) or p.enable_eplb or p.dp_size != 1 or p.pcp_size != 1:
-            return False, "HCU AITER EP/EPLB/DP/PCP is not validated"
-        if p.use_ep:
+        if p.enable_eplb or p.dp_size != 1 or p.pcp_size != 1:
+            return False, "HCU AITER EPLB/DP/PCP is not validated"
+        if p.use_ep and not is_m3:
+            if not self.supports_pre_processed_weights_for_config(m):
+                return False, "HCU AITER EP requires a validated EP4 or MiniMax-M3 profile"
             # Core builds the mask for gated activations only when its global
             # AITER gate is active. Explicit backend selection bypasses that gate.
             from vllm._aiter_ops import rocm_aiter_ops
@@ -248,6 +263,9 @@ class HcuUnquantizedAiterCompatibility:
             or m.tp_shard_with_padding
         ):
             return False, "HCU AITER padded weights are not supported"
+        if is_m3:
+            # aiter.moe checks its own raw Triton solution at dispatch.
+            return m3.support(m)
         n = m.intermediate_size_per_partition
         alignment = 64 if n <= 192 else 128
         if m.hidden_dim % 32 or n % alignment:
@@ -267,7 +285,7 @@ class HcuUnquantizedAiterCompatibility:
             "bf16" if m.in_dtype == torch.bfloat16 else "fp16",
             m.num_local_experts, m.hidden_dim, n, m.experts_per_token,
             "silu" if m.activation == MoEActivation.SILU else "gelu",
-            m.num_logical_experts + 1 if ep_supported else None,
+            m.num_logical_experts + 1 if p.use_ep else None,
         )
 
     @staticmethod
@@ -285,13 +303,28 @@ class HcuUnquantizedAiterCompatibility:
         if not supported:
             raise ValueError(reason)
         self._validate_raw_weights(w13_weight, w2_weight)
+        from . import vllm_m3_aiter as m3
+        if m3.matches(moe_config):
+            if w13_weight.dtype != moe_config.in_dtype or w2_weight.dtype != moe_config.in_dtype:
+                raise ValueError("M3 AITER requires BF16 weights")
+            self._validate_weight_shapes(moe_config, w13_weight, w2_weight)
+            return m3.convert(w13_weight, w2_weight)
         return w13_weight, w2_weight
+
+    @staticmethod
+    def _validate_weight_shapes(m, w1, w2):
+        e, h, n = m.num_local_experts, m.hidden_dim, m.intermediate_size_per_partition
+        if w1.shape != (e, 2 * n, h) or w2.shape != (e, h, n):
+            raise ValueError("unsupported HCU AITER tensor geometry/storage")
 
     @staticmethod
     def prepare():
         # Called only when the official selected expert is constructed, also
         # for preprocessed weights. Partial publication is latched, not retried.
         _PUBLICATION.run_once("vllm-aiter-moe-publication", _publish_operator)
+        from . import vllm_m3_aiter as m3
+        if m3.scoped():
+            m3.prepare()
 
     def apply(
         self,
@@ -321,25 +354,38 @@ class HcuUnquantizedAiterCompatibility:
         supported, reason = self.supports_config(moe_config)
         if not supported:
             raise ValueError(reason)
+        from . import vllm_m3_aiter as m3
+        is_m3 = m3.matches(moe_config)
         self._validate_raw_weights(w1, w2)
+        self._validate_weight_shapes(moe_config, w1, w2)
         if (
-            (moe_config.moe_parallel_config.use_ep != (expert_map is not None))
-            or expert_tokens_meta is not None
+            expert_tokens_meta is not None
             or apply_router_weight_on_input
             or a1q_scale is not None
             or a2_scale is not None
-            or global_num_experts not in (-1, moe_config.num_logical_experts)
             or activation != moe_config.activation
             or quant_config.w1_scale is not None
             or quant_config.w2_scale is not None
             or quant_config.w1_bias is not None
             or quant_config.w2_bias is not None
+        ):
+            raise NotImplementedError("unsupported HCU unquantized AITER apply ABI")
+        if is_m3:
+            if (
+                quant_config.gemm1_alpha not in (None, moe_config.swiglu_alpha)
+                or quant_config.gemm1_beta not in (None, moe_config.swiglu_beta)
+                or quant_config.gemm1_clamp_limit not in (None, moe_config.swiglu_limit)
+            ):
+                raise NotImplementedError("unsupported M3 AITER SwiGLU parameters")
+        elif (
+            moe_config.moe_parallel_config.use_ep != (expert_map is not None)
+            or global_num_experts not in (-1, moe_config.num_logical_experts)
             or quant_config.gemm1_alpha is not None
             or quant_config.gemm1_beta is not None
             or quant_config.gemm1_clamp_limit not in (None, 0.0)
         ):
             raise NotImplementedError("unsupported HCU unquantized AITER apply ABI")
-        if expert_map is not None and (
+        if not is_m3 and expert_map is not None and (
             expert_map.shape != (moe_config.num_logical_experts + 1,)
             or expert_map.dtype != torch.int32
             or expert_map.device != hidden_states.device
@@ -350,20 +396,6 @@ class HcuUnquantizedAiterCompatibility:
             raise ValueError("HCU AITER input/weight dtype mismatch")
         if (
             hidden_states.ndim != 2
-            or w1.ndim != 3
-            or w2.ndim != 3
-            or w1.shape
-            != (
-                moe_config.num_local_experts,
-                2 * moe_config.intermediate_size_per_partition,
-                moe_config.hidden_dim,
-            )
-            or w2.shape
-            != (
-                w1.shape[0],
-                moe_config.hidden_dim,
-                moe_config.intermediate_size_per_partition,
-            )
             or hidden_states.shape[1] != moe_config.hidden_dim
             or topk_ids.shape != topk_weights.shape
             or topk_ids.shape != (hidden_states.shape[0], moe_config.experts_per_token)
@@ -379,6 +411,11 @@ class HcuUnquantizedAiterCompatibility:
             )
         ):
             raise ValueError("unsupported HCU AITER tensor geometry/storage")
+        if is_m3:
+            return m3.apply(
+                moe_config, output, hidden_states, w1, w2,
+                topk_weights, topk_ids, expert_map, global_num_experts,
+            )
         if _OP is None:
             raise RuntimeError("HCU AITER operator must be prepared before apply")
         if expert_map is not None:

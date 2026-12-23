@@ -73,7 +73,7 @@ QSA indexer MQA on HCU
 | 档位 | 状态 / 备注 |
 |---|---|
 | torch | candidate Official Torch reference for unsuppo |
-| boltops | candidate gfx936 BF16 QSA indexer with four 12 |
+| boltops | candidate gfx936/gfx938 BF16 QSA, 4x128 heads. |
 
 路由变量：（auto）
 

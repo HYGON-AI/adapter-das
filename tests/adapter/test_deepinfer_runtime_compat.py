@@ -61,3 +61,40 @@ def test_engram_accepts_host_tables_and_graph_rejects_them():
     assert host.use_cpu_rdma_storage is True
     with pytest.raises(NotImplementedError, match="GPU Engram tables"):
         GraphEngramBuffer(group, 0, 0, True, 0, 0)
+
+
+def _fp8_v41_cache(num_blocks, block_size, seed):
+    """A V4.1 FP8 token cache [512 E4M3 | 16 UE8M0 per 32] with unit scales."""
+    generator = torch.Generator().manual_seed(seed)
+    values = torch.randn(num_blocks, block_size, 512, generator=generator).mul(0.5)
+    token = torch.empty(num_blocks, block_size, 528, dtype=torch.uint8)
+    token[..., :512] = values.to(torch.float8_e4m3fn).view(torch.uint8)
+    token[..., 512:] = 127  # 2 ** (127 - 127) == 1
+    return token
+
+
+def test_sparse_decode_lse_layout_beyond_single_token():
+    torch.manual_seed(11)
+    from hcu_adapter.kernels.mla_attention_emu import _dequant_main_cache_rows
+    from hcu_adapter.kernels.mla_v41_decode_emu import sparse_decode
+
+    batch, seqlen, heads, dim, head_dim_v, topk = 2, 3, 4, 512, 64, 8
+    k_cache = _fp8_v41_cache(2, 8, seed=3)
+    num_rows = k_cache.shape[0] * k_cache.shape[1]
+    indices = torch.stack([
+        torch.randperm(num_rows, generator=torch.Generator().manual_seed(7))[:topk]
+        for _ in range(batch * seqlen)
+    ]).reshape(batch, seqlen, topk).to(torch.int32)
+    q = torch.randn(batch, seqlen, heads, dim, generator=torch.Generator().manual_seed(5))
+
+    out, lse = sparse_decode(q, k_cache, indices, head_dim_v, None)
+
+    kv = _dequant_main_cache_rows(k_cache, indices.reshape(batch * seqlen, -1).long())
+    scores = torch.bmm(q.float().reshape(batch * seqlen, heads, dim),
+                       kv.transpose(1, 2)) * dim ** -0.5
+    lse_ref = torch.logsumexp(scores, dim=-1).view(batch, seqlen, heads).transpose(1, 2)
+    out_ref = torch.bmm(torch.softmax(scores, dim=-1), kv[..., :head_dim_v])
+
+    assert lse.shape == (batch, heads, seqlen)
+    assert torch.allclose(lse, lse_ref.view(batch, heads, seqlen), atol=1e-5)
+    assert torch.allclose(out.float(), out_ref.view(batch, seqlen, heads, head_dim_v), atol=1e-5)

@@ -55,7 +55,11 @@ def sparse_decode(q, k_cache, indices, head_dim_v, softmax_scale, attn_sink=None
         out = out * (1.0 / (1.0 + torch.exp(sink[None, :] - lse))).unsqueeze(-1)
     out = out.masked_fill(lonely.unsqueeze(-1), 0.0).to(q.dtype)
     lse = lse.masked_fill(lonely, float("inf"))
-    return out.view(batch, seqlen, heads, head_dim_v), lse.view(batch, heads, seqlen)
+    # lse is flat [B*S, H] (memory order b, s, h); the FlashMLA contract is [B, H, S].
+    return (
+        out.view(batch, seqlen, heads, head_dim_v),
+        lse.view(batch, seqlen, heads).transpose(1, 2).contiguous(),
+    )
 
 
 def wrap_flash_mla_with_kvcache(original):

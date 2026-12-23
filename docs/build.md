@@ -3,6 +3,9 @@
 双 dist（governance §7.4）：`sgl-kernel` 纯影子内核 + `hcu-adapter` 适配层。
 一次构建出两张 wheel，同戳互锁；构建期定版，上传环节不再改写版本号。
 
+SGLang独立Rust Router的显式源码准备/构建补丁见[Router补丁说明](sglang-router-patches.md)。
+它不包含在这两张wheel中，不由adapter安装或启动自动应用。
+
 ## 1. 前置条件
 
 - DTK 容器：`hipcc` 在 PATH（`source /opt/dtk/env.sh`），且装有 HIP 版

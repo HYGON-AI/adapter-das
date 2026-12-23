@@ -1051,7 +1051,7 @@ BACKEND_CATALOG = {
             "aiter": {"status": "validated",
                       "note": "DTK aiter_moe; blockwise->ASM tuned csv, "
                               "channelwise->moe_c; rel 0.02-0.04 gate "
-                              "PASS (validation-host-18 gfx938); unlisted shapes "
+                              "PASS (validation-host-18 gfx938); gfx938 Qwen4 FP8 ASM gap fill; other misses "
                               "auto-fallback to triton; swiglu_limit overrides gemm1_clamp_limit at the vendor boundary"},
         },
     },

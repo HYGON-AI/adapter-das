@@ -346,6 +346,8 @@
   "tests/vendor/test_hy4_sparse_flashmla.py": "no card: every test skips without a device",
   "tests/vendor/test_hy4_sparse_indexer_gpu.py": "no card: every test skips without a device",
   "tests/vendor/test_qsa_mqa.py": "no card: every test skips without a device",
-  "tests/adapter/test_vllm_minimax_m3_compat.py": "needs vllm 0.33 host and torch/triton native imports (absent from CPU job); includes binding the actual Core M3 decode kernel; run in vllm host lane"
+  "tests/adapter/test_vllm_minimax_m3_compat.py": "needs vllm 0.33 host and torch/triton native imports (absent from CPU job); includes binding the actual Core M3 decode kernel; run in vllm host lane",
+  "tests/adapter/test_grouped_int8_wo_a_metadata.py": "needs torch+triton native imports to collect (absent from CPU job; pytest rc=5 on all-skip); FakeTensor INT32-offset admission checks; every test skips without them",
+  "tests/kernels/test_grouped_int8_wo_a.py": "requires an HCU GPU (HIP) and Triton for grouped INT8 WO-A numerics and graph replay; every test skips without a device"
  }
 }

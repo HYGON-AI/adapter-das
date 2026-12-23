@@ -1762,3 +1762,105 @@ def test_m3_disable_is_independent_of_sparse_decode_and_other_aiter(candidate, m
     assert c.provider.consumes_expert_mask(ep4)
     assert c.provider.supports_config(ep4) == (True, None)
     assert queries[0][-1] == 129
+
+
+@pytest.mark.parametrize("m3_worker", ["tp", "ep"], indirect=True)
+@pytest.mark.parametrize("operation", ["reload", "transfer"])
+@pytest.mark.parametrize("fault", [None, "disabled", "missing_gate", "missing_bias",
+                                   "duplicate_gate", "duplicate_bias", "short"])
+def test_checkpoint_router_coverage(m3_worker, candidate, monkeypatch, operation, fault):
+    worker, layers = m3_worker
+    layer = layers[0]
+    layer.w13_weight = torch.nn.Parameter(torch.empty(2, 8, 4, device="meta"))
+    layer.w2_weight = torch.nn.Parameter(torch.empty(2, 4, 4, device="meta"))
+    # Isolate router coverage from expert shard validation.
+    monkeypatch.setattr(candidate.m3, "_validate_expert_shards", lambda *args: None)
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.reload.layerwise",
+                        SimpleNamespace(get_layerwise_info=lambda _: None))
+    model = torch.nn.Module()
+    model.experts = layer
+    model.gate = torch.nn.Linear(1, 4, bias=False)
+    live = model.gate.weight
+    meta = torch.nn.Parameter(torch.empty_like(live, device="meta"))
+    bias = torch.nn.Parameter(torch.zeros(4)) if fault != "disabled" else None
+    model.e_score_correction_bias = bias
+    if bias is not None:
+        model.alias = torch.nn.Module()
+        model.alias.gate = model.gate
+        model.alias.e_score_correction_bias = bias
+
+    def copy_weight(param, loaded_weight):
+        param.data.copy_(loaded_weight)
+
+    def online_process_loader(param, loaded_weight):
+        copy_weight(live, loaded_weight)
+        model.gate.weight = live
+
+    live.weight_loader = copy_weight
+    meta.weight_loader = online_process_loader
+    if bias is not None:
+        bias.weight_loader = copy_weight
+    worker.model_runner.get_model = lambda: model
+    worker.weight_transfer_engine.model = model
+    received = []
+
+    def load(name):
+        if name == "experts":
+            candidate.m3.convert(layer.w13_weight, layer.w2_weight)
+        else:
+            param = model.gate.weight if name == "gate" else bias
+            value = torch.ones_like(param, device="cpu")
+            if fault == "short" and name == "gate":
+                value = value[:-1]
+            param.weight_loader(param, value)
+
+    model.load_weights = load
+
+    def send(rank, names):
+        for name in names:
+            received.append(name)
+            model.load_weights(name)
+
+    first = [] if fault == "missing_gate" else ["gate"]
+    if bias is not None and fault != "missing_bias":
+        first.append("bias")
+    last = ["experts"]
+    if fault and fault.startswith("duplicate_"):
+        last.insert(0, fault.split("_")[1])
+
+    def reload(rank):
+        model.gate.weight = meta
+        send(rank, first + last)
+
+    base = type(worker).__base__
+    monkeypatch.setattr(base, "update_weights", send)
+    monkeypatch.setattr(base, "reload_weights", reload)
+
+    def update():
+        if operation == "reload":
+            worker.reload_weights()
+        else:
+            model.gate.weight = meta
+            worker._start_weight_update()
+            worker.update_weights(first)
+            worker.update_weights(last)
+            worker.finish_weight_update()
+
+    if fault in (None, "disabled"):
+        update()
+        assert worker.execute_model(None) == "dispatched"
+    else:
+        with pytest.raises((RuntimeError, ValueError), match="routing"):
+            update()
+        with pytest.raises(RuntimeError, match="update incomplete"):
+            worker.execute_model(None)
+        if operation == "transfer":
+            if fault.startswith("duplicate_"):
+                assert received == first + last
+            with pytest.raises(RuntimeError, match="update incomplete"):
+                worker.finish_weight_update()
+    assert model.load_weights is load
+    assert live.weight_loader is copy_weight
+    assert meta.weight_loader is online_process_loader
+    if bias is not None:
+        assert bias.weight_loader is copy_weight

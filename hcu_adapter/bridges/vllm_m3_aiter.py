@@ -5,7 +5,7 @@
 
 import logging
 import os
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from copy import copy
 from functools import wraps
@@ -569,6 +569,52 @@ class ExpertReload:
             if hasattr(layer, "w2_weight") and (not transfer or layer.w13_weight.is_meta)
         }
 
+        self.routes = {}
+        self.loaded_routes = set()
+        if self.pending:
+            biases = set()
+            for module in model.modules():
+                gate = getattr(module, "gate", None)
+                if gate is None or not hasattr(module, "e_score_correction_bias"):
+                    continue
+                prefix = getattr(gate, "prefix", None) or "gate"
+                self.routes[gate, "weight"] = f"{prefix}.weight"
+                # Core skips this shared parameter during layerwise reload.
+                bias = module.e_score_correction_bias
+                if bias is not None and bias not in biases:
+                    biases.add(bias)
+                    name = "e_score_correction_bias"
+                    self.routes[module, name] = f"{prefix}: {name}"
+
+    def guard_routes(self, stack):
+        # Bind after Core installs meta parameters. Keep coverage across RPCs,
+        # but restore all loaders when leaving this RPC, including on failure.
+        def bind(key):
+            module, attr = key
+            owner = getattr(module, attr)
+            name = self.routes[key]
+            loader = owner.weight_loader
+
+            @wraps(loader)
+            def checked(param, loaded_weight):
+                if key in self.loaded_routes:
+                    raise RuntimeError(f"M3 AITER duplicate routing parameter: {name}")
+                if loaded_weight.shape != param.shape:
+                    raise ValueError(f"M3 AITER routing shape mismatch: {name}")
+                result = loader(param, loaded_weight)
+                self.loaded_routes.add(key)
+                # A completed gate immediately switches back to its live
+                # parameter. Protect both it and cached references to meta.
+                if getattr(module, attr) is not owner:
+                    bind(key)
+                return result
+
+            stack.callback(setattr, owner, "weight_loader", loader)
+            owner.weight_loader = checked
+
+        for key in self.routes:
+            bind(key)
+
     def validate_conversion(self, w13):
         from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
 
@@ -583,6 +629,10 @@ class ExpertReload:
     def require_complete(self):
         if self.pending:
             raise RuntimeError(f"M3 AITER checkpoint missing {len(self.pending)} expert layer(s)")
+
+        for key, name in self.routes.items():
+            if key not in self.loaded_routes:
+                raise RuntimeError(f"M3 AITER missing routing parameter: {name}")
 
 
 @contextmanager
@@ -607,18 +657,25 @@ def track_expert_reload(reload, *, receiving=False, model=None):
     # copy on just the owning EP rank, even before the conversion callback.
     # Drain the rest of this RPC without writing more weights on that rank.
     # Draining is required even for a draft model without expert validation.
-    guard = receiving and model is not None
+    routes = reload is not None and bool(reload.routes)
+    stack = ExitStack()
+    guard = model is not None and (receiving or routes)
     if guard:
         load = model.load_weights
         had_override = "load_weights" in vars(model)
 
         @wraps(load)
         def receive(*args, **kwargs):
-            nonlocal error
+            nonlocal error, routes
             if error is None:
                 try:
+                    if routes:
+                        reload.guard_routes(stack)
+                        routes = False
                     return load(*args, **kwargs)
                 except Exception as exc:
+                    if not receiving:
+                        raise
                     if error is None:
                         error = f"{type(exc).__name__}: {exc}"
             return set()
@@ -633,6 +690,7 @@ def track_expert_reload(reload, *, receiving=False, model=None):
             raise RuntimeError(f"M3 AITER {stage} failed: {error}")
     finally:
         _VALIDATE_EXPERT_CONVERSION.reset(token)
+        stack.close()
         if guard:
             if had_override:
                 model.load_weights = load

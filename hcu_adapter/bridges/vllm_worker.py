@@ -286,11 +286,12 @@ class Worker(OfficialWorker):
                 return
             with self._m3_update_stage() as reload:
                 try:
-                    experts = None
+                    experts = model = None
                     checkpoint = args[2] if len(args) > 2 else kwargs.get("is_checkpoint_format", True)
                     if self._m3_aiter_loaded and checkpoint:
-                        experts = vllm_m3_aiter.ExpertReload(self.model_runner.get_model())
-                    with vllm_m3_aiter.track_expert_reload(experts):
+                        model = self.model_runner.get_model()
+                        experts = vllm_m3_aiter.ExpertReload(model)
+                    with vllm_m3_aiter.track_expert_reload(experts, model=model):
                         result = super().reload_weights(*args, **kwargs)
                     if experts is not None:
                         experts.require_complete()

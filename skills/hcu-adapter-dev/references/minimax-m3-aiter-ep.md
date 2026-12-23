@@ -17,7 +17,8 @@
   和 `--distributed-executor-backend mp`。需要 Ray 时可选 `--moe-backend triton`。
 
 - M3 AITER 不支持 `sparse_nccl` 和 `nccl_m2n` 在线更新。使用完整 checkpoint
-  重载。原生 Tensorizer 保存运行时布局，`sharded_state` 保存逻辑布局。
+  重载。M3 AITER 不支持 Tensorizer 加载或导出；使用 `sharded_state` 保存和
+  恢复逻辑布局。
 
 ## 路由异常排查
 

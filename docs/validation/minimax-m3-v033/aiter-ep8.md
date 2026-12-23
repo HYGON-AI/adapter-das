@@ -44,7 +44,9 @@ M3 AITER 的纯 TP 和 EP 都需要 Adapter Worker 在分片导出前还原 W13 
 先按有效 TP 并行度检查投影的完整尺寸和 BF16 类型，只记录实际写入成功的分片。
 缺失、重复或尺寸不足时终止加载。sharded_state 和 runai_streamer_sharded 在 Core 复制前
 检查专家张量是否与本地参数形状及 BF16 类型一致，非专家参数保留 Core 的加载行为。
-dummy 和 tensorizer 使用独立加载路径，不经过这项逐专家回调校验。
+dummy 使用独立加载路径，不经过这项逐专家回调校验。M3 AITER 明确拒绝
+Tensorizer 加载；该路径会直接恢复交错的 live W13，无法保证 vLLM 0.33
+重新建立可执行的 AITER MoE kernel。
 按 checkpoint 格式重载或通过 NCCL、IPC 逐层更新目标模型时，每层的每个本地专家
 都必须提供完整且唯一的 w1、w2、w3。转换前校验分片和未填充元素数，提交前确认所有专家层
 都完成了转换。目标模型或草稿模型在 NCCL 广播期间加载权重失败时，出错的 Worker
@@ -57,9 +59,10 @@ M3 AITER 的 TP 和 EP 均不支持 `sparse_nccl` 稀疏更新。此路径按连
 单个 rank 加载失败可能导致其他 rank 等待后续通信。各 rank 在相同的两处预检中
 同时检查配置和实际引擎类型，拒绝不支持的后端。需要更新时请使用完整 checkpoint 重载。
 
-vLLM 0.33 原生 Tensorizer 导出保留交错的 W13。带 `vllm_tensorized_marker` 的
-文件由 Tensorizer 直接恢复参数，须使用相同的专家布局。跨布局迁移请使用
-`sharded_state`，该格式导出连续的 gate/up 分区，重载时再转换为运行时布局。
+M3 AITER 不支持 vLLM 0.33 原生 Tensorizer 加载或导出。Tensorizer 会直接恢复
+交错的 live W13，既不能由 Adapter 校验逐专家加载，也不能保证重建可执行的
+AITER MoE kernel。跨布局迁移和运行时导出请使用 `sharded_state`，该格式导出
+连续的 gate/up 分区，重载时再转换为运行时布局。
 训练端连接初始化也按 rank 汇总错误。连接建立失败后需重新初始化成功或完整加载，
 才能发起下一轮传输。正在更新时不能重新初始化连接。
 任一 rank 接收失败后，即使 Core 已经清除传输中的标志，仍禁止导出分片和恢复推理。

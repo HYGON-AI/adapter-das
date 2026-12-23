@@ -177,21 +177,9 @@ class Worker(OfficialWorker):
             self._require_m3_ready()
             if not self._m3_aiter_loaded:
                 return super().save_tensorized_model(tensorizer_config)
-            # Tensorizer reloads live W13 directly, without a second conversion.
-            # Its meta marker belongs in the file only. Core 0.33 can leave it
-            # in state_dict() even on failure, breaking later sharded saves.
-            model = self.model_runner.get_model()
-            marker = "vllm_tensorized_marker"
-            missing = object()
-            previous = getattr(model, marker, missing)
-            try:
-                return super().save_tensorized_model(tensorizer_config)
-            finally:
-                if getattr(model, marker, missing) is not previous:
-                    if previous is missing:
-                        delattr(model, marker)
-                    else:
-                        setattr(model, marker, previous)
+            from hcu_adapter.bridges import vllm_m3_aiter
+
+            raise RuntimeError(vllm_m3_aiter._TENSORIZER_UNSUPPORTED)
 
     def _check_m3_transfer_engine(self):
         self._check_weight_transfer_engine()

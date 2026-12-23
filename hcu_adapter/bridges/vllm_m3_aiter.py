@@ -18,6 +18,12 @@ from hcu_adapter.infra.kill_switch import op_disabled
 
 OP = "vllm_minimax_m3_aiter"
 _DISABLED = f"M3 AITER MoE disabled by HCU_DISABLE_OPS={OP}. Restart with --moe-backend triton."
+_TENSORIZER_UNSUPPORTED = (
+    "M3 AITER does not support Tensorizer loading or export in vLLM 0.33. "
+    "Tensorizer restores live interleaved W13 without guaranteeing that the "
+    "AITER MoE kernel is rebuilt. Use --load-format sharded_state or a regular "
+    "checkpoint instead."
+)
 _OP = None
 _SCOPE_PID = None
 _SCOPE_M3 = False
@@ -40,8 +46,12 @@ def configure(config):
     _SCOPE_M3 = False
     if _is_m3(config):
         # Both the controller and spawn workers run this before loading weights.
-        if config.kernel_config.moe_backend == "aiter" and op_disabled(OP):
-            raise RuntimeError(_DISABLED)
+        if config.kernel_config.moe_backend == "aiter":
+            if op_disabled(OP):
+                raise RuntimeError(_DISABLED)
+            load_format = getattr(getattr(config, "load_config", None), "load_format", None)
+            if load_format == "tensorizer":
+                raise RuntimeError(_TENSORIZER_UNSUPPORTED)
         _SCOPE_M3 = True
 
 

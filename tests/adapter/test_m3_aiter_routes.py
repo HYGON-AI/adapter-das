@@ -275,6 +275,12 @@ def candidate(bridge, monkeypatch):
     )
 
 
+def test_m3_aiter_rejects_tensorizer_load(candidate):
+    candidate.config.load_config = SimpleNamespace(load_format="tensorizer")
+    with pytest.raises(RuntimeError, match="does not support Tensorizer loading"):
+        candidate.m3.configure(candidate.config)
+
+
 def test_loaded_ep_checks_core_policy_and_actual_map(candidate, monkeypatch):
     class RoutedExperts:
         pass
@@ -1106,8 +1112,9 @@ def test_tensorizer_requires_complete_weights_on_all_ranks(worker_pair, failed):
     assert first is None and "update incomplete" in str(last)
     assert all(not hasattr(rank, "tensorizer_config") for rank in (peer, worker))
     assert run("load_model") == [None, None]
-    assert run("save_tensorized_model", config) == [None, None]
-    assert all(rank.tensorizer_config == config for rank in (peer, worker))
+    first, last = run("save_tensorized_model", config)
+    assert first is None and "does not support Tensorizer" in str(last)
+    assert all(not hasattr(rank, "tensorizer_config") for rank in (peer, worker))
 
 
 @pytest.mark.parametrize("m3_worker", ["tp", "ep"], indirect=True)
@@ -1152,7 +1159,8 @@ def test_mp_initialization_failure_cannot_poison_export(worker_pair, failed):
         rank.weight_transfer_engine.init_transfer_engine = lambda info, r=rank.rank: connect(info, r)
     first, last = run("init_weight_transfer_engine", {"fail": failed})
     assert first is None and isinstance(last, (ValueError, RuntimeError))
-    assert run("save_tensorized_model", {}) == [None, None]
+    first, last = run("save_tensorized_model", {})
+    assert first is None and "does not support Tensorizer" in str(last)
     assert "initialization failed" in str(run("_start_weight_update")[-1])
     assert run("init_weight_transfer_engine", {}) == [None, None]
     assert run("_start_weight_update") == [None, None]
@@ -1507,54 +1515,12 @@ def test_tp_receive_failure_blocks_peer_until_full_reload(worker_pair, failed):
 
 
 @pytest.mark.parametrize("m3_worker", ["tp", "ep"], indirect=True)
-@pytest.mark.parametrize("fail", [False, True])
-def test_tensorizer_keeps_live_w13_and_leaves_sharded_export_clean(
-    candidate, m3_worker, monkeypatch, fail,
-):
+def test_tensorizer_export_is_rejected_for_m3_aiter(candidate, m3_worker):
     worker, layers = m3_worker
     model = torch.nn.ModuleList(layers)
     worker.model_runner = SimpleNamespace(model=model, get_model=lambda: model)
-    logical = torch.arange(64, dtype=torch.bfloat16).reshape(2, 8, 4)
-    live, _ = candidate.provider.convert_weights(
-        candidate.moe, logical, torch.zeros(2, 4, 4, dtype=torch.bfloat16),
-    )
-    assert not torch.equal(live, logical)
-    for layer in layers:
-        layer.w13_weight = torch.nn.Parameter(live.clone(), requires_grad=False)
-    saved = {}
-
-    def write_module(self, config):
-        # vLLM 0.33 registers a meta marker and writes live parameters.
-        model.register_parameter("vllm_tensorized_marker", torch.nn.Parameter(
-            torch.ones(1, device="meta"), requires_grad=False,
-        ))
-        saved.update((name, p.detach().clone()) for name, p in model.named_parameters())
-        if fail:
-            raise OSError("write failed")
-
-    monkeypatch.setattr(type(worker).__base__, "save_tensorized_model", write_module)
-    if fail:
-        with pytest.raises(OSError, match="write failed"):
-            worker.save_tensorized_model({})
-    else:
+    with pytest.raises(RuntimeError, match="does not support Tensorizer"):
         worker.save_tensorized_model({})
-    assert saved["vllm_tensorized_marker"].is_meta
-    assert torch.equal(saved["0.w13_weight"], live)
-    if not fail:
-        # A marked Tensorizer checkpoint restores parameters directly. It
-        # bypasses the checkpoint converter used for logical sharded state.
-        restored = torch.nn.ModuleList([torch.nn.Module() for _ in layers])
-        for layer in restored:
-            layer.w13_weight = torch.nn.Parameter(torch.empty_like(live), requires_grad=False)
-        with torch.no_grad():
-            for name, param in restored.named_parameters():
-                param.copy_(saved[name])
-                assert torch.equal(param[:, 0::2], logical[:, :4])
-                assert torch.equal(param[:, 1::2], logical[:, 4:])
-    assert torch.equal(layers[0].w13_weight, live)
-    shard = worker.save_sharded_state("unused")
-    assert "vllm_tensorized_marker" not in shard
-    assert torch.equal(shard["0.w13_weight"], logical)
 
 
 @pytest.mark.parametrize("ep", [False, True])

@@ -511,6 +511,7 @@ _KERNEL_MECHANISMS = {"runtime_config", "lightop_usage", "pcp_dspark",
                    "engram_init",
                     # DeepGEMM provider binding and staged workspace handoff.
                     "mhc_mega",
+                    "mori_ep",
                     "hisparse", "_hisparse_abi"}
 
 

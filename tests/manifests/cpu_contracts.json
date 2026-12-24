@@ -189,6 +189,7 @@
   "tests/kernels/test_mla_selectors.py",
   "tests/kernels/test_mla_sparse_prefill.py",
   "tests/kernels/test_moe_gate.py",
+  "tests/kernels/test_mori_ep.py",
   "tests/kernels/test_mqa_triton_gfx938.py",
   "tests/kernels/test_paged_mqa_metadata.py",
   "tests/kernels/test_request_indices.py",

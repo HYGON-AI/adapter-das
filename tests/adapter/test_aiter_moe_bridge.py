@@ -225,6 +225,8 @@ def qwen4_call(monkeypatch):
     monkeypatch.setattr(aiter_moe, "_qwen4_asm_build", lambda: True)
     props = SimpleNamespace(gcnArchName="gfx938:sramecc+:xnack-")
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
+    # the raw-layout pin asks the stream state of every cuda weight
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
 
     def tensor(shape, dtype):
         return SimpleNamespace(

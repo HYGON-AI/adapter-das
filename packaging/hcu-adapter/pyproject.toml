@@ -152,7 +152,7 @@ hcu-runtime-serve = [
     "mooncake-transfer-engine",
     "nixl",
     # HCU MoRI RDMA library.
-    "hcu-mori",
+    "mori",
 ]
 hcu-runtime-aux = [
     "torchvision",

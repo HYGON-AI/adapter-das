@@ -118,7 +118,7 @@ pip install "$(ls -t dist/hcu_adapter-*.whl | head -1)[sglang-runtime,sglang-dif
   扩散入口、`hcu-runtime` DTK vendor 栈（aiter/flash_attn/deep_ep/nixl/vllm 等）。
 - `hcu-runtime` 另有三个可独立安装的子 extra：`hcu-runtime-kernels`
   （aiter/flash_attn/deepgemm/sageattention-das 等内核）、`hcu-runtime-serve`
-  （vllm/tilelang/lmcache/mooncake/nixl/hcu-mori）、`hcu-runtime-aux`
+  （vllm/tilelang/lmcache/mooncake/nixl/mori）、`hcu-runtime-aux`
   （torchvision/torchaudio）。
   `hcu-runtime` 通过自引用这三个子 extra 组合，包清单只在子 extra 维护一处
   （L0 校验组合关系）。镜像构建按子 extra 分 `RUN` 层、最后补装

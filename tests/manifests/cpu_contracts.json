@@ -134,6 +134,7 @@
   "tests/adapter/test_post_import_sites.py",
   "tests/adapter/test_prefill_bcg_gate.py",
   "tests/adapter/test_qsa_pool.py",
+  "tests/adapter/test_quant_aiter_buffers.py",
   "tests/adapter/test_quantization_owner_policy.py",
   "tests/adapter/test_relative_import_resolution.py",
   "tests/adapter/test_required_cli_probe_import.py",

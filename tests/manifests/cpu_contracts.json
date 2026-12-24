@@ -224,6 +224,7 @@
   "tests/adapter/test_deepseek_v4_indexer.py": "needs the host package 'vllm' for admission and registration contracts (absent from the CPU job); native numerics are separate",
   "tests/adapter/test_diffusion_allreduce_policy.py": "needs the host package 'sglang' (absent from the CPU job)",
   "tests/adapter/test_dsa_indexer_consumer.py": "needs the host package 'vllm' (absent from the CPU job)",
+  "tests/adapter/test_hip_graph_heap_leak.py": "requires an HCU/HIP device and DTK libgalaxyhip.so; reproduces the HIP Graph host [heap] leak in child processes",
   "tests/adapter/test_hisparse_build_entry.py": "needs the installed adapter package (the CPU job has none): its installed-fallback cases report ValueError instead of SyntaxError",
   "tests/adapter/test_hook_aliases.py": "needs the host package 'sglang' (absent from the CPU job)",
   "tests/adapter/test_hy4_pcp_profile.py": "needs the host package 'vllm' (absent from the CPU job)",

@@ -12,6 +12,10 @@
 # Segments (each independently timed out; all must pass):
 #   l0        structural gate (no GPU) -- fast fail before touching the card
 #   cpu       tests/test_ops_cpu.py            pure-torch contract paths
+#   hip_graph_leak  tests/adapter/test_hip_graph_heap_leak.py
+#             DTK 26.10 multi-stream HIP Graph host [heap] leak guard; always
+#             runs (not narrowed by L1_AFFECTED_FILE) so the platform
+#             regression stays visible in every PR lane and nightly card
 #   kernels   tests/kernels (not hisparse) + tests/adapter   triton numerics vs torch refs
 #             (L1_AFFECTED_FILE=<list> narrows it to the PR lane's affected selection)
 #   l15_up    upstream registered/attention/unittests (dsa+kda+dense+mla)
@@ -224,6 +228,11 @@ run_seg l0      300  env HCU_ADAPTER_HOST=none python3 ci/l0_gate.py
 # start, and with no host loaded the _cpu_process suites also skip their
 # clean-subprocess rerun: they already ARE the clean process).
 run_seg cpu     300  env HCU_ADAPTER_HOST=none python3 -m pytest tests/test_ops_cpu.py -q --no-header
+# Platform runtime guard (DTK 26.10 HIP Graph host [heap] leak): a standalone
+# segment keeps it out of the PR affected-test selection so every L1 run
+# observes it. Its "L1: hip_graph_leak PASS|FAIL" line is parsed by the
+# nightly Summary step and surfaced on the Feishu card.
+run_seg hip_graph_leak 300 env HCU_ADAPTER_HOST=none python3 -m pytest tests/adapter/test_hip_graph_heap_leak.py -q --no-header --tb=short -o faulthandler_timeout=120
 # Family-representative cases are owned by the family lane, never by the fast
 # kernels lane. Measured on the 0.5.22 tree (2026-11-19, seed-warm): they carry
 # 8 pre-existing failures (6x quantized_linear_chain fp8/ct-fp8, 2x dsv41
@@ -295,6 +304,9 @@ if [ "${L1_KERNELS_HISPARSE:-0}" != "1" ] && [ -d "$ROOT/tests/kernels/hisparse"
     KERNELS_IGNORE=(--ignore=tests/kernels/hisparse)
     echo "L1: WARN kernels leaves tests/kernels/hisparse to its own lane (needs the HiSparse native library; L1_KERNELS_HISPARSE=1 collects it here)"
 fi
+# The dedicated hip_graph_leak segment owns this file; leaving it in the full
+# kernels inventory (nightly) would run the ~1 minute subprocess matrix twice.
+KERNELS_IGNORE+=(--ignore=tests/adapter/test_hip_graph_heap_leak.py)
 # L1_AFFECTED_FILE: the PR lane's selection (python -m tools.l1_affected select --out), one test path
 # per line, in place of the whole tests/kernels + tests/adapter inventory. Unset, missing or
 # empty: the full inventory, exactly as the nightly runs it. ${VAR:-} for the same reason as

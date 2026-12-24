@@ -218,6 +218,8 @@ jobs:
           fetch-depth: 1
           # Keep the token out of .git/config so PR code cannot read it.
           persist-credentials: false
+          allow-unsafe-pr-checkout: true
+
       - name: L0 gate
         timeout-minutes: 5
         run: python3 ci/l0_gate.py
@@ -264,6 +266,7 @@ jobs:
           fetch-depth: 1
           # Keep the token out of .git/config so PR code cannot read it.
           persist-credentials: false
+          allow-unsafe-pr-checkout: true
 
       - name: install whl
         timeout-minutes: 5

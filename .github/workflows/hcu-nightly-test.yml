@@ -372,11 +372,12 @@ jobs:
           except OSError:
               lines = []
           # "L1: <segment> PASS|FAIL" / "L1: gate <name> PASS|FAIL" / "L1: gates|vendor ..."
-          # 段名必须覆盖 ci/l1_gpu_gate.sh 里的全部 segment：l0/cpu/kernels 同样是
-          # 独立判定段（它们 FAIL 时脚本 exit 1）。早先只收 l15_*/gates/vendor，
-          # 这三个段红了不进明细 —— job 是 ❌，卡片下半截却写"全部通过（N 项）"。
+          # 段名必须覆盖 ci/l1_gpu_gate.sh 里的全部 segment：l0/cpu/kernels/
+          # hip_graph_leak 同样是独立判定段（它们 FAIL 时脚本 exit 1）。
+          # 早先只收 l15_*/gates/vendor，这三个段红了不进明细 —— job 是 ❌，
+          # 卡片下半截却写"全部通过（N 项）"。
           pat = re.compile(
-              r"^L1: (gate \S+|l0|cpu|kernels|l15_\w+|gates|vendor) (PASS|FAIL)\b"
+              r"^L1: (gate \S+|l0|cpu|hip_graph_leak|kernels|l15_\w+|gates|vendor) (PASS|FAIL)\b"
           )
           for line in lines:
               m = pat.match(line)

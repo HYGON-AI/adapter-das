@@ -467,6 +467,44 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn(value, text)
         self.assertNotIn("continue-on-error: true", text)
 
+    def test_hip_graph_leak_segment_reaches_nightly_summary_and_feishu_card(self):
+        import yaml
+
+        from ci import feishu_notify as notify
+
+        gate = (ROOT / "ci/l1_gpu_gate.sh").read_text(encoding="utf-8")
+        self.assertIn("run_seg hip_graph_leak", gate)
+        self.assertIn("tests/adapter/test_hip_graph_heap_leak.py", gate)
+        pr = yaml.safe_load((ROOT / ".github/workflows/pr-hcu-test.yml").read_text(encoding="utf-8"))
+        l1 = pr["jobs"]["l1"]
+        self.assertTrue(any("ci/l1_gpu_gate.sh" in step.get("run", "") for step in l1["steps"]))
+
+        nightly = yaml.safe_load((ROOT / ".github/workflows/hcu-nightly-test.yml").read_text(encoding="utf-8"))
+        summary = next(step for step in nightly["jobs"]["l15"]["steps"] if step.get("id") == "summary")
+        code = summary["run"].split("\n", 1)[1].rsplit("\nPY", 1)[0]
+        with tempfile.TemporaryDirectory() as temp:
+            log = Path(temp) / "l15_run.log"
+            log.write_text(
+                "L1: l0 PASS\n"
+                "L1: hip_graph_leak FAIL\n"
+                "L1: kernels PASS\n"
+                "L1: RED  (hip_graph_leak)\n",
+                encoding="utf-8",
+            )
+            output = subprocess.check_output(
+                [sys.executable, "-c", code, str(log)], cwd=temp,
+                env={**os.environ, **BARE_INTERPRETER}, text=True, timeout=10,
+            )
+        items = json.loads(output.strip().split("json=", 1)[1])
+        self.assertEqual(items["items"]["hip_graph_leak"], "FAIL")
+        self.assertEqual(items["items"]["kernels"], "PASS")
+        needs = {"l15": {"result": "failure", "outputs": {"summary": json.dumps(items)}}}
+        results = notify.job_results(needs)
+        details = notify.details_markdown(needs, results)
+        self.assertIn("hip_graph_leak", details)
+        card = notify.build_card(needs, results, *notify.overall(results, needs))
+        self.assertIn("hip_graph_leak", json.dumps(card, ensure_ascii=False))
+
     def test_notifications_include_both_frameworks_and_keep_red_observations(self):
         spec = importlib.util.spec_from_file_location("vllm_notify_test", ROOT/"ci/feishu_notify.py")
         notify = importlib.util.module_from_spec(spec)

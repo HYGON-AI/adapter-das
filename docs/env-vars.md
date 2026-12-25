@@ -76,6 +76,34 @@ MiniMax prefill 优化使用正式配置 `ops.vllm_minimax_prefill`：准入模�
 关闭 `vllm_minimax_prefill`，策略变化须重启。不新增私有环境变量。
 计算与验证范围见独立 Plugin 的 `docs/minimax31_prefill.md`。
 
+## GLM-5.4 C4 Prefill
+
+`GLM54_C4_EP_SCHEDULE` 默认 `auto`。仅在 GLM-5.4 C4 Prefill 使用已绑定的
+08 静态 HIPC 布局、gfx938、单机 EP8 和具备路由符号的 C4 HIP 库时选择优化调度。
+每步仍检查完整 PCP8 后缀、共享物理前缀和有效行数。旧 HIP 库或其他布局保留原调度。
+`0` 用于关闭该优化做对照，`1` 用于显式测试其他合法的 264 槽 C4 布局，仍验证架构及 ABI。
+每个 worker 的 `GLM54_C4 EP policy` 日志记录实际开关和选择原因。
+
+`preload.sh --static` 和 `serve_pcp.sh` 默认使用 adapter 包内的 08 静态
+映射。`serve_pcp.sh` 同时启用 PCP、Host KV 和 FP8 传输，调试时可用
+`GLM54_C4=0` 切回标准 PCP 路径。手动调用 vLLM 或旧脚本仍可使用
+`GLM54_C4=1`。显式设置 `GLM54_STATIC_MAP` 时使用指定映射，生产者和消费者
+必须使用同一份布局。切换布局需要重建 preload。
+
+C4 HIP 库优先使用 `--additional-config` 下的 `glm54_prefill.c4_library`，
+其次兼容已有的 `GLM54_C4_LIB`，最后查找启动目录的
+`./lib/glm54_c4.so`，可通过在同一目录运行 `build_kernels.sh` 生成。库缺失时启动失败，并提示构建方法。启动阶段不调用编译器。
+
+## GLM-5.4 FP8 Decode
+
+通过 vLLM 的 additional-config 设置 glm54_decode.profile 为 fp8_flashmla，
+启用已验证的 TP8+EP8、在线 DP8 FP8 KV 与 FlashMLA 配置。该配方使用
+adapter 包内的 08 静态布局，默认从启动目录的 ./lib/glm54_decode_fp8.so
+加载内核。沿用 GLM54_DECODE_LIB 作为显式路径覆盖。该配方使用缩放系数 1，
+启动时会拒绝冲突的 GLM54_MLA_KV_SCALE 覆盖。profiling 验证开关
+GLM54_DECODE_VERIFY 保持关闭，显式设置可在受控检查中开启。GLM54_DECODE_LL
+可显式关闭以使用 RCCL。图回放保留独立离线路径。
+
 ## 全量变量表
 
 社区变量 `SGLANG_WARMUP_TIMEOUT` 由 SGLang 自己读取，不通过 adapter

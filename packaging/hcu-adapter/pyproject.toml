@@ -174,6 +174,7 @@ hcu_adapter = "hcu_adapter.bridges.vllm:hcu_platform_plugin"
 
 [project.entry-points."vllm.general_plugins"]
 hcu_adapter = "hcu_adapter.bridges.vllm:hcu_runtime_plugin"
+hcu_glm54 = "hcu_adapter.features.glm54:register"
 
 [project.entry-points."sglang.multimodal_gen.platforms"]
 hcu = "hcu_adapter.bridges.sglang:hcu_diffusion_platform_plugin"
@@ -188,6 +189,7 @@ py-modules = ["sitecustomize"]
 "" = "../.."
 
 [tool.setuptools.package-data]
+"hcu_adapter.features.glm54" = ["pcp_c4_08.json"]
 "hcu_adapter.kernels" = ["fp8_scaled_mm_cpp.cpp", "int8_scaled_mm_cpp.cpp", "int8_hip_gemm.hip"]
 
 [tool.setuptools.packages.find]

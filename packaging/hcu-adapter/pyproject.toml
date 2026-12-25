@@ -159,6 +159,7 @@ hcu_adapter = "hcu_adapter.bridges.vllm:hcu_platform_plugin"
 
 [project.entry-points."vllm.general_plugins"]
 hcu_adapter = "hcu_adapter.bridges.vllm:hcu_runtime_plugin"
+hcu_glm54 = "hcu_adapter.features.glm54:register"
 
 # sources stay at the repo root (src-layout mapping from this build root);
 # nothing is copied into packaging/ -- build via packaging/build.sh or

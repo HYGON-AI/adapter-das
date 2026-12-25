@@ -1,0 +1,189 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Run in the matching HCU image. Uses CPU only, no checkpoint writes."""
+import json
+import os
+import re
+import unittest
+from unittest.mock import patch
+from pathlib import Path
+import torch
+
+from hcu_adapter.features.glm54.engine import token_pages
+from hcu_adapter.features.glm54.preload import bind_weights, checkpoint_id, layer_view, publish_layer
+from hcu_adapter.features.glm54 import model
+from hcu_adapter.features.glm54.model import attention, check_config, rotary, index_features
+
+
+class TestAdapter(unittest.TestCase):
+    def test_registration_is_opt_in(self):
+        from hcu_adapter.features.glm54 import register
+        with patch("hcu_adapter.features.glm54.plugin.register") as activate:
+            with patch.dict(os.environ, {"HCU_ADAPTER_GLM54_W4A8": "0"}):
+                register()
+                activate.assert_not_called()
+            with patch.dict(os.environ, {"HCU_ADAPTER_GLM54_W4A8": "1"}):
+                register()
+                activate.assert_called_once_with()
+
+    def test_ipc_views(self):
+        root = Path(os.environ["MODEL"])
+        producer = torch.nn.Module()
+        consumer = torch.nn.Module()
+        consumer.path, consumer.rank, consumer.layers = root, 2, []
+        consumer.indexers = ["full", "shared", "shared", "full"]
+        for i, kind in enumerate(consumer.indexers):
+            original = layer_view(i, kind == "full", lambda *_: torch.randn(2))
+            self.assertEqual(publish_layer(producer, i, original), original)
+        for key in ("gate_w0", "gate_w1", "gate_b0", "gate_b1"):
+            producer.register_buffer(key, torch.randn(2))
+        producer.register_buffer("cache_" + checkpoint_id(root, 3), torch.tensor(3))
+        for name, value in producer.named_buffers():
+            consumer.register_buffer(name, value)
+        with self.assertRaises(RuntimeError):
+            bind_weights(consumer)
+        consumer.rank = 3
+        bind_weights(consumer)
+        self.assertIs(consumer.layers[3]["packed"][1], producer.layer3_packed1)
+        self.assertIs(consumer.layers[3]["index"]["wk"][0], producer.layer3_wk0)
+        self.assertNotIn("index", consumer.layers[1])
+        self.assertIs(consumer.gates[1][0], producer.gate_w1)
+
+    def test_shared_indices_survive_mlp(self):
+        # Run all 106 control-flow steps, replacing the heavy arithmetic.
+        from types import SimpleNamespace
+        kinds = json.loads((Path(os.environ["MODEL"]) / "config.json").read_text())["text_config"]["indexer_types"]
+        layers = []
+        for i, kind in enumerate(kinds):
+            layer = dict(pre=None, post=None, qnorm=None, knorm=None, qa=2048, qb=2048,
+                         ka=576, kb=3584, out=6144, gate=1, up=1, down=6144)
+            if kind == "full":
+                layer["index"] = i
+            layers.append(layer)
+        net = SimpleNamespace(inv=torch.ones(32), tp=None, ep=None, norm=None, rank=0,
+                              gates=[(torch.zeros(1, 6144), None)] * 2, layers=layers)
+        seen = []
+        def record(q, banks, positions, selected):
+            seen.append(selected.item())
+            return torch.zeros(1, 2048)
+        def choose(a, q, cs, pos, layer, index_cache, slot):
+            self.assertFalse(54 <= slot < 82)
+            return torch.tensor([layer])
+        with patch.object(model, "select_history", choose), patch.object(model, "attention", record), \
+             patch.object(model, "w8", lambda x, n: torch.zeros(1, n)), \
+             patch.object(model, "routed", lambda *args: 0), patch.object(model.dist, "all_reduce"):
+            model.LoopText.forward(net, torch.zeros(1, 6144), torch.tensor([2050]),
+                                   lambda slot, bank: [bank], object())
+        expected = [max(j for j in range(i+1) if kinds[j] == "full") for i in range(78)]
+        self.assertEqual(seen, expected[:54] + expected[26:])
+
+    def test_index_gather_is_scoped_to_one_suffix_slot(self):
+        from types import SimpleNamespace
+        cfg = json.loads((Path(os.environ["MODEL"]) / "config.json").read_text())
+        kinds = cfg["text_config"]["indexer_types"]
+        layers = [dict(pre=None, post=None, qkv=None, qnorm=None) for _ in kinds]
+        for i, kind in enumerate(kinds):
+            if kind == "full":
+                layers[i]["index"] = i
+        net = SimpleNamespace(inv=torch.ones(32), norm=None,
+                              gates=[(torch.zeros(1, 6144), None)] * 2)
+        expected = [i if i < 54 else i+28 for i,k in enumerate(kinds) if k == "full"]
+        staged_slots, seen = [], []
+
+        def stage(a, q, kv, cs, pos, layer, slot):
+            staged_slots.append(slot)
+            return layer["index"], slot
+
+        def attend(q, kv, cs, pos, layer, slot, selected, *, staged=None):
+            self.assertEqual(staged, slot if slot in expected else None)
+            seen.append(selected)
+            return 0
+
+        phase = SimpleNamespace(layers=layers, suffix=object(), index_dst=object(),
+                                project=lambda *_: torch.zeros(1, 2624),
+                                stage_indexed=stage, attention=attend, mlp=lambda *_: 0)
+        model.LoopText.forward(net, torch.zeros(1,6144), torch.tensor([131072]),
+                               None, object(), phase=phase)
+        self.assertEqual(staged_slots, expected)
+        prior = [max(j for j in range(i+1) if kinds[j]=="full") for i in range(78)]
+        self.assertEqual(seen, prior[:54] + prior[26:])
+
+    def test_page_layout(self):
+        raw = torch.zeros(4, 16, 8, 512, dtype=torch.bfloat16)
+        pages = token_pages(raw.transpose(1, 2), 16)
+        ids = torch.tensor([47, 48, 3])
+        vals = torch.arange(3*8*2*256).view(3, 8, 2, 256).bfloat16()
+        pages.index_copy_(0, ids, vals)
+        for j, idx in enumerate(ids.tolist()):
+            self.assertTrue(torch.equal(raw[idx//16, idx%16], vals[j].flatten(1)))
+        with self.assertRaises(ValueError):
+            token_pages(raw, 16)
+
+    def test_bank_attention(self):
+        torch.manual_seed(5)
+        q = torch.randn(3, 8, 256)
+        positions = torch.tensor([127, 128, 129])
+        bank = torch.randn(130, 2, 8, 256)
+        extra = torch.randn_like(bank)
+        for parts in [[bank], [bank, extra]]:
+            result = attention(q, parts, positions)
+            for j, i in enumerate(positions.tolist()):
+                ref = [bank[:i+1]]
+                if len(parts) == 2:
+                    ref.append(extra[i-127:i+1])
+                k, v = torch.cat(ref).unbind(1)
+                out = torch.nn.functional.scaled_dot_product_attention(
+                    q[j].unsqueeze(1), k.transpose(0,1), v.transpose(0,1))
+                torch.testing.assert_close(result[j], out.flatten(), atol=1e-6, rtol=1e-4)
+
+    def test_interleaved_rope(self):
+        x = torch.randn(9, 8, 64)
+        theta = torch.rand(9, 1, 32)
+        ref = torch.view_as_complex(x.view(9, 8, 32, 2)) * torch.polar(torch.ones_like(theta), theta)
+        torch.testing.assert_close(rotary(x, theta.cos(), theta.sin()), torch.view_as_real(ref).flatten(-2))
+
+    def test_index_transform(self):
+        mat = torch.ones(1, 1)
+        for _ in range(7):
+            mat = torch.kron(mat, torch.tensor([[1., 1.], [1., -1.]]))
+        theta = torch.randn(3, 1, 32)
+        x = torch.randn(3, 32, 128)
+        rotated = rotary(x[..., :64], theta.cos(), theta.sin())
+        src = torch.cat((rotated[..., ::2], rotated[..., 1::2], x[..., 64:]), -1)
+        torch.testing.assert_close(index_features(x, (theta.cos(), theta.sin())),
+                                   src @ mat / 128**.5, atol=2e-6, rtol=2e-5)
+
+    def test_sparse_second_bank_is_independent(self):
+        q = torch.zeros(1, 8, 256)
+        src = torch.zeros(2049, 2, 8, 256)
+        src[-1, 1] = 90
+        current = torch.zeros_like(src)
+        current[-1, 1] = 1
+        current[-129, 1] = 99
+        pos = torch.tensor([2048])
+        # Exclude token 2048 from cycle 0, but still read it from cycle 1.
+        out = attention(q, [src, current], pos, torch.arange(2048)[None])
+        torch.testing.assert_close(out, torch.full_like(out, 1 / (2048+128)))
+        with self.assertRaises(ValueError):
+            attention(q, [src, current], pos)
+
+    def test_checkpoint(self):
+        root = Path(os.environ["MODEL"])
+        conf = json.loads((root/"config.json").read_text())
+        check_config(conf)
+        conf["text_config"]["loop_cycles"] = 1
+        with self.assertRaises(ValueError):
+            check_config(conf)
+        weights = json.loads((root/"model.safetensors.index.json").read_text())["weight_map"]
+        self.assertEqual(len(set(weights.values())), 282)
+        e = re.compile(r"model.language_model.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate|up|down)_proj\.(weight_packed|weight_scale|weight_shape)")
+        counts = [0]*8
+        for key in weights:
+            m = e.fullmatch(key)
+            if m and 3 <= int(m[1]) < 78:
+                counts[int(m[2])//32] += 1
+        self.assertEqual(counts, [75*32*3*3]*8)
+
+
+if __name__ == "__main__":
+    torch.set_num_threads(2)
+    unittest.main(verbosity=2)

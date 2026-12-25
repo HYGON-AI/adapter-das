@@ -28,9 +28,10 @@
 gfx936 上的 HCU diffusion 平台在 DTK FA2 可用时按调用方请求返回对应后端。
 `FA` 保留上游 FA 标识、dense、Ring 和 Skip Softmax 接口，常规 packed varlen
 通过 DTK `flash_attn_varlen_func` 执行。显式 `FA2` 用 DTK
-`flash_attn_func` 执行 dense，并与 `FA` 共享连续 packed varlen 路径。
-该路径以 sglang-das `d76d3f185d` 为行为基线，packed Q/K/V 和设备上的
-int32 序列边界使用连续布局，切分边界和最大长度由调用方提供。
+`flash_attn_func` 执行 dense，并与 `FA` 共享 packed varlen 路径。
+该路径以 sglang-das `d76d3f185d` 为行为基线。Q/K/V 分别检查最后一维的
+步长，步长为 1 时直接传入原张量，否则转为连续布局。调用方提供切分边界和
+最大长度，序列边界在设备上使用连续的 int32 布局。
 
 该路径需要真实 DTK wheel，支持 BF16/FP16。DTK FA2 不可用或设置
 `HCU_DISABLE_OPS=vendor_fa` 时，FA 交给上游 resolver，显式 FA2 报错。

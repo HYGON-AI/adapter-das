@@ -16,6 +16,11 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn_2 import
 )
 
 
+def _ensure_last_dim_contiguous(tensor: torch.Tensor) -> torch.Tensor:
+    # DTK accepts strided token/head views from packed Ulysses QKV.
+    return tensor if tensor.stride(-1) == 1 else tensor.contiguous()
+
+
 def _dtk_forward_varlen(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -29,9 +34,9 @@ def _dtk_forward_varlen(
 ) -> torch.Tensor:
     cu_seqlens = cu_seqlens.to(device=query.device, dtype=torch.int32).contiguous()
     output = flash_attn_varlen_func(
-        query.contiguous(),
-        key.contiguous(),
-        value.contiguous(),
+        _ensure_last_dim_contiguous(query),
+        _ensure_last_dim_contiguous(key),
+        _ensure_last_dim_contiguous(value),
         cu_seqlens,
         cu_seqlens,
         max_seqlen,

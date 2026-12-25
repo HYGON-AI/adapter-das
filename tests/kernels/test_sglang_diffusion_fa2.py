@@ -50,6 +50,31 @@ def test_dense_fa2_matches_reference(fa2_impl, dtype):
     torch.testing.assert_close(actual.float(), expected, atol=0.01, rtol=0.02)
 
 
+def test_packed_fa2_preserves_unit_last_stride_views(packed_impl, monkeypatch):
+    from hcu_adapter.bridges import sglang_diffusion_fa2
+
+    packed = torch.randn((32, 4, 3 * 128), device="cuda", dtype=torch.bfloat16)
+    q, k, v = packed.split(128, dim=-1)
+    # Only K needs a copy. Q and V remain views of the Ulysses receive buffer.
+    k = torch.stack((k, k), dim=-1)[..., 0]
+    cu_seqlens = torch.tensor([0, 19, 32], device="cuda", dtype=torch.int32)
+    original = sglang_diffusion_fa2.flash_attn_varlen_func
+
+    def check_layout(query, key, value, *args, **kwargs):
+        assert query is q and value is v
+        assert key.is_contiguous()
+        torch.testing.assert_close(key, k, atol=0, rtol=0)
+        return original(query, key, value, *args, **kwargs)
+
+    monkeypatch.setattr(sglang_diffusion_fa2, "flash_attn_varlen_func", check_layout)
+    actual = packed_impl.forward_varlen(q, k, v, cu_seqlens=cu_seqlens, max_seqlen=19)
+    expected = original(
+        q.contiguous(), k.contiguous(), v.contiguous(), cu_seqlens, cu_seqlens,
+        19, 19, softmax_scale=packed_impl.softmax_scale, causal=False,
+    )
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("lengths", [(17, 12), (19, 0)])
 def test_packed_fa2_matches_reference(packed_impl, dtype, lengths):

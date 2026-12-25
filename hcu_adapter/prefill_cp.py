@@ -285,13 +285,50 @@ def _patch_models_utils(mod):
 # install
 # ---------------------------------------------------------------------------
 
+class _DensePool:
+    def __init__(self, name):
+        self.name = name
+
+    def __get__(self, instance, owner=None):
+        if instance is None:
+            return self
+        return getattr(instance.dense, self.name)
+
+
+def _patch_minimax_pools(module):
+    from .infra import registry
+
+    cls = getattr(module, "MiniMaxHybridAttnBackend", None)
+    if cls is None:
+        return
+    missing = [name for name in ("token_to_kv_pool", "req_to_token_pool")
+               if not hasattr(cls, name)]
+    with registry.registration_transaction():
+        for name in missing:
+            registry.register(
+                "platform_detect", "minimax-cp-dense-pools",
+                target=f"sglang.srt.layers.attention.minimax_sparse_backend.MiniMaxHybridAttnBackend.{name}",
+                mechanism=registry.MECH_REBIND,
+                detail="derive missing hybrid pool references from dense backend",
+            )
+    for name in missing:
+        setattr(cls, name, _DensePool(name))
+    if missing:
+        LOG.info("HCU prefill-CP bridge: MiniMax hybrid pool accessors restored")
+
+
 def install():
     """Patch the platform gate (always; knob checked at call time) and the
     rope guard (only when HCU_PREFILL_CP resolves on)."""
     import sys
 
     from .infra import hcu_env
+    from .infra.post_import import on_module_loaded
     from ._base import LibStubFinder, register_finder
+
+    on_module_loaded(
+        "sglang.srt.layers.attention.minimax_sparse_backend", _patch_minimax_pools,
+    )
 
     # piece 1: platform gate
     mod = sys.modules.get(_TARGET_MOD)

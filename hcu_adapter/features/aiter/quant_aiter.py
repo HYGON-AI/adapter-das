@@ -308,11 +308,37 @@ def install():
             nat(output, input, scale)
         return _w
 
+    # The platform seam selects upstream's public CUDA branch, which calls
+    # sgl_per_tensor_quant_fp8 directly instead of the HIP native above.
+    # Route that dynamic per-tensor arm to the same validated aiter kernel.
+    scaled = getattr(_fk, "scaled_fp8_quant", None)
+
+    def _scaled_public(input, scale=None, num_token_padding=None,
+                       use_per_token_if_dynamic=False, **kwargs):
+        if (scale is None and not use_per_token_if_dynamic
+                and dynamic_per_tensor_quant is not None and _plain(input)):
+            try:
+                shape = input.shape
+                if num_token_padding:
+                    shape = (max(num_token_padding, input.shape[0]), shape[1])
+                output = torch.empty(shape, device=input.device, dtype=fp8_dtype)
+                tensor_scale = torch.empty(1, device=input.device, dtype=torch.float32)
+                dynamic_per_tensor_quant(
+                    output[:input.shape[0]], input, tensor_scale)
+                return output, tensor_scale
+            except Exception:
+                _once("scaled-tensor-public")
+        return scaled(input, scale, num_token_padding=num_token_padding,
+                      use_per_token_if_dynamic=use_per_token_if_dynamic, **kwargs)
+
     targets = {
         "sglang_per_token_quant_fp8": _rowwise,
         "sglang_per_token_group_quant_fp8": _group_sg,
         "per_token_group_quant_fp8": _group_raw,
     }
+    if callable(scaled):
+        _scaled_public.__wrapped__ = scaled
+        targets["scaled_fp8_quant"] = _scaled_public
     if nat_tok is not None:
         targets["_native_dynamic_per_token_quant_fp8"] = \
             _nat(nat_tok, dynamic_per_token_scaled_quant, "scaled-row")

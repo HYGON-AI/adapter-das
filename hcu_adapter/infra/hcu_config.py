@@ -71,7 +71,7 @@ class HcuConfigError(RuntimeError):
 BACKEND_CATALOG = {
     "sglang_qwen3_parsers": {
         "var": None,
-        "summary": "Qwen3 non-streaming tool parsing on SGLang 1.0.0",
+        "summary": "Qwen3 non-streaming tool parsing on SGLang 1.0.0 and 1.0.1",
         "backends": {
             "qwen3-compat": {
                 "status": "candidate",

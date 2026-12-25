@@ -1,14 +1,18 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""Backport the Qwen3 non-streaming tool boundary to SGLang 1.0.0."""
+"""Backport the Qwen3 non-streaming tool boundary to SGLang 1.0.0 and 1.0.1."""
 
 from hcu_adapter.infra import post_import, registry
+
+# Hosts predating sgl-project/sglang#60716: v1.0.1 ships the same stock
+# Qwen3Detector as v1.0.0 (no _detect_and_parse_impl override).
+_SUPPORTED = ("1.0.0", "1.0.1")
 
 
 def _reasoning(module):
     from sglang.version import __version__
 
-    if __version__.partition("+")[0] != "1.0.0":
+    if __version__.partition("+")[0] not in _SUPPORTED:
         return
 
     original = getattr(module, "Qwen3Detector", None)

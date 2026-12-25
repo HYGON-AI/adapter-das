@@ -29,6 +29,8 @@ def pack_unit_scale_fp8_kv(k, v, index, k_scale, v_scale):
         raise ValueError("CP FP8 packet requires unit K and V scales")
     rows = k.shape[0]
     packet = torch.empty((rows, 1152), dtype=torch.float8_e4m3fn, device=k.device)
+    if rows == 0:
+        return packet.view(torch.uint8)
     _pack[(triton.cdiv(rows, 4),)](
         k, v, index, packet, rows, k.stride(0), v.stride(0), index.stride(0),
         BLOCK_ROWS=4, num_warps=4,

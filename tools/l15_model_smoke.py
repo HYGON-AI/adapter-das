@@ -92,6 +92,17 @@ def validate_generation(document, vocab_size, expected_count=8):
             raise ValueError("generation has missing/non-finite token logprobs")
 
 
+def cache_probe_request(request, family):
+    """Use stable continuations for real-checkpoint cache correctness checks."""
+    if family != "checkpoint":
+        return request
+    request = dict(request)
+    # Open-ended next-token preferences can be near-tied in BF16. Keep the
+    # exact greedy-token assertion focused on cache reuse, not model taste.
+    request["prompt"] = ["The capital of France is Paris", "2 + 2 = 4"]
+    return request
+
+
 def probe_cache_reuse(engine, request, vocab_size):
     """Request only output logprobs so prompt logprobs do not force recompute."""
     import copy
@@ -279,7 +290,8 @@ def worker(args):
             args.family == "checkpoint" and text_configuration(config).get("model_type") in
             ("qwen3", "qwen2", "llama", "deepseek_v2", "deepseek_v3"))
         if accuracy_cases is None and cache_family:
-            cache_probe = probe_cache_reuse(engine, generation_args, vocab_size)
+            cache_probe = probe_cache_reuse(
+                engine, cache_probe_request(generation_args, args.family), vocab_size)
         info = engine.get_server_info()
         validate_mode(info, args.mode)
         validate_lm_head_option(info, fp32_head)

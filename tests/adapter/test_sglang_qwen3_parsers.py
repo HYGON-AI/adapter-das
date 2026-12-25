@@ -53,7 +53,7 @@ def test_only_replace_stock_qwen3_entries(monkeypatch):
         bridge.registry, "register", lambda *args, **kw: registered.append(args)
     )
 
-    for other_version in ("0.5.22", "1.0.0rc1", "1.0.1"):
+    for other_version in ("0.5.22", "1.0.0rc1", "1.0.2"):
         version.__version__ = other_version
         bridge._reasoning(host)
         assert table["qwen3"] is Stock
@@ -67,6 +67,14 @@ def test_only_replace_stock_qwen3_entries(monkeypatch):
     bridge._reasoning(host)
     assert table == {"qwen3": detector, "qwen3-thinking": custom, "dots": Stock}
     assert len(registered) == 1
+
+    # 1.0.1 ships the same stock detector and takes the backport too.
+    table = {"qwen3": Stock, "qwen3-thinking": Stock, "dots": Stock}
+    host.ReasoningParser.DetectorMap = table
+    version.__version__ = "1.0.1"
+    bridge._reasoning(host)
+    assert table == {"qwen3": detector, "qwen3-thinking": detector, "dots": Stock}
+    assert len(registered) == 2
 
     # Exercise the boundary even on CPU runners without SGLang installed.
     parser = detector()
@@ -91,7 +99,7 @@ def _exercise_host(import_first):
     before = table.copy()
     bridge.install()
     bridge.install()
-    if __version__.partition("+")[0] != "1.0.0" or hasattr(
+    if __version__.partition("+")[0] not in ("1.0.0", "1.0.1") or hasattr(
         Qwen3Detector, "_non_stream_tool_start"
     ):
         assert table == before

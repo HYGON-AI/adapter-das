@@ -47,9 +47,10 @@ class PCPForward:
         self.seen = set()
         from .preload import static_layout
         self.ep = None
-        if static_layout() is not None:
+        layout = static_layout()
+        if layout is not None:
             from hcu_vllm_das.parallel.glm54_hipc import NormalEP
-            self.ep = NormalEP(text.ep,static_layout(),text.emb.device,self.project)
+            self.ep = NormalEP(text.ep, layout, text.emb.device, self.project, c4=self.c4 is not None)
             from hcu_vllm_das.parallel.glm54_lt import prepare
             prepare(text.emb.device,self.ep.shared,c4=self.c4 is not None)
             torch.cuda.empty_cache()

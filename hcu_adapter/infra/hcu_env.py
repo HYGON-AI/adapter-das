@@ -149,6 +149,10 @@ def _auto_hcu_fork_impl():
 
 
 REGISTRY = {
+    "GLM54_C4_EP_SCHEDULE": {
+        "env": "GLM54_C4_EP_SCHEDULE", "default": "auto",
+        "about": "GLM-5.4 C4 DeepEP 波次策略，按已绑定的 08 布局、设备和路由 ABI 准入",
+    },
     "VLLM_HCU_USE_CUSTOM_OPS": {
         "env": "VLLM_HCU_USE_CUSTOM_OPS", "default": "1",
         "hosts": ("vllm",),

@@ -199,7 +199,7 @@ def check_attention(sizes):
 def check_ep(cases):
     rank = dist.get_rank()
     layout = load(os.environ["GLM54_STATIC_MAP"])
-    ep = hipc.NormalEP(dist.group.WORLD, layout, torch.device("cuda"), c4.dense)
+    ep = hipc.NormalEP(dist.group.WORLD, layout, torch.device("cuda"), c4.dense, c4=True)
     assert ep.c4_schedule and ep.rank == rank
     scratch, replies = c4.buffers(torch.device("cuda"))
     suffix = SimpleNamespace(scratch=scratch, replies=replies, mark=lambda _: None)

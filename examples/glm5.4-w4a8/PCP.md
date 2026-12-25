@@ -33,7 +33,7 @@ echo $! > "$RUN/pid"
 wait "$!" || echo $? > "$RUN/exit"
 ```
 
-The API binds to loopback and enables the prefix reset endpoint for this benchmark. In another terminal on the host, after the server is ready, set MODEL to the container checkpoint path. Set RUN and FIXTURE to the same relative paths. The judge uses disposable read-only, network-disabled CPU containers with resource limits.
+The API binds to loopback. For qualification outside the 53-case profile, set `VLLM_SERVER_DEV_MODE=1` before starting the consumer to enable the prefix reset endpoint. In another terminal on the host, after the server is ready, set MODEL to the container checkpoint path. Set RUN and FIXTURE to the same relative paths. The judge uses disposable read-only, network-disabled CPU containers with resource limits.
 
 ```bash
 # Run from the host workspace containing both checkouts.

@@ -79,6 +79,13 @@ class GlmLoopForConditionalGeneration(nn.Module):
         if self.decode_fp8:
             heads = HEADS // 2
         if tiered and os.getenv("GLM54_C4") == "1":
+            from hcu_vllm_das.parallel import glm54_c4
+
+            options = (cfg.additional_config or {}).get("glm54_prefill", {})
+            if not isinstance(options, dict) or options.keys() - {"c4_library"}:
+                raise ValueError("glm54_prefill accepts only the c4_library option")
+            if "c4_library" in options:
+                glm54_c4.configure_library(options["c4_library"])
             # Each cache slot backs a contiguous 612-byte packet. Index keys
             # use separate BF16 pages. Preserve the original number of slots.
             heads, width = 1, 160

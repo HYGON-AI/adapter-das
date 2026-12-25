@@ -473,6 +473,20 @@ def test_request_replay_rejects_state_leakage(fault):
             smoke.validate_request_replay(batches)
 
 
+def test_checkpoint_cache_probe_uses_stable_prompts_without_mutating_request():
+    original = {
+        "prompt": ["The capital of France is", "2 + 2 ="],
+        "sampling_params": {"temperature": 0, "max_new_tokens": 8},
+        "logprob_start_len": 0,
+    }
+    probe = smoke.cache_probe_request(original, "checkpoint")
+    assert probe["prompt"] == ["The capital of France is Paris", "2 + 2 = 4"]
+    assert probe["sampling_params"] is original["sampling_params"]
+    assert original["prompt"] == ["The capital of France is", "2 + 2 ="]
+    assert original["logprob_start_len"] == 0
+    assert smoke.cache_probe_request(original, "dense") is original
+
+
 @pytest.mark.parametrize("fault", ["clean", "zero", "missing", "boolean", "tokens"])
 def test_cache_probe_requires_actual_hit_and_stable_output(fault):
     class Engine:

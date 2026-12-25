@@ -158,10 +158,12 @@ L1.6 每次启动子任务前删除旧报告，逐项核对报告类型、家族
 ### 实际缓存命中探针
 
 初次 Dense 实测中，三批带 `logprob_start_len=0` 的请求均报告 `cached_tokens=0`。
-因此新增独立探针：保留原请求，改为仅取输出 logprob（`logprob_start_len=-1`），
-连续预热和重放。Dense/MoE/MLA dummy，以及已登记的 Qwen2/Qwen3/Llama/
-DeepSeek V2/V3 checkpoint smoke 要求两个重放请求各自的 `cached_tokens` 为正整数，
-并且 greedy token 相同；结果写入 `cache_probe`。recurrent 模型及 accuracy profile
-暂不启用该探针，单列适用范围，不能记作缓存命中通过。
+因此新增独立探针：保留采样配置，改为仅取输出 logprob（`logprob_start_len=-1`），
+连续预热和重放。checkpoint smoke 使用带明确答案的固定提示词，避免 BF16 下开放式
+提示词的近并列候选翻转干扰 cache 正确性检查；原三波请求保持不变。Dense/MoE/MLA
+dummy，以及已登记的 Qwen2/Qwen3/Llama/DeepSeek V2/V3 checkpoint smoke 要求两个
+重放请求各自的 `cached_tokens` 为正整数，并且 greedy token 完全相同；结果写入
+`cache_probe`。recurrent 模型及 accuracy profile 暂不启用该探针，单列适用范围，
+不能记作缓存命中通过。
 
 新增探针尚需独立 HCU 实测，不能由此前 `d744a43` 的启动/重放结果转授。

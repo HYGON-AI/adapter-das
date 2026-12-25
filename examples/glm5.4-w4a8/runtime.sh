@@ -8,8 +8,10 @@ export TRITON_CACHE_DIR=/tmp/glm54-triton
 : "${MODEL:?Set MODEL to the GLM-5.4 Channel INT4 W4A8 directory}"
 export MODEL HCU_ADAPTER_GLM54_W4A8=1
 CACHE=/tmp/g54-ipc
-if [[ -n "${GLM54_STATIC_MAP:-}" ]]; then
-    [[ "$GLM54_STATIC_MAP" = /* && -s "$GLM54_STATIC_MAP" ]]
+if [[ -n "${GLM54_STATIC_MAP:-}" || "${GLM54_C4:-0}" == 1 ]]; then
+    if [[ -n "${GLM54_STATIC_MAP:-}" ]]; then
+        [[ "$GLM54_STATIC_MAP" = /* && -s "$GLM54_STATIC_MAP" ]]
+    fi
     CACHE=/tmp/g54-hipc-static-ipc
 fi
 COMMON=(--tensor-parallel-size 8 --enable-expert-parallel --distributed-executor-backend mp

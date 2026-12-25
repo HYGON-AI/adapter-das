@@ -26,15 +26,41 @@ def token_pages(buf, block_size, fp8=False):
     return view.view(torch.uint8) if fp8 else view
 
 
+def decode_profile(config):
+    options = (config.additional_config or {}).get("glm54_decode", {})
+    if not isinstance(options, dict) or options.keys() - {"profile"}:
+        raise ValueError("glm54_decode accepts only the profile option")
+    profile = options.get("profile")
+    if profile not in (None, "fp8_flashmla"):
+        raise ValueError("unsupported GLM54 decode profile")
+    if profile is None:
+        return False
+    if os.getenv("GLM54_PCP") == "1" or config.speculative_config is not None:
+        raise ValueError("fp8_flashmla profile requires non-PCP serving without speculation")
+    for key in ("GLM54_DECODE_FP8", "GLM54_DECODE_FAST", "GLM54_DECODE_FLASHMLA",
+                "HCU_ADAPTER_GLM54_PHASE_PARALLEL"):
+        if key in os.environ and os.environ[key] != "1":
+            raise ValueError(f"{key} conflicts with fp8_flashmla profile")
+    return True
+
+
 class GlmLoopForConditionalGeneration(nn.Module):
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__()
         cfg = vllm_config
         pc = cfg.parallel_config
+        self.decode_profile = decode_profile(cfg)
+        if self.decode_profile and (cfg.model_config.max_model_len > 2048
+                                    or cfg.scheduler_config.max_num_seqs > 16):
+            raise ValueError("fp8_flashmla profile is validated for max length 2048 and up to 16 sequences")
         self.pcp = os.getenv("GLM54_PCP") == "1"
-        self.decode_fp8 = os.getenv("GLM54_DECODE_FP8") == "1"
-        if self.decode_fp8 and (self.pcp or os.getenv("HCU_ADAPTER_GLM54_PHASE_PARALLEL") != "1"
-                                or os.getenv("GLM54_DECODE_FAST") != "1"):
+        if self.decode_profile:
+            from .preload import use_default_08
+            use_default_08()
+        self.decode_fp8 = self.decode_profile or os.getenv("GLM54_DECODE_FP8") == "1"
+        if self.decode_fp8 and (self.pcp or not (
+                self.decode_profile or (os.getenv("HCU_ADAPTER_GLM54_PHASE_PARALLEL") == "1"
+                                        and os.getenv("GLM54_DECODE_FAST") == "1"))):
             raise ValueError("FP8 decode requires the optimized phase runner")
         spec = cfg.speculative_config
         dflash = (spec is not None and spec.method == "custom_class"
@@ -62,14 +88,14 @@ class GlmLoopForConditionalGeneration(nn.Module):
                 and not pc.enable_eplb and (spec is None or dflash)
                 and cfg.model_config.enforce_eager and cfg.model_config.max_model_len <= LIMIT
                 and (cfg.scheduler_config.max_num_seqs <= 8 or (
-                    self.decode_fp8 and os.getenv("GLM54_DECODE_FLASHMLA") == "1"
+                    self.decode_fp8 and (self.decode_profile or os.getenv("GLM54_DECODE_FLASHMLA") == "1")
                     and not dflash))
                 and not cfg.cache_config.enable_prefix_caching
                 and cfg.model_config.dtype == torch.bfloat16
                 and cfg.cache_config.cache_dtype in ("auto", "bfloat16")):
             raise ValueError("GLM54 text path requires eager TP8+EP8, BF16, multi-wave batches require phase FlashMLA, no prefix cache or MTP")
         self.text = LoopText(cfg.model_config.model, group.device_group, get_ep_group().device_group)
-        self.phased = os.environ.get("HCU_ADAPTER_GLM54_PHASE_PARALLEL") == "1"
+        self.phased = self.decode_profile or os.environ.get("HCU_ADAPTER_GLM54_PHASE_PARALLEL") == "1"
         self.runner = None
         self.block_size = cfg.cache_config.block_size
         self.index_pages = {}
@@ -125,7 +151,7 @@ class GlmLoopForConditionalGeneration(nn.Module):
                 self.runner = PCPForward(self.text, self.slots, self.block_size)
             return self.runner(x, positions, manager)
         if not metadata:
-            if self.phased and os.getenv("GLM54_STATIC_MAP"):
+            if self.phased and (self.decode_profile or os.getenv("GLM54_STATIC_MAP") or os.getenv("GLM54_C4") == "1"):
                 # An eager capacity probe has no real tokens or bound KV cache.
                 if any((t >= 0).any().item() for t in (ctx.slot_mapping or {}).values()):
                     raise RuntimeError("missing GLM54 attention metadata")
@@ -147,7 +173,7 @@ class GlmLoopForConditionalGeneration(nn.Module):
             if self.runner is None:
                 from .phase import PhaseRunner
                 pages = [token_pages(s.kv_cache, self.block_size, self.decode_fp8) for s in self.slots]
-                self.runner = PhaseRunner(self.text, pages, self.block_size)
+                self.runner = PhaseRunner(self.text, pages, self.block_size, decode_profile=self.decode_profile)
             return self.runner(x, positions, starts, meta.block_table, ctx.slot_mapping[name])
         # Sequence-local masks, block tables and gate states must not mix.
         outputs = []

@@ -7,7 +7,6 @@ c4_library=${1:-}
 base=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 if [[ "${GLM54_PREFILL_53:-0}" == 1 || "${GLM54_C4:-0}" == 1 || -n "$c4_library" ]]; then
     export GLM54_C4=1
-    export GLM54_STATIC_MAP="${GLM54_STATIC_MAP:-$base/pcp_c4_08.json}"
 fi
 source "$base/runtime.sh"
 cd "$launch_dir"
@@ -18,7 +17,6 @@ export GLM54_HOST_KV=1 GLM54_FP8_WIRE=1 VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
 # A single 64K step spans all 106 execution slots in eager mode.
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3600
 if [[ "${GLM54_PREFILL_53:-0}" == 1 ]]; then
-    unset GLM54_MLS_LIB GLM54_MLS_COMPACT
     export VLLM_SERVER_DEV_MODE=1
 fi
 extra=()

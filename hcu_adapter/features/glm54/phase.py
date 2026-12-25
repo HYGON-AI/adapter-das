@@ -30,7 +30,7 @@ class PhaseRunner:
             return out
         return ops.project(x, pair, swiglu=swiglu)
 
-    def __init__(self, text, pages, block):
+    def __init__(self, text, pages, block, *, decode_profile=False):
         props = torch.cuda.get_device_properties(text.emb.device)
         if props.gcnArchName.split(":")[0] != "gfx938":
             raise ValueError("GLM54 phase operators require gfx938")
@@ -46,15 +46,15 @@ class PhaseRunner:
         self.pages, self.hot = [], []
         self.fp8 = None
         self.flashmla = None
-        if os.getenv("GLM54_DECODE_FLASHMLA") == "1":
-            if any(os.getenv(k) != "1" for k in ("GLM54_DECODE_FAST", "GLM54_DECODE_FP8")):
+        if decode_profile or os.getenv("GLM54_DECODE_FLASHMLA") == "1":
+            if not decode_profile and any(os.getenv(k) != "1" for k in ("GLM54_DECODE_FAST", "GLM54_DECODE_FP8")):
                 raise ValueError("FlashMLA requires fast FP8 decode")
             from hcu_vllm_das.parallel.glm54_decode import flashmla
             self.flashmla = flashmla
             self.kv_scale = float(os.getenv("GLM54_MLA_KV_SCALE", "1"))
             print(f"rank={self.rank} GLM54 FlashMLA E4M3FN dense=576 scale={self.kv_scale} index=BF16", flush=True)
         self.index_pages = []
-        if os.getenv("GLM54_DECODE_FP8") == "1":
+        if decode_profile or os.getenv("GLM54_DECODE_FP8") == "1":
             from hcu_vllm_das.parallel.glm54_decode import fp8
             self.fp8 = fp8
             if not self.flashmla:
@@ -80,17 +80,17 @@ class PhaseRunner:
             self.hot.append(raw[size:size + slots * 32768].view(slots, 2, 64, 256))
         from .preload import static_layout
         placement = static_layout()
-        self.fast = os.getenv("GLM54_DECODE_FAST") == "1"
+        self.fast = decode_profile or os.getenv("GLM54_DECODE_FAST") == "1"
         self.expert = None
         if placement:
             from hcu_vllm_das.parallel.glm54_decode.moe import StaticEP
             self.expert = StaticEP(self.layers, placement, text.emb.device, text.ep, self.rank,
-                                   self.fast and os.getenv("GLM54_DECODE_LL") == "1")
+                                   self.fast and os.getenv("GLM54_DECODE_LL", "1" if decode_profile else "0") == "1")
         if self.fast:
             from hcu_vllm_das.parallel.glm54_decode import dense, direct, layout
             self.dense, self.direct, self.layout = dense, direct, layout
             self.works = {}
-            self.verify = os.getenv("GLM54_DECODE_VERIFY") == "1"
+            self.verify = os.getenv("GLM54_DECODE_VERIFY", "0") == "1"
             self.verified = set()
             for layer in self.layers:
                 if self.flashmla:

@@ -184,6 +184,49 @@ class TestAdapter(unittest.TestCase):
         self.assertEqual(counts, [75*32*3*3]*8)
 
 
+    def test_static_placement_resolution(self):
+        from hcu_adapter.features.glm54.preload import static_layout
+        from hcu_vllm_das.parallel.glm54_placement import digest
+
+        packaged = Path(__file__).parents[2] / "hcu_adapter/features/glm54/pcp_c4_08.json"
+        expected = json.loads(packaged.read_text())["map_hash"]
+        try:
+            with patch.dict(os.environ, {"GLM54_C4": "1"}, clear=True):
+                static_layout.cache_clear()
+                self.assertEqual(digest(static_layout()), expected)
+            with patch.dict(os.environ, {}, clear=True):
+                static_layout.cache_clear()
+                self.assertIsNone(static_layout())
+            with patch.dict(os.environ, {"GLM54_C4": "1", "GLM54_STATIC_MAP": "/no/such/map"}, clear=True):
+                static_layout.cache_clear()
+                with self.assertRaises(FileNotFoundError):
+                    static_layout()
+        finally:
+            static_layout.cache_clear()
+
+
+    def test_decode_profile_admission(self):
+        from types import SimpleNamespace
+        from hcu_adapter.features.glm54.engine import decode_profile
+
+        def config(settings, speculative=None):
+            return SimpleNamespace(additional_config=settings, speculative_config=speculative)
+
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(decode_profile(config({})))
+            self.assertTrue(decode_profile(config({"glm54_decode": {"profile": "fp8_flashmla"}})))
+            with self.assertRaises(ValueError):
+                decode_profile(config({"glm54_decode": {"profile": "fp8_flashmla"}}, object()))
+            with self.assertRaises(ValueError):
+                decode_profile(config({"glm54_decode": {"profile": "unknown"}}))
+        with patch.dict(os.environ, {"GLM54_DECODE_FAST": "0"}, clear=True):
+            with self.assertRaises(ValueError):
+                decode_profile(config({"glm54_decode": {"profile": "fp8_flashmla"}}))
+        with patch.dict(os.environ, {"GLM54_PCP": "1"}, clear=True):
+            with self.assertRaises(ValueError):
+                decode_profile(config({"glm54_decode": {"profile": "fp8_flashmla"}}))
+
+
 if __name__ == "__main__":
     torch.set_num_threads(2)
     unittest.main(verbosity=2)

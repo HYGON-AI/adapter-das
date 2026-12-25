@@ -8,17 +8,14 @@ Install the plugin from its wheel or in editable mode. The package includes its 
 
 ```sh
 export MODEL=/path/to/GLM-5.4-Channel-INT4-w4a8
-export GLM54_STATIC_MAP="$PWD/pcp_c4_08.json"
-bash build_kernels.sh "$PWD/lib"
-export GLM54_DECODE_LIB="$PWD/lib/glm54_decode_fp8.so"
-export GLM54_C4_LIB="$PWD/lib/glm54_c4.so"
+bash build_kernels.sh
 ```
 
-Set the same MODEL and GLM54_STATIC_MAP in the preload shell. Run `bash preload.sh` only when the matching preload is absent and all eight devices are available.
+Set the same MODEL in the preload shell. Run `GLM54_C4=1 bash preload.sh` only when the matching preload is absent and all eight devices are available. This selects the packaged 08 placement for both profiles.
 
 ## Online FlashMLA
 
-In the serving shell, run `bash serve_fp8.sh`. The profile enables native FP8 KV with unit scale, FlashMLA and DeepEP LL on eligible decode groups. The scheduler supports 16 live sequences in two DP8 waves, a 256-token step budget, 2,048 positions per sequence and 8 GiB of KV memory per device. Speculation is disabled in this profile.
+From the same directory where the libraries were built, run `bash serve_fp8.sh`. The equivalent vLLM entry uses `--additional-config '{"glm54_decode":{"profile":"fp8_flashmla"}}'`. The optimized decode library is loaded from `./lib/glm54_decode_fp8.so` by default. The profile enables native FP8 KV with unit scale, FlashMLA and DeepEP LL on eligible decode groups. The scheduler supports 16 live sequences in two DP8 waves, a 256-token step budget, 2,048 positions per sequence and 8 GiB of KV memory per device. Speculation is disabled in this profile.
 
 Run `python3 bench_decode.py` in a different terminal after 8054 is healthy. The client submits 32 requests at concurrency 16, each with 1,024 input IDs and 128 generated tokens. It verifies token counts and reports end-to-end output token/s. `--smoke` uses 16 requests and 8 output tokens. Check logs for eight successful IPC bindings and FlashMLA coverage of both waves with 106 attention calls and 28 sliding windows per rank. The benchmark uses seeded synthetic token IDs. Its score depends on the machine and input.
 

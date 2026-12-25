@@ -6,7 +6,7 @@ Inside the shared workspace mounted in the container, set MODEL to the checkpoin
 
 ## Communication candidate 08
 
-The example below uses the 08 placement in [pcp_c4_08.json](pcp_c4_08.json). Its SHA-256 is `0af5bebc99053a1b83e987d143707a567f1f92cc1cef784a70cc9b62a971adf9`. This map was fitted to estimated per-expert counts from a previous 2048-row C4R4 suffix. It is workload-specific. The producer and consumer both bind the layout digest. To reproduce on an empty node, start the PCP preload with the same absolute GLM54_STATIC_MAP as the consumer. The C4 example uses the bundled 08 placement when `GLM54_STATIC_MAP` is unset. Set PLACEMENT to the same file relative to the host workspace for qualification.
+The example below uses the 08 placement in [pcp_c4_08.json](pcp_c4_08.json). Its SHA-256 is `0af5bebc99053a1b83e987d143707a567f1f92cc1cef784a70cc9b62a971adf9`. This map was fitted to estimated per-expert counts from a previous 2048-row C4R4 suffix. It is workload-specific. The producer and consumer both bind the layout digest. When GLM54_C4=1, both preload and serving use the 08 placement packaged with the adapter by default. GLM54_STATIC_MAP remains available to select a different placement. Both sides must use the same placement. Set PLACEMENT to the same file relative to the host workspace for qualification.
 
 The matching 08 layout, local gfx938 EP8 group and HIP route symbol enable the optimized DeepEP schedule by default. The worker reports `GLM54_C4 EP policy ... reason=auto_08`. Complete suffixes use 16 SM and two 1024-row waves at 2048 rows, or 12 SM and 2048-row waves at 4096 and 6144 rows. The latter two use replica affinity and delay the shared MLP to overlap it with Combine. Indexed AllGather starts early and Radix Top-2048 is selected by default when its symbol is available.
 
@@ -57,8 +57,7 @@ The resident FP8 pages use 640 bytes of allocation per physical slot for 612-byt
 
 Use the same 08 owner, placement and HIP library for the entire matrix. Set
 `GLM54_PREFILL_53=1` in both shells **before** starting the server or
-qualification. This mode selects C4, enables the test-only prefix reset endpoint and clears
-the MegaMoE settings in the consumer. The worker selects the DeepEP schedule
+qualification. This mode selects C4, enables the test-only prefix reset endpoint and uses the configured consumer settings. The worker selects the DeepEP schedule
 from its validated layout and HIP library. For serving without the test endpoint,
 set `GLM54_C4=1` and leave `GLM54_PREFILL_53` unset. Run `test_prefill_matrix.py`
 and `check_c4_layout.py` in the image first. Run `check_prefill_ep8.sh` on eight available gfx938 devices with the built `GLM54_C4_LIB` for the synthetic LT, restore, attention and DeepEP checks. The three supported suffix

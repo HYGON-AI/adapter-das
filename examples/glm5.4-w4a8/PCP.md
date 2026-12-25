@@ -8,19 +8,18 @@ Use the matching adapter and plugin in editable mode and the same gfx938 contain
 
 ```bash
 base=adapter-das/examples/glm5.4-w4a8
-export GLM54_STATIC_MAP="$PWD/$base/pcp_c4_08.json"
 # Start only when the existing owner is absent. Leave running in its own terminal.
-bash "$base/preload.sh"
+GLM54_C4=1 bash "$base/preload.sh"
 ```
 
-The frozen map has 33 slots on each rank at each of 75 physical MoE layers. The hottest eight experts have two copies. Hashing the position, layer and logical expert picks one copy per route. The producer converts packed CT weights into signed HIPC once. The placement digest, checkpoint metadata and producer rank are part of the binding check. Do not mix a legacy producer with the static consumer. For a legacy rollback, stop only this application's consumers and owner after approval, unset GLM54_STATIC_MAP and use preload.sh with the original serve.sh.
+The same frozen map and matching preload are reused across batch sizes. The active suffix schedule follows the rows in each PCP8 step. The frozen map has 33 slots on each rank at each of 75 physical MoE layers. The hottest eight experts have two copies. Hashing the position, layer and logical expert picks one copy per route. The producer converts packed CT weights into signed HIPC once. The placement digest, checkpoint metadata and producer rank are part of the binding check. Do not mix a legacy producer with the static consumer. For the standard non-C4 layout, start preload.sh and serve.sh with GLM54_C4 unset and without a static placement override.
 
 ## Qualification
 
 Run check_long.py with LIGHTOP_MQA_LOGITS_BETA=1 and check_tier.py on a free card. check_static_layer.py additionally requires MODEL and GLM54_STATIC_MAP. check_pcp.py takes the placement path and uses eight ranks. These are correctness tests. The 147457 limit is checked against the original text config. The IPC configuration retains its legacy 8192 cap and the model computes angles from absolute positions.
 
 ```bash
-# Container, same MODEL, base and GLM54_STATIC_MAP as above
+# Container, same MODEL and placement as above
 export HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export RUN=evidence/pcp_candidate
 export FIXTURE=evidence/glm_fixture01

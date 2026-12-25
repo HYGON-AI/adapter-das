@@ -3,12 +3,25 @@
 import hashlib
 import json
 import os
+from pathlib import Path
 from functools import lru_cache
+
+
+_use_08 = False
+
+
+def use_default_08():
+    global _use_08
+    if static_layout.cache_info().currsize and not _use_08:
+        raise RuntimeError("GLM54 placement was resolved before selecting the FP8 profile")
+    _use_08 = True
 
 
 @lru_cache(maxsize=1)
 def static_layout():
     path = os.environ.get("GLM54_STATIC_MAP")
+    if not path and (os.environ.get("GLM54_C4") == "1" or _use_08):
+        path = Path(__file__).with_name("pcp_c4_08.json")
     if not path:
         return None
     from hcu_vllm_das.parallel.glm54_placement import load

@@ -84,9 +84,22 @@ MiniMax prefill 优化使用正式配置 `ops.vllm_minimax_prefill`：准入模�
 `0` 用于关闭该优化做对照，`1` 用于显式测试其他合法的 264 槽 C4 布局，仍验证架构及 ABI。
 每个 worker 的 `GLM54_C4 EP policy` 日志记录实际开关和选择原因。
 
+当 GLM54_C4=1 时，preload 和消费者默认读取 adapter 包内的 08 静态
+映射。显式设置 GLM54_STATIC_MAP 时使用指定映射。生产者和消费者必须
+使用内容一致的映射。切换映射需要重建 preload。
+
 C4 HIP 库优先使用 `--additional-config` 下的 `glm54_prefill.c4_library`，
 其次兼容已有的 `GLM54_C4_LIB`，最后查找启动目录的
 `./lib/glm54_c4.so`，可通过在同一目录运行 `build_kernels.sh` 生成。库缺失时启动失败，并提示构建方法。启动阶段不调用编译器。
+
+## GLM-5.4 FP8 Decode
+
+通过 vLLM 的 additional-config 设置 glm54_decode.profile 为 fp8_flashmla，
+启用已验证的 TP8+EP8、在线 DP8 FP8 KV 与 FlashMLA 配置。该配方使用
+adapter 包内的 08 静态布局，默认从启动目录的 ./lib/glm54_decode_fp8.so
+加载内核。沿用 GLM54_DECODE_LIB 作为显式路径覆盖。profiling 验证开关
+GLM54_DECODE_VERIFY 保持关闭，显式设置可在受控检查中开启。GLM54_DECODE_LL
+可显式关闭以使用 RCCL。图回放保留独立离线路径。
 
 ## 全量变量表
 

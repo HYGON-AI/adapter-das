@@ -198,13 +198,18 @@ async def main(run,fixture):
         library = Path(configured.get("c4_library") or env.get("GLM54_C4_LIB") or "lib/glm54_c4.so")
         if not library.is_absolute():
             library = Path(f"/proc/{int((run/'pid').read_text())}/cwd").resolve() / library
+        if env.get("GLM54_STATIC_MAP"):
+            placement = Path(env["GLM54_STATIC_MAP"])
+        else:
+            from hcu_adapter.features.glm54 import preload
+            placement = Path(preload.__file__).with_name("pcp_c4_08.json")
         required = ("PREFILL_53", "PCP", "C4", "FP8_WIRE")
         if (any(env.get("GLM54_"+k) != "1" for k in required)
                 or env.get("GLM54_C4_EP_SCHEDULE", "auto") not in ("auto", "1")
                 or any(env.get("GLM54_C4_"+k, "1") != "1" for k in ("EARLY_AG", "RADIX"))
                 or env.get("GLM54_MLS_LIB") or env.get("GLM54_MLS_COMPACT")
                 or Path(library).resolve() != (run/"glm54_c4.so").resolve()
-                or sha(Path(env["GLM54_STATIC_MAP"])) != sha(Path(__file__).with_name("pcp_c4_08.json"))):
+                or sha(placement) != sha(Path(__file__).with_name("pcp_c4_08.json"))):
             raise ValueError("matrix requires the optimized 08 DeepEP consumer")
     prefix,suffix,meta=inputs(fixture)
     provenance=dict(fixture=meta,client=sha(Path(__file__)),matrix=sha(MATRIX),

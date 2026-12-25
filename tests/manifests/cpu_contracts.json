@@ -96,6 +96,7 @@
   "tests/adapter/test_mhc_post_memory.py",
   "tests/adapter/test_mhc_stage2_routing.py",
   "tests/adapter/test_minimax31_prefill_policy.py",
+  "tests/adapter/test_minimax_m31_launch.py",
   "tests/adapter/test_model_env.py",
   "tests/adapter/test_model_lifecycle_hooks.py",
   "tests/adapter/test_model_load_callbacks.py",

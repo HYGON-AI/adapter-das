@@ -3,16 +3,16 @@
 
 name: Nightly Image
 
-# 每天北京时间 00:00（UTC 16:00）构建 sglang / vLLM 两张运行镜像并推送到内网
-# 仓库。两张镜像互不依赖、并发构建；手动触发时可用 image 输入只构建其中一张。
-# 镜像里的 adapter 版本由所构建分支的 Dockerfile 决定：main 钉 0.0.1（主线），
-# 发版分支的 Dockerfile 钉各自线路的具体版本。workflow_dispatch 从触发分支构建
-# （gh workflow run --ref <branch> / Web UI 选分支），不提供额外的 ref 输入；
-# 发版分支自带本 workflow 副本即可从该分支触发（矩阵只留本线路镜像）。
+# vLLM 发版线（0.2.x）镜像构建：从本分支触发，构建 docker/Dockerfile.vllm 并推送到
+# 内网仓库。镜像里的 adapter 版本从本分支 packaging/hcu-adapter/VERSION 读取
+# （公共版本 0.2.0）；vLLM 插件版本和镜像 tag 统一由 ci/line_version（0.33.0）驱动。
+#
+# workflow_dispatch 从触发分支构建（gh workflow run --ref <branch> / Web UI
+# 选分支），不提供额外的 ref 输入；本分支自带本 workflow 副本，只保留 vLLM 镜像。
 #
 # 本仓库不配置 schedule：GitHub 对 schedule 事件是 best-effort（实测会被推迟
 # 4.5–6.5 小时），准点触发由外部定时仓库（内网 GitLab scheduled pipeline）在
-# 16:00 UTC 调 workflow_dispatch（gh workflow run nightly-image.yml --ref main）。
+# 16:00 UTC 调 workflow_dispatch（gh workflow run nightly-image.yml --ref release/vllm_v0.33.0）。
 #
 # 依赖自托管 runner 的 docker 与内网可达性（内网 registry / pip 归档 /
 # 资源服务器），因此固定跑在 hygon-image-build 上。
@@ -36,7 +36,6 @@ on:
         type: choice
         options:
           - all
-          - sglang
           - vllm
 
 permissions:
@@ -48,7 +47,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # 按 image 输入生成构建矩阵：all 为全部，也可只选一张
+  # 本分支只承载 vLLM 镜像；其余线路的镜像在各自发版分支上构建
   plan:
     name: plan
     runs-on: ubuntu-latest
@@ -61,8 +60,7 @@ jobs:
           IMAGE: ${{ inputs.image }}
         run: |
           images='[
-            {"image": "sglang", "dockerfile": "docker/Dockerfile.sglang"},
-            {"image": "vllm", "version": "0.33.0", "dockerfile": "docker/Dockerfile.vllm"}
+            {"image": "vllm", "dockerfile": "docker/Dockerfile.vllm"}
           ]'
           selected="$(jq -c --arg image "${IMAGE:-all}" \
             'if $image == "all" then . else map(select(.image == $image)) end' <<< "${images}")"
@@ -77,7 +75,6 @@ jobs:
       run:
         shell: bash
     strategy:
-      # 两张镜像互不依赖，并发构建；runner 只有一台时由 runner 侧排队
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.matrix) }}
@@ -105,12 +102,8 @@ jobs:
           DTK_VER="${DTK_TAG//./}"                   # 2610
           OS_TAG="${BASE_IMAGE_TAG#*-}"; OS_TAG="${OS_TAG%%-*}"  # ubuntu22.04
           PY_VER="${BASE_IMAGE_TAG##*-py}"           # 3.12
-          if [ "${{ matrix.image }}" = "sglang" ]; then
-            IMAGE_VERSION="$(tr -d ' \t\r\n' < ci/line_version)"
-            [ -n "${IMAGE_VERSION}" ] || { echo "::error::ci/line_version is empty"; exit 1; }
-          else
-            IMAGE_VERSION="${{ matrix.version }}"
-          fi
+          IMAGE_VERSION="$(tr -d ' \t\r\n' < ci/line_version)"
+          [ -n "${IMAGE_VERSION}" ] || { echo "::error::ci/line_version is empty"; exit 1; }
           STAMP="$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)"
           TAG="${REGISTRY}/${IMAGE_NAMESPACE}/${{ matrix.image }}:${IMAGE_VERSION}-${OS_TAG}-dtk${DTK_VER}-py${PY_VER}-${STAMP}"
           LATEST_TAG="${REGISTRY}/${IMAGE_NAMESPACE}/${{ matrix.image }}:${IMAGE_VERSION}-latest"

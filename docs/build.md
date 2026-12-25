@@ -160,20 +160,19 @@ python3 -c "import zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); print(z.read([n 
 
 ## 8. CI
 
-main 线的 nightly 由
+vLLM 发版线（0.2.x）的 nightly 由
 [.github/workflows/nightly-wheel.yml](../.github/workflows/nightly-wheel.yml)
-在 push 时构建两张同标签 wheel 并一次性上传 nightly 归档（L0 结构门禁已在 MR
-阶段执行，发布流程不重复）；`workflow_dispatch` 只构建并保留 artifact，
-不推 nightly。workflow 在 DTK 容器里先从 nightly 归档补装 python 侧唯一缺件
-`torch==2.13.0`（其余编译依赖由 build.sh 兜底补装），再跑
-`packaging/build.sh`（native 编译，架构取 `AMDGPU_TARGETS`）。打包上源按线路
-各自承担：main 分支 push 上传 0.0.x；发版线（sglang 0.1.x / vllm 0.2.x）在
-各自分支 push 时上传对应线路的包。镜像侧
+在 push `release/vllm_v0.33.0` 时构建两张同标签 wheel 并一次性上传 nightly 归档
+（L0 结构门禁已在 MR 阶段执行，发布流程不重复）；`workflow_dispatch` 只构建并
+保留 artifact，不推 nightly。workflow 在 DTK 容器里先从 nightly 归档补装 python
+侧唯一缺件 `torch==2.13.0`（其余编译依赖由 build.sh 兜底补装），再跑
+`packaging/build.sh`（native 编译，架构取 `AMDGPU_TARGETS`）。构建戳末尾带
+`.vllm0.33.0`，adapter 与内核精确互锁同戳。打包上源按线路各自承担：
+main 分支 push 上传 0.0.x；发版线（sglang 0.1.x / vllm 0.2.x）在各自分支
+push 时上传对应线路的包。镜像侧
 [nightly-image.yml](../.github/workflows/nightly-image.yml) 同样从触发分支构建
-（`workflow_dispatch` 的 ref 即分支）：发版分支自带只含本线路镜像的
-workflow 副本；Dockerfile 从 `packaging/hcu-adapter/VERSION` 读取本线路版本
-（main 为 `0.0.1`，发版线为各自线版本），不再在 Dockerfile 里写死。
-镜像的 sglang 依赖、镜像 tag 和插件 pin 中，release 线统一由 `ci/line_version`
-标识并等于 sglang 版本；main 的镜像 tag/插件版本由 `ci/line_version` 标识
-（`1.0.0.dev0`），sglang 依赖安装公网最新版本。
+（`workflow_dispatch` 的 ref 即分支）：本分支只构建 vLLM 镜像；Dockerfile 从
+`packaging/hcu-adapter/VERSION` 读取本线路版本（当前 `0.2.0+hcu.1` → 公共版本
+`0.2.0`），不再在 Dockerfile 里写死。vLLM 插件 pin 和镜像 tag 由
+`ci/line_version` 统一标识（当前 `0.33.0`）。
 手动触发 wheel 构建只保留 artifact，不做上传后版本改写。

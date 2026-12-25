@@ -1,5 +1,12 @@
 # 自动化测试套件要求
 
+SGLang 1.0.0 的 Engram 自动查表在 HCU 上仍保留 CUDA 平台语义，但不能通过
+NVML 判断 TP 组的 NVLink 拓扑。用 `tests/adapter/test_platform_env.py` 验证
+平台适配只替换 Engram 的拓扑探针。用真实 `resolve_engram_config` 复验时，
+GPU 放置、24 个哈希列、TP8、Attention DP8、CP1 应选择 `all_to_all`，
+列数不能整除时应选择 `all_reduce`。显式 lookup 保留原值。仅通过主机放置
+启动无法验证 GPU 放置的自动探测路径。
+
 MiniMax-M3 CP 池接口回归见 `tests/adapter/test_minimax_cp_pools.py` 和
 `docs/minimax-m3-cp-pools.md`。使用真实宿主构造函数及 ForwardContext getter，
 覆盖缺失属性委托、池替换、上游属性优先、幂等及登记失败；不以 CP 配置字段

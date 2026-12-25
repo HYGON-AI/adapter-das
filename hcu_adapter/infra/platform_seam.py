@@ -319,6 +319,26 @@ def _install_ar_hw_truth(registry):
         _sys.meta_path.insert(0, _ArHwTruthFinder(registry))
 
 
+def _hcu_tp_in_one_nvlink_domain() -> bool:
+    return False
+
+
+def _install_engram_nvlink_guard(module):
+    from hcu_adapter.infra import registry
+
+    probe = getattr(module, "_tp_in_one_nvlink_domain", None)
+    if not callable(probe) or probe is _hcu_tp_in_one_nvlink_domain:
+        return
+    registry.register(
+        "platform_detect",
+        _hcu_tp_in_one_nvlink_domain,
+        target=f"{module.__name__}:_tp_in_one_nvlink_domain",
+        mechanism=registry.MECH_REBIND,
+        detail="Engram auto lookup on HCU has no NVLink peer-read domain",
+    )
+    module._tp_in_one_nvlink_domain = _hcu_tp_in_one_nvlink_domain
+
+
 def install():
     import os
     import time
@@ -644,7 +664,10 @@ def install():
 
     _rebind_stale_is_cuda(_hcu_is_cuda, registry)
     if torch.version.hip:
+        from hcu_adapter.infra import post_import
+
         _install_ar_hw_truth(registry)
+        post_import.on_module_loaded("sglang.srt.layers.engram", _install_engram_nvlink_guard)
     LOG.info(
         "HCU adapter: platform semantics seam installed "
         "(sglang answers CUDA; hw layers stay HIP-truthful)"

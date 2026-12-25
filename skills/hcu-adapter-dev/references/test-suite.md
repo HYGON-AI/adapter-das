@@ -1,5 +1,12 @@
 # 自动化测试套件要求
 
+SGLang 1.0.0 的 Engram 自动查表在 HCU 上仍保留 CUDA 平台语义，但不能通过
+NVML 判断 TP 组的 NVLink 拓扑。用 `tests/adapter/test_platform_env.py` 验证
+平台适配只替换 Engram 的拓扑探针。用真实 `resolve_engram_config` 复验时，
+GPU 放置、24 个哈希列、TP8、Attention DP8、CP1 应选择 `all_to_all`，
+列数不能整除时应选择 `all_reduce`。显式 lookup 保留原值。仅通过主机放置
+启动无法验证 GPU 放置的自动探测路径。
+
 SGLang grouped-topk / sampling 的串行启动发布见
 `tests/adapter/test_sglang_leaf_publication.py`。先解析 provider 和已缓存别名，
 登记全部成功后再发布；`registry.registration_transaction` 只保护登记记录，

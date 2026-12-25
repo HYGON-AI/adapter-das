@@ -90,7 +90,8 @@ def test_gfx_guard_precedes_runner_utils_import():
         "sglang", "sglang.srt", "sglang.srt.platforms", "sglang.srt.utils",
         "sglang.srt.utils.common", "sglang.srt.utils.log_utils", "sglang.srt.model_executor",
         "sglang.srt.model_executor.runner_utils",
-        "sglang.srt.layers", "sglang.srt.layers.moe", "sglang.srt.layers.moe.utils",
+        "sglang.srt.layers", "sglang.srt.layers.engram",
+        "sglang.srt.layers.moe", "sglang.srt.layers.moe.utils",
     ):
         module = ModuleType(name)
         module.__path__ = []
@@ -100,6 +101,8 @@ def test_gfx_guard_precedes_runner_utils_import():
             setattr(modules[parent], child, module)
     common = modules["sglang.srt.utils.common"]
     package = modules["sglang.srt.utils"]
+    engram = modules["sglang.srt.layers.engram"]
+    engram._tp_in_one_nvlink_domain = Mock(side_effect=NameError("pynvml"))
     common.is_gfx1250_supported = lambda: True
     package.is_gfx1250_supported = common.is_gfx1250_supported
     common.is_cuda = lambda: False
@@ -149,7 +152,9 @@ def test_gfx_guard_precedes_runner_utils_import():
     ), patch.object(builtins, "FP8_E4M3_MIN", None, create=True), patch.object(
         hip_metadata, "compute_capability", return_value=(9, 3)
     ) as capability, patch.object(hip_metadata, "current_device", return_value=3) as current:
-        platform_seam.install()
+        with patch.object(sys, "meta_path", sys.meta_path.copy()):
+            platform_seam.install()
+        assert engram._tp_in_one_nvlink_domain() is False
         assert torch.cuda.current_device() == 3
         original_current_device.assert_not_called()
         assert package.get_device_capability is common.get_device_capability
@@ -173,6 +178,27 @@ def test_gfx_guard_precedes_runner_utils_import():
         capability.return_value = None
         assert torch.cuda.get_device_capability(2) == (7, 5)
     assert observed and all(pair == (False, False, True, True, False) for pair in observed)
+
+
+def test_engram_nvlink_guard_preserves_cached_resolver_and_skips_old_api():
+    from types import ModuleType
+    from unittest.mock import patch
+    from hcu_adapter.infra import platform_seam, registry
+
+    engram = ModuleType("sglang.srt.layers.engram")
+    with patch.object(registry, "register") as register:
+        platform_seam._install_engram_nvlink_guard(engram)
+        assert not hasattr(engram, "_tp_in_one_nvlink_domain")
+        register.assert_not_called()
+
+        exec("def _tp_in_one_nvlink_domain(): return pynvml.nvmlInit()\n"
+             "def resolve(): return _tp_in_one_nvlink_domain()\n", engram.__dict__)
+        resolve = engram.resolve
+        platform_seam._install_engram_nvlink_guard(engram)
+        platform_seam._install_engram_nvlink_guard(engram)
+        assert resolve() is False
+        register.assert_called_once()
+        assert register.call_args.kwargs["target"] == engram.__name__ + ":_tp_in_one_nvlink_domain"
 
 
 def test_moe_sbo_guard_uses_physical_hip_identity_and_updates_aliases():

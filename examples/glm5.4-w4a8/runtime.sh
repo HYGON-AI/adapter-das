@@ -2,13 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
-export OMP_NUM_THREADS=2 HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
+export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES-0,1,2,3,4,5,6,7}"
 export HF_HUB_OFFLINE=1 PYTHONUNBUFFERED=1 VLLM_WORKER_MULTIPROC_METHOD=spawn
 export TRITON_CACHE_DIR=/tmp/glm54-triton
 : "${MODEL:?Set MODEL to the GLM-5.4 Channel INT4 W4A8 directory}"
 export MODEL HCU_ADAPTER_GLM54_W4A8=1
 CACHE=/tmp/g54-ipc
-if [[ -n "${GLM54_STATIC_MAP:-}" || "${GLM54_C4:-0}" == 1 ]]; then
+if [[ "${1:-}" == --static || -n "${GLM54_STATIC_MAP:-}" || "${GLM54_C4:-0}" == 1 ]]; then
     if [[ -n "${GLM54_STATIC_MAP:-}" ]]; then
         [[ "$GLM54_STATIC_MAP" = /* && -s "$GLM54_STATIC_MAP" ]]
     fi

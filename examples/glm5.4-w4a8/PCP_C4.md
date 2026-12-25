@@ -1,12 +1,12 @@
 # GLM-5.4 W4A8 PCP8+EP8 C4R4 replay
 
-Use the original [PCP setup](PCP.md), its static HIPC preload, the matching plugin checkout and vLLM 0.33 on gfx938. The C4 profile is selected explicitly. It resolves the optimized DeepEP schedule automatically after admission. Run these commands in separate terminals from the same bind-mounted workspace. Choose a fresh RUN for each attempt. Verify that the only existing card users are the eight matching producers and the loopback API port 8054 is free.
+Use the [PCP setup](PCP.md), its static HIPC preload, the matching plugin checkout and vLLM 0.33 on gfx938. `serve_pcp.sh` selects C4 by default and resolves the optimized DeepEP schedule automatically. Run these commands in separate terminals from the same bind-mounted workspace. Choose a fresh RUN for each attempt. Verify that the only existing card users are the eight matching producers and the loopback API port 8054 is free.
 
 Inside the shared workspace mounted in the container, set MODEL to the checkpoint. Keep the matching owner on port 8053 alive.
 
 ## Communication candidate 08
 
-The example below uses the 08 placement in [pcp_c4_08.json](pcp_c4_08.json). Its SHA-256 is `0af5bebc99053a1b83e987d143707a567f1f92cc1cef784a70cc9b62a971adf9`. This map was fitted to estimated per-expert counts from a previous 2048-row C4R4 suffix. It is workload-specific. The producer and consumer both bind the layout digest. When GLM54_C4=1, both preload and serving use the 08 placement packaged with the adapter by default. GLM54_STATIC_MAP remains available to select a different placement. Both sides must use the same placement. Set PLACEMENT to the same file relative to the host workspace for qualification.
+The example below uses the 08 placement in [pcp_c4_08.json](pcp_c4_08.json). Its SHA-256 is `0af5bebc99053a1b83e987d143707a567f1f92cc1cef784a70cc9b62a971adf9`. This map was fitted to estimated per-expert counts from a previous 2048-row C4R4 suffix. It is workload-specific. The producer and consumer both bind the layout digest. `preload.sh --static` and the default `serve_pcp.sh` configuration use the 08 placement packaged with the adapter. Set `GLM54_STATIC_MAP` on both sides to use a different placement. Set PLACEMENT to the matching file relative to the host workspace for qualification.
 
 The matching 08 layout, local gfx938 EP8 group and HIP route symbol enable the optimized DeepEP schedule by default. The worker reports `GLM54_C4 EP policy ... reason=auto_08`. Complete suffixes use 16 SM and two 1024-row waves at 2048 rows, or 12 SM and 2048-row waves at 4096 and 6144 rows. The latter two use replica affinity and delay the shared MLP to overlap it with Combine. Indexed AllGather starts early and Radix Top-2048 is selected by default when its symbol is available.
 
@@ -30,7 +30,7 @@ echo "$result" > "$RUN/exit"
 ```
 
 For normal C4 serving, run `bash "$base/build_kernels.sh"` once without an
-output argument, then start `GLM54_C4=1 bash "$base/serve_pcp.sh"` from the same
+output argument, then start `bash "$base/serve_pcp.sh"` from the same
 working directory. The default is `./lib/glm54_c4.so`, relative to the launch
 directory. Rebuild the libraries when the plugin or DTK changes. Serving only
 loads an existing artifact. If you manage the artifact separately, pass its
@@ -51,15 +51,15 @@ bash adapter-das/examples/glm5.4-w4a8/qualify_pcp.sh
 
 The client requires a fresh High-thinking HumanEval 0–7 pass on the running process. Only then does it reset the cache, prefill one untimed 131072-token shared prefix in two steps and replay four requests from the original arrival schedule. The single-case mode skips the other matrix cases and warmup batches. Review the human results, per-request tokens, scheduler_budget.json and dispatch.json. All eight ranks must complete the 2048- and 6144-row suffixes.
 
-The resident FP8 pages use 640 bytes of allocation per physical slot for 612-byte packets, with separate BF16 index pages. Short requests retain the original computation. Prefix construction keeps the reference attention formula with 2048-row tiles and uses aligned contiguous experts to bound scratch under routing skew. Absorbed weights are formed one layer at a time. They exercise resident storage but do not qualify long-suffix numerical equivalence. The fast suffix uses BF16 MQA, absorbed FlashMLA with a separate log-sum-exp merge, full-row Lt projections for supported shapes, and aligned DeepEP with contiguous HIPC and strict Top-8 accumulation. Absorption changes rounding. Weights, placement and IPC ownership are unchanged. Unset GLM54_C4, GLM54_C4_LIB and GLM54_CASE on a fresh consumer to restore the standard PCP setup.
+The resident FP8 pages use 640 bytes of allocation per physical slot for 612-byte packets, with separate BF16 index pages. Short requests retain the original computation. Prefix construction keeps the reference attention formula with 2048-row tiles and uses aligned contiguous experts to bound scratch under routing skew. Absorbed weights are formed one layer at a time. They exercise resident storage but do not qualify long-suffix numerical equivalence. The fast suffix uses BF16 MQA, absorbed FlashMLA with a separate log-sum-exp merge, full-row Lt projections for supported shapes, and aligned DeepEP with contiguous HIPC and strict Top-8 accumulation. Absorption changes rounding. Weights, placement and IPC ownership are unchanged. For the standard PCP setup, start a fresh consumer with `GLM54_C4=0`, leave `GLM54_PREFILL_53` unset and use a matching preload.
 
 ## DeepEP fixed-prefix matrix
 
 Use the same 08 owner, placement and HIP library for the entire matrix. Set
 `GLM54_PREFILL_53=1` in both shells **before** starting the server or
-qualification. This mode selects C4, enables the test-only prefix reset endpoint and uses the configured consumer settings. The worker selects the DeepEP schedule
+qualification. This mode requires C4 and enables the test-only prefix reset endpoint. The worker selects the DeepEP schedule
 from its validated layout and HIP library. For serving without the test endpoint,
-set `GLM54_C4=1` and leave `GLM54_PREFILL_53` unset. Run `test_prefill_matrix.py`
+leave `GLM54_PREFILL_53` unset. Run `test_prefill_matrix.py`
 and `check_c4_layout.py` in the image first. Run `check_prefill_ep8.sh` on eight available gfx938 devices with the built `GLM54_C4_LIB` for the synthetic LT, restore, attention and DeepEP checks. The three supported suffix
 steps are 16384, 32768 and 49152 uncached tokens. With PCP8 each rank gets
 2048, 4096 or 6144 rows. The latter two use 2048-row DeepEP waves, 12 SM,

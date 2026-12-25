@@ -4,9 +4,8 @@
 set -euo pipefail
 launch_dir=$PWD
 base=$(cd "$(dirname "$0")" && pwd)
-export GLM54_C4=1
 export GLM54_SEQS=16 GLM54_BATCH_TOKENS=256 GLM54_MAX_LEN=2048
-source "$base/runtime.sh"
+source "$base/runtime.sh" --static
 cd "$launch_dir"
 export GLM54_IPC_ONLY=1
 export NCCL_IB_DISABLE="${NCCL_IB_DISABLE:-1}" ROCSHMEM_BACKEND=ipc ROCSHMEM_GDR_DISABLE_HDP=1

@@ -11,7 +11,7 @@ export MODEL=/path/to/GLM-5.4-Channel-INT4-w4a8
 bash build_kernels.sh
 ```
 
-Set the same MODEL in the preload shell. Run `GLM54_C4=1 bash preload.sh` only when the matching preload is absent and all eight devices are available. This selects the packaged 08 placement for both profiles.
+Set the same MODEL in the preload shell. Run `bash preload.sh --static` only when the matching preload is absent and all eight devices are available. This selects the packaged 08 placement for both profiles.
 
 ## Online FlashMLA
 

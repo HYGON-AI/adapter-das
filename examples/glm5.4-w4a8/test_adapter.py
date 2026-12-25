@@ -225,6 +225,12 @@ class TestAdapter(unittest.TestCase):
         with patch.dict(os.environ, {"GLM54_PCP": "1"}, clear=True):
             with self.assertRaises(ValueError):
                 decode_profile(config({"glm54_decode": {"profile": "fp8_flashmla"}}))
+        for scale in ("0.5", "invalid"):
+            with self.subTest(scale=scale), patch.dict(os.environ, {"GLM54_MLA_KV_SCALE": scale}, clear=True):
+                with self.assertRaisesRegex(ValueError, "GLM54_MLA_KV_SCALE=1"):
+                    decode_profile(config({"glm54_decode": {"profile": "fp8_flashmla"}}))
+        with patch.dict(os.environ, {"GLM54_MLA_KV_SCALE": "1.0"}, clear=True):
+            self.assertTrue(decode_profile(config({"glm54_decode": {"profile": "fp8_flashmla"}})))
 
 
 if __name__ == "__main__":

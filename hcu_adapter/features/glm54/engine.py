@@ -41,6 +41,13 @@ def decode_profile(config):
                 "HCU_ADAPTER_GLM54_PHASE_PARALLEL"):
         if key in os.environ and os.environ[key] != "1":
             raise ValueError(f"{key} conflicts with fp8_flashmla profile")
+    scale = os.getenv("GLM54_MLA_KV_SCALE", "1")
+    try:
+        unit_scale = float(scale) == 1.0
+    except ValueError:
+        unit_scale = False
+    if not unit_scale:
+        raise ValueError("fp8_flashmla profile requires GLM54_MLA_KV_SCALE=1")
     return True
 
 

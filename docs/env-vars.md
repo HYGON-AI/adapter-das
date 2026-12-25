@@ -16,8 +16,13 @@
    ```
 
 裁决顺序：**显式 env > 配置文件（hcu_adapter.yaml）> 自动规则 > 默认值**
+
+SGLang cookbook 兼容：未通过环境或配置文件指定 `HCU_W4A16_MOE_IMPL` 时，
+`SGLANG_USE_MARLIN_W4A16_MOE=1` 为兼容的 W4A16 专家启用 `moe_c`。
+未设置或为 `0` 时保持原路径。`CompressedTensorsWNA16TritonMoE` 仍负责加载和调度；
+设置 `HCU_ADAPTER_LOG=1` 后查看 `Marlin GEMM1+2` 确认实际计算路径。
 （hcu_env.resolve 实现；配置文件机制见 [config.md](config.md)）。注册表在
-`hcu_adapter/hcu_env.py`（新增变量必须同时登记本手册）。算子后端的
+`hcu_adapter/infra/hcu_env.py`（新增变量必须同时登记本手册）。算子后端的
 正式选择走配置文件；运行时每算子实际谁在跑，看启动日志 `HCU adapter runtime:`
 行或 `HCU_ADAPTER_DUMP`（规约见 [governance.md](governance.md) §4）。
 
@@ -27,6 +32,49 @@ HCU_DISABLE_OPS=aiter_ar 优先 veto。OFF保留官方 fallback 链，不声称�
 vLLM候选 API、availability/selection、required+kill 与 registration/pass 分界见
 [vLLM AR兼容](frameworks/vllm032-allreduce.md)。所有新列出的外部输入均在 hcu_env 注册；
 同名 provider 环境输入不增设等价开关。
+
+## vLLM 0.33：K100_AI 可选算子回退
+
+在启动 driver 和所有 worker 前执行 `export VLLM_HCU_USE_CUSTOM_OPS=0`，
+再运行原来的 `vllm serve` 命令。恢复原默认值用 `unset VLLM_HCU_USE_CUSTOM_OPS`。
+修改后必须重启全部进程；该变量与 DAS Plugin 共享，按进程环境读取，不写回配置。
+
+关闭时保留 Core 的 FP8/INT8 输入量化、Triton scaled-MM、mHC（含 mega、
+delayed fusion）、可选的 C4 OOT indexer、PCP RoPE 及 V4.1 FlashMLA prefill/decode 原路径。
+此时即使设置 `HCU_VLLM_SPARSE_INDEXER_IMPL=native`，C4 OOT 也按 `stock` 处理，
+不占用 V4.1 MXFP4 的注册键。配套 Plugin 仍会检查 FP4 读写实现和实际注册方。
+DeepSeek V4 的 TP8/DP8 专用 C4 兼容路径单独判定，排查时可用
+`HCU_DISABLE_OPS=vllm_sparse_indexer` 一并禁用。
+支持的自动 dense MLA 和受管 dense FLASHMLA 回到 Triton MLA。
+此时 W8A8 的前缀投影仍保留浮点输入，由投影层按自身的缩放因子量化。不要用此开关
+替换 E5M2 缓存、稀疏 MLA 后端、第三方注册、显式 MoE 后端或必要的 FP8 兼容层。
+退出优化不保证 Core 对所有架构或模型都有可运行实现；仍需在目标卡验收。
+
+### vLLM 的 DeepEP 和 DeepGEMM
+
+- `HCU_DEEPEP_BRIDGE=1`（默认）为显式 DeepEP LL 后端翻译 DTK 的 dispatch 签名。
+  这是接口兼容层，关闭可选算子总控时仍保留；可单独设置 `HCU_DEEPEP_BRIDGE=0` 关闭。
+  未安装 DeepEP、无法加载或已支持上游 `use_fp8` 接口时不打补丁。
+- `HCU_DEEPGEMM_BRIDGE=1`（默认关闭）允许 vLLM 使用分组 FP8 MoE 桥。
+  需要 DTK `deepgemm`、可选算子总控、`HCU_TRITON_CONTIG` 和 `HCU_TRITON_MASKED_FP8`。
+  不接管其他 `deep_gemm` 包。128×128 块量化使用逻辑 FP32 scale 和 Triton，
+  不要求 DTK 的通道打包接口，也不启用稠密 DeepGEMM 或 UE8M0。
+  调用 DTK 通道量化入口时，建议由权重加载方预打包并在重载时刷新七维权重；
+  直接传入三维通道权重会在每次调用时重新打包，桥内不跨调用缓存权重。
+
+## MiniMax Plugin 部署边界
+
+MiniMax PCP8/EP8 新能力不增加私有环境开关。固定计数路由、guarded shared
+重叠和 HIPC aligned MoE 在已准入模型范围内默认启用；KV/index dtype 使用
+vLLM 公开参数，静态布局来自不可变模型契约。额外制品路径使用 vLLM
+`--additional-config` 的 `minimax31` 对象，详见独立 `vllm-plugin-das` 仓
+`docs/minimax31_configuration.md`。调试 capture、逐批日志和路由注解不进入
+生产调用链；加载凭据、同代 IPC 和 ABI 校验不得作为调试代码删除。
+
+MiniMax prefill 优化使用正式配置 `ops.vllm_minimax_prefill`：准入模型内默认
+`triton`，显式 `stock` 保留对照路径；现有总闸 `HCU_DISABLE_OPS` 可启动时
+关闭 `vllm_minimax_prefill`，策略变化须重启。不新增私有环境变量。
+计算与验证范围见独立 Plugin 的 `docs/minimax31_prefill.md`。
 
 ## 全量变量表
 
@@ -39,16 +87,42 @@ vLLM候选 API、availability/selection、required+kill 与 registration/pass �
 
 | 变量 | 默认 | 自动规则 | 说明 |
 |---|---|---|---|
+| `VLLM_HCU_USE_CUSTOM_OPS` | 1 | 仅 vLLM | 继承 0.28 启动总控；`0/false/no/off` 优先于受管子开关，`1/true/yes/on` 保留各自准入及 `HCU_DISABLE_OPS`。忽略大小写和两端空白，空串或非法值拒绝启动。 |
+| `HCU_VLLM_FLASHMLA_DECODE` | **native** | —（candidate，默认探测 wheel/ABI；显式 `stock` 回退） | `ops.vllm_flashmla_decode: native` 启动期只换绑 V4.1 模型模块的 decode 全局名；gfx936/gfx938、D512、584-byte OCP packed FP8，原地 cache 直传，无 BF16 KV gather。CSR 仅重打包 indices，Q heads 补到 H64/H128；每次调用使用独立 native plan，不改 core metadata。普通输出返回 0，MXFP8 复用官方 inverse-RoPE/quant 回调并返回行数。`HCU_DISABLE_OPS=vllm_flashmla_decode` 优先，已安装后变策略须新进程。adaptive_splits/未覆盖契约回 stock；数值/Graph/服务/性能均待真实设备验收。 |
+| `HCU_VLLM_FLASHMLA_PREFILL` | **native** | —（candidate，默认探测 wheel/ABI；显式 `stock` 回退） | vLLM 0.33 V4.1：`native` 在启动期只换绑模型模块的 sparse prefill 全局名，gfx936/gfx938、D512/BF16、dense int32 indices；其余入参走 stock。正式配置 `ops.vllm_flashmla_prefill: native`；`HCU_DISABLE_OPS=vllm_flashmla_prefill` 优先，在新进程保留 stock。已安装后修改策略/目标拒绝，须新进程。契约/设备/Graph/模型/性能分开验收，不复用 DeepInfer 的 `HCU_NATIVE_FLASHMLA` 或 FP32 API。 |
+| `HCU_MLA_PREFILL_ZERO_COPY` | **1** | — | vLLM V4.1 的 PCP 稀疏预填充路径默认尝试复用 FlashMLA 的输出存储。仅对 gfx938 上已验证的 FlashMLA（DTK 2610，提交 `07ceff1`）启用，要求 PCP 层独占完整的连续 BF16 输出，且返回结果布局匹配、存储独立。设为 `0` 或条件不满足时使用 `copy_`。 |
+| `HCU_VLLM_FP4_INDEXER_IMPL` | **lightop** | candidate 默认启用。HCU V4.1 的 `indexer_kv_dtype=auto` 在部署通过 FP4 准入且配套 Indexer 和 Triton packer Plugin 均激活且健康时，解析为 `mxfp4`。超出准入范围的部署保留 auto 的既有 FP8 默认，显式 `mxfp4` 仍需通过准入 | 配置 `ops.vllm_fp4_indexer: lightop`。要求 lowering=triton。执行支持 eager MRV2 或 PIECEWISE breakable Graph，full cudagraph 拒绝。逻辑64记录页，ratio2 物理32记录由 decode staging 转64，混合ratio1/2可准入。`stock` 或快关 `HCU_DISABLE_OPS=vllm_fp4_indexer` 在新进程保留 auto 的既有 FP8 默认。关闭 packer 或配套 Plugin 缺失时也保留 auto。与C4 native owner冲突时拒绝。CPU链路证据不等于native/model通过。 |
+| `HCU_VLLM_FP4_PACKER_IMPL` | **triton** | —（candidate，默认启用；显式 `stock` 回退） | 正式配置 `ops.vllm_fp4_packer: triton`，调试值 stock/triton。实现由独立 Plugin 的 `das_hcu_fp4_packer` 提供，默认不换绑；只覆盖真实 gfx938/vLLM 0.33。`HCU_DISABLE_OPS=vllm_fp4_packer` 启动时优先保留原绑定；策略变化必须新进程，不能热撤销 JIT/Graph。CPU/mock 通过不代表 native、Graph 或 FP4 模型已通过，详见 Plugin 的 `adapter_extension/README.md`。 |
+| `HCU_VLLM_DSV41_CHANNEL_FP8_IMPL` | **native** | —（candidate，默认注册） | vLLM 0.33 V4.1 channel-wise FP8：`native` 经公开 `register_quantization_config` 注册 `hcu_dsv41_channel_fp8`（channel 权重 + dynamic token 激活），不替换 FP8/CT/oracle owner；`stock` 显式回退。快关 `HCU_DISABLE_OPS=vllm_dsv41_channel_fp8` 优先；启动策略变更须新进程。Channel-FP8 MoE、Engram/EDP guard 与 DSpark draft 注册仍属插件私有，经注入 seam 提供；checkpoint 加载/GPU/模型门禁未闭环。 |
+| `HCU_VLLM_CT_W4A8_IMPL` | **native** | —（candidate，默认注册） | vLLM 0.33 compressed-tensors W4A8：`native` 经公开 quantization API 注册 `hcu_dsv41_ct_w4a8`，并接收插件注入的独立 `hcu_` 配置，原生 CT 仍是 owner；`stock` 显式回退。快关 `HCU_DISABLE_OPS=vllm_ct_w4a8` 优先，启动策略变更须新进程。CT W4A8 config 类、HIPC nibble/scale 表示与 HCU MoE/DeepGEMM 执行仍属插件私有，经注入 seam 提供。 |
+| `HCU_VLLM_PCP_IMPL` | stock | —（candidate，默认不注册） | vLLM 0.33 V4.1 PCP attention 归属：`native` 时 adapter 侧的 `kernels/pcp_fork.py` 提供 PCP backend/indexer/attention，插件只保留模型发布并经 `set_indexer_reference` 注入 FP8 打分器；`stock` 不建任何类。正式配置 `ops.vllm_pcp: native`；快关 `HCU_DISABLE_OPS=vllm_pcp` 优先，启动后改策略须新进程。仅 eager PCP2+，真机/Graph/精度门禁未闭环。 |
+| `HCU_VLLM_PCP_ROPE_IMPL` | auto | gfx938 原生 V4.1 eager PCP | 未指定时，两种 RoPE 算子在适用路径默认用 HCU；旧配置文件可以按算子选择。显式 `hcu` 或 `stock` 同时指定两个实现，且不绕过设备和 PCP 门禁。可用 `HCU_DISABLE_OPS=vllm_inverse_rope,vllm_pcp_q_rope` 分别回退；改动需重新起服。 |
 | `HCU_VLLM_SPARSE_INDEXER_IMPL` | stock | —（candidate，默认不注册） | vLLM 0.33/gfx936 C4 indexer：native 经公开 OOT 调用官方 logits/top-k；query/weights 同步打包，长度取官方 host metadata，无 GPU 长度读回。正式配置为 `ops.vllm_sparse_indexer: native`；快关 `HCU_DISABLE_OPS=vllm_sparse_indexer` 优先。启动后改变策略须新进程；模型/安装态门禁未闭环，见 [C4 接缝](frameworks/vllm033-sparse-indexer.md)。 |
-| `HCU_VLLM_MHC_IMPL` | stock | —（candidate，默认不注册） | vLLM 0.33/gfx936：torch 经公开 OOT 调用官方 pre/post + IR RMS；post/head 类保持官方。启动期选择；改变已注册策略须新进程。`HCU_DISABLE_OPS=vllm_mhc` 优先恢复原始官方路径，该诊断回退不代表已知失败的 TileLang 通过。 || `HCU_JIT_FP8_FFI` | 1 | HIP 宿主安装 | generic/v2 分组量化及 DSV4 silu-mul JIT 的 FFI 存储兼容。仅将 e4m3fn 输出零拷贝 view 为 uint8，保持输入、scale、dtype 选型、原 factory 及已有 cache/别名，不改写源码。显式 0 在启动时跳过安装；已安装后不提供运行期撤销。 |
-| `HCU_ADAPTER_HOST` | auto | 启动参数 / 已加载模块 / 单一可用宿主；双包无启动线索时保持 sglang 兼容 | 自动分发宿主桥；`sglang`/`vllm` 可用于诊断时显式固定，`none` 禁用自动桥。父进程的自动结果经 adapter 私有键传给 spawn 子进程，正常部署无需设置。 |
+| `HCU_VLLM_MHC_IMPL` | aiter | —（candidate，默认注册） | vLLM 0.33/gfx936、gfx938 的 mHC 档位：默认 `aiter`（公开 OOT 接管 pre/delayed/fused/post），`torch` 为官方 Torch 等价实现，`stock` 为显式 opt-out。启动期选择；改变已注册策略须新进程。`HCU_DISABLE_OPS=vllm_mhc` 优先于默认值、强制回原始官方路径。默认 `aiter` 会注册 4 个 OOT；同进程若已被插件接管，互斥检查直接报错而非静默降级。gfx938 已完成 W4A8 eager 算子对拍与 HumanEval 164；Graph 和其他模型/形状仍待独立验收。 |
+| `HCU_VLLM_MHC_DELAYED_FUSION` | 0 | vLLM 0.33 AITER delayed Pre，hc4/hidden5120/1–64 行 | `1` 在准入时融合 gate 与 collapse。启动期解析，变更须重启。 |
+| `HCU_VLLM_MHC_MEGA` | 1 | vLLM 0.33、AITER 模式、gfx938，且通过 DeepGEMM 接口校验（不再限定特定 vLLM 构建号或 PCP） | 在符合条件的部署上启用 shifted Mega mHC。`0` 在启动期关闭此优化。 |
+| `HCU_DSV41_W4A8_MOE_EXPECTED_M` | 1 | 通过 V4.1 W4A8 masked expert 准入 | 使用小批量 `expected_m` 调度提示。`0` 在启动期关闭提示。 |
+| `HCU_TRITON_FUSED_SELECTORS` | 1 | vLLM MLA sparse Decode，受融合预算限制 | 在准入形状上融合过滤、升序排序和 padded ids/counts 写回。超预算走三步 Triton。`0` 使用原 selector。 |
+| `HCU_TRITON_FAST_LAUNCH` | 0 | 已启用的 MLA Triton selector 路径 | `1` 允许可选的 CompiledKernel launch replay。默认使用 Triton 通用 JIT 派发。 |
+| `HCU_LIGHTOP_PER_TOKEN_INT8` | 1 | vLLM 对称动态 INT8，连续对齐的二维 BF16 激活 | 使用 LightOp 逐 token 量化。`0` 保留原实现，`HCU_LIGHTOP_PER_TOKEN_INT8_GRAPH=0` 只关闭图捕获时的 LightOp 路径。 |
+| `HCU_LIGHTOP_PER_TOKEN_FP8` | 1 | vLLM 动态 FP8 PER_TOKEN，连续二维 BF16 激活 | 使用 LightOp 逐 token 量化。低于上游 amax 下界时 scale 语义有差异。`0` 保留原实现，`HCU_LIGHTOP_PER_TOKEN_FP8_GRAPH=0` 只关闭图捕获时的 LightOp 路径。 |
+| `HCU_LIGHTOP_FP8_AMAX_DIAG` | 0 | 验证时显式启用 | 统计 FP8 量化输入中 `amax < 1/(448*512)` 的行数和占比。诊断会额外执行 reduction。 |
+| `HCU_VLLM_MHC_PRE_SPLIT_K` | auto | —（candidate） | vLLM 0.33 AITER mHC staged delayed Pre split-K。可选 auto 或 1/2/4/8/16/32；auto=32 仅针对 hc=4/hidden=5120/0<tokens<=64。启动期选择；仅在 AITER 模式下有效，改变已注册策略须新进程。 |
+| `VLLM_HCU_USE_AITER_TILELANG_MHC` | **1（默认）** | —（candidate） | vLLM 0.33 AITER mHC staged delayed-Pre 的 stage2 默认使用 `pre_big_fuse_tilelang`，stage1 仍由 AITER `mhc_pre_gemm_sqrsum` 执行。显式 `0` 恢复旧 AITER `mhc_pre_big_fuse`（已知单 token/奇数 token 数值风险，仅供诊断）；默认开启但 TileLang 不可用时回退官方 Torch，不落回旧 big_fuse。启动期选择，变更须新进程。 |
+| `HCU_JIT_FP8_FFI` | 1 | HIP 宿主安装 | generic/v2 分组量化及 DSV4 silu-mul JIT 的 FFI 存储兼容。仅将 e4m3fn 输出零拷贝 view 为 uint8，保持输入、scale、dtype 选型、原 factory 及已有 cache/别名，不改写源码。显式 0 在启动时跳过安装；已安装后不提供运行期撤销。 |
+| `HCU_ADAPTER_HOST` | auto | 启动命令（`python -m` 的模块名、console 名）/ 父进程继承 / 已加载模块 | 自动分发宿主桥：只有以宿主身份启动的进程才装桥，已安装哪些包不参与判定。`sglang`/`vllm`/`deepinfer` 显式固定，`none` 禁用。裸 `python`、`pip`、`pytest`、自写脚本和工具没有启动线索，行为与未装 adapter 相同（不装桥、不打日志、不加载 torch），需要桥时显式设置。父进程的选择经 adapter 私有键传给 spawn 子进程，正常部署无需设置。 |
 | `HCU_ADAPTER_VLLM_REQUIRED_EXTENSIONS` | 空（不请求） | —（显式启动断言，不按硬件/wheel 自动推断） | vLLM 必选 extension **entry-point 名**，逗号分隔、大小写敏感；缺失或失败阻断。启动前设置，非运行期快关；经 REGISTRY 解析，正常 HOSTvllm/auto 的 common 启动汇总标记 `explicit`；HOSTnone 直接 general-plugin 不自动汇总，诊断用 `hcu_env.resolve` 查看值/来源。 |
 | `HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES` | 空（不请求） | —（显式启动断言，不自动启用 provider） | vLLM 必选 capability 名，逗号分隔；缺失、失败或歧义阻断。空白不请求；空元素/名字内部空白在任何注册前拒绝。规则详见 [required startup](frameworks/vllm-required-extensions.md)。 |
-| `HCU_DISABLE_OPS` | 空 | —（快关只应显式） | 快关总闸，逗号分隔：`aiter_ar`（拒用→NCCL 回退）、`aiter_fa`（调用时报错）、`w4a8_contiguous_gemm`（启动时跳过可选 COV5 ABI 接入）。精度排查用，见 skills/…/kill-switches.md |
+| `HCU_DISABLE_OPS` | 空 | —（快关只应显式） | 快关总闸，逗号分隔：`vllm_scaled_mm`（启动时保留普通 FP8/INT8 Linear 的官方 Triton 执行）、`mamba_state_scatter`（启动时保留上游 grid；须新进程）、`aiter_ar`（拒用→NCCL 回退）、`aiter_fa`（调用时报错）、`vendor_fa`（新进程回 triton）、`w4a8_contiguous_gemm`（启动时跳过可选 COV5 ABI 接入）、`qsa_mqa`（BoltOPs 回退 Torch reference）。精度排查用，见 skills/…/kill-switches.md |
 | `HCU_PLATFORM_SEMANTICS` | cuda | —（§0.5 拍板路线，platform_seam.py 桥） | sglang 平台判定语义：cuda=上游 `is_cuda/is_hip/is_cuda_alike/platforms` 统一回 CUDA（新模型天然走 CUDA 分支），外加 is_flashinfer_available=False、external-event 关、CUDA 版本特性门 False、FP8_E4M3_MAX 重算 fn(448)；硬件层（torch.version/triton/vllm/kernels 选核）保持 HIP 真值。hip=legacy 适配路线（降级调试 / A-B 对照） |
 | `HCU_ADAPTER_DUMP` | 空 | —（排查只应显式） | 启动时落 runtime dump：每个 catalog 算子的活跃实现、安装来源（seam/rebind/text-patch）、env 生效值+来源。`=路径` 写 JSON 文件（归因脚本与配置级二分消费），`=1` 打进启动日志。规约见 docs/governance.md |
-| `HCU_JIT_PROGRESS_LOG` | `/tmp/hcu_jit_progress.log` | l1_gpu_gate.sh 每轮自动设 `/tmp/hcu_jit_progress.<pid>.log`（并发 gate 不互串） | JIT 逐颗编译进度期刊（`=""` 关闭）：`hcu_adapter/jit_build_log.py` 包上游 `ninja.build`，每颗**真实**编译（缓存命中不进此路径）向 stderr+journal 各出 `compiling/built/FAILED` 一行（FAILED 后调用侧重试会再记一对）；gate 心跳每 60s tail 此文件——journal 持续推进=在编译、冻结=楔死，日志可辨（2026-10-20） |
-| `HCU_NCCL_TOPO_GUARD` | **1（默认）** | 失配才动（box16 2026-10-25） | NCCL_TOPO_FILE 卡数失配守卫（`nccl_topo_guard.py`）：镜像预设全卡拓扑 XML 而可见卡为子集（`HIP_VISIBLE_DEVICES=0-3` 等）时，NCCL 首个集合通信即致命 XGMI 错（could not find GPU 5000，box16 4-proc 实锤）。守卫数 XML `<gpu>` 节点 vs torch 可见卡数：**失配→清空该 env**（NCCL 回退 sysfs 自侦，任意子集皆正确）+一行日志；匹配→保留；判不了→保留。=0 关闭 |
+| `HCU_ADAPTER_LOG` | `0` | —（排查时显式设置） | `0` 每个服务只显示一行 `HCU adapter active` 常规日志，spawn 子进程不重复。 `1` 显示各进程的启动配置、桥接状态和算子绑定。 `2` 另显示运行诊断，包括请求期间的算子命中。原 `info` 和 `debug` 分别等价于 `1` 和 `2`。各档保留失败告警；宿主配置日志前，adapter 行自带时间戳直写 stderr。规约见 [governance.md](governance.md) §4 |
+| `HCU_USE_INSTALLED_NATIVE` | 0（默认关闭） | —（仅源码调试时显式开启） | 设为 `1` 时，仅当源码目录下没有 `native_ops*.so`，才尝试加载当前 Python 环境 `platlib/sgl_kernel` 下与 `EXT_SUFFIX` 匹配的 `native_ops` 扩展。请先确认镜像中的扩展与源码兼容；此开关不跳过算子注册检查。 |
+| `HCU_REQUIRE_NATIVE` | `1` | —（serve 硬门） | 进程内无 native sgl_kernel 算子注册时 ModelRunner 启动直接报错：装 native wheel（`packaging/build.sh`）或 `AMDGPU_TARGETS=gfx936 python setup_hip.py build_ext --inplace`；拒绝 ninja JIT 兜底冷启。`=0` 降级为告警（仅开发） |
+| `HCU_STRICT_BRIDGES` | `1` | —（零降级执法） | 桥安装失败=**拒绝起服**（RuntimeError 带修复指引，§3b-8）；`=0` 降级为审计记录（排障专用，启动打 DEGRADED 汇总行） |
+| `HCU_SGLANG_CPU_WORKER_ISOLATION` | 0 | —（只认显式 export） | SGLang 纯 CPU 服务进程离卡（`bridges/sglang_cpu_worker.py`）：`1` 时父进程在 spawn detokenizer worker / detokenizer router / scheduler 已预拉起的 DP controller / 文本模型的 HTTP tokenizer worker 之前发一次性环境提示，子进程 sitecustomize 在导入 torch 前把 `HIP_VISIBLE_DEVICES` 与 `CUDA_VISIBLE_DEVICES` 都置 `-1` 且不装任何桥，worker 跑 SGLang 原生 CPU 侧代码。多模态模型的 HTTP worker（要跑图像预处理）、自拉 scheduler 的 DP controller、自定义入口不隔离。`0`（默认）不打任何补丁：DTK 2610 发版镜像实测这些进程只打开 /dev/kfd、不挂卡（不占显存、不占计算队列），与 CUDA 参照平台一致；`1` 给一碰导入链就留上下文的 HIP 运行时用。隔离的 worker 里 SGLang 照常 `load_plugins()`，插件自己的设备注册须能在无卡进程里跳过（hcu_sglang 已补守卫）。 |
+| `HCU_JIT_PROGRESS_LOG` | `/tmp/hcu_jit_progress.log` | l1_gpu_gate.sh 每轮自动设 `/tmp/hcu_jit_progress.<pid>.log`（并发 gate 不互串） | JIT 逐颗编译进度期刊（`=""` 关闭）。每次实际编译记录 `compiling` 和对应的 `built` 或 `FAILED`。终端的编译进度在 `HCU_ADAPTER_LOG=2` 时显示，失败在各档显示。gate 心跳仍定时读取期刊。 |
+| `HCU_NCCL_TOPO_GUARD` | **1（默认）** | 失配才动（box16 2026-10-25） | NCCL_TOPO_FILE 卡数/本机 PCI 地址失配守卫（`nccl_topo_guard.py`）：镜像预设全卡拓扑 XML 而可见卡为子集（`HIP_VISIBLE_DEVICES=0-3` 等）时，NCCL 首个集合通信即致命 XGMI 错（could not find GPU 5000，box16 4-proc 实锤）。守卫数 XML `<gpu>` 节点 vs torch 可见卡数：**失配→清空该 env**（NCCL 回退 sysfs 自侦，任意子集皆正确）+一行日志；卡数相等时再检查本机 PCI 地址，外来地址→清空；匹配或判不了→保留。=0 关闭 |
 | `HCU_JIT_WATCHDOG` | **1（默认）** | 冷缓存才动（box16 2026-10-25） | 冷 JIT watchdog 地板（`watchdog_cold.py`）：冷容器首捕获 8 rank 全量 JIT 编译风暴超 sglang 默认 watchdog 300s→SIGQUIT 杀树（box16 冷启 16 并发首请求实锤）。TRITON_CACHE_DIR/TORCH_EXTENSIONS_DIR 文件数均 <200 判冷；冷且用户未显式给 `--watchdog-timeout`（值=300 默认）时抬地板到 **1500s**（box16 实证装得下编译风暴）；**显式值恒赢**；种子 warm 盒不受影响。=0 关闭 |
 | `HCU_TVMFFI_WARMUP` | **1（默认）** | 冷缓存才动（validation-host-26 2026-10-26） | tvm-ffi dlpack 首编自递归 breaker（`tvmffi_warmup.py`）：冷缓存下 tvm_ffi 首次 import 派构建子进程，子进程继承 PYTHONPATH 重进 sitecustomize → 桥 eager import 链（dsa_topk_v2→xgrammar→tvm_ffi）再派子进程 → 自递归堆积（bootstrap §3 的 122 进程/50 分钟案；validation-host-26 dsv41f 冷容器 2026-10-26 复现，签名=每 ~30s 孵一个新 python3、各烧 ~30s import 后阻塞）。sitecustomize 前部（先于 dsa_topk_v2 等重桥）探温 `~/.cache/tvm-ffi/**.so`，冷则 flock 排他（TP spawn 风暴单构建者）+ 剥 PYTHONPATH 亲跑 tvm_ffi 自带构建脚本（bootstrap §3 自动化）；加载器仍要自派子进程时窗口内 Popen 包装注入干净 env 物理断路。=0 关闭（调试层） |
 | `HCU_W4A8_MOE` | **native（默认）** | CT MoE | `native` 保留 checkpoint 的激活量化并交由现有 scheme 分发；缺少 W4A8 支持时明确失败，不代表已提供 W4A8 内核。`0` 关闭桥；`w4a16` 为显式旧兼容降级，仅供非 W4A8 验收场景；`heal` 保留旧的缺失 Linear 桶修复。无效值报错，不再自动降级。本次 GLM-5.3 W4A8 必须使用 native。 **int8**=显式候选：保留原激活配置，复用官方 raw INT4 loader，执行 BF16 DeepEP low_latency 的原 dtype 整数专家；仅对称 channel INT4/group=-1、动态 token INT8，K/I ≥16 且为8的倍数，简单 gated SiLU（可带 `swiglu_limit`）。接受上游 inplace 提示和有限 routed factor；专家输出保持未缩放，由 TopK/combine/模型调用方按社区契约处理缩放，禁止输入端 router 加权及额外 GEMM 选项。需未预量化的 BF16 dispatch（可用社区 `--deepep-dispatcher-output-dtype bf16`）；真实加载回调、合成 ABI/变输入 graph 与真实双 rank 通信已验证，社区 dispatcher event/recv-hook 回归见 [测试说明](../skills/hcu-adapter-dev/references/test-suite.md#ct-int8-的真实双卡-deepep-通信回归)，整模型精度仍待验收。标准 Triton/Marlin/LoRA 元数据路径明确拒绝。 |
@@ -64,17 +138,22 @@ vLLM候选 API、availability/selection、required+kill 与 registration/pass �
 | `AITER_AR_SMALL_MESSAGE` | off | vLLM AR candidate only | 现有 provider off/ll/ll128/auto；不是新算法实现。仅默认/显式 env；config-only 非默认值尚不支持。 |
 
 | `HCU_SPEC_LOC_SAFE` | **1（默认）** | 化 | spec-decode KV 位置安全路由：把 sglang `mem_cache/allocation.get_last_loc` 重绑纯 torch 变体——stock 在 is_cuda 平台语义下走 `get_last_loc_triton`（树内注释自证 HIP 混合位宽误编译，EAGLE+page_size>1 产生越界 last_loc）。2026-10-17 实测：GLM-5.3 MTP 下能让 Berlin 转逐次确定，但**不治本**（accept 仍 0.02、输出仍错——结构性缺口在 das 的 srt spec 补丁族，见 plugins.md P1）。=0 还原 stock 分发 |
+| `HCU_DIST_BROADCAST_COMPRESS` | 0 | SGLang 大对象广播 | `=1` 对至少 1 MiB 的 pickle 载荷尝试 zlib level 1，仅在帧更小时采用。全部参与 rank 须部署支持解压的适配层。修改开关后统一重启。 |
 | `HCU_SPEC_H2D_PIN` | **1（默认）** | 化 | spec-decode KV-lens 使用 Torch 管理的 pinned CPU 分配与异步 H2D；私有函数运行时桥保留已有别名，不改写 `eagle_utils.py`。不再使用固定深度 ring；pin 分配不可用时记录告警并回退社区 pageable 行为。=0 关闭安装 |
 | `HCU_MOE_STABLE_TOPK` | **1（默认）** | 正确性 | HIP 原生 grouped-TopK 按分数排序后执行社区归一化，避免相同专家集合的槽位排列变化影响 MoE 累加；仅改变已核对的 GPU 私有函数副本两处 sorted 参数常量，保留编译入口、已有别名和原指令，不写社区源码。CPU 与其他路由内核不变；=0 在新进程中关闭安装。平局 ID/顺序仍遵守社区未指定的 TopK 契约；重复一致性不代表整模型 FP32 精度门禁通过 |
 | `HCU_MQA_LOGITS_IMPL` | **auto（auto=triton，2026-10-18 R-13 #4 晋级）** | 化 | DSA indexer paged-MQA 实现档：auto 落到 **triton**（lightop 门禁未过=catalog planned，仅显式 `=lightop` 可 A/B，auto 不选）；**triton**=自研 triton 档（`mqa_logits_triton.py`）——**production 默认**：臂随 `HCU_DSA_PRESHUFFLE` 同一开关（默认交错=生产布局）；fp8-e4m3fn 位级解码+fp32 累加+页程序早退（64K 窗口下 ctx 外页两次标量载即返）；对金标准**精确**（rel=0.0、topk 全对，SetKAndS 交错/行主序/fused_store 三 writer 臂）、解码形状 N=8/窗口 64K **13.2× 快于 emu-vec**（0.19 vs 2.52ms）；R-02 validated → serving A/B（四门绿+马拉松 0/20+长文对，解码 +9% 短/+4% 长）→ 2026-10-18 R-13 #4 晋级翻默认；哨兵 tests/kernels/test_mqa_triton_gfx938.py（含修复后 emu 交叉验证）；**vec（=显式 opt-out）**=全窗口单遍双 bmm（gather→`sT=kg@qᵀ`→`row=sT@wᵀ`→×sc→mask；H 收缩在 GEMM fp32 累加器内完成，**大操作数永不转置、(N,H,T) 永不 fp32 物化**——两者在 DTK 图 replay 下各有 ~124ms/核崖（eager/standalone 小图无恙；loop 按 2048 tile 走小张量快路径故无恙）；N≤`HCU_MQA_VEC_MAXROWS`(32) 才走，prefill 大 N 自动回落 loop）；**loop**=(64,2048) 双层 tile 循环参考实现（曾占 decode 图节点 23.9k 的 72%，=loop 可回归对照）。战果（2026-10-17）：图节点 -84%、hipGraphLaunch API p50 540→21.6ms、单流 2.3→3.50 tok/s。**2026-10-18 R-02：vec/loop 池解包修正为页级+交错感知**——writer 普查（writer census）：GLM-5.3 走 IndexerKPool（kpool=4，独立类、不走 base store/fused_store），池由 kpool 写族（`kpool_softmax_rotate_write_cache` 等，stock triton gfx938 div-4 bug→`kpool_write_emu`）+SetKAndS 在 adapter 强制的 preshuffle 门下写入=**16-tile 交错 k+页尾 fp32 scale**；prefill gather（`_kpool_cache_k_offsets`）同序读**一致无辜**；旧行级 132 字节分裂使 k 每 slot 错位+scale 读到 k 字节——**生产解码 DSA top-k 一直确定性错误**（真实 writer 池对拍 rel=nan；锚点对 topk 不敏感未暴露）；`HCU_DSA_PRESHUFFLE=0` 切行主序臂（=kpool=1/fused_store 世界；PS=1 字节不变））；**vendor**（R-02 终裁取证档）=deepgemm 轮 `paged_mqa_logits` 直调（mqa_vendor.py 桥）：布局=行主序 k+页尾 64×fp32 scale=**kpool=1 世界同构**（kpool 模型需池重排）；**轮子 bug 定罪——q/k 负值 fp8 字节被钳为 0**（logits=Σw·max(q,0)·max(k,0)·s 四位小数拟合，真实数据 rel~3 垃圾），待 DTK 修复（deepgemm 2.1.0+dtk2604）；catalog 档 broken 选配即拒；双事实哨兵 tests/kernels/test_mqa_vendor_gfx938.py（正数据精确+带符号失配两钉） |
-| `HCU_MQA_EMU` | 0 | gfx93\* 自动开（aiter MQA 核硬断言 gfx942/950，gfx936 无 fp8、gfx938 暂仍被门挡）；DTK 放开门槛后 gfx938 分支转自动关 | paged/ragged MQA logits 的 torch 模拟；显式 0/1 覆盖 |
-| `HCU_MQA_EMU_IMPL` | **triton（默认）** | 化 | `HCU_MQA_EMU` 桥实现档：**triton**=vllm 面 paged（PS=1 132B 行池，scale 行尾交错，token-id 页表）+ragged 走自研 triton 核（`mqa_logits_triton.py`，e4m3fn 位级解码、fp32 累加；fnuz/异形池该面 per-call 回 emu，log-once 非静默）|emu=全 torch GEMM 参考（golden/A-B 对照） |
-| `HCU_FA3_EMU` | 1 | — | fa3 attention backend 的 torch 模拟（`sgl_kernel.flash_attn`）：开=设 `SGLANG_USE_SGL_FA3_KERNEL=1` 并放行 `_is_fa3_supported`（HIP 上原样必 raise/落 fa2 坏 wheel）；=0 回上游行为。fp8 KV（descale）与 fp8-q 路径已含 |
-| `HCU_FA_IMPL` | **auto→triton 面（2026-11-05 转正）** | 化 | fa3 注意力面档位：auto=**triton 面**（行使模型 L1.5 dense eager+graph 双绿，2026-11-05；此前 10-19 serving A/B 11k×3 绿+LONGCTX 28.4→3.1s+锚点逐字一致；vendor wheel paged 词汤缺口保持 auto 出局）|**triton=分页 kvcache 面（decode L=1 + 宽窗 L>1 bottom-right causal）走自研 triton 核**（`sgl_kernel/paged_attn_triton.py`，fp32 累加、页号 int64，门禁 10/10 双卡型 ALL-PASS，decode 4.7×/prefill ~7× emu）**+ varlen 预填充面（ragged dense K/V：extend/target-verify/kvcache 门面 varlen 形态）走自研 triton 核**（`sgl_kernel/fa_varlen_triton.py`，fp32 累加 + ieee dot、token 号 int64、swa window + fp8-KV descale、静态 grid=max_seqlen_q 图安全；Dv≠D/fp8-q/softcap/qv/sinks 面仍 emu；哨兵 tests/kernels/test_fa_varlen_triton.py 三段式+capture-replay+零长序列 pit；BW1101 对拍，性能数字待 BW1102 复核）|vendor=显式 opt-in 走 DTK flash_attn wheel（gfx936 wheel paged 内核真实 decode 词汤，2026-10-12 bw7，缺口清单待 DTK 修）|emu=恒模拟。**2026-10-19 serving A/B 双轮**：第一轮 ≤8k 平价、揪出 ops 重绑丢 q_v 包参 boot 杀手（2759711）、11k 红牌（2/2 毙 vs auto 3/3 过）；红牌根因=emu (maxL×C) 板无 q 行分块，**c59135b q 行子分块全臂击穿**（peak 22→6.8GiB、一钉 test_extend_face_peak_bounded、fp64 金标 0.0046、47 门绿）；修复后 triton 臂终验 11k×3 绿（11.3s=auto）+全电池绿+锚点与 auto 臂逐字一致+LONGCTX-6k **28.4→3.1s（~9×）**+解码不变；档位守 candidate（glm53f q_v 面恒 emu，翻默认无感，待行使 triton 核的模型过 A/B） |
+| `HCU_MQA_EMU` | 0 | **auto 不再自动开**（§3b-9，2026-11-19）：显式 =1 装桥（triton 严格分发）；默认不装——stock aiter 核在 gfx93 上门挡即报错（零降级） | paged/ragged MQA logits 桥总开关 |
+| `HCU_MQA_EMU_IMPL` | **triton（默认）** | 化 | `HCU_MQA_EMU` 桥实现档：**triton**=vllm 面 paged（PS=1 132B 行池，scale 行尾交错，token-id 页表）+ragged 走自研 triton 核（`mqa_logits_triton.py`，e4m3fn 位级解码、fp32 累加；fnuz/异形池该面**报错直曝**（§3b-8 严格分发，2026-11-19 拆 per-call emu 回落））|emu=全 torch GEMM 参考（**仅开发期 A-B 探针**，运行时请求即解析期报错） |
+| `HCU_FA3_EMU` | **0（2026-11-19 翻转）** | —（§3b-9：emu 退运行时） | fa3 torch 模拟面：默认关=回上游行为（HIP 上 fa3 即报错，零降级）；=1 仅算子开发期手工对拍显式打开 |
+| `HCU_FA_IMPL` | **auto→triton 面（2026-11-05 转正）** | 化 | fa3 注意力面档位：auto=**triton 面**（行使模型 L1.5 dense eager+graph 双绿，2026-11-05；此前 10-19 serving A/B 11k×3 绿+LONGCTX 28.4→3.1s+锚点逐字一致；vendor wheel paged 词汤缺口保持 auto 出局）|**triton=分页 kvcache 面（decode L=1 + 宽窗 L>1 bottom-right causal）走自研 triton 核**（`sgl_kernel/paged_attn_triton.py`，fp32 累加、页号 int64，门禁 10/10 双卡型 ALL-PASS，decode 4.7×/prefill ~7× emu）**+ varlen 预填充面（ragged dense K/V：extend/target-verify/kvcache 门面 varlen 形态）走自研 triton 核**（`sgl_kernel/fa_varlen_triton.py`，fp32 累加 + ieee dot、token 号 int64、swa window + fp8-KV descale、静态 grid=max_seqlen_q 图安全；Dv≠D/fp8-q/softcap/qv/sinks 面仍 emu；哨兵 tests/kernels/test_fa_varlen_triton.py 三段式+capture-replay+零长序列 pit；BW1101 对拍，性能数字待 BW1102 复核）|vendor=显式 opt-in；非分页 BF16/FP16 dense/packed 桥保持 batch/out/LSE 和缓存入口，`HCU_DISABLE_OPS=vendor_fa` 新进程回 triton（见 [dense-flashattention.md](dense-flashattention.md)）；DTK flash_attn wheel（gfx936 wheel paged 内核真实 decode 词汤，2026-10-12 bw7，缺口清单待 DTK 修）|emu=恒模拟。**2026-10-19 serving A/B 双轮**：第一轮 ≤8k 平价、揪出 ops 重绑丢 q_v 包参 boot 杀手（2759711）、11k 红牌（2/2 毙 vs auto 3/3 过）；红牌根因=emu (maxL×C) 板无 q 行分块，**c59135b q 行子分块全臂击穿**（peak 22→6.8GiB、一钉 test_extend_face_peak_bounded、fp64 金标 0.0046、47 门绿）；修复后 triton 臂终验 11k×3 绿（11.3s=auto）+全电池绿+锚点与 auto 臂逐字一致+LONGCTX-6k **28.4→3.1s（~9×）**+解码不变；档位守 candidate（glm53f q_v 面恒 emu，翻默认无感，待行使 triton 核的模型过 A/B） |
 | `HCU_LINEAR_ATTN_GDN` | auto | — | GDN/gated-delta-rule 线性注意力档位：**auto=aiter > triton**（aiter CK 可导入且安装成功即用，失败回上游）；triton=强制上游 fla；**aiter=aiter CK 核路由**（fwd_h 状态递推 blockdim64 + packed decode 同契约直换绑，K=V=128；门禁 6/6 双卡型：gfx936 逐位、gfx938 深积累 fp32 次序差带宽内；Qwen3.5-27B TP4 e2e 四锚点全对；fwd_h 稳态 1.3-1.9×，decode 非捕获态 ~1.0×）。注：SM90 上游会把 GDN prefill 默认翻到 flashinfer——adapter 已 deny `flashinfer.gdn_prefill/gdn_decode/gdn_kernels` 让 default 回 triton。**GDN e2e 配方**：`--disable-radix-cache`（bw7 cargo 1.75 缺口）+ **`--cuda-graph-bs-prefill 4 8 32 128 512 1024 2048 4096 8192`**（prefill graph 捕获 OOM 根因=默认 58 桶表 ×GDN 状态池预算不够，显式稀疏桶列即解，勿用 --disable-prefill-cuda-graph——9 桶全 graph 配置实测起服+锚点对；mem 0.45 是混合池下限附近，0.42 会配不出 mamba 池） |
+| `HCU_LINEAR_ATTN_GDN_VERIFY` | auto | 已验证构建 + gfx936/gfx938 + packed BF16 H8/HV24、batch ≥1、draft4、FP32连续state/snapshot 时选AITER；其他环境/合同保留上游 | 接线统一在 `gdn_aiter.py::_install_target_verify_aiter`。`aiter_hip` 显式选择 AITER HIP，限 gfx936/gfx938、packed BF16 H8/HV24 或 H16/HV48、draft4，其余形状保留上游。`triton`=显式回退，`aiter`=手动vendor选择；`HCU_DISABLE_OPS=gdn_verify`启动时优先关闭。保留函数对象和缓存别名；provider已执行后失败不重试。独立于prefill/packed decode。 |
+| `HCU_DSA_ORDERED_SHORT_TOPK` | 0 | — | 1 启用固定 KPool 投影、旋转及长短序列稳定 Top-K，启用 hcu 插件时让位 |
+| `HCU_DSA_SPARSE_TRITON` | 1 | — | 单 KV 头稀疏 MLA 固定 16 路归约，默认让位于 hcu 插件和 FA emu，0 关闭，force 跳过让位 |
+| `HCU_TILELANG_MHC` | 1 | — | 默认仅适配显式启用的 TileLang pre/post，显式 1 适配两者，0 关闭，force 可覆盖 hcu 插件让位 |
 | `HCU_DSA_PRESHUFFLE` | 1 | — | DSA aiter-preshuffle 路径；=0 回 legacy page_size=1 |
 | `HCU_DSA_PAGE_SIZE` | 空 | CLI `--page-size` 等效优先 | DSA page_size 覆盖，须为 index_kpool 倍数 |
-| `HCU_SLIMQUANT` | 1 | —（方法按 checkpoint 的 quantization_config 自选，非该格式则不激活） | slimquant_w4a8 注册；=0 隔离排查用 |
+| `HCU_SLIMQUANT` | 1 | 仅 hcu 插件接管 GLM-5.3 和 Flash 的 W4A8 服务时默认 0 | 已启用且已安装 hcu 插件时，注册和权重加载均交给插件。其他场景由 adapter 按 checkpoint 注册，0 关闭 |
 | `HCU_RMS_NORM_IMPL` | auto | —（auto=lightop > aiter > triton） | plain rmsnorm 档位：auto 按档位序选（lightop 仅 BF16 plain，其他 dtype 逐级回退 aiter/triton；gemma 恒 triton）；lightop\|aiter(rmsnorm_forward 桥)\|triton\|torch 可显式。lightop 使用公共 BF16 RMSNorm，其他 dtype 和 Gemma 保留 Triton；GLM-5.3 配方显式选择 lightop 以对齐原生舍入。residual 变体使用 `HCU_FUSED_ADD_RMS_IMPL`。 |
 | `HCU_FUSED_ADD_RMS_IMPL` | auto | —（auto=lightop > triton；lightop 已过 parity+cuda-graph 门禁 2026-11-03，但 perf 0.76x 慢于 triton——要性能时 `=triton` 回退） | fused_add_rmsnorm/gemma 变体后端档位：auto 首选 lightop（aiter 轮无 fused-add 出口），=lightop 亦可显式启用 vendor 档（lightop.fused_add_rms_norm/gemma_fused_add_rmsnorm 原地核，fp32 累加同 triton 数值契约，一次异常即降级 triton；A/B：`tests/tools/_lightop_fused_add_ab.py`） |
 | `HCU_SILU_MUL_IMPL` | auto | —（auto=lightop > aiter > triton；JIT 档排除——silu 的 JIT 体 33-49s 冷编译） | 及格即转正不让客户改默认值；auto 按档位序选（lightop 可导入即用，否则真 aiter 轮，最后 triton；适配器 aiter stub 会被探针跳过）；=lightop/=aiter 显式启用 vendor 档（A/B：`tests/tools/_lightop_silu_ab.py`） |
@@ -189,7 +268,7 @@ PM 预分类（2026-10-17 扫 cookbook + `_launch_`/`_test_` 脚本，18 变量�
 
 语义钉：`tests/adapter/test_platform_env.py`（填充/显式覆盖赢/幂等三断言）。
 
-### B 类：模型感知 auto（已落地 2026-10-18，`hcu_adapter/model_env.py`）
+### B 类：模型感知 auto（已落地 2026-10-18，`hcu_adapter/infra/model_env.py`）
 
 | 变量 | 去向 | 理由 |
 |---|---|---|
@@ -280,3 +359,34 @@ on the validated gfx936 path materializes `0` before workers spawn; an already
 cached conflicting value is refused. This keeps valid expert IDs for padded
 Graph rows without changing the selected graph mode. See
 [vLLM AITER candidate](frameworks/vllm033-aiter-moe.md) for admission limits.
+
+## HYV4 旧 topk 名称兼容（2026-11-18）
+
+SGLANG_NSA_FUSE_TOPK 由 plugin 兼容到 SGLANG_DSA_FUSE_TOPK。
+adapter 模型默认值可能在 plugin 注册前应用，因此在 DSA 默认值入口
+优先采用用户的旧名显式值。两个名字同时设置时 canonical 值优先，
+无用户值时仍使用已有 HCU 模型默认值。Ninja helper 的启动跳过逻辑
+保持原有独立处理。
+
+### Explicit vLLM/plugin paged MQA candidate
+
+`HCU_DISABLE_OPS=vllm_paged_mqa_logits` refuses the non-MX FP8 page64
+provider at model construction in a fresh process. No CUDA/native fallback
+is implied. Existing aliases and captured graphs are not hot-reconfigured.
+See `docs/frameworks/vllm033-paged-mqa.md`; no new environment variable is added.
+
+### Same-count foreign PCI topology guard (2026-11-20)
+
+When the preset XML GPU count matches the visible count, the guard also compares GPU PCI addresses with the host DRM render-device addresses. Known XML GPU addresses absent from the host clear NCCL_TOPO_FILE so RCCL discovers sysfs topology. Unknown addresses remain conservative; the explicit HCU_NCCL_TOPO_GUARD=0 override is preserved. This covers S9 gfx938 with an eight-GPU image preset from a different machine. Regression: tests/adapter/test_nccl_topology_pci.py; combined with existing environment guards, 18 CPU tests passed. Full-model verification is recorded separately.
+
+### SGLang Hook 别名传播
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `HCU_HOOK_ALIAS_FAST` | `1` | 默认使用已匹配官方函数的 CPython CPU 原生扫描；设 `0` 恢复官方全量扫描。不支持平台、源码漂移或缺少构建条件时保留官方扫描并打一条 WARNING。缓存完整性错误显式报错。 |
+
+配置目录：`hook_alias_propagation: fast|stock`，`fast` 为 production（默认），`stock`
+为 validated（回退路径）。支持条件、
+回退、缓存及测试边界见 [Hook 启动优化](sglang-startup-hook-aliases.md)。
+环境摘要延后自动探测复用上游现有 `resolve(..., evaluate_auto=False)`，
+本项不再新增另一套解析器。

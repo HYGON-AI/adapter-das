@@ -24,7 +24,7 @@
 （import 成功、调用报错带指引）。
 
 其余 import 面由三行 `sitecustomize.py` 引导
-`hcu_adapter.bootstrap`，再按宿主只安装 `bridges/sglang.py` 或
+`hcu_adapter.infra.bootstrap`，再按宿主只安装 `bridges/sglang.py` 或
 `bridges/vllm.py`；跨框架启动守卫在 `bridges/common.py`，vendor 库桩仍由
 `hcu_adapter/` 接管。
 
@@ -46,7 +46,7 @@ hcu_adapter/
 内按需构造，普通 adapter 启动不提前 import vLLM。官方 ROCm/Triton 已有的
 实现直接复用，plugin 独有优化继续留在独立 plugin 仓。
 Adapter 是这两组 vLLM 宿主入口的唯一所有者；独立 plugin 不重复注册平台或
-general plugin，而是通过 `hcu_adapter.extensions` 入口组提供可选优化。运行时
+general plugin，而是通过 `hcu_adapter.extensions` 入口组提供可选优化（公共协议名，实现于 hcu_adapter/infra/extensions.py）。运行时
 顺序固定为 **vLLM 版本门禁 → HCU 平台确认 → DTK runtime guard →
 扩展发现/激活**。扩展 API 版本当前为 `1`，按 `priority` 和名称确定性排序；
 未显式要求的缺失、畸形或不兼容扩展只生成进程内报告，不阻断官方基线路径，
@@ -91,7 +91,7 @@ flowchart TB
         PLUGIN["plugin（独立仓）：算子融合 / 新内核 / 新后端（性能优化）"]
     end
     subgraph ADPT["适配层：adapter 影子库替换（本仓库）"]
-        SC["sitecustomize.py → hcu_adapter.bootstrap"]
+        SC["sitecustomize.py → hcu_adapter.infra.bootstrap"]
         HOST["bridges/common + sglang / vllm"]
         SK["sgl_kernel 同名影子包（AOT 默认内核）"]
         STUB["hcu_adapter 元路径影子库 + hcu_env + kill_switch"]
@@ -119,10 +119,10 @@ flowchart TB
 
 | 组件 | 职责 | 与其他组件的关系 |
 |---|---|---|
-| `sitecustomize.py` | PYTHONPATH 自动加载的薄入口 | 只导入并调用 `hcu_adapter.bootstrap.install()`；任何宿主逻辑进入这里都视为回归 |
-| `hcu_adapter/bootstrap.py` | 宿主探测和分发 | 显式 `HCU_ADAPTER_HOST` 优先；否则按继承标记、argv、已加载模块、包可用性选唯一宿主；common 先于宿主桥安装 |
+| `sitecustomize.py` | PYTHONPATH 自动加载的薄入口 | 只导入并调用 `hcu_adapter.infra.bootstrap.install()`；任何宿主逻辑进入这里都视为回归 |
+| `hcu_adapter/infra/bootstrap.py` | 宿主探测和分发 | 显式 `HCU_ADAPTER_HOST` 优先；否则按继承标记、启动命令（`sys.orig_argv` 里的 `-m` 模块名、console 名）、已加载模块选唯一宿主，已安装的包不算线索；都没有则不装桥、不打日志、不加载 torch；common 先于宿主桥安装 |
 | `hcu_adapter/bridges/` | 跨框架与宿主专属 glue | `common.py` 放启动守卫；`sglang.py` 保持既有桥顺序；`vllm.py` 提供 `_custom_ops` ABI 桥并**独占** vLLM 0.32 platform/general plugin 入口（官方 `vllm.platform_plugins` / `vllm.general_plugins`），在版本/平台/DTK runtime 门禁之后激活可选扩展；共建边界与版本门见 governance.md §7.2 |
-| `hcu_adapter/extensions.py` | vLLM 优化扩展 API v1 | 从 `hcu_adapter.extensions` entry-point 组发现独立 plugin；负责契约校验、确定性排序、必选 capability 判定和进程内报告，不 import vLLM/Torch/优化包 |
+| `hcu_adapter/infra/extensions.py` | vLLM 优化扩展 API v1 | 从 `hcu_adapter.extensions` entry-point 组发现独立 plugin（发布协议名，稳定不随布局迁移）；负责契约校验、确定性排序、必选 capability 判定和进程内报告，不 import vLLM/Torch/优化包 |
 | `sgl_kernel/` | 同名影子包 = `sglang.kernels` 的 AOT 默认内核路径 | elementwise / layernorm / rope / moe / `gemm_fp8`·`gemm_int8` / `flash_mla` emu / `kvcacheio`；API 逐字对齐官方 sgl-kernel；内部按三档路由取 triton / vendor / torch |
 | `hcu_adapter/` 其余模块（机制层 + 域桥 + vendor 桩，双宿主共享） | 元路径影子库（import hook）与桥体 | `aiter` 真包优先 + 缺口填空；`flashinfer` / `flash_attn` 桩（import 成功、调用响亮报错）；`hcu_env` 环境注册表、`kill_switch` 快关；slimquant / mqa_logits_emu / dsa_topk 等模型级补丁 |
 
@@ -179,7 +179,7 @@ vendor/fallback 路径会写一条 DEBUG 路由记录。
   > 自动规则（arch/wheel 探测）> 默认值；启动日志打印每个生效值及来源，
   正确部署零环境变量。手册见 [env-vars.md](env-vars.md)、配置层见
   [config.md](config.md)。
-- **运行时注册表**（`hcu_adapter/registry.py`）：每算子活跃实现+安装机制登记，
+- **运行时注册表**（`hcu_adapter/infra/registry.py`）：每算子活跃实现+安装机制登记，
   启动日志 `HCU adapter runtime:` 逐项打印；`HCU_ADAPTER_DUMP=路径` 出 JSON
   供归因与配置级二分。规约见 [governance.md](governance.md) §4。
 - **快关**（`kill_switch.py`）：`HCU_DISABLE_OPS=aiter_ar,aiter_fa` 一翻开关绕开
@@ -194,7 +194,7 @@ vendor/fallback 路径会写一条 DEBUG 路由记录。
 ```
 python -m sglang.launch_server
   └─ PYTHONPATH = hcu-sglang-adapter : sglang/python
-       └─ sitecustomize.py → hcu_adapter.bootstrap.install()
+       └─ sitecustomize.py → hcu_adapter.infra.bootstrap.install()
             ├─ bridges/common.py（env 摘要 / NCCL topo / tvmffi 守卫）
             └─ bridges/sglang.py（只安装 sglang 宿主桥，既有顺序不变）
                  └─ sglang.kernels（BaseFusedOp）--forward_aot--> sgl_kernel 影子包
@@ -218,9 +218,11 @@ python -m sglang.launch_server
 adapter-das/
 ├─ sitecustomize.py            # 三行自动加载入口
 ├─ hcu_adapter/                # 唯一适配包：包内三层见下——
-│   ├─ bootstrap.py            #   宿主探测 + common/host 分发
-│   ├─ bridges/                #   common 跨框架守卫 + sglang/vllm 宿主桥
-│   └─ 其余模块 + aiter/ 等 subpkg   #   机制层 + 域桥 + vendor 桩（双宿主共享）
+│   ├─ infra/                  #   宿主探测、配置、注册与公共机制
+│   ├─ bridges/                #   common 守卫 + sglang/vllm/deepinfer 宿主桥
+│   ├─ kernels/                #   无宿主模型依赖的计算实现与后端门面
+│   ├─ features/               #   按模型、量化或特性族组织的专属实现
+│   └─ 其余模块 + aiter/ 等 subpkg   #   历史域桥、机制与 vendor 桩，复用范围逐项声明
 ├─ sgl_kernel/                 # 同名影子包 = sglang 的 AOT 默认内核路径（宿主 import 契约，名字钉死）
 │   ├─ elementwise/layernorm/rope/allreduce/flash_attn.py …   # op 模块（三档路由）
 │   └─ gemm_fp8.py / gemm_int8.py / flash_mla.py / kvcacheio.py
@@ -234,17 +236,38 @@ adapter-das/
 │   └─ tools/                  # 门禁/探针/物料/调试（命名语法见其 README）
 ├─ docs/                       # architecture / governance / env-vars / models / cookbook / config / ci
 ├─ skills/hcu-adapter-dev/     # 开发规约 skill（AI 协作与人的排查手册）
-├─ hcu_adapter.yaml            # 部署层配置示例（BACKEND_CATALOG 的使用面）
+├─ hcu_adapter.example.yaml    # 部署层配置示例（BACKEND_CATALOG 的使用面）
 └─ architecture.html           # 本文档配图（自包含，浏览器直开）
 ```
 
-`hcu_adapter/` 内部三分类（新文件按此归位）：
+`hcu_adapter/` 历史顶层分类如下；新计算实现按 [算子目录规则](governance.md#算子三居地图与宿主绑定层)进入 `kernels/`，不能继续按历史布局平铺：
 
 | 类 | 文件 | 说明 |
 |---|---|---|
 | 机制层 | `_base.py` `hcu_env.py` `hcu_config.py` `kill_switch.py` | LibStubFinder 双通道（extras 填空 / overrides 夺回 / post_hooks 后处理 / guards 快关）、环境注册表、配置裁决、快关——**改这些 = 全仓生效，MR 需 e2e 冒烟** |
-| 域桥 | `aiter_moe.py` `prefill_cp.py` `slimquant.py` `triton_ar.py` `deep_gemm_*.py` `dsa_topk.py` `mqa_logits_emu.py` `hadamard.py` | 每座桥解决一个上游判定/能力缺口，必须带根因注释 + 开关 |
+| 域桥 | `aiter_moe.py` `prefill_cp.py` `slimquant.py` `allreduce_aiter.py` `deep_gemm_*.py` `dsa_topk.py` `mqa_logits_emu.py` `hadamard.py` | 每座桥解决一个上游判定/能力缺口，必须带根因注释 + 开关 |
 | vendor 桩目录 | `aiter/` `flash_attn/` `flashinfer/` | 真包优先、缺口填空（aiter）；import 成功、未实现调用响亮报错（flashinfer/flash_attn） |
+
+### 文件职责与整理顺序
+
+目录归属与命名规则以 [治理规约](governance.md#算子三居地图与宿主绑定层)为准；本节按仓库根目录列出当前实现位置及后续抽取、退役的边界，不复制命名规则。目录迁移已经落地的部分不代表算子或整模型已经验收。
+
+| 当前位置 | 当前职责 | 整理边界 |
+|---|---|---|
+| `hcu_adapter/infra/bootstrap.py`、`hcu_adapter/bridges/common.py` | 宿主选择、公共启动守卫 | 保留导入期顺序；不得迁入加载更晚的 plugin |
+| `hcu_adapter/bridges/sglang.py`、`hcu_adapter/bridges/_sglang/` | SGLang 安装顺序及域适配 | 逐域整理平台/JIT、attention、quant/MoE、cache、spec 接线；薄入口保持原装配顺序和失败隔离 |
+| `hcu_adapter/bridges/vllm*.py`、`hcu_adapter/bridges/_deepinfer/` | 各宿主绑定、加载与生命周期 | 保留独立宿主合同；不能根据 SGLang 的引用情况删除 |
+| `sgl_kernel/` | 上游公开 ABI 影子层及 provider 调用 | 保留导出符号；内部计算可共享，但签名、布局、原地输出合同必须一致 |
+| `hcu_adapter/kernels/` | 计算实现、布局校验和后端选择 | 复用数学实现，不合并语义不同的门面；普通 RMSNorm 不等于带 residual/量化输出的 norm |
+| `hcu_adapter/fla_hcu/` | KDA/FLA/Conv1d 实现 | 与 plugin 同源副本逐符号对照；候选共享实现归算子层，plugin 保留模型状态和 replay 调度 |
+| `hcu_adapter/features/jit/` | 官方 JIT 编译输入与工具链适配 | 共享机制按治理规则归入 `infra/`；不得改变缓存键、源哈希、include 与 provider 查找 |
+| `hcu_adapter/infra/`、`hcu_adapter/ops/` | 环境、配置、有效绑定、算子目录 | `infra/hcu_env.py`、`infra/hcu_config.py`、`infra/registry.py` 各自保留单一事实源；配置声明不能代替运行时绑定证据 |
+
+GLM5.3 W4A8 的 adapter 侧边界：`hcu_adapter/features/ct_w4a8/ct_w4a8_moe.py` 保留 native/旧显式模式的兼容路由；`hcu_adapter/features/deep_gemm/deepgemm_cov5.py` 只处理固定 vendor ABI；`sgl_kernel/layernorm.py` 提供普通和 residual norm；`hcu_adapter/eagle_hcu_sampling.py` 保留原生 sampled-target 验证策略。CT 权重解释、DeepEP 量化 producer、专家 runner、KV/P-D/MTP 调度的 plugin 侧位置见姊妹仓 `sglang-plugin-das/docs/architecture.md` 第4节。
+
+`hcu_adapter/features/ct_w4a8/ct_w4a8_int8_moe.py` 是独立的显式候选路径，其 BF16 DeepEP LL 输入合同不能与 plugin 的 native INT8 dispatch 混淆。先核对使用方、权重布局和支持矩阵，再决定是否迁移 scheme/runner；不得仅凭文件名重复退役。
+
+整理顺序：先明确每个目标的唯一装配者，再抽取合同相同的 helper/provider，最后迁移目录并退役旧入口。保留 provider 的 dtype、量化格式、normal/masked 和宿主差异；重复许可证、测试参考和生成页面不是运行时副本。
 
 ## 8. 设计目标收敛（不变量）
 

@@ -10,7 +10,8 @@ import sys
 import pytest
 
 from hcu_adapter.bridges import vllm as bridge
-from hcu_adapter.extensions import ExtensionReport, ExtensionStatus
+from hcu_adapter.infra.extensions import ExtensionReport, ExtensionStatus
+from test_vllm_bridge import _stub_runtime_owners
 
 
 CAP = "hcu-flash-attention"
@@ -23,6 +24,7 @@ def report(name="flash", status=ExtensionStatus.ACTIVE, capabilities=(CAP,)):
 @pytest.fixture
 def platform(monkeypatch):
     """CPU platform/config doubles; real Adapter selector/report storage."""
+    _stub_runtime_owners(monkeypatch)
     class RocmPlatform:
         @classmethod
         def get_device_capability(cls):
@@ -35,7 +37,9 @@ def platform(monkeypatch):
     rocm = ModuleType("vllm.platforms.rocm")
     rocm.RocmPlatform = RocmPlatform
     registry = ModuleType("vllm.v1.attention.backends.registry")
-    registry.AttentionBackendEnum = SimpleNamespace(FLASH_ATTN="FLASH", TRITON_ATTN="TRITON")
+    registry.AttentionBackendEnum = SimpleNamespace(
+        FLASH_ATTN="FLASH", TRITON_ATTN="TRITON", FLASHMLA="MLA", FLASHMLA_SPARSE="SPARSE",
+    )
     monkeypatch.setitem(sys.modules, rocm.__name__, rocm)
     monkeypatch.setitem(sys.modules, registry.__name__, registry)
     monkeypatch.delitem(bridge.__dict__, "HcuPlatform", raising=False)

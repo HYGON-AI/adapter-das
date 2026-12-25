@@ -1,8 +1,70 @@
 # 算子档位矩阵（自动生成，勿手改）
 
-> 生成：`python tools/gen_tier_matrix.py`（最近 2026-11-13）；事实源 = `BACKEND_CATALOG`（hcu_adapter/hcu_config.py）。
+> 生成：`python tools/gen_tier_matrix.py`（最近 2026-12-22）；事实源 = `BACKEND_CATALOG`（hcu_adapter/infra/hcu_config.py）。
 > L0 `impl-naming` 做新鲜度校验改表须随 catalog 同 commit（governance §3b）。
 > 文件命名导航规则见 governance §3b；缺档 = 该行空白——那是实现排期的直接输入。
+
+## sglang_qwen4_parsers
+
+Qwen4 reasoning and tool parsing on legacy SGLang
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| qwen4-compat | candidate Qwen4 auto and delimiter retention |
+
+路由变量：（auto）
+
+## small_copy
+
+Upstream batched buffer copy with dynamic tuple arguments
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| standard-jit | candidate HCU FastJIT tuple-cache corruption r |
+
+路由变量：（auto）
+
+## vllm_hy4_pcp_profile
+
+Core HY4 MRV2 rank-local PCP memory profile bound
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| native | candidate Eager TP1/PCP>1/DCP1 only; keeps sch |
+
+路由变量：（auto）
+
+## vllm_hy4_sparse_indexer
+
+Core HY4 PCP FP8 indexer with bounded native scoring ABI glue
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| native | candidate Core PCP/cache/top-k; gfx938 LightOp |
+
+路由变量：（auto）
+
+## vllm_inverse_rope
+
+Plugin HCU inverse GPT-J RoPE on V41 PCP BF16 attention output
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| hcu | candidate Default on eligible gfx938 native ea |
+| stock | candidate Original Core inverse RoPE |
+
+路由变量：（auto）
+
+## hook_alias_propagation
+
+SGLang from-import alias propagation
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| fast | production CPython CPU identity scan behind the |
+| stock | validated Official full namespace scan; rollba |
+
+路由变量：`1`/`0`
 
 ## cuda_graph
 
@@ -10,7 +72,105 @@ HIP driver guard for breakable prefill graph capture
 
 | 档位 | 状态 / 备注 |
 |---|---|
-| prefill-bcg-driver-truth | candidate Breakable prefill uses the upstream  |
+| prefill-bcg-driver-truth | candidate Preserves prefill graphs and queries |
+
+路由变量：（auto）
+
+## vllm_sparse_flashmla
+
+Core D576 sparse FlashMLA with DTK vendor ABI and attention sinks
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| native | candidate Explicit FLASHMLA_SPARSE; native met |
+
+路由变量：（auto）
+
+## vllm_flashmla_decode
+
+vLLM 0.33 V4.1 native packed-FP8 sparse decode without BF16 KV gather
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| native | candidate Default gfx938 D512 OCP 584-byte cac |
+| stock | candidate Explicit stock fallback: original de |
+
+路由变量：`HCU_VLLM_FLASHMLA_DECODE`
+
+## vllm_flashmla_prefill
+
+vLLM 0.33 V4.1 gathered-BF16 sparse prefill via native FlashMLA
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| native | candidate Default gfx936/gfx938 D512 BF16 dens |
+| stock | candidate Explicit stock fallback: unchanged o |
+
+路由变量：`HCU_VLLM_FLASHMLA_PREFILL`
+
+## vllm_fp4_indexer
+
+V41 LightOp FP4 indexer with variable allocator pages
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| lightop | candidate Eligible V4.1 auto defaults to MXFP4 |
+| stock | candidate Explicit stock fallback: existing FP |
+
+路由变量：`HCU_VLLM_FP4_INDEXER_IMPL`
+
+## vllm_fp4_packer
+
+Plugin-owned vLLM 0.33 E2M1 arithmetic lowering
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Default: gfx938 Plugin packer; CPU c |
+| stock | candidate Explicit stock fallback: audited ups |
+
+路由变量：`HCU_VLLM_FP4_PACKER_IMPL`
+
+## vllm_dsv41_channel_fp8
+
+vLLM 0.33 V4.1 channel-wise FP8 config via the public quantization API
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| native | candidate Register hcu_dsv41_channel_fp8 witho |
+| stock | candidate Do not register the distinct config; |
+
+路由变量：`HCU_VLLM_DSV41_CHANNEL_FP8_IMPL`
+
+## vllm_ct_w4a8
+
+vLLM 0.33 V4.1 compressed-tensors W4A8 config via the public quantization API
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| native | candidate Register hcu_dsv41_ct_w4a8; HCU MoE  |
+| stock | candidate Do not register the distinct config; |
+
+路由变量：`HCU_VLLM_CT_W4A8_IMPL`
+
+## vllm_pcp
+
+vLLM 0.33 V4.1 PCP attention owned by the adapter kernel module
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| native | candidate Adapter-owned V41 PCP backends/index |
+| stock | candidate Default: adapter builds no PCP class |
+
+路由变量：`HCU_VLLM_PCP_IMPL`
+
+## vllm_pcp_q_rope
+
+vLLM V4.1 PCP prefill Q-only RoPE
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| hcu | candidate Default on eligible gfx938 native ea |
+| stock | candidate Upstream fused query preparation |
 
 路由变量：（auto）
 
@@ -21,6 +181,89 @@ vLLM V4.1 compatibility for the opt-in PCP extension
 | 档位 | 状态 / 备注 |
 |---|---|
 | scoped | candidate FP8 SHUFFLE scoring, delayed mHC and |
+
+路由变量：（auto）
+
+## mamba_state_scatter
+
+SGLang Mamba verify-state copy launch geometry
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate gfx936/gfx938 FP32 entries >=1024: f |
+
+路由变量：（auto）
+
+## qsa_prefill
+
+QSA sparse prefill launch geometry on HCU
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate gfx936 uses 64/1 through 64 rows and |
+
+路由变量：（auto）
+
+## qsa_mqa
+
+QSA indexer MQA on HCU
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| torch | candidate Official Torch reference for unsuppo |
+| boltops | candidate gfx936 BF16 QSA indexer with four 12 |
+
+路由变量：（auto）
+
+## qsa_scatter
+
+QSA state and compressed-key row stores on HCU
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate No host sync; duplicate destination  |
+
+路由变量：（auto）
+
+## mapped_host_view
+
+DTK mapped CPU allocation exposed as a device tensor
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| dtk | candidate INT8/BF16/FP8 live-ID Graph replay p |
+
+路由变量：（auto）
+
+## vllm_hisparse
+
+Explicit Core033 target-only HiSparse native HIP cache ops
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| cpp | candidate Precompiled explicit load only; no i |
+
+路由变量：（auto）
+
+## vllm_paged_mqa_logits
+
+vLLM/plugin non-MX FP8 paged MQA with FP32 page-tail scales
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Opt-in existing official vLLM Triton |
+| emu | candidate Explicit HCU page64/D128 next_n=1 pr |
+| aiter | candidate Default HCU AITER Opus page64 provid |
+
+路由变量：（auto）
+
+## vllm_aiter_ep_ipc
+
+vLLM 0.33 HCU AITER EP4 masks and raw IPC admission
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| native | candidate gfx938 EP4 via das_hcu_aiter_ep4. St |
 
 路由变量：（auto）
 
@@ -37,14 +280,68 @@ vLLM 0.33 C4 sparse indexer through public OOT and official helpers
 
 ## vllm_mhc
 
-vLLM 0.33 mHC compatibility; official Torch math via public OOT
+vLLM 0.33 mHC via public OOT; AITER project with TileLang stage2 by default
 
 | 档位 | 状态 / 备注 |
 |---|---|
-| torch | candidate Opt-in gfx936 official pre/post and  |
-| stock | candidate Default unchanged upstream; diagnost |
+| aiter | candidate Default gfx936/gfx938 AITER project  |
+| torch | candidate Opt-in gfx936/gfx938 official pre/po |
+| stock | candidate No longer the adapter default; expli |
 
 路由变量：`HCU_VLLM_MHC_IMPL`
+
+## vllm_scaled_mm
+
+vLLM native FP8/INT8 Linear execution through LightOp with official Triton fallback
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | validated Preserve official providers without  |
+| lightop | candidate Require LightOp wheel; native quanti |
+| auto | candidate LightOp when installed: INT8 gfx936/ |
+
+路由变量：（auto）
+
+## vllm_minimax_prefill
+
+MiniMax PCP8 native-MSA prefill and static-selector fusion (Plugin provider)
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Default in the admitted MiniMax path |
+| stock | candidate Explicit startup comparison: preserv |
+
+路由变量：（auto）
+
+## vllm_tokenizer_aliases
+
+Preserve upstream tokenizer selection for the Hygon DeepSeek 70B W8A8 mirror
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| upstream-checkpoint-aliases | candidate Transformers 5.16.1 to 5.20.x checkp |
+
+路由变量：（auto）
+
+## vllm_minimax_m3_sparse_decode
+
+M3 HCU one-stage sparse decode launch
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| native-one-stage | candidate Core math retained; exact AST; GPU n |
+
+路由变量：（auto）
+
+## vllm_minimax_qknorm_abi
+
+vLLM MiniMax fused qknorm native ABI compatibility
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| native-25 | candidate Exact audited wrapper and old native |
+
+路由变量：（auto）
 
 ## vllm_fp8_linear
 
@@ -77,6 +374,111 @@ vLLM AR-only gate compatibility; global AITER and real architecture unchanged
 
 路由变量：（auto）
 
+## sglang_grouped_topk
+
+SGLang biased single-group MoE routing
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Opt-in upstream fused router for FP3 |
+| torch | validated Default current upstream dispatch |
+
+路由变量：（auto）
+
+## int8_scaled_mm
+
+SGLang symmetric per-token/per-channel INT8 dense GEMM
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | validated Default stride-aware INT32 accumulat |
+| lightop | candidate Opt-in BF16 prefill M>=32, K multipl |
+| hipblaslt | candidate Opt-in LightOp hipBLASLt for bias-fr |
+
+路由变量：（auto）
+
+## hicache_mla_transfer
+
+MLA HiCache byte transfers through device pointer tables and pinned host memory
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Legacy byte-addressed Triton path re |
+| cpp | candidate Native AOT kvcacheio transfer.cu (up |
+
+路由变量：（auto）
+
+## dsa_short_topk
+
+Deterministic KPool indexing and logical-order DSA selection
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| ordered | candidate Earlier ties, logical output order |
+
+路由变量：`HCU_DSA_ORDERED_SHORT_TOPK`
+
+## dsa_kpool_topk
+
+Deterministic KPool group selection and token mapping
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| ordered | candidate IEEE-754 bit order, then position |
+
+路由变量：`HCU_DSA_ORDERED_SHORT_TOPK`
+
+## mhc_pre
+
+SGLang TileLang mHC pre with fixed split-K
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| wave64 | candidate TileLang or fixed paths on HIP |
+
+路由变量：`HCU_TILELANG_MHC`
+
+## mhc_post
+
+SGLang TileLang mHC post
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| wave64 | candidate TileLang or fixed paths on HIP |
+
+路由变量：`HCU_TILELANG_MHC`
+
+## hc_split_sinkhorn
+
+SGLang TileLang mHC split and Sinkhorn
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| wave64 | candidate TileLang or fixed paths on HIP |
+
+路由变量：`HCU_TILELANG_MHC`
+
+## sglang_mla_sparse
+
+SGLang BF16 NoPE sparse MLA interface
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| emu | candidate Explicit Torch compatibility impleme |
+| dtk | candidate Opt-in H1-64 D512 topk2048-2112 nati |
+
+路由变量：（auto）
+
+## sglang_mla_fp8
+
+SGLang V32_NO_ROPE packed E4M3 sparse MLA decode
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| emu | candidate SGLang-only 528-byte rows; FP32 atte |
+
+路由变量：（auto）
+
 ## silu_and_mul
 
 gated activation out = silu(x[:,:d]) * x[:,d:]
@@ -86,7 +488,7 @@ gated activation out = silu(x[:,:d]) * x[:,d:]
 | triton | production auto ladder fallback (lightop > aite |
 | aiter | candidate real wheel aiter.silu_and_mul(out, i |
 | lightop | validated auto first when lightop imports; lig |
-| torch | production reference path, eager debug |
+| torch | retired governance 3b-9 (2026-11-19): emu/to |
 
 路由变量：`HCU_SILU_MUL_IMPL`
 
@@ -99,7 +501,7 @@ RMSNorm (plain); the fused-add family is its own op below
 | triton | production auto ladder fallback (lightop > aite |
 | aiter | candidate auto second; aiter.rmsnorm_forward(x |
 | lightop | candidate auto first when lightop imports; Pub |
-| torch | production reference path |
+| torch | retired reference path |
 
 路由变量：`HCU_RMS_NORM_IMPL`
 
@@ -111,7 +513,7 @@ residual += input; input = rmsnorm(residual)*w, in-place
 |---|---|
 | triton | production auto ladder fallback (lightop > trit |
 | lightop | validated auto first (2026-11 tier order) for  |
-| torch | production reference path |
+| torch | retired reference path |
 
 路由变量：`HCU_FUSED_ADD_RMS_IMPL`
 
@@ -157,7 +559,7 @@ DSA paged MQA logits
 | 档位 | 状态 / 备注 |
 |---|---|
 | triton | production auto ladder landing tier (lightop is |
-| emu | production torch emulation — correct opt-out (H |
+| emu | candidate 2026-10-30: restored upstream per-he |
 | aiter | planned probed absent 2026-10-18: the on-box |
 | lightop | planned lightop.gemmopt.paged_mqa_logits wir |
 | deepgemm | broken deepgemm wheel direct call via mqa_v |
@@ -256,6 +658,17 @@ sglang 平台判定语义（§0.5 is_cuda 路线的落地点）
 
 路由变量：`HCU_MODEL_ENV`
 
+## sglang_cpu_worker
+
+SGLang 纯 CPU 服务进程离卡（detokenizer worker / router、scheduler 已预拉起的 DP controller、文本模型的 HTTP tokenizer worker）
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| off | production 默认；不补丁。DTK 2610 发版镜像实测这些进程只打开 /dev/k |
+| on | validated spawn 时父进程发一次性环境提示，子进程 sitecustomize |
+
+路由变量：`HCU_SGLANG_CPU_WORKER_ISOLATION`
+
 ## kv_pool_strides
 
 KV 池 stride 张量构造（行为还原：torch2.11 不能从 numpy 标量推 dtype）
@@ -288,11 +701,11 @@ DeepSeek-V3 fused QKV-A GEMM 最小延迟路径 (deepseek_v2 prepare_qkv_latent 
 
 ## triton_pdl
 
-triton 编译期 PDL 指令剥离（行为还原：gfx936 无 griddepcontrol）
+在缺少 griddepcontrol 的 HCU 上关闭 Triton PDL
 
 | 档位 | 状态 / 备注 |
 |---|---|
-| strip | production make_amdgcn 输出剔除 griddepcontrol.* 两行 |
+| strip | production 前端将 grid_dependency_* 降为空操作，make_amd |
 
 路由变量：（auto）
 
@@ -303,6 +716,46 @@ triton extra.cuda libdevice -> hip/OCML 重定向（is_cuda 语义选路修正�
 | 档位 | 状态 / 备注 |
 |---|---|
 | hip-redirect | production __nv_* -> __ocml_*；hip 缺的名响亮 stub |
+
+路由变量：（auto）
+
+## diffusion_fp32_numerics
+
+SGLang diffusion FP32 算术原语，仅在可见设备均为 gfx936 时启用
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate gfx936 上实测乘法与精确除法逐位对拍，倒平方根最大误差 1 ULP |
+
+路由变量：（auto）
+
+## diffusion_bf16_gemm
+
+SGLang Diffusion DTK BF16 线性投影
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| dtk | candidate gfx936 显式 opt-in，BF16 输入输出及 FP32 累加。 |
+
+路由变量：（auto）
+
+## diffusion_fa2
+
+SGLang Diffusion FA / FA2 后端
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| vendor | candidate FA 保留官方后端标识，packed varlen 走 DTK FA2； |
+
+路由变量：（auto）
+
+## diffusion_sol_attn
+
+SGLang Diffusion Sol-Attn DAS 后端
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate gfx936 BF16、head dim 128。显式 sol_attn |
 
 路由变量：（auto）
 
@@ -317,6 +770,16 @@ fa3 backend 注意力面（kvcache 分页/统一窗 + varlen prefill）
 | vendor | candidate DTK flash_attn 2.8.4 wheel（gfx93x ke |
 
 路由变量：`HCU_FA_IMPL`
+
+## sglang_tree_sampling
+
+SGLang target-only speculative tree sampling
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Tree traversal, residual mass and CD |
+
+路由变量：（auto）
 
 ## sampling
 
@@ -339,6 +802,19 @@ GDN/gated-delta-rule 线性注意力（sglang fla 面）
 | aiter | validated auto 首选（2026-11 档位：aiter > triton）：D |
 
 路由变量：`HCU_LINEAR_ATTN_GDN`
+
+## linear_attn_gdn_verify
+
+SGLang GDN MTP target verification
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | production explicit upstream rollback; also aut |
+| aiter | validated vendor verify bridge in gdn_aiter.py |
+| aiter_hip | experimental Opt-in packed H8/HV24 or H16/HV48 BF |
+| auto | production default policy: qualified DTK2610 st |
+
+路由变量：`HCU_LINEAR_ATTN_GDN_VERIFY`
 
 ## fused_moe
 
@@ -435,6 +911,28 @@ deep_gemm.cublaslt_gemm_nt
 
 路由变量：（auto）
 
+## tile_kernels.quant.norm_forward
+
+tile_kernels.quant.norm_forward
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate 2D/3D RMSNorm with optional residual |
+| torch | candidate Pure torch 2D/3D RMSNorm with option |
+
+路由变量：（auto）
+
+## tile_kernels.quant.norm_forward_and_per_token_cast
+
+tile_kernels.quant.norm_forward_and_per_token_cast
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate 2D/3D RMSNorm + FP8 E4M3 per32 UE8M0 |
+| torch | candidate Pure torch 2D/3D RMSNorm + FP8 E4M3  |
+
+路由变量：（auto）
+
 ## tile_kernels.quant.swiglu_forward
 
 tile_kernels.quant.swiglu_forward
@@ -478,18 +976,6 @@ tilelang_ops.gather_tl
 
 路由变量：（auto）
 
-## tilelang_ops.norm_tl
-
-tilelang_ops.norm_tl
-
-| 档位 | 状态 / 备注 |
-|---|---|
-| triton | candidate BF16/FP32, FP8 per32/per128; no mode |
-| lightop | candidate Explicit LightOp b2f8c9d; preserve r |
-| torch | candidate BF16/FP32, FP8 per32/per128; no mode |
-
-路由变量：（auto）
-
 ## tilelang_ops.expand_swa_index_tl
 
 tilelang_ops.expand_swa_index_tl
@@ -501,15 +987,26 @@ tilelang_ops.expand_swa_index_tl
 
 路由变量：（auto）
 
-## tilelang_ops.fused_norm_rope_hadamard_cast_store_kvcache_tl
+## tilelang_ops.expand_swa_index_remap_tl
 
-tilelang_ops.fused_norm_rope_hadamard_cast_store_kvcache_tl
+tilelang_ops.expand_swa_index_remap_tl
 
 | 档位 | 状态 / 备注 |
 |---|---|
-| triton | candidate Norm via norm_tl provider, torch RoP |
+| triton | candidate CP-aware SWA pivot expansion + rever |
+| torch | candidate CP-aware SWA pivot expansion + rever |
+
+路由变量：（auto）
+
+## tilelang_ops.fused_norm_rope_cast_store_kvcache_tl
+
+tilelang_ops.fused_norm_rope_cast_store_kvcache_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Norm via norm facade, torch RoPE/cas |
 | lightop | candidate Native norm/RoPE and block32/128 FP8 |
-| torch | candidate Norm via norm_tl provider, torch RoP |
+| torch | candidate Norm via norm facade, torch RoPE/cas |
 
 路由变量：（auto）
 
@@ -608,6 +1105,17 @@ tilelang_ops.compress_and_update_state_decode_tl
 |---|---|
 | triton | candidate Torch gather/softmax/scatter on devi |
 | torch | candidate Torch gather/softmax/scatter on devi |
+
+路由变量：（auto）
+
+## tilelang_ops.cp_compress_plan_tl
+
+tilelang_ops.cp_compress_plan_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Device-only compression-group plan i |
+| torch | candidate Device-only compression-group plan i |
 
 路由变量：（auto）
 
@@ -1036,6 +1544,16 @@ tile_kernels.mhc.norm_fn_kernel.mhc_fn_normw_merge_fwd
 
 路由变量：（auto）
 
+## tile_kernels.mhc.norm_fn_kernel.default_n_splits
+
+tile_kernels.mhc.norm_fn_kernel.default_n_splits
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| torch | candidate Returns 1 split for HCU FP32 mHC pre |
+
+路由变量：（auto）
+
 ## tile_kernels.mhc.norm_fn_kernel.mhc_reduce_partials_and_rmsnorm_fwd
 
 tile_kernels.mhc.norm_fn_kernel.mhc_reduce_partials_and_rmsnorm_fwd
@@ -1073,6 +1591,16 @@ flash_mla.fused_norm_rope_attn_rope_cast.permute_wv_proj
 | 档位 | 状态 / 备注 |
 |---|---|
 | torch | candidate Byte-preserving initialization permu |
+
+路由变量：（auto）
+
+## flash_mla.flash_mla_with_kvcache
+
+flash_mla.flash_mla_with_kvcache
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| torch | candidate V4.1 528/288-byte paged caches use T |
 
 路由变量：（auto）
 
@@ -1132,7 +1660,7 @@ deep_ep.EngramBuffer
 
 | 档位 | 状态 / 备注 |
 |---|---|
-| rccl_gpu | candidate GPU tables, eager, byte-exact collec |
+| rccl_gpu | candidate GPU or host tables, eager, byte-exac |
 | rccl_gpu_graph | candidate Explicit graph candidate for GPU tab |
 
 路由变量：（auto）
@@ -1174,8 +1702,8 @@ tilelang_ops.fused_sample_tl
 
 | 档位 | 状态 / 备注 |
 |---|---|
-| triton | candidate Mirrors upstream fused_sample_ref/ra |
-| torch | candidate Mirrors upstream fused_sample_ref/ra |
+| triton | candidate Torch filtering and logprobs, fixed- |
+| torch | candidate Torch filtering and logprobs, fixed- |
 
 路由变量：（auto）
 
@@ -1185,8 +1713,41 @@ tilelang_ops.random_sampling_tl
 
 | 档位 | 状态 / 备注 |
 |---|---|
-| triton | candidate Mirrors upstream fused_sample_ref/ra |
-| torch | candidate Mirrors upstream fused_sample_ref/ra |
+| triton | candidate Fixed-point grouped sampling with Ph |
+| torch | candidate Fixed-point grouped sampling with Ph |
+
+路由变量：（auto）
+
+## tilelang_ops.rejection_sampling_tl
+
+tilelang_ops.rejection_sampling_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Device-only fixed-point rejection sa |
+| torch | candidate Device-only fixed-point rejection sa |
+
+路由变量：（auto）
+
+## tilelang_ops.sampling_config_tl
+
+tilelang_ops.sampling_config_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Host layout config matching upstream |
+| torch | candidate Host layout config matching upstream |
+
+路由变量：（auto）
+
+## tilelang_ops.sampling_debug_config_tl
+
+tilelang_ops.sampling_debug_config_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Test sampling debug config matching  |
+| torch | candidate Test sampling debug config matching  |
 
 路由变量：（auto）
 
@@ -1245,25 +1806,14 @@ tilelang_ops.compute_seqlens_k_zos_tl
 
 路由变量：（auto）
 
-## tilelang_ops.prepare_verification_metadata_tl
+## tilelang_ops.prepare_verification_input_tl
 
-tilelang_ops.prepare_verification_metadata_tl
-
-| 档位 | 状态 / 备注 |
-|---|---|
-| triton | candidate Device-only torch mirror of the upst |
-| torch | candidate Device-only torch mirror of the upst |
-
-路由变量：（auto）
-
-## tilelang_ops.expand_sampling_params_tl
-
-tilelang_ops.expand_sampling_params_tl
+tilelang_ops.prepare_verification_input_tl
 
 | 档位 | 状态 / 备注 |
 |---|---|
-| triton | candidate Device-only torch mirror of the upst |
-| torch | candidate Device-only torch mirror of the upst |
+| triton | candidate Device-only torch mirror of upstream |
+| torch | candidate Device-only torch mirror of upstream |
 
 路由变量：（auto）
 
@@ -1300,14 +1850,14 @@ tilelang_ops.get_accept_result_tl
 
 路由变量：（auto）
 
-## tilelang_ops.finalize_verification_tl
+## tilelang_ops.finalize_sampling_tl
 
-tilelang_ops.finalize_verification_tl
+tilelang_ops.finalize_sampling_tl
 
 | 档位 | 状态 / 备注 |
 |---|---|
-| triton | candidate Device-only torch mirror of the upst |
-| torch | candidate Device-only torch mirror of the upst |
+| triton | candidate Device-only torch mirror of upstream |
+| torch | candidate Device-only torch mirror of upstream |
 
 路由变量：（auto）
 
@@ -1450,14 +2000,14 @@ tilelang_ops.load_state_to_cache_tl
 
 路由变量：（auto）
 
-## tilelang_ops.apply_token_bitmask_by_step_inplace_tl
+## tilelang_ops.apply_token_bitmask_tl
 
-tilelang_ops.apply_token_bitmask_by_step_inplace_tl
+tilelang_ops.apply_token_bitmask_tl
 
 | 档位 | 状态 / 备注 |
 |---|---|
-| triton | candidate Device-only MTP/state/constraint con |
-| torch | candidate Device-only MTP/state/constraint con |
+| triton | candidate Triton token bitmask application + b |
+| torch | candidate Triton token bitmask application + b |
 
 路由变量：（auto）
 
@@ -1516,6 +2066,17 @@ tilelang_ops.rgb_pad_to_patches_tl
 
 路由变量：（auto）
 
+## tilelang_ops.prepare_image_attn_pos_id_tl
+
+tilelang_ops.prepare_image_attn_pos_id_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Device-only ViT global pos-id comput |
+| torch | candidate Device-only ViT global pos-id comput |
+
+路由变量：（auto）
+
 ## tilelang_ops.yoco_cp_boundary_fused_tl
 
 tilelang_ops.yoco_cp_boundary_fused_tl
@@ -1524,6 +2085,94 @@ tilelang_ops.yoco_cp_boundary_fused_tl
 |---|---|
 | triton | candidate Device-only vision/CP metadata contr |
 | torch | candidate Device-only vision/CP metadata contr |
+
+路由变量：（auto）
+
+## tilelang_ops.prepare_cp_prefill_metadata_tl
+
+tilelang_ops.prepare_cp_prefill_metadata_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Device-only CP prefill metadata expa |
+| torch | candidate Device-only CP prefill metadata expa |
+
+路由变量：（auto）
+
+## tilelang_ops.prepare_cp_compressed_metadata_tl
+
+tilelang_ops.prepare_cp_compressed_metadata_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Device-only CP compressed metadata e |
+| torch | candidate Device-only CP compressed metadata e |
+
+路由变量：（auto）
+
+## tilelang_ops.prepare_prefill_ngram_tl
+
+tilelang_ops.prepare_prefill_ngram_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Device-only prefill Engram n-gram wi |
+| torch | candidate Device-only prefill Engram n-gram wi |
+
+路由变量：（auto）
+
+## tilelang_ops.eplb_replicate_gain_tl
+
+tilelang_ops.eplb_replicate_gain_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Device-only EPLB replication gain; n |
+| torch | candidate Device-only EPLB replication gain; n |
+
+路由变量：（auto）
+
+## tilelang_ops.eplb_replicate_apply_tl
+
+tilelang_ops.eplb_replicate_apply_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Device-only EPLB replication apply;  |
+| torch | candidate Device-only EPLB replication apply;  |
+
+路由变量：（auto）
+
+## tilelang_ops.eplb_batch_greedy_score_tl
+
+tilelang_ops.eplb_batch_greedy_score_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Device-only EPLB greedy rank scoring |
+| torch | candidate Device-only EPLB greedy rank scoring |
+
+路由变量：（auto）
+
+## tilelang_ops.eplb_batch_greedy_place_tl
+
+tilelang_ops.eplb_batch_greedy_place_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Device-only EPLB greedy placement; n |
+| torch | candidate Device-only EPLB greedy placement; n |
+
+路由变量：（auto）
+
+## tilelang_ops.update_eplb_step_tl
+
+tilelang_ops.update_eplb_step_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Device-only graph-safe EPLB step sta |
+| torch | candidate Device-only graph-safe EPLB step sta |
 
 路由变量：（auto）
 

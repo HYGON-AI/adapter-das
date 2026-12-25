@@ -1,0 +1,446 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+"""CPU binding contracts for both supported upstream INT8 call sites.
+
+Run with HCU_ADAPTER_HOST=none; vendor/custom-op doubles execute no device math.
+"""
+from types import ModuleType, SimpleNamespace
+
+import pytest
+import torch
+
+from hcu_adapter.infra import registry
+from hcu_adapter.infra import hcu_config
+from hcu_adapter.bridges import vllm as host, vllm_scaled_mm as bridge
+
+
+def test_master_off_keeps_both_official_call_sites(startup, monkeypatch):
+    module, publications = startup
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', ' OFF ')
+    hcu_config._STATE['ops']['vllm_scaled_mm'] = 'lightop'
+    monkeypatch.setattr(bridge, 'import_module', lambda name: {module.__name__: module}[name])
+    assert not bridge.install()
+    assert module.TritonInt8ScaledMMLinearKernel().apply_weights(*range(5)) == 'official'
+    assert module.TritonFP8ScaledMMLinearKernel().apply_scaled_mm(*range(5)) == 'official'
+    assert not publications
+
+
+@pytest.fixture
+def startup(monkeypatch):
+    module = ModuleType('vllm.model_executor.kernels.linear.scaled_mm.triton')
+    exec('''
+def triton_scaled_mm(input, weight, scale_a, scale_b, out_dtype, bias=None):
+    return 'official'
+class TritonFP8ScaledMMLinearKernel:
+    def apply_scaled_mm(self, *args):
+        return triton_scaled_mm(*args)
+class TritonInt8ScaledMMLinearKernel:
+    def apply_weights(self, *args):
+        return triton_scaled_mm(*args)
+''', module.__dict__)
+    def vendor(a, b, scale_a, scale_b, m, n, k, transpose_flag, out_dtype, bias):
+        raise AssertionError('CPU tests must not execute vendor math')
+    monkeypatch.setattr(bridge, 'import_module', lambda name: {
+        module.__name__: module,
+        'lightop.gemm_ops': SimpleNamespace(hipblaslt_w8a8_channelwise_gemm=vendor),
+    }[name])
+    monkeypatch.setattr(host, 'detect_hcu', lambda: host.HcuDetection(True, 'gfx938', 'fixture'))
+    monkeypatch.setattr(hcu_config, '_STATE', {'loaded': True, 'path': None,
+                         'ops': {}, 'overrides': {}, 'hosts': {}})
+    monkeypatch.delenv('HCU_DISABLE_OPS', raising=False)
+    monkeypatch.setattr(registry, '_RECORDS', {})
+    monkeypatch.setattr(registry, '_BOUND', {})
+    publications = []
+    class Op:
+        def register_fake(self, fake):
+            pass
+        def __call__(self, *args):
+            return 'custom-op'
+    def custom_op(*args, **kwargs):
+        publications.append(args[0])
+        return Op()
+    monkeypatch.setattr(torch.library, 'custom_op', custom_op)
+    return module, publications
+
+
+@pytest.mark.parametrize('site', ['v032-direct', 'v033-custom-op'])
+@pytest.mark.parametrize('choice', ['auto', 'lightop'])
+def test_both_supported_int8_sites_keep_official_methods(startup, site, choice):
+    module, publications = startup
+    hcu_config._STATE['ops']['vllm_scaled_mm'] = choice
+    if site == 'v033-custom-op':
+        exec('''
+def _int8_scaled_mm_func(*args):
+    return triton_scaled_mm(*args)
+def apply_weights(self, *args):
+    return _int8_scaled_mm_func(*args)
+TritonInt8ScaledMMLinearKernel.apply_weights = apply_weights
+''', module.__dict__)
+    int8_method = module.TritonInt8ScaledMMLinearKernel.apply_weights
+    fp8_method = module.TritonFP8ScaledMMLinearKernel.apply_scaled_mm
+    assert bridge.install()
+    assert module.TritonInt8ScaledMMLinearKernel.apply_weights is int8_method
+    assert module.TritonFP8ScaledMMLinearKernel.apply_scaled_mm is fp8_method
+    assert module.TritonInt8ScaledMMLinearKernel().apply_weights(*range(5)) == 'custom-op'
+    assert module.TritonFP8ScaledMMLinearKernel().apply_scaled_mm(*range(5)) == 'custom-op'
+    assert bridge.install() is False
+    assert len(publications) == 1
+
+
+@pytest.mark.parametrize('choice', ['auto', 'lightop'])
+def test_unknown_host_site_stays_stock_in_auto_and_refuses_explicit(startup, choice):
+    module, publications = startup
+    hcu_config._STATE['ops']['vllm_scaled_mm'] = choice
+    del module.TritonInt8ScaledMMLinearKernel
+    original = module.triton_scaled_mm
+    if choice == 'auto':
+        assert bridge.install() is False
+    else:
+        with pytest.raises(host.VllmCompatibilityError, match='call site'):
+            bridge.install()
+    assert module.triton_scaled_mm is original
+    assert registry.get('vllm_scaled_mm') is None
+    assert not publications
+
+
+@pytest.mark.parametrize('explicit_stream', [False, True])
+@pytest.mark.parametrize('capturing', [False, True])
+@pytest.mark.parametrize('optimized', [False, True])
+@pytest.mark.parametrize('dtype', [torch.int8, torch.float8_e4m3fn])
+def test_scaled_mm_warmup_and_fallback_use_tensor_device(
+        startup, monkeypatch, capturing, optimized, dtype, explicit_stream):
+    """CPU ownership doubles, with opposite capture states on the two devices."""
+    from contextlib import contextmanager
+    from hcu_adapter.kernels import fp8_scaled_mm_cpp, int8_scaled_mm_cpp, scaled_mm_lightop
+
+    module, _ = startup
+    original_scales = []
+
+    def official(input, weight, scale_a, scale_b, out_dtype, bias=None):
+        original_scales.append((scale_a, scale_b))
+        return 'official'
+
+    module.triton_scaled_mm = official
+    caller, owner = torch.device('cuda:0'), torch.device('cuda:1')
+    state = {'device': caller, 'native_calls': 0}
+
+    @contextmanager
+    def device_context(device):
+        previous = state['device']
+        state['device'] = device
+        try:
+            yield
+        finally:
+            state['device'] = previous
+
+    def native(*args, **kwargs):
+        assert state['device'] == owner
+        state['native_calls'] += 1
+        return 'native'
+
+    def tuned(*args):
+        assert state['device'] == owner
+        return 'optimized' if optimized else None
+
+    class Op:
+        def __init__(self, dispatch):
+            self.dispatch = dispatch
+        def register_fake(self, fake):
+            pass
+        def __call__(self, *args):
+            return self.dispatch(*args)
+
+    monkeypatch.setattr(torch.library, 'custom_op', lambda name, fn, **kw: Op(fn))
+    monkeypatch.setattr(torch.cuda, 'device', device_context)
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda:
+        capturing if state['device'] == owner else not capturing)
+    monkeypatch.setattr(torch.cuda, 'default_stream', lambda device: 0)
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda device: int(explicit_stream))
+    monkeypatch.setattr(scaled_mm_lightop, 'supported', lambda *args: True)
+    monkeypatch.setattr(scaled_mm_lightop, 'scaled_mm', native)
+    monkeypatch.setattr(fp8_scaled_mm_cpp, 'try_scaled_mm', tuned)
+    monkeypatch.setattr(int8_scaled_mm_cpp, 'try_scaled_mm', tuned)
+    assert bridge.install()
+    a = SimpleNamespace(device=owner, dtype=dtype, shape=(7, 1024))
+    b = SimpleNamespace(shape=(1024, 1024), t=lambda: object())
+    sb = torch.arange(2048, dtype=torch.float32).reshape(1024, 2)[:, :1]
+    sa = torch.arange(14, dtype=torch.float32).reshape(7, 2)[:, :1]
+    if dtype == torch.int8:
+        expected = 'optimized' if optimized else 'official'
+    elif capturing:
+        expected = 'official'
+    elif optimized:
+        expected = 'optimized'
+    elif explicit_stream:
+        expected = 'official'
+    else:
+        expected = 'native'
+    for _ in range(2):
+        assert module.triton_scaled_mm(a, b, sa, sb, torch.bfloat16) == expected
+        assert state['device'] == caller
+    assert state['native_calls'] == (2 if expected == 'native' else 0)
+    if expected == 'official':
+        assert len(original_scales) == 2
+        for actual_a, actual_b in original_scales:
+            assert actual_a.is_contiguous() and actual_b.is_contiguous()
+            assert torch.equal(actual_a, sa)
+            assert torch.equal(actual_b, sb)
+
+
+@pytest.mark.parametrize('rows,has_bias,hip_result,capturing,expected', [
+    (1, False, 'hip', False, 'hip'),
+    (48, True, 'hip', True, 'hip'),
+    (49, False, 'hip', False, 'lt'),
+    (16, False, None, False, 'lt'),
+    (16, True, None, False, 'official'),
+    (0, False, 'hip', False, 'lt'),
+    (8, False, None, True, 'lt'),
+    (8, False, 'hip', True, 'hip'),
+])
+def test_native_hip_gemm_admission_keeps_vendor_and_official_fallback(
+        startup, monkeypatch, rows, has_bias, hip_result, capturing, expected):
+    """Use CPU tensors and provider doubles; never launch vendor/device math."""
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+    from hcu_adapter.kernels import int8_hip_gemm_cpp as int8_hip_gemm, int8_scaled_mm_cpp, scaled_mm_lightop
+
+    module, _ = startup
+    class Op:
+        def __init__(self, dispatch):
+            self.dispatch = dispatch
+        def register_fake(self, fake):
+            pass
+        def __call__(self, *args):
+            return self.dispatch(*args)
+    monkeypatch.setattr(torch.library, 'custom_op', lambda name, fn, **kw: Op(fn))
+    monkeypatch.setattr(torch.cuda, 'device', lambda _: nullcontext())
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: capturing)
+    monkeypatch.setattr(scaled_mm_lightop, 'supported', lambda *args: True)
+    hip = Mock(return_value=hip_result)
+    lt = Mock(return_value='lt')
+    warmup = Mock(return_value=True)
+    monkeypatch.setattr(int8_hip_gemm, 'try_hip_scaled_mm', hip)
+    monkeypatch.setattr(int8_hip_gemm, 'warmup', warmup)
+    monkeypatch.setattr(int8_scaled_mm_cpp, 'try_scaled_mm', lt)
+    assert bridge.install()
+    a = torch.zeros((rows, 256), dtype=torch.int8)
+    b = torch.zeros((256, 512), dtype=torch.int8)
+    bias = torch.zeros(512, dtype=torch.bfloat16) if has_bias else None
+    result = module.triton_scaled_mm(a, b, torch.ones(1), torch.ones(1), torch.bfloat16, bias)
+    assert result == expected
+    admitted = 1 <= rows <= 48
+    assert hip.call_count == int(admitted)
+    warmup.assert_not_called()
+    assert lt.call_count == int(not has_bias and (not admitted or hip_result is None))
+    if admitted:
+        assert hip.call_args.kwargs['bias'] is bias
+        if lt.called:
+            assert lt.call_args.args[2] is hip.call_args.args[2]
+            assert lt.call_args.args[3] is hip.call_args.args[3]
+
+
+def test_direct_hip_cold_capture_checks_the_input_device(monkeypatch):
+    from contextlib import contextmanager
+    from hcu_adapter.kernels import int8_hip_gemm_cpp as hip
+
+    owner = torch.device('cuda:1')
+    current = torch.device('cuda:0')
+    checked = []
+
+    @contextmanager
+    def use_device(device):
+        nonlocal current
+        previous, current = current, device
+        try:
+            yield
+        finally:
+            current = previous
+
+    class DeviceTensor(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+        @property
+        def device(self):
+            return owner
+
+    def tensor(shape, dtype):
+        return torch.empty(shape, dtype=dtype).as_subclass(DeviceTensor)
+
+    args = (tensor((4, 512), torch.int8), tensor((512, 512), torch.int8),
+            tensor(4, torch.float32), tensor(512, torch.float32))
+    monkeypatch.delenv('HCU_INT8_HIP_GEMM', raising=False)
+    monkeypatch.setattr(hip, '_device_supported', lambda _: True)
+    monkeypatch.setattr(hip, '_LIB_CACHE', None)
+    monkeypatch.setattr(hip, '_BUILD_FAILED', False)
+    monkeypatch.setattr(hip, '_cache_dir', lambda: pytest.fail('cold load during capture'))
+    monkeypatch.setattr(torch.cuda, 'device', use_device)
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing',
+                        lambda: checked.append(current) or current == owner)
+    assert hip.try_hip_scaled_mm(*args) is None
+    assert checked == [owner]
+    assert current == torch.device('cuda:0')
+
+
+@pytest.fixture
+def cold_hip(monkeypatch, tmp_path):
+    from hcu_adapter.kernels import int8_hip_gemm_cpp as hip
+
+    monkeypatch.delenv('HCU_INT8_HIP_GEMM', raising=False)
+    monkeypatch.setattr(hip, '_LIB_CACHE', None)
+    monkeypatch.setattr(hip, '_BUILD_FAILED', False)
+    monkeypatch.setattr(hip, '_cache_dir', lambda: tmp_path)
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
+    return hip
+
+
+@pytest.mark.parametrize('query_error', [False, True])
+def test_hip_cold_capture_precedes_source_access(cold_hip, monkeypatch, query_error):
+    from unittest.mock import Mock
+
+    def capturing():
+        if query_error:
+            raise RuntimeError('capture query failed')
+        return True
+
+    source = Mock()
+    source.is_file.return_value = True
+    source.read_bytes.return_value = b'source'
+    monkeypatch.setattr(cold_hip, '_HIP_SOURCE_PATH', source)
+    monkeypatch.setattr(cold_hip, '_find_hipcc', lambda: None)
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', capturing)
+    if query_error:
+        with pytest.raises(RuntimeError, match='capture query failed'):
+            cold_hip.warmup()
+    else:
+        assert not cold_hip.warmup()
+    assert not source.mock_calls
+    assert not cold_hip._BUILD_FAILED
+
+
+@pytest.mark.parametrize('has_entry', [False, True])
+def test_hip_compiler_only_warmup_checks_cached_entry_point(
+        cold_hip, monkeypatch, tmp_path, has_entry):
+    import hashlib
+    from unittest.mock import Mock
+
+    digest = hashlib.sha256(cold_hip._HIP_SOURCE_PATH.read_bytes()).hexdigest()[:16]
+    (tmp_path / f'int8_hip_gemm_{digest}.so').touch()
+    library = SimpleNamespace(hcu_int8_hip_run=Mock()) if has_entry else object()
+    monkeypatch.setattr(cold_hip.ctypes, 'CDLL', lambda path: library)
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing',
+                        Mock(side_effect=RuntimeError('no GPU')))
+    assert cold_hip.warmup() is has_entry
+    assert cold_hip._BUILD_FAILED is not has_entry
+    assert cold_hip._LIB_CACHE is (library if has_entry else None)
+
+
+def test_hip_cold_inaccessible_cache(cold_hip, monkeypatch, tmp_path):
+    # An unsearchable directory can deny both opening the lock and cleanup.
+    class InaccessiblePath(type(tmp_path)):
+        def open(self, *args, **kwargs):
+            raise PermissionError('cache inaccessible')
+
+        def unlink(self, **kwargs):
+            raise PermissionError('cache inaccessible')
+
+    monkeypatch.setattr(cold_hip, '_cache_dir', lambda: InaccessiblePath(tmp_path))
+    assert not cold_hip.warmup()
+    assert cold_hip._BUILD_FAILED and cold_hip._LIB_CACHE is None
+
+
+def test_hip_cold_missing_home_is_a_cached_miss(monkeypatch):
+    from unittest.mock import Mock
+    from hcu_adapter.kernels import int8_hip_gemm_cpp as hip
+
+    monkeypatch.delenv('HCU_INT8_HIP_GEMM', raising=False)
+    monkeypatch.delenv('HCU_INT8_HIP_CACHE_DIR', raising=False)
+    monkeypatch.setattr(hip, '_LIB_CACHE', None)
+    monkeypatch.setattr(hip, '_BUILD_FAILED', False)
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
+    home = Mock(side_effect=RuntimeError('Could not determine home directory.'))
+    monkeypatch.setattr(hip.Path, 'home', home)
+    assert not hip.warmup() and not hip.warmup()
+    assert hip._BUILD_FAILED and hip._LIB_CACHE is None
+    home.assert_called_once_with()
+
+
+@pytest.mark.parametrize('which', [
+    'rows', 'columns', 'both', 'negative', 'single_row', 'single_column', 'single_k', 'scalar',
+])
+def test_int8_biased_cold_fallback_uses_logical_scales(startup, monkeypatch, which):
+    from contextlib import nullcontext
+    from hcu_adapter.kernels import int8_hip_gemm_cpp as hip, scaled_mm_lightop
+
+    module, _ = startup
+    capturing = False
+    calls = []
+
+    def op(name, fn, **kwargs):
+        fn.register_fake = lambda fake: None
+        return fn
+
+    def compute(a, b, sa, sb, dtype, bias):
+        return ((a.float() @ b.float()) * sa.view(-1, 1) * sb.view(1, -1) + bias).to(dtype)
+
+    def native(a, weight, sa, sb, bias):
+        calls.append('hip')
+        if torch.cuda.is_current_stream_capturing() or min(weight.shape) < 512:
+            return None
+        return compute(a, weight.t(), sa, sb, torch.bfloat16, bias)
+
+    def original(input, weight, scale_a, scale_b, out_dtype, bias=None):
+        calls.append('triton')
+        assert input.stride() == (input.shape[1], 1)
+        assert weight.stride() == (1, weight.shape[0])
+        # Triton reads physical elements at unit stride from each scale pointer.
+        def dense(scale):
+            assert not scale.is_neg()
+            return scale.as_strided((scale.numel(),), (1,))
+        return compute(input, weight, dense(scale_a), dense(scale_b), out_dtype, bias)
+
+    module.triton_scaled_mm = original
+    monkeypatch.setattr(torch.cuda, 'device', lambda _: nullcontext())
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: capturing)
+    monkeypatch.setattr(scaled_mm_lightop, 'supported', lambda *a: True)
+    monkeypatch.setattr(hip, 'try_hip_scaled_mm', native)
+    monkeypatch.setattr(torch.library, 'custom_op', op)
+    assert bridge.install()
+    a = torch.ones(2, 512, dtype=torch.int8)
+    b = torch.ones(512, 512, dtype=torch.int8).t()
+    bias = torch.zeros(512, dtype=torch.bfloat16)
+    sa = torch.tensor([[1., 99.], [2., 99.]])[:, :1]
+    sb = torch.tensor([[1., 99.], [3., 99.]]).repeat(256, 1)[:, :1]
+    if which == 'single_row':
+        a = a[0].as_strided((1, 512), (0, 1))
+        assert a.is_contiguous() and a.stride(0) == 0
+        sa = sa[:1]
+    elif which == 'single_column':
+        b[:, 1].fill_(2)
+        b = b[:, 1].as_strided((512, 1), (1, 0))
+        sb, bias = sb[:1], bias[:1]
+    elif which == 'single_k':
+        a = a[0, :2].as_strided((2, 1), (1, 0))
+        b = b[:, 0].as_strided((1, 512), (0, 1))
+    elif which == 'scalar':
+        a = a.as_strided((1, 1), (0, 0))
+        b = b.as_strided((1, 1), (0, 0))
+        sa, sb, bias = sa[:1], sb[:1], bias[:1]
+    elif which == 'rows':
+        sb = sb.contiguous()
+    elif which == 'columns':
+        sa = sa.contiguous()
+    elif which == 'negative':
+        sa = torch._neg_view(sa.contiguous())
+        sb = torch._neg_view(sb)
+    expected = compute(a, b, sa, sb, torch.bfloat16, bias)
+    for capturing in (True, False):
+        actual = module.triton_scaled_mm(a, b, sa, sb, torch.bfloat16, bias)
+        assert torch.equal(actual, expected), (actual[:2, :2], expected[:2, :2])
+    expected_calls = ['hip', 'triton', 'hip']
+    if min(b.shape) < 512:
+        expected_calls.append('triton')
+    assert calls == expected_calls

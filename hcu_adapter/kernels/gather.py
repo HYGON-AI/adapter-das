@@ -17,8 +17,10 @@ def gather(x, index, out, *, backend):
         raise TypeError("The upstream gather factory operates on int8 byte views")
     if index.ndim != 1 or index.dtype not in (torch.int32, torch.int64):
         raise TypeError("Expected one-dimensional int32/int64 indices")
-    if not index.is_contiguous() or not out.is_contiguous() or x.stride(1) != 1:
-        raise ValueError("Expected dense rows, contiguous indices and output")
+    if not out.is_contiguous() or x.stride(1) != 1:
+        raise ValueError("Expected dense rows and contiguous output")
+    if not index.is_contiguous():
+        index = index.contiguous()
     if not out.numel():
         return
     if backend == "triton":

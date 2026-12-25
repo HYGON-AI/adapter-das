@@ -11,13 +11,14 @@ import sys
 import types
 
 from . import hcu_env
-from hcu_adapter import registry
+from hcu_adapter.infra import registry
 
 _MODULES = {
     "": ("set_num_sms", "get_num_sms", "set_pdl", "use_deterministic_algorithms", "set_token_alignment"),
     "config": (),
     "utils": ("dtype_to_str",),
     "quant": ("per_token_cast", "per_token_cast_and_cast_back", "batched_transpose_weight_sf",
+              "norm_forward", "norm_forward_and_per_token_cast",
               "swiglu_forward", "swiglu_forward_and_per_token_cast"),
     "transform": ("apply_rotary",),
     "torch": ("cast", "cast_back"),
@@ -31,7 +32,7 @@ _MODULES = {
     "mhc.pre_split_mixes_kernel": ("mhc_pre_split_mixes_fwd",),
     "mhc.sinkhorn_kernel": ("mhc_sinkhorn_fwd",),
     "mhc.post_kernel": ("mhc_post_fwd",),
-    "mhc.norm_fn_kernel": ("mhc_fn_normw_merge_fwd", "mhc_reduce_partials_and_rmsnorm_fwd"),
+    "mhc.norm_fn_kernel": ("mhc_fn_normw_merge_fwd", "mhc_reduce_partials_and_rmsnorm_fwd", "default_n_splits"),
     "mhc.pre_big_fuse_kernel": ("mhc_pre_big_fuse_fwd",),
 }
 _installed = False
@@ -57,11 +58,6 @@ def install():
     if _installed:
         return
     native = hcu_env.lightop_ops_enabled()
-    if native:
-        from lightop.version import git_hash
-
-        if git_hash != 'b2f8c9d':
-            raise RuntimeError('HCU_LIGHTOP_OPS requires the explicitly qualified LightOp b2f8c9d build')
     if any(name == "tile_kernels" or name.startswith("tile_kernels.") for name in sys.modules):
         raise RuntimeError("Install the HCU tile_kernels surface before importing the vendor package")
     for suffix, symbols in _MODULES.items():
@@ -77,13 +73,13 @@ def install():
             parent, _, child = name.rpartition(".")
             setattr(sys.modules[parent], child, module)
     sys.modules["tile_kernels.config"].is_ascend = _is_ascend
-    from hcu_adapter.kernels.engram_init_emu import fused_weight, make_offsets
+    from hcu_adapter.kernels.engram_init import fused_weight, make_offsets
     from hcu_adapter.kernels.engram_runtime_emu import engram_gate_fwd, engram_hash
     from hcu_adapter.kernels import mhc_emu as mhc_providers
     from hcu_adapter.kernels.quant_emu import per_token_cast
     if native:
         from hcu_adapter.kernels.quant_lightop import per_token_cast
-    from hcu_adapter.kernels.weight_scale_emu import batched_transpose_weight_sf
+    from hcu_adapter.kernels.weight_scale import batched_transpose_weight_sf
 
     for suffix, symbol, provider in (
         ("engram", "fused_weight", fused_weight),
@@ -91,21 +87,34 @@ def install():
     ):
         op = "tile_kernels." + suffix + "." + symbol
         setattr(sys.modules["tile_kernels." + suffix], symbol, provider)
-        registry.register(op, "hcu_adapter.kernels.engram_init_emu." + symbol, op, "seam")
+        registry.register(op, "hcu_adapter.kernels.engram_init." + symbol, op, "seam")
     for symbol, provider in (("engram_gate_fwd", engram_gate_fwd), ("engram_hash", engram_hash)):
         op = "tile_kernels.engram." + symbol
         setattr(sys.modules["tile_kernels.engram"], symbol, provider)
         registry.register(op, "hcu_adapter.kernels.engram_runtime_emu." + symbol, op, "seam")
     sys.modules["tile_kernels.quant"].batched_transpose_weight_sf = batched_transpose_weight_sf
     registry.register("tile_kernels.quant.batched_transpose_weight_sf",
-                      "hcu_adapter.kernels.weight_scale_emu.batched_transpose_weight_sf",
+                      "hcu_adapter.kernels.weight_scale.batched_transpose_weight_sf",
                       "tile_kernels.quant.batched_transpose_weight_sf", "seam")
     sys.modules["tile_kernels.quant"].per_token_cast = per_token_cast
     registry.register("tile_kernels.quant.per_token_cast", per_token_cast.__module__ + '.per_token_cast',
                       "tile_kernels.quant.per_token_cast", "seam")
+    from hcu_adapter.ops import selector
+    norm_forward = selector.provider("tile_kernels.quant.norm_forward", "triton")
+    norm_forward_and_per_token_cast = selector.provider("tile_kernels.quant.norm_forward_and_per_token_cast", "triton")
     from hcu_adapter.kernels.quant_emu import per_token_cast_and_cast_back, swiglu_forward, swiglu_forward_and_per_token_cast
     if native:
         from hcu_adapter.kernels.swiglu_lightop import swiglu_forward, swiglu_forward_and_per_token_cast
+
+    sys.modules["tile_kernels.quant"].norm_forward = norm_forward
+    registry.register("tile_kernels.quant.norm_forward",
+                      norm_forward.__module__ + ".norm_forward",
+                      "tile_kernels.quant.norm_forward", "seam")
+
+    sys.modules["tile_kernels.quant"].norm_forward_and_per_token_cast = norm_forward_and_per_token_cast
+    registry.register("tile_kernels.quant.norm_forward_and_per_token_cast",
+                      norm_forward_and_per_token_cast.__module__ + ".norm_forward_and_per_token_cast",
+                      "tile_kernels.quant.norm_forward_and_per_token_cast", "seam")
 
     sys.modules["tile_kernels.quant"].swiglu_forward = swiglu_forward
     registry.register("tile_kernels.quant.swiglu_forward", swiglu_forward.__module__ + '.swiglu_forward',
@@ -160,7 +169,7 @@ def install():
         "mhc.pre_split_mixes_kernel": ("mhc_pre_split_mixes_fwd",),
         "mhc.sinkhorn_kernel": ("mhc_sinkhorn_fwd",),
         "mhc.post_kernel": ("mhc_post_fwd",),
-        "mhc.norm_fn_kernel": ("mhc_fn_normw_merge_fwd", "mhc_reduce_partials_and_rmsnorm_fwd"),
+        "mhc.norm_fn_kernel": ("mhc_fn_normw_merge_fwd", "mhc_reduce_partials_and_rmsnorm_fwd", "default_n_splits"),
         "mhc.pre_big_fuse_kernel": ("mhc_pre_big_fuse_fwd",),
     }
     for suffix, symbols in mhc_symbols.items():

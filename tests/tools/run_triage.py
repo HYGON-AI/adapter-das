@@ -93,7 +93,7 @@ def stage_env():
                    getattr(m, "__version__", getattr(m, "__file__", "?")))
         except Exception as e:
             record("env", lib, "INFO", f"not importable ({e!r:.60})")
-    from hcu_adapter import kill_switch
+    from hcu_adapter.infra import kill_switch
 
     off = sorted(kill_switch.disabled_ops())
     record("env", "kill-switches", "INFO",
@@ -340,6 +340,9 @@ def main():
         ap.error(f"invalid stage(s) {bad}; choose from env,ops,layers,e2e,all")
     if a.url:
         os.environ["HCU_TRIAGE_URL"] = a.url
+    # The probes and pytest children are plain scripts: nothing in their
+    # command line names a host, so the triage names the one it exercises.
+    os.environ.setdefault("HCU_ADAPTER_HOST", "sglang")
 
     t0 = time.time()
     if "env" in stages:

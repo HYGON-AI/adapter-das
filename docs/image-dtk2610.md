@@ -29,9 +29,11 @@
   → 主 wheel **必须 `--no-deps` 装**；代码运行时只认 `import sgl_kernel`
   （实测 v0.5.22 全树 import 面）→ 我们的影子包按模块名截击，dist 名无关紧要但见 §4 接线点。
 - **发版物五件（双 dist 解耦，governance §7.4）**：影子内核 wheel（dist `sgl-kernel`，版本
-  `0.4.9+hcu.1`=配对上游内核线，只装 `sgl_kernel/`）+ 适配层 wheel（dist `hcu-adapter`，版本
+  基线 `0.4.9+hcu.1`=配对上游内核线，native 构建打成 `0.4.9+dtk<DTK>.torch<TORCH>.<时间>.g<commit>`，
+  只装 `sgl_kernel/` + `native_ops*.so`）+ 适配层 wheel（dist `hcu-adapter`，版本基线
   `0.5.22+hcu.1` 自有独立线，装 `hcu_adapter/`+`sitecustomize`+vllm entry-points，依赖
-  `sgl-kernel==0.4.9+hcu.<时间>.g<commit>` 构建期同戳互锁；`packaging/build.sh` 一次出两张）→ 官方 sglang wheel
+  `sgl-kernel==0.4.9+dtk<DTK>.torch<TORCH>.<时间>.g<commit>` 构建期互锁；`packaging/build.sh`
+  一次出两张）→ 官方 sglang wheel
   （`--no-deps`）→ 插件 wheel（`--no-deps`）→ 环境级钉版。升级先卸旧单 wheel 版 sgl-kernel
   （entry-points 已迁 hcu-adapter，残留会双注册/消失）。
 
@@ -84,7 +86,7 @@ torchvision 0.26.0 / triton 3.6.0（2026-11-05 实测，均随栈迁移，勿 pi
 第一批：**服务框架与调度**
 
 ```bash
-pip install "aiohttp" "fastapi" "uvicorn>=0.51" "uvloop" "watchfiles" \
+pip install "aiohttp" "fastapi" "uvicorn>=0.51" "sglang-router" "uvloop" "watchfiles" \
   "pyzmq>=25.1.2" "orjson" "msgspec" "setproctitle" "psutil" \
   "prometheus-client>=0.20.0" "packaging"
 ```
@@ -205,11 +207,12 @@ RUN HCU_ADAPTER_HOST=none python3 -c "import tvm_ffi"
 ## 5. 安装后自检（pip 态五条，源码态四条见 bootstrap.md §7）
 
 ```bash
-# ① sitecustomize 生效（解释器启动即接管）
-python -c "import sys,os; assert os.environ.get('HCU_ADAPTER_HOST') is not None or True; \
-  import sgl_kernel; print('shadow at', sgl_kernel.__file__)"
-#    预期 路径含 site-packages/sgl_kernel/，且进程日志出现
-#    "HCU adapter bootstrap: host=..."（bootstrap.py:177）
+# ① sitecustomize 生效：只有以宿主身份启动才接管（启动命令是线索）。
+#    裸 python -c / pip 不装桥、不打日志、不加载 torch，不能再用来看 bootstrap 行。
+python -m sglang.launch_server --help >/dev/null 2>/tmp/lzg_boot.log; \
+  grep -m1 "HCU adapter bootstrap" /tmp/lzg_boot.log
+#    预期 "HCU adapter bootstrap: host=sglang source=argv"（infra/bootstrap.py install()）
+python -c "import sgl_kernel; print('shadow at', sgl_kernel.__file__)"   # 预期只有 shadow 路径一行
 
 # ② 双 dist 各就各位（影子内核 + 适配层两张都在、同名 dist 只此一份、路径是我们打包的）
 pip show sgl-kernel   | grep -E "^(Version|Location)"    # 预期 0.4.9+hcu.1
@@ -240,6 +243,11 @@ SGLANG_PLUGINS=none SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1 \
 | ③ | `['smg-servicer', 'smg-zmq', 'hcu']`（前两个来自第五批 smg-grpc-servicer 依赖，无害） |
 | ④ | `True True` |
 | ⑤ | 纯 adapter 格（SGLANG_PLUGINS=none）：端口 115 s 开放（JIT 热后二次启动）；`/generate` input_ids 返回 `GEN_OK [205, 145, 125, 213]`，EXIT=0 |
+
+**【2026-11-30 追记】① 的形态已变**：bootstrap 改为只认启动线索，"已安装 sglang"不再推导
+宿主（上表 ① 的 `source=availability` 回执随之消失）。① 现用 `python -m
+sglang.launch_server --help` 看回执 `host=sglang source=argv`；裸 `python -c`、`pip list`
+不再输出任何 adapter 行。
 
 **【实测已知问题】叠加态（不设 SGLANG_PLUGINS，plugin=hcu 自动装载）launch_server 首请求炸**：
 plugin 的 `mem_cache.common._req_radix_key` REPLACE hook 按 fork 语义调
@@ -290,3 +298,113 @@ given`。L1.5 叠加格（Engine worker 路径）三轮全绿未触发该调用�
   `--cuda-graph-max-bs-decode` 全名**，两态混跑不踩坑。
 - bootstrap.md 在 26.10 全量转正前继续作为源码态手册并存，转正时标注"旧基底
   （26041 止）"。
+
+## 8. MiniMax-H3-Image 的原生 diffusion 平台候选
+
+本节给出 gfx936/DTK26.10 的最终部署配方、支持范围与性能摘要。
+验收基线：社区 `5792cf6e5e11`、plugin `fa36983`；adapter 卸载对照为
+`e63727e`，attention 对照为 `553b28f`。环境为 Python3.12、Torch2.11、
+Triton3.6 DTK、DTK flash_attn2.8.4；两仓按各自安装说明接入同一解释器。
+
+### 平台与支持范围
+
+- adapter 使用公开 OOT 平台 `hcu`，保留真实 HIP 架构、设备和内存信息，
+  复用原生非 NVML/CUDA 语义；plugin 通过独立 diffusion registry 加载。
+- 当前 AITER wheel 缺少 `ENABLE_CK`，不得补造能力；HCU OOT 不安装
+  CUDA-only VAE 优化。`HCU_PLATFORM_SEMANTICS=hip` 会停用该 OOT 准入，
+  回到官方探测，但不代表上述依赖缺口已修复。
+- 单张 64 GiB、2048×2048、6 步、quality=exact 的文生图及参考图编辑通过。
+  TE/DiT 保持 BF16，VAE 保留原生 FP32 编码/BF16 解码与有限值检查。
+- 该环境初始化曾触发 MKL 原生异常，已验证配方固定三个 CPU 线程池为 1。
+  单 worker RSS 采样峰值约150 GiB，不是最低主机内存需求。
+
+### 2026-11-15 单卡 attention 显式优化
+
+先将 HIP/CUDA 可见设备设为同一张物理卡；`MODEL_PATH` 指向模型根目录，
+`GPU_DEVICE_SYSFS` 指向该卡的实际 sysfs device 目录。NUMA 编号按 PCI
+连接读取，不照搬验证机的节点号。沿用本文前述依赖与安装环境：
+
+```bash
+export HCU_ADAPTER_HOST=sglang SGLANG_PLUGINS=hcu_diffusion
+export SGLANG_DIFFUSION_PLATFORM_OVERRIDE=hcu HCU_AITER_AR=0
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+NUMA_NODE=$(cat "$GPU_DEVICE_SYSFS/numa_node")
+HCU_FA_IMPL=vendor python3 -m sglang.cli.main serve \
+  --model-path "$MODEL_PATH" --backend sglang \
+  --num-gpus 1 --tp-size 1 --ulysses-degree 1 --ring-degree 1 \
+  --encoder-parallel auto --numa-node "$NUMA_NODE" \
+  --component-paths.text_encoder "$MODEL_PATH/text_encoder" \
+  --component-attention-backends.text_encoder torch_sdpa \
+  --component-attention-backends.transformer fa \
+  --component-residency transformer=snapshot-offload,text_encoder=snapshot-offload,video_vae=component-offload \
+  --minimax-h3-adaln-online true --warmup-mode off
+```
+
+TE/DiT 保留 CPU 权重快照以减少回写，VAE 按组件卸载。服务就绪前通过公开
+接口各预热一次完整六步文生图与编辑；health=200 只表示初始化完成。
+常规服务保留默认 conditioning cache，公平性能对照另加
+`--disable-conditioning-cache`；性能日志用 `SGLANG_PERF_LOG_DIR` 写入任务目录。
+
+vendor 仅在该配方显式选择；`auto` 仍为 Triton。新进程改为
+`HCU_FA_IMPL=triton` 或设置 `HCU_DISABLE_OPS=vendor_fa` 可回退，后者优先。
+算子支持范围与接口约定见 [非分页 FA 桥](dense-flashattention.md)。
+
+### 性能与验收摘要
+
+以下是两轮独立对照：同卡、同模型、固定种子和编辑原图，各完整预热后各测
+三次，统一关闭跨请求编码缓存。冷准备与 profiler 请求排除，仅比较同轮结果。
+
+| 对照轮次 | 配置 | 文生图中位数 | 编辑中位数 |
+|---|---|---:|---:|
+| 卸载 | 三组件 component-offload | 20.451秒 | 60.140秒 |
+| 卸载 | TE/DiT snapshot-offload | 19.290秒 | 58.826秒 |
+| 卸载 | 快照卸载加实际 GPU NUMA 绑定 | 18.808秒 | 58.500秒 |
+| attention | 上述配置，Triton | 18.849秒 | 58.507秒 |
+| attention | 上述配置，DTK FA2 非分页 | 12.307秒 | 25.735秒 |
+
+卸载加 NUMA 的延迟降幅为8.0%/2.7%；attention 换路为34.7%/56.0%。
+实际 trace 确认命中 DTK BF16 FA2；CPU 同步含 GPU 等待，不能重复计为搬运收益。
+各 provider 内三次 seed42 文生图分别一致；跨 provider 不逐像素一致，seed52
+壶形/壶盖有可见变化，不能保证同 seed 复现旧图。固定原图编辑差异与原路径
+自身重复波动接近；红改蓝的语义核验通过，不据此宣称完整画质基准通过。
+
+CPU 接口、原生设备数值、变输入 Graph 与实际六步 t2i/edit 分别验收；
+两卡原生 TP/RCCL 另有通过记录。社区源码指纹保持不变。未覆盖其他架构、
+多参考图、并发或整模型 Graph；非分页验证不解除 vendor 分页缺口。
+详细命令、原始请求/图片、哈希与逐轮结果保留在部署目录的
+`artifacts/minimax-h3-image-20261114`、`artifacts/minimax-h3-image-single64-20261114`、
+`artifacts/minimax-h3-image-perf-20261114`、`artifacts/minimax-h3-image-attention-20261115`。
+
+## 9. SGLang Diffusion 的 gfx936 FP32 数值原语
+
+扩散 worker 在初始化 HCU OOT 平台时接入 `hcu_adapter.bridges.sglang_diffusion_numerics`。
+进程内可见的 HIP 设备均为 `gfx936` 时才发布绑定。遇到其他架构或混合架构时，
+启动日志会列出检测到的架构和跳过的数值原语。兼容 SGLang v0.5.22
+的 `sglang.kernels.numerics`，以及 DAS 的 `diffusion.common.numerics` 布局。
+启动时同步已加载的 SGLang 模块中指向原函数的引用。
+
+根据 BMZ v2.1 §3.7、§3.8、§3.10 和 §3.11，`mul_rn_f32` 通过
+`v_mul_f32` 保持 FP32 乘法独立舍入，`rsqrt_approx_f32` 使用
+`v_rsq_f32` 并对次正规输入做幂次缩放。精确除法由 `tl.div_rn`
+请求 DTK 降低为 `v_div_scale_f32`、`v_div_fmas_f32`、
+`v_div_fixup_f32` 等原生指令。编译器负责指令依赖和寄存器分配。
+DAS `275064cc8c` 的 HIP scaled-residual 路径提供了独立舍入的对照。
+
+在 DTK 26.10 的 gfx936 上检查了生成的汇编。乘加分开，乘法和除法与
+FP32 参考逐位一致，倒平方根相对 FP64 参考舍入到 FP32 的最大误差为 1 ULP。
+两个 SGLang VAE residual kernel 的 FP16/BF16 对照通过。完整 T2VA
+生成和其他设备架构的内核执行仍待验证。
+
+## 10. MiniMax H3 DiT 上游 QK Norm + RoPE
+
+SGLang v0.5.22 `baa9befa` 的 diffusion QK Norm + RoPE 在 gfx936 上
+遇到 DTK hipcc 的 HIP 向量解构和 shuffle 掩码编译差异。JIT 输入
+staging 对该源码改用 `float2.x/y`、宽度为 32 的 HIP shuffle，
+并使用 `kDLGPU` 作为 DLPack 设备判据。生成的输入和编译产物使用
+独立缓存，原始社区源码可直接复用。配套 plugin 将能力探测限定在
+gfx936 H3 Attention 的构造期间，编译不可用时仍走分离路径。
+
+DTK 26.10、Torch 2.13.0、单卡 gfx936 的 BF16 head128/rotary96
+原位及 out-of-place 算子均已运行。四组 packed QKV 对比现有
+RMSNorm + partial RoPE 逐位一致，V 保持原值。原位算子通过两次
+变输入和位置的 Graph replay。

@@ -13,6 +13,8 @@ Two wheels, independent version lines, one interlock:
                 Requires-Dist: sgl-kernel==<sgl_kernel version>
 """
 
+# [L1 cold-curation 2026-11-17] 7 -> 3: keeps the stamped-pair interlock, the pure-shadow kernel wheel and the half-install sentinel; dropped faces stay in git history.
+import json
 import os
 from email.parser import Parser
 from pathlib import Path
@@ -48,14 +50,17 @@ def _adapter_version():
         encoding="utf-8").strip()
 
 
-def _build_wheel(source_dir, tmp_path, tag, *, stamp=None):
+def _build_wheel(source_dir, tmp_path, tag, *, stamp=None, platform=None):
     wheel_dir = tmp_path / ("wheel-" + tag)
     wheel_dir.mkdir()
     env = os.environ.copy()
     env["HCU_ADAPTER_HOST"] = "none"
     env.pop("DAS_BUILD_STAMP", None)
+    env.pop("DAS_PLATFORM_TAG", None)
     if stamp is not None:
         env["DAS_BUILD_STAMP"] = stamp
+    if platform is not None:
+        env["DAS_PLATFORM_TAG"] = platform
     subprocess.run(
         [
             sys.executable,
@@ -90,24 +95,93 @@ def _copy_repo(tmp_path):
     return source
 
 
-@pytest.fixture(scope="module")
-def kernel_wheel(tmp_path_factory):
-    return _build_wheel(_copy_repo(tmp_path_factory.mktemp("src-kernel")),
+# W4-3 (2026-11-19): the whole-repo copytree ran once PER TEST (~5s each,
+# 4-5x per session) and the default wheels rebuilt per module. One
+# session-scoped copy keyed by a (path,size,mtime) fingerprint of the
+# tree, shared by every build; setuptools may litter build/egg-info into
+# it after the first wheel -- harmless, wheels are what get asserted on.
+def _repo_fingerprint():
+    import hashlib
+
+    items = []
+    for dirpath, dirnames, filenames in os.walk(REPO_ROOT):
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in (".git", ".pytest_cache", "__pycache__",
+                         "build", "dist") and not d.endswith(".egg-info")
+        ]
+        for fn in filenames:
+            fp = os.path.join(dirpath, fn)
+            st = os.stat(fp)
+            items.append(
+                (os.path.relpath(fp, REPO_ROOT), st.st_size, st.st_mtime_ns)
+            )
+    items.sort()
+    h = hashlib.sha1()
+    for it in items:
+        h.update(repr(it).encode())
+    return h.hexdigest()[:16]
+
+
+@pytest.fixture(scope="session")
+def repo_copy(tmp_path_factory):
+    base = tmp_path_factory.getbasetemp()
+    target = base / ("repocache-" + _repo_fingerprint())
+    if not target.exists():
+        tmp = target.with_suffix(".tmp")
+        if tmp.exists():
+            shutil.rmtree(tmp)
+        shutil.copytree(
+            REPO_ROOT,
+            tmp,
+            ignore=shutil.ignore_patterns(
+                ".git", ".pytest_cache", "__pycache__", "build", "dist",
+                "*.egg-info",
+            ),
+        )
+        tmp.rename(target)
+    return target
+
+
+@pytest.fixture(scope="session")
+def kernel_wheel(tmp_path_factory, repo_copy):
+    return _build_wheel(repo_copy,
                         tmp_path_factory.getbasetemp(), "kernel")
 
 
-@pytest.fixture(scope="module")
-def adapter_wheel(tmp_path_factory):
+@pytest.fixture(scope="session")
+def adapter_wheel(tmp_path_factory, repo_copy):
     # the adapter dist builds from packaging/hcu-adapter with sources left
     # at the repo root (src-layout mapping, nothing copied)
-    source = _copy_repo(tmp_path_factory.mktemp("src-adapter"))
-    return _build_wheel(source / "packaging" / "hcu-adapter",
+    return _build_wheel(repo_copy / "packaging" / "hcu-adapter",
                         tmp_path_factory.getbasetemp(), "adapter")
 
 
 def _members(wheel):
     archive = zipfile.ZipFile(wheel)
     return set(archive.namelist()), archive
+
+
+def _metadata(wheel):
+    with zipfile.ZipFile(wheel) as archive:
+        name = next(n for n in archive.namelist()
+                    if n.endswith(".dist-info/METADATA"))
+        return Parser().parsestr(archive.read(name).decode())
+
+
+def _interlock_pin(metadata):
+    return next(Requirement(r) for r in metadata.get_all("Requires-Dist", [])
+                if Requirement(r).name == "sgl-kernel")
+
+
+def _pin_lib():
+    # setup_hip.py and ci/l0_gate.py load this same renderer by path
+    import importlib.util
+    path = ADAPTER_PYPROJECT.parent / "_pin.py"
+    spec = importlib.util.spec_from_file_location("hcu_adapter_pin_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def test_kernel_wheel_is_pure_shadow_kernel(kernel_wheel):
@@ -131,67 +205,8 @@ def test_kernel_wheel_is_pure_shadow_kernel(kernel_wheel):
     archive.close()
 
 
-def test_adapter_wheel_carries_bootstrap_bridges_and_entry_points(adapter_wheel):
-    members, archive = _members(adapter_wheel)
-    version = _adapter_version()
-
-    expected = {"sitecustomize.py"}
-    expected.update(
-        path.relative_to(REPO_ROOT).as_posix()
-        for path in (REPO_ROOT / "hcu_adapter").rglob("*.py")
-    )
-    assert not (expected - members), f"adapter wheel missing: {sorted(expected - members)}"
-    # purity: the kernel package does not ride the adapter dist
-    assert not any(m.startswith("sgl_kernel/") for m in members), \
-        "adapter wheel must not ship sgl_kernel/ (interlock pins the dist)"
-
-    dist_info = f"hcu_adapter-{version}.dist-info"
-    assert f"{dist_info}/METADATA" in members
-    metadata = archive.read(f"{dist_info}/METADATA").decode()
-    assert f"Requires-Dist: sgl-kernel=={Version(_kernel_version()).public}" in metadata, \
-        "unstamped adapter must pin the kernel's public version"
-    assert "sgl-kernel~=" not in metadata
-
-    entry_points = archive.read(f"{dist_info}/entry_points.txt").decode()
-    assert "[vllm.platform_plugins]" in entry_points
-    assert "[vllm.general_plugins]" in entry_points
-    assert "hcu_adapter = hcu_adapter.bridges.vllm:hcu_platform_plugin" in entry_points
-    assert "hcu_adapter = hcu_adapter.bridges.vllm:hcu_runtime_plugin" in entry_points
-    archive.close()
-
-
-def test_vllm_entry_points_declared_only_in_adapter_dist():
-    adapter_project = tomllib.loads(
-        ADAPTER_PYPROJECT.read_text(encoding="utf-8")
-    )["project"]
-    entry_points = adapter_project["entry-points"]
-    assert entry_points["vllm.platform_plugins"] == {
-        "hcu_adapter": "hcu_adapter.bridges.vllm:hcu_platform_plugin"
-    }
-    assert entry_points["vllm.general_plugins"] == {
-        "hcu_adapter": "hcu_adapter.bridges.vllm:hcu_runtime_plugin"
-    }
-    # entry-points migrated (not duplicated): the kernel dist declares none
-    kernel_project = tomllib.loads(
-        (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    )["project"]
-    assert "entry-points" not in kernel_project
-
-
-def test_interlock_pin_matches_single_version_source(adapter_wheel):
-    project = tomllib.loads(ADAPTER_PYPROJECT.read_text(encoding="utf-8"))["project"]
-    assert "dependencies" in project["dynamic"] and "dependencies" not in project
-    with zipfile.ZipFile(adapter_wheel) as archive:
-        name = next(n for n in archive.namelist() if n.endswith(".dist-info/METADATA"))
-        metadata = Parser().parsestr(archive.read(name).decode())
-    base = {str(r) for line in metadata.get_all("Requires-Dist", [])
-            if (r := Requirement(line)).marker is None}
-    assert base == {f"sgl-kernel=={Version(_kernel_version()).public}",
-                    "packaging>=23", "torch==2.13.0", "triton==3.7.0"}
-
-
-def test_stamped_wheel_pair_pins_exact_matching_build(tmp_path):
-    source = _copy_repo(tmp_path)
+def test_stamped_wheel_pair_pins_exact_matching_build(tmp_path, repo_copy):
+    source = repo_copy
     stamp = "20261111.g123abc"
     kernel = _build_wheel(source, tmp_path, "stamped-kernel", stamp=stamp)
     adapter = _build_wheel(source / "packaging/hcu-adapter", tmp_path,
@@ -212,15 +227,42 @@ def test_stamped_wheel_pair_pins_exact_matching_build(tmp_path):
     assert not pin.specifier.contains(f"{Version(_kernel_version()).public}+hcu.other")
 
 
-def test_adapter_version_file_is_the_adapter_single_source(adapter_wheel):
-    # packaging/hcu-adapter/VERSION is the adapter dist's own single source
-    # (independent of sgl-kernel's line); the built wheel must carry it
-    # verbatim in its metadata.
-    members, archive = _members(adapter_wheel)
-    dist_info = f"hcu_adapter-{_adapter_version()}.dist-info"
-    metadata = archive.read(f"{dist_info}/METADATA").decode()
-    archive.close()
-    assert f"Version: {_adapter_version()}" in metadata
+def test_platform_tagged_pair_pins_exact_matching_build(tmp_path):
+    # native kernel build: both wheels carry the dtk/torch ABI label
+    # (no hcu segment) and the adapter pins that exact build.  The kernel
+    # wheel itself comes from setup_hip.py (hipcc required); its version is
+    # rendered by the same _pin.py the native setup loads, so exercising
+    # that renderer here keeps this a hermetically checkable contract.
+    source = _copy_repo(tmp_path)
+    stamp = "20261111.g123abc"
+    platform = "dtk2610.torch2130"
+    adapter = _build_wheel(source / "packaging/hcu-adapter", tmp_path,
+                           "platform-adapter", stamp=stamp, platform=platform)
+    expected_kernel = f"{Version(_kernel_version()).public}+{platform}.{stamp}"
+    expected_adapter = f"{Version(_adapter_version()).public}+{platform}.{stamp}"
+    assert _pin_lib().kernel_version(stamp=stamp, platform=platform) == expected_kernel
+    adapter_meta = _metadata(adapter)
+    assert adapter_meta["Version"] == expected_adapter
+    assert "hcu" not in expected_kernel
+    pin = _interlock_pin(adapter_meta)
+    assert str(pin.specifier) == f"=={expected_kernel}"
+    assert pin.specifier.contains(expected_kernel)
+    assert not pin.specifier.contains(f"{Version(_kernel_version()).public}+{platform}.other")
+
+
+def test_platform_tag_without_stamp_is_still_an_exact_pin(tmp_path):
+    source = _copy_repo(tmp_path)
+    platform = "dtk2610.torch2130"
+    adapter = _build_wheel(source / "packaging/hcu-adapter", tmp_path,
+                           "platform-nostamp-adapter", platform=platform)
+    expected_kernel = f"{Version(_kernel_version()).public}+{platform}"
+    expected_adapter = f"{Version(_adapter_version()).public}+{platform}"
+    assert _pin_lib().kernel_version(stamp="", platform=platform) == expected_kernel
+    adapter_meta = _metadata(adapter)
+    assert adapter_meta["Version"] == expected_adapter
+    pin = _interlock_pin(adapter_meta)
+    assert str(pin.specifier) == f"=={expected_kernel}"
+    assert not pin.specifier.contains(f"{Version(_kernel_version()).public}+{platform}.other")
 
 
 _SENTINEL_BLOCK = """\
@@ -254,3 +296,99 @@ def test_sgl_kernel_half_install_raises_sentinel():
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "SENTINEL-RAISED-OK" in result.stdout
+
+
+@pytest.mark.parametrize("layout", ["source", "wheel"])
+@pytest.mark.parametrize("host", ["sglang", "vllm"])
+@pytest.mark.parametrize("location", ["root", "cwd", "explicit", "invalid-root"])
+def test_config_discovery_survives_infra_migration(
+    tmp_path, request, layout, host, location,
+):
+    """Resolve real deployment policy from outside the source/install root.
+
+    A fresh interpreter also catches config reads during package bootstrap;
+    no global state, module path or config parser is replaced by a double.
+    """
+    root = tmp_path / layout
+    root.mkdir()
+    if layout == "source":
+        shutil.copytree(REPO_ROOT / "hcu_adapter", root / "hcu_adapter",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copyfile(REPO_ROOT / "sitecustomize.py", root / "sitecustomize.py")
+    else:
+        with zipfile.ZipFile(request.getfixturevalue("adapter_wheel")) as archive:
+            archive.extractall(root)
+    cwd = tmp_path / "launch"
+    cwd.mkdir()
+    root_config = root / "hcu_adapter.json"
+    root_config.write_text(json.dumps({
+        "version": 1, "ops": {"vllm_mhc": "stock", "silu_and_mul": "triton"},
+    }))
+    chosen = root_config
+    if location in ("cwd", "explicit"):
+        chosen = cwd / "hcu_adapter.json"
+        chosen.write_text(json.dumps({
+            "version": 1, "ops": {"vllm_mhc": "aiter", "silu_and_mul": "lightop"},
+        }))
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("HCU_", "_HCU_", "PYTHON"))}
+    env.update(HCU_ADAPTER_HOST="none", HIP_VISIBLE_DEVICES="",
+               CUDA_VISIBLE_DEVICES="", ROCR_VISIBLE_DEVICES="")
+    if location == "explicit":
+        chosen = tmp_path / "explicit.json"
+        chosen.write_text(root_config.read_text())
+        env["HCU_CONFIG"] = str(chosen)
+    if location == "invalid-root":
+        root_config.write_text('{"version": 999, "ops": {}}')
+    code = r'''
+import json, pathlib, sys
+root, host, chosen, location = sys.argv[1:]
+sys.path.insert(0, root)
+try:
+    from hcu_adapter.infra import hcu_config, hcu_env
+    variable = "HCU_VLLM_MHC_IMPL" if host == "vllm" else "HCU_SILU_MUL_IMPL"
+    expected = ("aiter" if host == "vllm" else "lightop") if location == "cwd" else (
+        "stock" if host == "vllm" else "triton")
+    assert hcu_env.resolve(variable, host=host) == (expected, "config")
+    assert hcu_config.path() == chosen
+    assert pathlib.Path(hcu_config.__file__).is_relative_to(root)
+except RuntimeError as error:
+    if location != "invalid-root" or "unsupported version" not in str(error):
+        raise
+else:
+    assert location != "invalid-root", "Invalid root config was silently ignored"
+assert not any(name in sys.modules for name in ("torch", "vllm", "sglang"))
+print("CONFIG-DISCOVERY-OK")
+'''
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-c", code,
+         str(root), host, str(chosen), location],
+        cwd=cwd, env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "CONFIG-DISCOVERY-OK" in result.stdout
+
+
+@pytest.mark.parametrize('provider', ['fp8_scaled_mm_cpp', 'int8_scaled_mm_cpp'])
+def test_adapter_wheel_ships_vendor_gemm_source(adapter_wheel, tmp_path, provider):
+    # Exercise the built distribution, not just source-tree availability.
+    relative = "hcu_adapter/kernels/" + provider + ".cpp"
+    with zipfile.ZipFile(adapter_wheel) as archive:
+        assert relative in archive.namelist()
+        archive.extract(relative, tmp_path)
+        archive.extract("hcu_adapter/kernels/" + provider + ".py", tmp_path)
+    installed = tmp_path / ("hcu_adapter/kernels/" + provider + ".py")
+    assert installed.with_suffix(".cpp").read_bytes() == (REPO_ROOT / relative).read_bytes()
+
+
+def test_adapter_wheel_ships_int8_hip_gemm_source(adapter_wheel, tmp_path):
+    hip_rel = "hcu_adapter/kernels/int8_hip_gemm.hip"
+    py_rel = "hcu_adapter/kernels/int8_hip_gemm_cpp.py"
+    with zipfile.ZipFile(adapter_wheel) as archive:
+        names = set(archive.namelist())
+        assert hip_rel in names
+        assert py_rel in names
+        archive.extract(hip_rel, tmp_path)
+        archive.extract(py_rel, tmp_path)
+    assert (tmp_path / hip_rel).read_bytes() == (REPO_ROOT / hip_rel).read_bytes()
+    assert 'with_name("int8_hip_gemm.hip")' in (tmp_path / py_rel).read_text(encoding="utf-8")

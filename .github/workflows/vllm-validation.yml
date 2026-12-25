@@ -1,0 +1,254 @@
+name: vLLM validation
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        type: string
+        required: true
+      ref:
+        type: string
+        required: true
+      suite:
+        type: string
+        required: true
+      nightly:
+        type: boolean
+        default: false
+      wheel-artifact:
+        type: string
+        default: ''
+      wheel-digest:
+        type: string
+        default: ''
+      wheel-dir:
+        type: string
+        default: ''
+      source-tree:
+        type: string
+        default: ''
+      source-commit:
+        type: string
+        default: ''
+      l0-commit:
+        type: string
+        default: ''
+      models:
+        type: string
+        default: 'q25-05b q3-32b q3-30b-a3b'
+      pip-index-url:
+        type: string
+        default: ''
+      pip-trusted-host:
+        type: string
+        default: ''
+    outputs:
+      summary:
+        value: ${{ jobs.validate.outputs.summary }}
+      models:
+        value: ${{ jobs.validate.outputs.models }}
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: vLLM ${{ inputs.suite == 'models' && 'L2 e2e models' || inputs.suite == 'upstream' && 'L1.5 upstream gate' || inputs.suite }}
+    runs-on: ${{ (inputs.suite == 'models' || inputs.suite == 'vllm-comm' || inputs.suite == 'parallel') && 'hygon-bw1100-4card' || 'hygon-bw1100-1card' }}
+    timeout-minutes: 240
+    container:
+      image: ${{ inputs.image }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      HCU_ADAPTER_HOST: none
+      HIP_VISIBLE_DEVICES: ${{ (inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
+      CUDA_VISIBLE_DEVICES: ${{ (inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
+      PIP_INDEX_URL: ${{ inputs.pip-index-url || vars.PIP_INDEX_URL }}
+      PIP_TRUSTED_HOST: ${{ inputs.pip-trusted-host || vars.PIP_TRUSTED_HOST }}
+    outputs:
+      summary: ${{ steps.summary.outputs.summary }}
+      models: ${{ steps.summary.outputs.models }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source-commit || inputs.ref }}
+          persist-credentials: false
+          # 由 pr-hcu-test.yml（pull_request_target）调用时会检出 fork PR 的 merge 提交；
+          # 来自 nightly 等非 PR 上下文时该输入不起作用
+          allow-unsafe-pr-checkout: true
+      - name: Validate suite and reserved device
+        env:
+          SUITE: ${{ inputs.suite }}
+        run: |
+          case "$SUITE" in
+            upstream|models|parallel|vllm-comm|vllm-readiness|vllm-observe|vllm-numerics) ;;
+            *) exit 2 ;;
+          esac
+          python3 -m tools.hcu_ci_preflight --devices "$HIP_VISIBLE_DEVICES"
+      - name: Download the nightly build
+        if: inputs.nightly && inputs.wheel-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.wheel-artifact }}
+          path: .vllm-wheels
+      - name: Install this checkout's paired wheels
+        env:
+          NIGHTLY: ${{ inputs.nightly && '1' || '0' }}
+          WHEEL_ARTIFACT: ${{ inputs.wheel-artifact }}
+          WHEEL_DIGEST: ${{ inputs.wheel-digest }}
+          WHEEL_DIR: ${{ inputs.wheel-dir }}
+          SOURCE_TREE: ${{ inputs.source-tree }}
+          SUITE: ${{ inputs.suite }}
+          SOURCE_COMMIT: ${{ inputs.source-commit }}
+          L0_COMMIT: ${{ inputs.l0-commit }}
+        run: |
+          set -euo pipefail
+          if [[ "$NIGHTLY" == 1 ]]; then
+            [[ -n "$WHEEL_ARTIFACT" && -n "$WHEEL_DIGEST" && "$SOURCE_COMMIT" == "$GITHUB_SHA" ]] || exit 1
+            WHEEL_DIR=.vllm-wheels
+          fi
+          if [[ "$SUITE" == vllm-* || -n "$WHEEL_DIR$SOURCE_TREE$SOURCE_COMMIT$L0_COMMIT" ]]; then
+            [[ "$L0_COMMIT" == "$SOURCE_COMMIT" ]] || { echo "L0/build commit mismatch"; exit 1; }
+            [[ -n "$WHEEL_DIR" && -n "$SOURCE_TREE" && -n "$SOURCE_COMMIT" ]] || exit 1
+            [[ "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)" == "$SOURCE_COMMIT" ]] || exit 1
+          fi
+          bash ci/vllm_validation_install.sh "$WHEEL_DIR" "$SOURCE_TREE" "$WHEEL_DIGEST"
+      - name: Recheck reserved devices and create a fresh result directory
+        id: prepare
+        if: startsWith(inputs.suite, 'vllm-') || inputs.suite == 'parallel'
+        env:
+          SUITE: ${{ inputs.suite }}
+        run: |
+          dir="$SUITE"
+          if [[ "$SUITE" == parallel ]]; then dir=vllm-parallel; fi
+          HCU_GPU_IDS="$HIP_VISIBLE_DEVICES" OUTPUT_DIR="$PWD/results/$dir" bash ci/vllm_extended.sh "$SUITE" --prepare
+      - name: Run optional vLLM validation on the installed build
+        id: extended
+        if: startsWith(inputs.suite, 'vllm-')
+        continue-on-error: ${{ inputs.nightly }}
+        env:
+          SUITE: ${{ inputs.suite }}
+          HCU_VLLM_MODEL_ID: ${{ vars.HCU_VLLM_MODEL_ID }}
+          HCU_VLLM_BASELINE: ${{ vars.HCU_VLLM_BASELINE }}
+          HCU_VLLM_GSM8K_JSONL: ${{ vars.HCU_VLLM_GSM8K_JSONL }}
+        run: |
+          HCU_GPU_IDS="$HIP_VISIBLE_DEVICES" OUTPUT_DIR="$PWD/results/$SUITE" bash ci/vllm_extended.sh "$SUITE" --run-prepared
+      - name: Isolate upstream evidence for this attempt
+        id: upstream_results
+        if: always() && inputs.suite == 'upstream'
+        run: |
+          root=$(mktemp -d "$RUNNER_TEMP/vllm-evidence.XXXXXXXX")
+          echo "UPSTREAM_ROOT=$root" >> "$GITHUB_ENV"
+      - name: Checkout pinned upstream tests
+        id: upstream_checkout
+        if: inputs.suite == 'upstream'
+        env:
+          UPSTREAM_URL: https://github.com/vllm-project/vllm.git
+          UPSTREAM_SHA: 4ba787ec9959e566d3b587a796dff07673324da5
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          # A partial clone can also lose its connection during lazy blob checkout.
+          for attempt in 1 2 3; do
+            tree=$(mktemp -d "$RUNNER_TEMP/vllm-l15.XXXXXXXX")
+            git init -q "$tree"
+            git -C "$tree" remote add origin "$UPSTREAM_URL"
+            git -C "$tree" config http.version HTTP/1.1
+            git -C "$tree" sparse-checkout init --cone
+            git -C "$tree" sparse-checkout set tests
+            if timeout 300 git -C "$tree" fetch --no-tags --depth=1 --filter=blob:none origin "$UPSTREAM_SHA" &&
+               timeout 300 git -C "$tree" checkout --detach "$UPSTREAM_SHA"; then
+              echo "tree=$tree" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::warning::vLLM upstream checkout attempt $attempt failed"
+            if (( attempt < 3 )); then sleep 15; fi
+          done
+          echo "::error::Cannot check out vLLM $UPSTREAM_SHA"
+          exit 1
+      - name: Install upstream test-only dependencies
+        id: upstream_deps
+        if: inputs.suite == 'upstream'
+        run: python3 -m pip install --no-deps tblib
+      - name: vLLM L1.5 upstream selection
+        id: upstream_gate
+        if: inputs.suite == 'upstream'
+        env:
+          UPSTREAM_TREE: ${{ steps.upstream_checkout.outputs.tree }}
+        run: python3 -m tools.vllm_upstream_gate --up-tree "$UPSTREAM_TREE" --out "${UPSTREAM_ROOT:?}/vllm-l15"
+      - name: vLLM L2 real server suite
+        if: inputs.suite == 'models'
+        env:
+          MODEL_IDS: ${{ inputs.models }}
+        run: |
+          read -r -a models <<< "$MODEL_IDS"
+          [ "${#models[@]}" -gt 0 ]
+          python3 -m tools.vllm_model_suite --devices 0 --out results/vllm-l2 "${models[@]}"
+      - name: vLLM two-device model suite
+        id: parallel
+        if: inputs.suite == 'parallel'
+        continue-on-error: ${{ inputs.nightly }}
+        env:
+          VLLM_PLUGINS: hcu_adapter
+        run: |
+          python3 -m tools.vllm_model_suite --devices "$HIP_VISIBLE_DEVICES" \
+            --manifest tests/manifests/vllm_parallel_models.json --out results/vllm-parallel
+      - name: Summarize validation
+        id: summary
+        if: always()
+        env:
+          SUITE: ${{ inputs.suite }}
+          OUTCOME: ${{ inputs.suite == 'parallel' && steps.parallel.outcome || steps.extended.outcome }}
+          UPSTREAM_CHECKOUT: ${{ steps.upstream_checkout.outcome }}
+          UPSTREAM_DEPS: ${{ steps.upstream_deps.outcome }}
+          UPSTREAM_GATE: ${{ steps.upstream_gate.outcome }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          from pathlib import Path
+          suite = os.environ['SUITE']
+          dirs = {'models': 'vllm-l2', 'upstream': 'vllm-l15', 'parallel': 'vllm-parallel'}
+          root = os.environ.get('UPSTREAM_ROOT') if suite == 'upstream' else 'results'
+          path = Path(root) / dirs.get(suite, suite) / 'summary.json' if root else None
+          gate = os.environ.get('UPSTREAM_GATE')
+          if suite == 'upstream' and (gate == 'skipped' or not root):
+              stage = 'setup'
+              if os.environ['UPSTREAM_CHECKOUT'] == 'failure':
+                  stage = 'upstream-checkout'
+              elif os.environ['UPSTREAM_DEPS'] == 'failure':
+                  stage = 'upstream-dependencies'
+              value = {'verdict': 'FAIL', 'items': {stage: 'FAIL'}}
+          elif suite == 'upstream' and gate == 'cancelled':
+              value = json.loads(path.read_text()) if path.is_file() else {'items': {}}
+              value.update(verdict='FAIL', interrupted=True)
+          else:
+              value = json.loads(path.read_text()) if path.is_file() else {'verdict': 'FAIL', 'items': {'execution': 'FAIL'}}
+              if suite == 'upstream' and gate != 'success':
+                  value['verdict'] = 'FAIL'
+          if suite == 'parallel':
+              from ci.vllm_parallel_report import validate
+              value = validate(value)
+          if suite == 'vllm-numerics':
+              from ci.vllm_numerics_report import complete
+              if not complete(value):
+                  value = {'verdict': 'FAIL', 'items': {'incomplete-report': 'FAIL'}}
+          if suite == 'parallel' or suite.startswith('vllm-'):
+              if os.environ['OUTCOME'] != 'success' or not value.get('items'):
+                  value['verdict'] = 'FAIL'
+                  if 'FAIL' not in value.get('items', {}).values():
+                      value.setdefault('items', {})['execution'] = 'FAIL'
+          if path and (suite in ('upstream', 'parallel') or suite.startswith('vllm-')):
+              path.parent.mkdir(parents=True, exist_ok=True)
+              (path.parent / 'workflow-summary.json').write_text(json.dumps(value) + '\n')
+          print('summary=' + json.dumps(value, separators=(',', ':')))
+          print('models=' + json.dumps(value.get('models', {}), separators=(',', ':')))
+          PY
+      - name: Upload validation evidence
+        if: always() && (inputs.suite != 'upstream' || steps.upstream_results.outcome == 'success')
+        uses: actions/upload-artifact@v4
+        with:
+          name: vllm-${{ inputs.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ inputs.suite != 'upstream' && 'results/vllm-*/' || env.UPSTREAM_ROOT }}
+          if-no-files-found: warn
+          retention-days: 7

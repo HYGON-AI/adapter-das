@@ -8,7 +8,7 @@ import sys
 import types
 
 from . import hcu_env
-from hcu_adapter import registry
+from hcu_adapter.infra import registry
 from hcu_adapter.ops import selector
 
 _DEEP_GEMM_RUNTIME = (
@@ -40,7 +40,7 @@ def install(grouped_gemm_backend="torch"):
     import deep_gemm
     import flash_mla
 
-    from hcu_adapter.kernels.weight_scale_emu import transform_sf_into_required_layout
+    from hcu_adapter.kernels.weight_scale import transform_sf_into_required_layout
     from hcu_adapter.kernels.mhc_emu import tf32_hc_prenorm_gemm
     from hcu_adapter.kernels.gemm import cublaslt_gemm_nt
 
@@ -56,7 +56,7 @@ def install(grouped_gemm_backend="torch"):
         raise RuntimeError("An existing DeepGEMM scale-layout provider is already installed")
     deep_gemm.transform_sf_into_required_layout = transform_sf_into_required_layout
     registry.register("deep_gemm.transform_sf_into_required_layout",
-                      "hcu_adapter.kernels.weight_scale_emu.transform_sf_into_required_layout",
+                      "hcu_adapter.kernels.weight_scale.transform_sf_into_required_layout",
                       "deep_gemm.transform_sf_into_required_layout", "seam")
     hc_gemm = getattr(deep_gemm, "tf32_hc_prenorm_gemm", None)
     if hc_gemm is not None and hc_gemm is not tf32_hc_prenorm_gemm:
@@ -107,7 +107,7 @@ def install(grouped_gemm_backend="torch"):
             name: _missing("flash_mla.fused_norm_rope_attn_rope_cast." + name)
             for name in ("prefill", "decode", "permute_q_b_proj", "permute_wv_proj")
         })
-    from hcu_adapter.kernels.mla_layout_emu import permute_q_b_proj, permute_wv_proj
+    from hcu_adapter.kernels.mla_layout import permute_q_b_proj, permute_wv_proj
 
     for name, provider in (("permute_q_b_proj", permute_q_b_proj),
                            ("permute_wv_proj", permute_wv_proj)):
@@ -116,7 +116,7 @@ def install(grouped_gemm_backend="torch"):
         if current is not None and current is not provider and not getattr(current, "_hcu_unimplemented", False):
             raise RuntimeError("An existing FlashMLA projection provider is already installed: " + name)
         setattr(flash_mla.fused_norm_rope_attn_rope_cast, name, provider)
-        registry.register(op, "hcu_adapter.kernels.mla_layout_emu." + name, op, "seam")
+        registry.register(op, "hcu_adapter.kernels.mla_layout." + name, op, "seam")
     try:
         importlib.import_module("flash_attn.cute.interface")
     except ModuleNotFoundError as error:
@@ -156,13 +156,6 @@ def install(grouped_gemm_backend="torch"):
 
     from hcu_adapter.kernels.mla_attention_emu import fused_decode
     if hcu_env.native_flashmla_enabled():
-        from lightop.version import git_hash as lightop_commit
-        from flash_mla.version import git_hash as flash_commit
-        import flash_mla.cuda as native_mla
-
-        if (lightop_commit != 'b2f8c9d' or flash_commit != '1287a01'
-                or not hasattr(native_mla, 'sparse_prefill_fwd_fp32')):
-            raise RuntimeError('Native FlashMLA requires the pinned LightOp and optional FP32 API')
         from hcu_adapter.kernels.mla_attention_dtk import fused_prefill, fused_decode
 
     fused = flash_mla.fused_norm_rope_attn_rope_cast
@@ -173,5 +166,20 @@ def install(grouped_gemm_backend="torch"):
         setattr(fused, name, provider)
         op = "flash_mla.fused_norm_rope_attn_rope_cast." + name
         registry.register(op, provider.__module__ + '.fused_' + name, op, "seam")
+    current_decode = getattr(flash_mla, "flash_mla_with_kvcache", None)
+    if current_decode is not None and not getattr(current_decode, "_hcu_v41_decode", False):
+        from hcu_adapter.kernels.mla_v41_decode_emu import wrap_flash_mla_with_kvcache
+
+        wrapped = wrap_flash_mla_with_kvcache(current_decode)
+        flash_mla.flash_mla_with_kvcache = wrapped
+        interface = sys.modules.get("flash_mla.flash_mla_interface")
+        if interface is not None:
+            interface.flash_mla_with_kvcache = wrapped
+        backend = sys.modules.get("deepinfer.model_executor.layers.attention_backend")
+        if backend is not None and getattr(backend, "flash_mla_with_kvcache", None) is current_decode:
+            backend.flash_mla_with_kvcache = wrapped
+        registry.register("flash_mla.flash_mla_with_kvcache",
+                          "hcu_adapter.kernels.mla_v41_decode_emu.wrap_flash_mla_with_kvcache",
+                          "flash_mla.flash_mla_with_kvcache", "seam")
     registry.register("vendors.import_surface", "hcu_adapter.bridges._deepinfer.vendor_imports.install",
                       "flash_mla/deep_gemm/flash_attn hard imports", "seam")

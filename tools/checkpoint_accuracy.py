@@ -55,7 +55,7 @@ def cases(tokenizer):
     ]
 
 
-def compare_top20(reference, observed):
+def compare_top20(reference, observed, *, include_tv=False):
     """Compare the same 20 token categories plus all remaining mass.
 
     This is a coarsened distribution, not a full-vocabulary divergence.
@@ -89,7 +89,7 @@ def compare_top20(reference, observed):
     midpoint = (p + q) / 2
     jsd = .5 * (torch.special.xlogy(p, p / midpoint).nan_to_num(0).sum(-1)
                 + torch.special.xlogy(q, q / midpoint).nan_to_num(0).sum(-1))
-    return {
+    metrics = {
         "max_top20_logprob_error": (scores - selected).abs().max().item(),
         "max_top20_tail_jsd": jsd.max().clamp_min(0).item(),
         "max_top20_tail_mass_error": (p[:, -1] - q[:, -1]).abs().max().item(),
@@ -97,6 +97,9 @@ def compare_top20(reference, observed):
             reference.double().topk(20, dim=-1).values.exp().sum(-1) - ref_head.sum(-1)
         ).clamp_min(0).max().item(),
     }
+    if include_tv:
+        metrics["max_top20_tail_tv"] = (0.5 * (p - q).abs().sum(-1)).max().item()
+    return metrics
 
 
 def validate_cases(batches):

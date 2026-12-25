@@ -58,16 +58,20 @@ NVIDIA CUDA）上有的行为，HCU 上补齐到一致（影子库/
 
 ## 安装
 
-双 dist（governance §7.4）：`sgl-kernel` 纯影子内核 + `hcu-adapter` 适配层
-（sitecustomize + 桥 + vllm entry-points），版本线各自独立、`==` 互锁
-（构建期由 `DAS_BUILD_STAMP=<时间>.g<commit>` 渲染出 `+hcu.<时间>.g<commit>`
-同时写入两包版本，adapter 精确依赖同戳内核，无需上传后处理），
-`sgl_kernel/__init__` 哨兵防半装（只装内核不装适配层 → import 期响亮报错）。
-构建戳、互锁、`--no-stamp`、安装组合与排障见 [docs/build.md](docs/build.md)。
+双 dist（governance §7.4）：`sgl-kernel` native 影子内核（setup_hip.py 编译，
+缺 native 时回退 triton/torch 档）+ `hcu-adapter` 适配层（sitecustomize + 桥 +
+vllm entry-points），版本线各自独立、`==` 互锁（构建期把同一个
+`DAS_PLATFORM_TAG=dtk<DTK>.torch<TORCH>` 与 `DAS_BUILD_STAMP=<时间>.g<commit>[.<host><版本>]`
+渲染成 `+dtk<DTK>.torch<TORCH>.<时间>.g<commit>[.<host><版本>]` 写入两包版本，adapter 精确依赖
+同标签内核，无需上传后处理），`sgl_kernel/__init__` 哨兵防半装（只装内核不装
+适配层 → import 期响亮报错）。构建标签、互锁、`--no-stamp`、安装组合与排障见
+[docs/build.md](docs/build.md)。
 
 ```bash
-# wheel 态（部署）：packaging/build.sh 一次出两张 wheel 到 dist/
-# 不带时间/commit 戳构建：packaging/build.sh --no-stamp
+# wheel 态（部署，需 DTK 容器 + HIP torch）：一次出两张 wheel 到 dist/
+# 编译架构沿用镜像自带的 AMDGPU_TARGETS 全部目标（要收窄再覆盖）；
+# 不带时间/commit 戳加 --no-stamp
+bash packaging/build.sh
 pip install --no-deps dist/sgl_kernel-*.whl dist/hcu_adapter-*.whl   # 两张都装，顺序无关
 
 # 源码态（开发）
@@ -75,6 +79,16 @@ pip install -e .                       # sgl-kernel（影子内核）
 pip install -e packaging/hcu-adapter   # hcu-adapter（适配层）
 # 之后正常安装/运行 sglang（不要安装官方 sgl-kernel wheel，避免同名冲突）
 ```
+
+> **性能提示（务必装 native wheel）**：`pip install -e .` / 纯 python wheel 是
+> **无 native .so** 的影子包——cpp 档永久缺席，对应算子回落 sglang 运行期
+> ninja JIT（冷容器逐变体 hipcc 编译，单实例 ~1 分钟、整包 20 分钟级，
+> 调试/单测/启动推理全都会卡在首次编译）。部署与性能验证一律用
+> `bash packaging/build.sh` 产出的 native 双 wheel；容器内快速验证可用
+> `AMDGPU_TARGETS=gfx936 python setup_hip.py build_ext --inplace`
+> 就地构建 `sgl_kernel/native_ops*.so`（`torch._C._dispatch_has_kernel(
+> "sgl_kernel::silu_and_mul")` 变 True 即生效）。已覆盖的 AOT 算子清单见
+> `setup_hip.py` 文件头。
 
 > **升级提示**（entry-points 迁移动作，vllm plugin 注册归属变化）：vllm
 > entry-points 已从 sgl-kernel 迁至 hcu-adapter。已部署环境升级到双 dist 版
@@ -107,8 +121,8 @@ kv cache io 的 triton·torch 实现，API 逐字对齐官方 sgl-kernel）见
 
 | 组件 | 作用 |
 |---|---|
-| `sitecustomize.py` | PYTHONPATH 自动加载的三行入口；只调用 `hcu_adapter.bootstrap.install()`，不承载探测、桥实现或数值逻辑 |
-| `hcu_adapter/bootstrap.py` | 宿主分发器：按 `HCU_ADAPTER_HOST`、启动参数、已加载模块和可用包确定 `sglang` / `vllm` / `none`，先装 common，再只装所选宿主桥 |
+| `sitecustomize.py` | PYTHONPATH 自动加载的三行入口；只调用 `hcu_adapter.infra.bootstrap.install()`，不承载探测、桥实现或数值逻辑 |
+| `hcu_adapter/infra/bootstrap.py` | 宿主分发器：按 `HCU_ADAPTER_HOST`、父进程继承、启动命令（`-m` 模块名、console 名）和已加载模块确定 `sglang` / `vllm` / `none`，先装 common，再只装所选宿主桥；没有启动线索的进程（裸 `python`、`pip`、`pytest`、自写脚本）不装桥、不打日志、不加载 torch |
 | `hcu_adapter/bridges/` | 宿主专属 glue：`sglang.py` 保持既有桥顺序，`vllm.py` 集中 vLLM `_custom_ops` ABI 绑定，`common.py` 只放跨框架启动守卫；官方已有的行为不在这里重复实现 |
 | `sgl_kernel/` | 同名影子包 = `sglang.kernels` 的 AOT 默认内核路径：elementwise / layernorm / rope / moe / kv cache io / fp8·int8 GEMM / flash_mla emu，API 逐字对齐官方 sgl-kernel |
 | `hcu_adapter/` | 元路径影子库：`aiter` 真包（DTK vendor wheel）优先 + 缺口填空（`fused_clamp_act_mul` 等）、`flashinfer` / `flash_attn` 桩——import 成功、未实现调用响亮报错；另含 `hcu_env` 环境注册表、`kill_switch` 快关、slimquant / paged-MQA logits（emu/triton 双档）/ dsa_topk / quant·ar-norm 等 vendor 桥模型级补丁 |
@@ -118,8 +132,10 @@ kv cache io 的 triton·torch 实现，API 逐字对齐官方 sgl-kernel）见
 
 **推荐形态 = 零环境变量起服**（"正确部署零环境变量"是本项目的回归治理
 原则）：平台语义、JIT 预热关闭、模型感知默认（DSA 融合逃生门等）均由
-adapter 自动落位，启动日志前 20 行可见每个生效值及来源
-（`HCU adapter env:` 摘要行）。手敲 env 只用于调试/隔离。
+adapter 自动落位。默认（`HCU_ADAPTER_LOG=0`）每个服务只显示一行
+`HCU adapter active` 常规日志。`HCU_ADAPTER_LOG=1` 显示启动详情，包括
+`HCU adapter env:` 生效值与来源，以及 `HCU adapter runtime:` 算子绑定表。
+`HCU_ADAPTER_LOG=2` 额外显示请求期间的算子命中和运行诊断。各档保留失败告警。
 
 ```bash
 export PYTHONPATH=/path/to/hcu-sglang-adapter:/path/to/sglang/python
@@ -207,3 +223,7 @@ MR 快速自动测试分层（L0 结构门禁云端秒级 / L1 GPU 数值门禁�
 固定上游接口的 HCU 适配候选见[DeepInfer 手册](docs/frameworks/deepinfer.md)与[首版范围](docs/frameworks/deepinfer-scope.md)。模型扩展保留在独立 plugin；新组合尚待节点验收。
 
 vLLM 的必需扩展/capability 配置、唯一 owner 与失败报告见[启动要求](docs/frameworks/vllm-required-extensions.md)。
+
+### HCU 跨 rank 大请求广播实验
+
+为同一个 scheduler 进程组的各 rank 配置更新后的 adapter，并设置 HCU_DIST_BROADCAST_COMPRESS=1 可试用大载荷无损压缩。广播沿用官方的长度和字节张量协议，只有压缩显著减少字节数的有效载荷使用带标记的 zlib 编码。实验针对超过 1 MiB 的请求批量，并保留常规 pickle 接收。默认发送常规 pickle。

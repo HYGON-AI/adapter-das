@@ -12,7 +12,9 @@ import inspect
 from pathlib import Path
 import os
 from types import SimpleNamespace as NS
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+
+import torch
 
 import pytest
 
@@ -22,7 +24,10 @@ from vllm.config import DeviceConfig, SchedulerConfig, VllmConfig, get_current_v
 from vllm.config.compilation import CUDAGraphMode, CompilationMode
 from vllm.config.utils import hash_factors
 from vllm.compilation.caching import aot_compile_hash_factors
-from vllm.platforms.rocm import RocmPlatform
+# Core reads an architecture descriptor during import. This CPU-only fixture
+# restores the query before any Worker/config/runner contract executes.
+with patch.object(torch.cuda, "get_device_properties", return_value=NS(gcnArchName="gfx936")):
+    from vllm.platforms.rocm import RocmPlatform
 from vllm.v1.worker import gpu_worker, worker_base
 from vllm.v1.worker import gpu_model_runner as v1
 from vllm.v1.worker.gpu import model_runner as v2
@@ -33,11 +38,16 @@ from hcu_adapter import model_load as api
 from hcu_adapter.bridges import vllm_model_load as host
 from hcu_adapter.bridges import vllm as bridge
 from hcu_adapter.bridges.vllm_worker import Worker
-from hcu_adapter.extensions import ExtensionContext, ExtensionSpec, activate_extensions
+from hcu_adapter.infra.extensions import ExtensionContext, ExtensionSpec, activate_extensions
+from test_vllm_bridge import _stub_runtime_owners
 
 
 @pytest.fixture(autouse=True)
 def isolation(monkeypatch):
+    _stub_runtime_owners(monkeypatch)
+    from torch._inductor.codecache import CacheBase
+    monkeypatch.setattr(CacheBase, "get_system", staticmethod(
+        lambda: {"device": "cpu-contract"}))
     envs.disable_envs_cache()
     monkeypatch.setattr(api, "_callbacks", api._Callbacks())
     monkeypatch.delenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", raising=False)
@@ -139,6 +149,29 @@ def test_unavailable_requires_fail_closed(backend, worker, elastic):
         host.require_post_model_load(cfg)
 
 
+@pytest.mark.parametrize("error_type", [ModuleNotFoundError, ImportError, RuntimeError])
+def test_pcp_worker_import_failure_returns_admission_reason(monkeypatch, error_type):
+    from importlib import import_module
+
+    cfg = config()
+    cfg.parallel_config.worker_cls = "hcu_vllm_das.dsv41.worker.HcuDSV41PcpWorker"
+
+    def import_optional_worker(name, *args, **kwargs):
+        if name == "hcu_vllm_das.dsv41.worker":
+            raise error_type("PCP worker initialization failed")
+        return import_module(name, *args, **kwargs)
+
+    monkeypatch.setattr("importlib.import_module", import_optional_worker)
+    reason = host.post_model_load_unavailable_reason(cfg)
+    assert cfg.parallel_config.worker_cls in reason
+    assert f"{error_type.__name__}: PCP worker initialization failed" in reason
+    assert host.model_mutation_guard_unavailable_reason(cfg) == reason
+    with pytest.raises(api.PostModelLoadError, match="PCP worker initialization failed"):
+        host.require_post_model_load(cfg)
+    with pytest.raises(api.ModelMutationError, match="PCP worker initialization failed"):
+        host.require_model_mutation_guard(cfg)
+
+
 def test_elastic_launch_env_is_not_silently_covered(monkeypatch):
     cfg = config()
     monkeypatch.setenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", "1")
@@ -150,7 +183,8 @@ def make_runner(monkeypatch, cfg, version, events, fail_at=None):
     """Execute the complete real runner load_model with CPU provider doubles."""
     module = v1 if version == 1 else v2
     runner = object.__new__(module.GPUModelRunner)
-    model = NS()  # No torch model or checkpoint is created/loaded.
+    # An empty CPU module preserves real weight-update validation/traversal.
+    model = torch.nn.Module()
     def load_target(**kwargs):
         assert kwargs["vllm_config"] is cfg
         events.append("target-pack")
@@ -165,6 +199,9 @@ def make_runner(monkeypatch, cfg, version, events, fail_at=None):
     runner.parallel_config = cfg.parallel_config
     runner.compilation_config = cfg.compilation_config
     runner.model_config = NS(model="CPU-provider-contract", multimodal_config=None, logits_processors=())
+    if cfg.model_config is None:
+        cfg.model_config = NS(compute_hash=lambda: "CPU-provider-contract")
+    cfg.model_config.enable_sleep_mode = False  # v0.33 runtime-pool selection.
     runner.lora_config = None
     runner.jit_warmup_registry = NS(activate=nullcontext)
     runner.device = "cpu"
@@ -194,6 +231,8 @@ def make_runner(monkeypatch, cfg, version, events, fail_at=None):
         drafter = object.__new__(Draft)
         drafter.vllm_config = cfg
         drafter.use_acceptance_estimator = False
+        drafter.use_draft_logits = False  # v0.33 real speculator load contract.
+        drafter.draft_logits = None
         drafter._validate_local_argmax_reduction = lambda: None
         monkeypatch.setattr(spec, "get_layers_from_vllm_config", lambda *args: {})
         # Real DraftModelSpeculator.load_model reads target MM capability.
@@ -244,6 +283,7 @@ def prepare_wrapper(monkeypatch, cfg, runner, events, callback, *, real_plugins=
     def initialize(self, **kwargs):
         self.vllm_config = kwargs["vllm_config"]
         self.model_runner = runner
+        self.device = torch.device(runner.device)
     monkeypatch.setattr(gpu_worker.Worker, "__init__", initialize)
     monkeypatch.setattr(gpu_worker.Worker, "init_device", lambda self: events.append("init-device"))
     monkeypatch.setattr(gpu_worker.Worker, "_maybe_get_memory_pool_context", lambda *args, **kwargs: nullcontext())

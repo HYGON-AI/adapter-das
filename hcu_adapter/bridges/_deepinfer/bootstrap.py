@@ -14,7 +14,7 @@ from pathlib import Path
 import sys
 
 from . import hcu_env
-from hcu_adapter import registry
+from hcu_adapter.infra import registry
 
 
 def _install(artifacts=None, physical_device_count=None, tilelang_backend=None,
@@ -85,7 +85,7 @@ def publish_worker_context(physical_device_count, allow_cuda_graph):
     """Freeze the installed provider choices, without importing any GPU modules."""
     bindings = registry.snapshot()['bindings']
     required = ('deepinfer._C', 'tile_kernels.import_surface', 'deep_ep.EPBuffer',
-                'vendors.import_surface', 'tilelang_ops.norm_tl')
+                'vendors.import_surface', 'tilelang_ops.fused_norm_rope_cast_store_kvcache_tl')
     if not all(name in bindings for name in required):
         return  # A standalone worker-policy installation does not imply a full runtime.
     package = sys.modules.get('deepinfer')

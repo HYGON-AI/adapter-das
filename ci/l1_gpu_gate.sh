@@ -12,7 +12,13 @@
 # Segments (each independently timed out; all must pass):
 #   l0        structural gate (no GPU) -- fast fail before touching the card
 #   cpu       tests/test_ops_cpu.py            pure-torch contract paths
-#   kernels   tests/kernels + tests/adapter    triton numerics vs torch refs
+#   hip_graph_leak  tests/adapter/test_hip_graph_heap_leak.py
+#             DTK 26.10 multi-stream HIP Graph host [heap] leak guard; always
+#             runs (not narrowed by L1_AFFECTED_FILE) so the platform
+#             regression stays visible in every PR lane and nightly log
+#             (WARN tier: a real pytest failure is printed as WARN, never RED)
+#   kernels   tests/kernels (not hisparse) + tests/adapter   triton numerics vs torch refs
+#             (L1_AFFECTED_FILE=<list> narrows it to the PR lane's affected selection)
 #   l15_up    upstream registered/attention/unittests (dsa+kda+dense+mla)
 #             via pinned PYTHONPATH; tilelang variants excluded (DTK bug)
 #   l15_manifest  L1.5 v2 manifest collect/verify shadow (non-blocking by
@@ -42,12 +48,30 @@ L15_MANIFEST_BATCHES="${L15_MANIFEST_BATCHES:-current,batch-1,batch-2,batch-3,ba
 L15_RESULT_ROOT="${L15_RESULT_ROOT:-$ROOT/results/l15-manifest}"
 L15_FAMILY_MATRIX_MODE="${L15_FAMILY_MATRIX_MODE:-off}"
 L15_FAMILY_MATRIX_FAMILIES="${L15_FAMILY_MATRIX_FAMILIES:-dense,mla,moe,quantization,mamba}"
+# L1.5 upstream registered suites are upstream-owned: every kernel they touch
+# on HCU is an upstream JIT module (sgl_kernel_jit_kvcache_*, dpsk_v4_*,
+# concat_mla_absorb_q, fused_metadata_copy, causal_conv1d, ...), and upstream's
+# AMD CI already gates them on AMD hardware. 2026-11-19 decision (user): the CI
+# gate tests the adapter, not upstream's kernels -- a cold container paid 17
+# modules x ~58s (~16 min) inside l15_exact alone, which is pure iteration lag.
+# Default OFF. Manual/nightly re-run: L15_UPSTREAM_MODE=manifest (gate manifest
+# + five-family matrix) or dirs (legacy l15_upstream/l15_mech directory runs).
+L15_UPSTREAM_MODE="${L15_UPSTREAM_MODE:-off}"
 case "$L15_MANIFEST_MODE" in observe|blocking|off) ;; *)
     echo "L1: invalid L15_MANIFEST_MODE='$L15_MANIFEST_MODE' (use off|observe|blocking)"
     exit 2;;
 esac
 case "$L15_FAMILY_MATRIX_MODE" in observe|blocking|off) ;; *)
     echo "L1: invalid L15_FAMILY_MATRIX_MODE='$L15_FAMILY_MATRIX_MODE' (use off|observe|blocking)"
+    exit 2;;
+esac
+case "$L15_UPSTREAM_MODE" in manifest|dirs|off) ;; *)
+    echo "L1: invalid L15_UPSTREAM_MODE='$L15_UPSTREAM_MODE' (use off|manifest|dirs)"
+    exit 2;;
+esac
+L1_KERNELS_HISPARSE="${L1_KERNELS_HISPARSE:-0}"
+case "$L1_KERNELS_HISPARSE" in 0|1) ;; *)
+    echo "L1: invalid L1_KERNELS_HISPARSE='$L1_KERNELS_HISPARSE' (use 0|1)"
     exit 2;;
 esac
 
@@ -116,6 +140,11 @@ export PYTHONUNBUFFERED=1
 JPROG="/tmp/hcu_jit_progress.$$.log"; export HCU_JIT_PROGRESS_LOG="$JPROG"
 : > "$JPROG"
 export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+# The gate is a pytest and tools caller: nothing in those command lines names
+# a host, and the bootstrap no longer infers one from what is installed. Name
+# it once for every segment and child; a segment that must run unadapted says
+# so itself (env HCU_ADAPTER_HOST=none below).
+export HCU_ADAPTER_HOST=sglang
 # some gates exercise upstream classes (rotary etc.) -- mount the sglang
 # source the container actually serves from, when present. Both known
 # locations: validation-host-26 serves from /sglang-v0521; box16 clones under
@@ -126,6 +155,18 @@ for d in "$UP_TREE/python" /sglang-v0521/python /root/sglang-v0521-src/python; d
     [ -d "$d" ] && export PYTHONPATH="$d:$PYTHONPATH"
 done
 echo "L1: using GPU $GPU"
+# Memory envelope of the container (2026-12-03): the K8s lane lost two xdist
+# workers to "node down: Not properly terminated" while spawn-heavy files
+# (cpu_metadata_*, post_import*) each paid a full bridge install per child.
+# Measured in the CI image on nmz26 under a 64 GiB cgroup: 38.45 GiB and 142 s
+# for test_cpu_metadata_native.py, 9.19 GiB and 371 s for its transport file;
+# both now start their children bridge-free (0.46 GiB, 5.74 GiB). The limit was
+# not recorded at the time, so the OOM could only be inferred. Print the cgroup
+# bound and headroom once; the heartbeat does not poll it.
+for f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes; do
+    [ -r "$f" ] && echo "L1: memory limit $(cat "$f") ($f)" && break
+done
+grep -E '^(MemTotal|MemAvailable)' /proc/meminfo | tr '\n' ' ' | sed 's/^/L1: host /'; echo
 
 # Cold-container relief (bw47 forensics 2026-10-20): import surface varies
 # 5-10x across boxes (34s/proc adapter boot, 241s adapter collection on
@@ -172,12 +213,41 @@ run_seg() {  # name timeout_base cmd...
 }
 
 # ---------------------------------------------------------------- segments
-run_seg l0      60   python3 ci/l0_gate.py
-run_seg cpu     300  python3 -m pytest tests/test_ops_cpu.py -q --no-header
-# Transfer ownership only to a blocking matrix with an available upstream tree.
-# Observe/off modes retain the broad regression's blocking coverage.
+# 300s: l0 is 6-7s warm, but a COLD container's first NFS metadata walk
+# of the tree exceeded the old 120s twice (bw47 2026-11-19) -- budget for
+# the cold walk, not the scan itself.
+# DTK platform runtime wants /var/log/hylog/ for its banner probe;
+# containers lack it -- create to silence the "Could not open" line
+# (harmless either way; image-side fix is the durable one).
+# l0 is structural: same host-less contract as the CPU workflow, and no
+# bridge install in the gate's own interpreter or in its subprocesses.
+mkdir -p /var/log/hylog 2>/dev/null || true
+
+run_seg l0      300  env HCU_ADAPTER_HOST=none python3 ci/l0_gate.py
+# CPU oracles import sgl_kernel only -- no sglang host surface, so the
+# interpreter skips the bridge install (~26 s of sglang import per cold
+# start, and with no host loaded the _cpu_process suites also skip their
+# clean-subprocess rerun: they already ARE the clean process).
+run_seg cpu     300  env HCU_ADAPTER_HOST=none python3 -m pytest tests/test_ops_cpu.py -q --no-header
+# Platform runtime guard (DTK 26.10 HIP Graph host [heap] leak): a standalone
+# segment keeps it out of the PR affected-test selection so every L1 run
+# observes it. WARN tier like the vendor wheel probe below: a real pytest
+# failure prints "L1: hip_graph_leak WARN (...)" and never fails the gate;
+# the detail is in /tmp/l1_hip_graph_leak.log (uploaded with l1-logs).
+env HCU_ADAPTER_HOST=none python3 -m pytest tests/adapter/test_hip_graph_heap_leak.py -q --no-header --tb=short -o faulthandler_timeout=120 \
+    > /tmp/l1_hip_graph_leak.log 2>&1 \
+    && echo "L1: hip_graph_leak PASS" \
+    || echo "L1: hip_graph_leak WARN (DTK HIP Graph host heap leak; see /tmp/l1_hip_graph_leak.log)"
+# Family-representative cases are owned by the family lane, never by the fast
+# kernels lane. Measured on the 0.5.22 tree (2026-11-19, seed-warm): they carry
+# 8 pre-existing failures (6x quantized_linear_chain fp8/ct-fp8, 2x dsv41
+# compression -- byte-identical failures on the pre-zero-fallback base tree
+# 759ac7d, so not this branch's regressions) plus a long/likely-hung case; they
+# also blow the 900s seed budget. The family lane is manual now
+# (L15_UPSTREAM_MODE=manifest); CI keeps the broad suite lean. The transfer
+# needs no upstream tree -- it reads the in-repo matrix.
 FAMILY_DESELECT=()
-if [ "$L15_FAMILY_MATRIX_MODE" = "blocking" ] && [ -n "$UP_TREE" ]; then
+if [ -f "$ROOT/tests/manifests/l15_family_matrix_v1.json" ]; then
     family_nodes="$(python3 - "$ROOT/tests/manifests/l15_family_matrix_v1.json" "$L15_FAMILY_MATRIX_FAMILIES" <<'PY'
 import json
 import sys
@@ -202,11 +272,61 @@ PY
     while IFS= read -r nodeid; do
         [ -n "$nodeid" ] && FAMILY_DESELECT+=(--deselect "$nodeid")
     done <<< "$family_nodes"
-    echo "L1: kernels transfers $((${#FAMILY_DESELECT[@]} / 2)) cases to blocking matrix"
+    echo "L1: kernels transfers $((${#FAMILY_DESELECT[@]} / 2)) family-representative cases to the manual family lane"
 fi
-run_seg kernels 900  python3 -m pytest tests/kernels tests/adapter -vv --no-header \
-    --tb=short -o faulthandler_timeout=120 \
-    "${FAMILY_DESELECT[@]}"
+# 900s = the seed-contract budget, now with W4 evidence: xdist-4 measured
+# 391-396s (acceptance rounds 3/4, 2026-11-19) WITH 7-18 cold JIT builds
+# inside; tree-frozen + seeded containers run colder still. The 1500s
+# interim (1122s serial, pre-W4) is retired -- cold container blowing this
+# exports a new seed; the budget does not move.
+# W4-3: xdist parallelizes the kernels tail (fork workers on Linux: torch
+# imports once per worker, ~1870 small tests spread over 4 lanes). Opt out
+# with L1_KERNELS_XDIST=0; absent pytest-xdist degrades to serial. Worker
+# count 4: the concurrent gates phase already shares one HCU safely, so 4
+# pytest workers on small tensors is the proven concurrency envelope.
+XDIST_FLAGS=()
+if [ "${L1_KERNELS_XDIST:-1}" != "0" ] && python3 -c "import xdist" 2>/dev/null; then
+    XDIST_FLAGS=(-n 4 --dist loadfile)
+else
+    # zero-fallback policy applies to our own gate: a missing speed
+    # dependency must be VISIBLE, not a silent serial degrade (2026-11-19:
+    # the acceptance round ran serial for 15 min before anyone noticed
+    # pytest-xdist was absent from the image).
+    echo "L1: WARN pytest-xdist absent -- kernels tail runs SERIAL (~250s slower); pip install pytest-xdist in the image"
+fi
+# tests/kernels/hisparse needs the HiSparse native library built and installed
+# (setup_hip.py --hisparse-only, or conftest's --hisparse-library). Neither this
+# gate nor CI builds it, so on a stock image its three files error in setup:
+# 104 errors on main since #159 (2026-11-24). The suite's own header reserves it
+# for an explicitly authorized lane -- docs/frameworks/vllm033-hisparse.md,
+# "Reproduce the isolated native lane" -- so the default kernels segment leaves
+# that directory to it. L1_KERNELS_HISPARSE=1 collects it here once the library
+# is installed.
+# ${VAR:-0}, not $VAR: tests/adapter/test_l1_gate_ownership.py runs this block
+# on its own under set -u, without the defaults assigned at the top of the file.
+KERNELS_IGNORE=()
+if [ "${L1_KERNELS_HISPARSE:-0}" != "1" ] && [ -d "$ROOT/tests/kernels/hisparse" ]; then
+    KERNELS_IGNORE=(--ignore=tests/kernels/hisparse)
+    echo "L1: WARN kernels leaves tests/kernels/hisparse to its own lane (needs the HiSparse native library; L1_KERNELS_HISPARSE=1 collects it here)"
+fi
+# The dedicated hip_graph_leak segment owns this file; leaving it in the full
+# kernels inventory (nightly) would run the ~1 minute subprocess matrix twice.
+KERNELS_IGNORE+=(--ignore=tests/adapter/test_hip_graph_heap_leak.py)
+# L1_AFFECTED_FILE: the PR lane's selection (python -m tools.l1_affected select --out), one test path
+# per line, in place of the whole tests/kernels + tests/adapter inventory. Unset, missing or
+# empty: the full inventory, exactly as the nightly runs it. ${VAR:-} for the same reason as
+# above: the ownership test executes this block on its own under set -u.
+KERNELS_TARGETS=(tests/kernels tests/adapter)
+if [ -n "${L1_AFFECTED_FILE:-}" ] && [ -s "$L1_AFFECTED_FILE" ]; then
+    mapfile -t KERNELS_TARGETS < <(sed 's/[[:space:]]*$//' "$L1_AFFECTED_FILE" | grep -v '^$')
+    if [ "${#KERNELS_TARGETS[@]}" -eq 0 ]; then
+        echo "L1: FAIL -- L1_AFFECTED_FILE=$L1_AFFECTED_FILE lists no test path"; exit 2
+    fi
+    echo "L1: kernels runs the affected selection: ${#KERNELS_TARGETS[@]} test file(s) from $L1_AFFECTED_FILE"
+fi
+run_seg kernels 900  python3 -m pytest "${KERNELS_TARGETS[@]}" -vv --no-header -m "not emu_parity and not fresh_process" "${XDIST_FLAGS[@]}" \
+    --tb=short -o faulthandler_timeout=120 --durations=60 \
+    "${FAMILY_DESELECT[@]}" "${KERNELS_IGNORE[@]}"
 
 # L1.5: upstream attention-unittest selection (dsa + kda + dense + mla
 # dirs; mla extend subtests over flashinfer stubs -> legal skips, see
@@ -220,10 +340,10 @@ run_seg kernels 900  python3 -m pytest tests/kernels tests/adapter -vv --no-head
 # 1*4*1 != 6) fails at compile -- platform issue, see docs/ci.md L1.5.
 # fa4/flashinfer/trtllm skip via attn_backend_gate / kit support checks.
 # Cold JIT cache costs ~5 min/kernel (~30 min first run); warm = ~35 s.
-if [ -n "$UP_TREE" ]; then
-    echo "L1: upstream tree = $UP_TREE"
+if [ -n "$UP_TREE" ] && [ "$L15_UPSTREAM_MODE" != "off" ]; then
+    echo "L1: upstream tree = $UP_TREE (L15_UPSTREAM_MODE=$L15_UPSTREAM_MODE)"
     UP="$UP_TREE/test/registered/attention/unittests"
-    if [ "$L15_FAMILY_MATRIX_MODE" = "blocking" ]; then
+    if [ "$L15_UPSTREAM_MODE" = "manifest" ] || [ "$L15_FAMILY_MATRIX_MODE" = "blocking" ]; then
         ownership_out="$L15_RESULT_ROOT/ownership-$(date +%Y%m%dT%H%M%S)-$$"
         python3 -m tools.l15_ci_plan --families "$L15_FAMILY_MATRIX_FAMILIES" \
             --out-dir "$ownership_out" || exit 2
@@ -254,6 +374,22 @@ if [ -n "$UP_TREE" ]; then
     for d in gdn hybrid_linear mamba swa lightning dsv4; do
         [ -d "$UP/$d" ] && MECH="$MECH $UP/$d"
     done
+    # v0.5.23 face drift: cutedsl_gdn_mtp_ring imports cuda.bindings at
+    # module level, so collecting gdn/test_gdn_cutedsl_ring_verify.py dies
+    # with ModuleNotFoundError on HCU containers (no cuda python pkg) and
+    # takes the whole l15_mech segment down at collection. Probe the import
+    # under the segment's own path contract; on failure ignore that one
+    # file loudly. Platform-bug ledger treatment, same spirit as
+    # `-k "not tilelang"` (docs/ci.md L1.5b).
+    MECH_IGNORE=""
+    GDN_VERIFY="$UP/gdn/test_gdn_cutedsl_ring_verify.py"
+    if [ -f "$GDN_VERIFY" ] && ! env HCU_DEEPGEMM_BRIDGE=1 \
+            PYTHONPATH="$UP_TREE/python:$ROOT" \
+            python3 -c "import sglang.kernels.ops.attention.cutedsl_gdn_mtp_ring" \
+            >/dev/null 2>&1; then
+        MECH_IGNORE="--ignore=$GDN_VERIFY"
+        echo "L1: l15_mech ignores $GDN_VERIFY (cutedsl_gdn_mtp_ring not importable on this stack; ledger docs/ci.md L1.5b)"
+    fi
     if [ -n "$MECH" ]; then
         # Batch A first-run triage (2026-10-19): baseline 38 failed / 99
         # passed -- every one ledgered in docs/ci.md L1.5b (gdn cuteDSL
@@ -270,7 +406,7 @@ if [ -n "$UP_TREE" ]; then
         rc=0
         timeout $(( 1200 * TSCALE )) env HCU_DEEPGEMM_BRIDGE=1 \
             PYTHONPATH="$UP_TREE/python:$ROOT" \
-            python3 -m pytest $MECH -q --no-header \
+            python3 -m pytest $MECH $MECH_IGNORE -q --no-header \
             -k "not tilelang" -rs -o faulthandler_timeout=580 --tb=line \
             > /tmp/l1_l15_mech.log 2>&1 || rc=$?
         kill "$hbpid" 2>/dev/null; wait "$hbpid" 2>/dev/null
@@ -344,11 +480,18 @@ if [ -n "$UP_TREE" ]; then
         family_out="$L15_RESULT_ROOT/family-$(date +%Y%m%dT%H%M%S)-$$.json"
         echo "L1: === l15_family_matrix ($L15_FAMILY_MATRIX_MODE, families=$L15_FAMILY_MATRIX_FAMILIES) ==="
         family_rc=0
+        # A tree of another SGLang release than the matrix's default binding
+        # names its binding manifest through L15_UPSTREAM_MANIFEST.
+        family_binding=()
+        if [ -n "${L15_UPSTREAM_MANIFEST:-}" ]; then
+            family_binding=(--upstream-manifest "$L15_UPSTREAM_MANIFEST")
+        fi
         env HCU_DEEPGEMM_BRIDGE=1 PYTHONPATH="$ROOT:$UP_TREE/python" \
             python3 tools/l15_family_matrix.py run \
                 --up-tree "$UP_TREE" \
                 --adapter-root "$ROOT" \
                 --families "$L15_FAMILY_MATRIX_FAMILIES" \
+                "${family_binding[@]}" \
                 --out "$family_out" || family_rc=$?
         if [ "$family_rc" -eq 0 ]; then
             echo "L1: l15_family_matrix PASS (artifact=$family_out)"
@@ -361,29 +504,59 @@ if [ -n "$UP_TREE" ]; then
     else
         echo "L1: l15_family_matrix SKIP (mode=off)"
     fi
+elif [ -n "$UP_TREE" ]; then
+    echo "L1: L1.5 upstream suites SKIP (L15_UPSTREAM_MODE=off; manual: L15_UPSTREAM_MODE=manifest|dirs)"
 else
     echo "L1: l15_upstream SKIP (no upstream unittest tree found)"
 fi
 
 GATES_LOG=/tmp/l1_gates.log; : > "$GATES_LOG"
 gates_fail=0
-for g in _test_hcu_config _test_fa3_emu_cp _test_rope_fallback_vs_fused \
-         _test_aiter_moe_gate _test_contig_triton; do
+# The gates are independent processes with independent env contracts;
+# each pays ~26-30 s of interpreter+torch import and a few GB of VRAM on a
+# 96 GB card, so they run concurrently and the phase costs the slowest gate
+# (~100 s) instead of the sum (~330 s; 2026-11-17 nmz16 cold-start timing).
+# Per-gate log files are merged into GATES_LOG in fixed name order afterwards.
+gate_names=(_test_hcu_config _test_fa3_emu_cp _test_rope_fallback_vs_fused \
+           _test_aiter_moe_gate _test_contig_triton _test_fresh_process_class \
+           _test_zero_degradation)
+declare -A gate_pid gate_out
+# review #152 P3: count derives from the array, never hardcoded again.
+echo "L1: gates start (${#gate_names[@]} concurrent)"
+for g in "${gate_names[@]}"; do
     f="tests/tools/$g.py"
     [ -f "$f" ] || { echo "    SKIP $g (missing)" >> "$GATES_LOG"; continue; }
-    echo "=== $g ===" >> "$GATES_LOG"
-    if timeout 300 python3 "$f" >> "$GATES_LOG" 2>&1; then
+    # The config gate only exercises config resolution + kernel tiers;
+    # skipping the host-bridge install halves its interpreter startup
+    # (52s -> 26s on the 2026-11-16 image) and it has no bridge surface.
+    case "$g" in _test_hcu_config) gate_env=(env HCU_ADAPTER_HOST=none) ;;
+        _test_fresh_process_class) gate_env=() ;;
+        *) gate_env=() ;; esac
+    # W4-2: the fresh-process lane pays ~26s interpreter+torch per spawn
+    # (~370s across 9 tests) -- it needs a wider budget than the fixed 300s.
+    case "$g" in _test_fresh_process_class) gate_tmo=900 ;; *) gate_tmo=300 ;; esac
+    gate_out[$g]="/tmp/l1_gate_$g.log"
+    timeout "$gate_tmo" "${gate_env[@]}" python3 "$f" > "${gate_out[$g]}" 2>&1 &
+    gate_pid[$g]=$!
+done
+for g in "${gate_names[@]}"; do
+    [ -n "${gate_pid[$g]:-}" ] || continue
+    if wait "${gate_pid[$g]}"; then
         echo "L1: gate $g PASS"
     else
-        echo "L1: gate $g FAIL -- tail:"; tail -n 8 "$GATES_LOG" | sed 's/^/    /'
+        echo "L1: gate $g FAIL -- tail:"; tail -n 8 "${gate_out[$g]}" | sed 's/^/    /'
         gates_fail=1; FAILS+=("gate:$g")
     fi
+    { echo "=== $g ==="; cat "${gate_out[$g]}"; } >> "$GATES_LOG"
 done
 [ "$gates_fail" = 0 ] && echo "L1: gates PASS"
 
 # vendor wheel sanity: WARN tier (bad wheel is an environment fact, not an
 # MR regression) -- printed, never fails the gate
-python3 -m pytest tests/vendor/test_flash_attn.py -q --no-header \
+# Vendor probe drives the vendor wheels directly against a torch fp32
+# reference; the sglang host bridge is not under test here, skip its
+# install (~26 s cold interpreter).
+env HCU_ADAPTER_HOST=none python3 -m pytest tests/vendor/test_flash_attn.py -q --no-header \
     > /tmp/l1_vendor.log 2>&1 \
     && echo "L1: vendor PASS" \
     || echo "L1: vendor WARN (wheel sanity; see /tmp/l1_vendor.log)"

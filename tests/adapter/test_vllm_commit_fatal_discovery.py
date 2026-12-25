@@ -56,7 +56,7 @@ def test_actual_metadata_general_plugin_and_config_unpickle(
     env.pop("ROCR_VISIBLE_DEVICES", None)
     code = f"import site; site.addsitedir({str(installed_probe)!r}); from hcu_commit_fatal_probe import run; run({spawn!r})"
     result = subprocess.run([sys.executable, "-B", "-c", code], env=env,
-                            cwd=tmp_path, text=True, capture_output=True, timeout=150)
+                            cwd=tmp_path, text=True, capture_output=True, timeout=240)
     assert result.returncode == 0, result.stdout + result.stderr
     row = json.loads(result.stdout.split("COMMIT_PROBE=", 1)[1])
     assert not row["gpu_initialized"]

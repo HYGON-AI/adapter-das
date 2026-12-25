@@ -18,13 +18,13 @@ import sys
 import pytest
 
 try:
-    from hcu_adapter import extensions
+    from hcu_adapter.infra import extensions
 except ImportError:
     extensions = None
 
 
 def _api():
-    assert extensions is not None, "hcu_adapter.extensions is not implemented"
+    assert extensions is not None, "hcu_adapter.infra.extensions is not implemented"
     return extensions
 
 
@@ -303,7 +303,7 @@ def test_importing_protocol_does_not_import_runtime_or_provider_packages():
             "-c",
             (
                 "import sys; before=set(sys.modules); "
-                "import hcu_adapter.extensions; "
+                "import hcu_adapter.infra.extensions; "
                 "loaded=set(sys.modules)-before; "
                 "blocked=('torch','vllm','lightop','hcu_vllm_das'); "
                 "assert not {n for n in loaded if n.split('.',1)[0] in blocked}, "
@@ -317,3 +317,49 @@ def test_importing_protocol_does_not_import_runtime_or_provider_packages():
     )
 
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("selection", ["entry", "capability", "none", "both"])
+def test_optional_alternatives_respect_explicit_requests(selection):
+    api = _api()
+    calls = []
+    alternatives = {"generic"}
+    spec = api.ExtensionSpec(
+        "role", 1, 1, {"specialized"}, lambda ctx: calls.append("role"),
+        optional_alternatives=alternatives,
+    )
+    alternatives.clear()
+    points = [
+        FakeEntryPoint("generic", _factory("default", priority=10,
+                                          capabilities={"general"}, activated=calls)),
+        FakeEntryPoint("specific", lambda: spec),
+        FakeEntryPoint("other", _factory("other", priority=5, activated=calls)),
+    ]
+    context = _context(
+        required={"specific"} if selection in ("entry", "both") else (),
+        capabilities={"capability": {"specialized"}, "both": {"general"}}.get(selection, ()),
+    )
+    if selection == "both":
+        with pytest.raises(api.RequiredExtensionError, match="conflicting explicit"):
+            api.activate_extensions(context, points)
+        assert calls == []
+        return
+    reports = api.activate_extensions(context, points)
+    if selection == "none":
+        assert calls == ["default", "other", "role"]
+    else:
+        assert calls == ["other", "role"]
+        assert reports[0].entry_point_name == "generic"
+        assert reports[0].status is api.ExtensionStatus.SKIPPED
+        with pytest.raises(api.RequiredExtensionError):
+            api.activate_extensions(_context(required={"specific", "generic"}), points)
+
+
+@pytest.mark.parametrize("names", ["not-a-collection", {""}, {42}])
+def test_invalid_optional_alternatives_fail_during_discovery(names):
+    api = _api()
+    point = FakeEntryPoint("bad", lambda: api.ExtensionSpec(
+        "bad", 1, 1, set(), lambda _: None, optional_alternatives=names))
+    report, = api.activate_extensions(_context(), [point])
+    assert report.status is api.ExtensionStatus.FAILED
+    assert "load failed" in report.reason

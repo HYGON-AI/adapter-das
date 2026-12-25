@@ -26,10 +26,25 @@ DTYPES = [torch.float32, torch.float16, torch.bfloat16]
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_silu_and_mul_cpu(dtype):
+    torch.manual_seed(0)
     x = torch.randn(4, 10, 32, dtype=torch.float32).to(dtype)
     y = sgl_kernel.silu_and_mul(x)
     ref = torch.nn.functional.silu(x[..., :16].float()) * x[..., 16:].float()
-    torch.testing.assert_close(y.float(), ref.to(y.dtype).float(), rtol=1e-3, atol=1e-3)
+    if dtype == torch.float32:
+        torch.testing.assert_close(y.float(), ref, rtol=1e-3, atol=1e-3)
+        return
+    # The fallback evaluates silu as x * sigmoid(x) while F.silu's vectorised
+    # kernel may differ in the last float32 bit; for ~1e-5 of the elements the
+    # two land on opposite sides of an fp16/bf16 rounding boundary. The
+    # low-precision contract is therefore "within one representable step of
+    # the float32 reference" (the 1e-3 bound is finer than one bf16 step for
+    # |ref| >= 0.25 and flaked on a single element in unseeded CI runs).
+    expected = ref.to(dtype)
+    one_ulp = (
+        torch.nextafter(expected.abs(), torch.full_like(expected, math.inf))
+        - expected.abs()
+    ).float()
+    assert (y.float() - expected.float()).abs().le(one_ulp).all()
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -431,10 +446,17 @@ def test_shadow_impl_resolvers_reach_hcu_env(monkeypatch, capsys):
     assert "ModuleNotFoundError" not in capsys.readouterr().err
 
     # Explicit env must actually flow through hcu_env (source 'explicit').
-    monkeypatch.setenv("HCU_RMS_NORM_IMPL", "torch")
-    monkeypatch.setenv("HCU_SILU_MUL_IMPL", "torch")
+    # 3b-9 (2026-11-19): torch/emu are retired from runtime routing, so an
+    # explicit torch request is now a resolution error -- the invariant
+    # (env-driven, silent resolution) is asserted with a legal tier instead.
+    monkeypatch.setenv("HCU_RMS_NORM_IMPL", "triton")
+    monkeypatch.setenv("HCU_SILU_MUL_IMPL", "triton")
     monkeypatch.setattr(layernorm, "_RMS_IMPL", None)
     monkeypatch.setattr(elementwise, "_IMPL_CHOICE", None)
-    assert layernorm._resolve_rms_impl() == "torch"
-    assert elementwise._resolve_impl() == "torch"
+    assert layernorm._resolve_rms_impl() == "triton"
+    assert elementwise._resolve_impl() == "triton"
+    with pytest.raises(ValueError, match="unknown tier 'torch'"):
+        monkeypatch.setattr(layernorm, "_RMS_IMPL", None)
+        monkeypatch.setenv("HCU_RMS_NORM_IMPL", "torch")
+        layernorm._resolve_rms_impl()
     assert "ModuleNotFoundError" not in capsys.readouterr().err

@@ -8,7 +8,7 @@ import os
 import pytest
 
 from hcu_adapter.bridges import vllm as bridge
-from hcu_adapter import extensions
+from hcu_adapter.infra import extensions
 
 
 @dataclass
@@ -33,8 +33,38 @@ def startup(monkeypatch):
     # Required-extension policy has no device/runtime prerequisites. Native ABI
     # and FP8 registration are exercised by their dedicated contract tests.
     monkeypatch.setattr(bridge, "_require_vllm_hip_runtime_abi", lambda: None)
+    from hcu_adapter.bridges import vllm_allreduce
+    monkeypatch.setattr(vllm_allreduce, "prepare_runtime", lambda: None)
+    from hcu_adapter.infra import kill_switch
+    monkeypatch.setattr(kill_switch, "log_state", lambda: None)
+    from hcu_adapter.bridges import vllm_minimax_abi
+    monkeypatch.setattr(vllm_minimax_abi, "install", lambda: False)
+    from hcu_adapter.bridges import vllm_tokenizer_aliases
+    monkeypatch.setattr(vllm_tokenizer_aliases, "install", lambda: False)
     from hcu_adapter.bridges import vllm_fp8
     monkeypatch.setattr(vllm_fp8, "install", lambda: False)
+    # Required-policy CPU fixtures isolate startup admission. Scaled-MM provider
+    # installation imports a device-specific LightOp module and has separate
+    # backend/runtime tests; do not initialize a GPU from this policy test.
+    from hcu_adapter.bridges import vllm_scaled_mm
+    monkeypatch.setattr(vllm_scaled_mm, "install", lambda: False)
+    # The DeepGEMM and DeepEP installers have separate policy/ABI tests.
+    # Keep vendor imports and their switch resolution out of this fixture.
+    from hcu_adapter.bridges import vllm_deep_ep, vllm_deep_gemm
+    monkeypatch.setattr(vllm_deep_ep, "install", lambda: False)
+    monkeypatch.setattr(vllm_deep_gemm, "install", lambda: False)
+    # These tests exercise required-policy plumbing, not V4.1 bridge policy.
+    # Dense/sparse FlashMLA and PCP have dedicated admission/health tests;
+    # keep this fixture from publishing real backends or reading their policy
+    # through the required-only environment registry used below.
+    from hcu_adapter.bridges import (
+        vllm_flashmla, vllm_flashmla_decode, vllm_pcp, vllm_sparse_flashmla,
+    )
+    for module in (
+        vllm_flashmla, vllm_flashmla_decode, vllm_pcp, vllm_sparse_flashmla,
+    ):
+        monkeypatch.setattr(module, "install", lambda: False)
+        monkeypatch.setattr(module, "require_healthy", lambda: None, raising=False)
     # AllReduce preparation has dedicated runtime/ABI tests; keep these
     # required-policy fixtures independent of its configuration and providers.
     from hcu_adapter.bridges import vllm_allreduce
@@ -103,6 +133,15 @@ def test_conflicting_required_capability_latches_without_either_activation(start
     assert contexts == []
     assert len(bridge.extension_reports()) == 2
     assert all(r.status is extensions.ExtensionStatus.FAILED for r in bridge.extension_reports())
+
+
+def test_invalid_master_latches_before_runtime_checks(startup, monkeypatch):
+    _, checks = startup
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', 'auto')
+    with pytest.raises(bridge.LatchedVllmRuntimeError, match='VLLM_HCU_USE_CUSTOM_OPS'):
+        bridge.hcu_runtime_plugin()
+    assert not checks
+    assert not bridge.extension_reports()
 
 
 @pytest.mark.parametrize("raw", (",", "attention,", "a,,b", "two words"))
@@ -175,7 +214,8 @@ def _record_startup_evidence(case, mode, caplog):
 @pytest.mark.parametrize("mode", ["default", "explicit", "blank", "malformed-extension", "malformed-capability"])
 def test_host_none_actual_bootstrap_and_runtime_resolve_sources_without_common_summary(startup, monkeypatch, caplog, mode):
     import logging
-    from hcu_adapter import bootstrap, hcu_env
+    from hcu_adapter.infra import bootstrap
+    from hcu_adapter.infra import hcu_env
 
     points, checks = startup
     contexts, order = [], []
@@ -222,7 +262,10 @@ def test_host_none_actual_bootstrap_and_runtime_resolve_sources_without_common_s
     if mode.startswith("malformed"):
         assert len(order) == len(reached) and contexts == []
     else:
-        assert order[len(reached):] == [("version",), ("registration-boundary",)]
+        assert order[len(reached):] == [
+            ("version",), ("registration-boundary",),
+            ("resolve", "HCU_ADAPTER_DUMP", "", "default"),
+        ]
         assert len(contexts) == 1
         assert contexts[0].requested_extensions == (frozenset({"provider"}) if mode == "explicit" else frozenset())
         assert contexts[0].requested_capabilities == (frozenset({"attention"}) if mode == "explicit" else frozenset())
@@ -233,7 +276,9 @@ def test_host_none_actual_bootstrap_and_runtime_resolve_sources_without_common_s
 @pytest.mark.parametrize("mode", ["default", "explicit", "blank", "malformed"])
 def test_real_vllm_bootstrap_common_logs_once_then_actual_runtime_preserves_policy(startup, monkeypatch, caplog, mode):
     import logging
-    from hcu_adapter import bootstrap, hcu_env, hcu_config, nccl_topo_guard, tvmffi_warmup
+    from hcu_adapter.infra import bootstrap, tvmffi_warmup
+    from hcu_adapter.infra import hcu_config, nccl_topo_guard
+    from hcu_adapter.infra import hcu_env
 
     points, checks = startup
     contexts, order = [], []
@@ -241,9 +286,13 @@ def test_real_vllm_bootstrap_common_logs_once_then_actual_runtime_preserves_poli
     names = ("HCU_ADAPTER_VLLM_REQUIRED_EXTENSIONS", "HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES")
     # Only registered requirements participate; unrelated auto rules and the
     # topology/JIT providers must not touch hardware in this CPU contract.
-    # The default all-empty line below concerns this controlled subset only;
-    # other real registry entries (for example HOST) may still be logged.
-    monkeypatch.setattr(hcu_env, "REGISTRY", {key: hcu_env.REGISTRY[key] for key in names})
+    # Enable the real logging policy explicitly while keeping unrelated
+    # registry entries outside this controlled CPU contract.
+    monkeypatch.setattr(hcu_env, "REGISTRY",
+                        {key: hcu_env.REGISTRY[key] for key in (
+                            *names, "HCU_ADAPTER_LOG", "VLLM_HCU_USE_CUSTOM_OPS")})
+    monkeypatch.setenv("HCU_ADAPTER_LOG", "1")
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     monkeypatch.setattr(hcu_config, "lookup", lambda name: None)
     monkeypatch.setattr(hcu_config, "summary_line", lambda: "")
     monkeypatch.setattr(nccl_topo_guard, "install", lambda: order.append("topology-double"))
@@ -252,7 +301,6 @@ def test_real_vllm_bootstrap_common_logs_once_then_actual_runtime_preserves_poli
     monkeypatch.setenv("HCU_ADAPTER_HOST", "vllm")
     monkeypatch.setattr(bootstrap, "_installed_pid", None)
     monkeypatch.setattr(bootstrap, "_is_hip", lambda: True)
-    monkeypatch.setattr(bootstrap, "_available_hosts", lambda: {"vllm"})
     monkeypatch.setattr(bootstrap, "_loaded_module_names", lambda: ())
     monkeypatch.setenv(bootstrap.ACTIVE_HOST_ENV, "none")
     if mode != "default":
@@ -267,7 +315,7 @@ def test_real_vllm_bootstrap_common_logs_once_then_actual_runtime_preserves_poli
     observer = Order()
     logger.addHandler(observer)
     try:
-        with caplog.at_level(logging.WARNING, logger="hcu.adapter"):
+        with caplog.at_level(logging.INFO, logger="hcu.adapter"):
             bootstrap.install()
             bootstrap.install()
             for attempt in range(2):
@@ -284,11 +332,12 @@ def test_real_vllm_bootstrap_common_logs_once_then_actual_runtime_preserves_poli
     assert len(summaries) == 1
     assert order == ["actual-summary", "topology-double", "warmup-double"]
     if mode == "default":
-        assert summaries == ["HCU adapter env: all defaults (no explicit HCU_* vars)"]
+        assert summaries == ["HCU adapter env: HCU_ADAPTER_LOG=1(explicit) VLLM_HCU_USE_CUSTOM_OPS=1(default)"]
     else:
         for name in names:
             assert name + "=" in summaries[0]
-        assert summaries[0].count("(explicit)") == 2
+        assert "HCU_ADAPTER_LOG=1(explicit)" in summaries[0]
+        assert summaries[0].count("(explicit)") == 3
     assert "host=vllm source=explicit" in caplog.text
     assert checks == ([] if mode == "malformed" else ["version"])
     assert len(contexts) == (0 if mode == "malformed" else 1)

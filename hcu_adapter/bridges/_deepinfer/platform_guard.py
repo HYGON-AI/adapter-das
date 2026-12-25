@@ -10,7 +10,7 @@ MFU reported as 0) unless HCU_BF16_TFLOPS supplies the device spec value.
 """
 
 from . import hcu_env
-from hcu_adapter import registry
+from hcu_adapter.infra import registry
 
 
 def install_inventory(physical_device_count):
@@ -21,6 +21,7 @@ def install_inventory(physical_device_count):
 
     if not hasattr(nvidia, '_hcu_original_physical_device_count'):
         nvidia._hcu_original_physical_device_count = nvidia.physical_device_count
+        nvidia._hcu_original_logical_device_count = nvidia.logical_device_count
         nvidia._hcu_original_is_available = nvidia.is_available
 
     def count(*, _root=Path('/')):
@@ -35,6 +36,7 @@ def install_inventory(physical_device_count):
         return bool(count(_root=_root)) or nvidia._hcu_original_is_available(_root=_root)
 
     nvidia.physical_device_count = count
+    nvidia.logical_device_count = count
     nvidia.is_available = available
     for function in (device.accelerator_kind, device.physical_device_count, device.visible_device_env_name,
                      device.device_numa_node, device.is_sm_major_10):
@@ -42,7 +44,7 @@ def install_inventory(physical_device_count):
     if device.accelerator_kind() != 'nvidia':
         raise RuntimeError('The HCU adapter requires GPU semantics; mixed accelerator discovery is unsupported')
     registry.register('platform.device_inventory', 'hcu_adapter.bridges._deepinfer.platform_guard.install_inventory',
-                      'deep_cluster.hardware.nvidia.is_available/physical_device_count', 'rebind')
+                      'deep_cluster.hardware.nvidia.is_available/physical_device_count/logical_device_count', 'rebind')
 
 
 def _bf16_tflops_limit():

@@ -8,7 +8,7 @@
 
 ## 源码接入
 
-本次迁移基于 DeepInfer `774ce244b87cc0eb8d4b94ab9f5de2ab22049f01`。需要兼容的 HIP Torch、Triton、LightOp、DeepEP/DeepGEMM 等外部库和配套 `deepinfer._C`；仓库不包含权重或二进制。迁移后的整模型与 Graph 回归尚待节点验证，不把历史结果当作本版本验收。
+本次迁移参照 DeepInfer `53934847` 的接口。需要兼容的 HIP Torch、Triton、LightOp、DeepEP/DeepGEMM 等外部库和配套 `deepinfer._C`；仓库不包含权重或二进制。迁移后的整模型与 Graph 回归尚待节点验证，不把历史结果当作本版本验收。
 
 ```bash
 : "${ADAPTER:?设置共用 adapter 根目录}"
@@ -18,7 +18,7 @@ export PYTHONPATH="$ADAPTER:$OFFICIAL${PYTHONPATH:+:$PYTHONPATH}"
 export HCU_CONFIG=/absolute/path/deepinfer.json
 ```
 
-多框架环境或通用 Python 启动器显式选择宿主，避免自动探测选到其他框架。`sitecustomize` 仅安装轻量 worker hook；重依赖在 engine 导入时、设备范围设置后安装。显式安装可使用：
+通用 Python 启动器（`python -c`、自写脚本、工具）不携带启动线索，bootstrap 不会为它们选宿主：需要适配时显式 `HCU_ADAPTER_HOST=deepinfer`。`sitecustomize` 仅安装轻量 worker hook；重依赖在 engine 导入时、设备范围设置后安装。显式安装可使用：
 
 ```python
 from hcu_adapter.bridges.deepinfer import install_runtime
@@ -62,7 +62,9 @@ python3 tools/build_deepinfer_extension.py --upstream "$OFFICIAL" \
   --workdir "$BUILD_DIR" --output "$NATIVE_ARTIFACTS" --toolchain "$TOOLCHAIN_ROOT"
 ```
 
-`TOOLCHAIN_ROOT` 需要包含 `usr/bin/gcc-13`、`usr/bin/g++-13` 和对应运行库；还需当前 DTK/PyTorch 的编译依赖。工具在隔离 staging 中构建固定上游 `_C`，不修改上游工作树。`HCU_ADAPTER_DUMP` 支持 `1` 输出 stdout 或带 `{pid}` 的文件路径。无 `{pid}` 的 DeepInfer 路径自动添加 PID。初始 dump 是 adapter 安装时快照；plugin 安装后需再读取 `hcu_adapter.registry.dump()` 或 plugin 报告中的覆盖记录。
+`TOOLCHAIN_ROOT` 需要包含 `usr/bin/gcc-13`、`usr/bin/g++-13` 和对应运行库；还需当前 DTK/PyTorch 的编译依赖。工具在隔离目录中构建 `_C`，不修改上游源码。使用 Git 工作树时需保持干净。`hcu-build.json` 的 `upstream_pin` 仅记录实际提交，使用源码包时为 `null`。构建和加载均不限定提交号或合并方式。部署时请使用与运行中 DeepInfer 源码及 PyTorch ABI 配套的扩展。
+
+`HCU_ADAPTER_DUMP` 支持 `1` 输出 stdout 或带 `{pid}` 的文件路径。无 `{pid}` 的 DeepInfer 路径自动添加 PID。初始 dump 是 adapter 安装时快照；plugin 安装后需再读取 `hcu_adapter.infra.registry.dump()` 或 plugin 报告中的覆盖记录。
 
 `HCU_DISABLE_OPS` 支持具体算子或 `deep_gemm`、`deep_ep`、`worker.runtime` 前缀组；DeepInfer 必需路径被禁用时会拒绝安装，不会静默换成语义不明的实现。
 
@@ -78,6 +80,22 @@ DEEPINFER_SOURCE="$OFFICIAL" bash examples/deepinfer/run.sh \
 
 脚本只选择宿主、配置和源码搜索路径，原样执行指定的上游命令；不会安装模型 plugin。
 命令和模型参数取自配套 DeepInfer 版本的使用说明。
+
+## 双机 CP8/EP8/Engram8
+
+配方使用两个各有四张 gfx938 HCU 设备 的节点，DP1。部署启动器负责提供全局 rank、本地 rank、进程组规模和主节点地址。每个 worker 在加载引擎前先调用 `install_runtime(physical_device_count=4)`，再调用 `install_distributed_workers()`。后者核对 DeepInfer 源码，接管 CP worker 启动，在原有 CPU CP 进程组上广播驱动命令。rank 0 负责请求和输出，其余 rank 执行原 Worker 循环。DeepInfer 使用启动器会合端口减 50 创建独立 TCP store。
+
+双机入口固定通过 Gloo 广播 CP 命令，按启动器的全局 rank 和每节点进程数识别 EP 节点。两个容器即使主机名相同，也不会跨节点打开共享内存或跳过 MNVL 检查。
+
+跨主机 EP 要求按节点连续排列的 4+4 rank，以及 DTK2610 / CPython 3.12 生效的 DeepEP `g0aee8c` MNVL 构建。每个 rank 校验实际加载的 C++ 扩展摘要和以下参数：
+
+| 参数 | 值 |
+| --- | --- |
+| `DEEP_EP_NORMAL_MNVL` | `1` |
+| `ROCSHMEM_IPC_MNVL` | `1` |
+| `ROCSHMEM_IPC_MNVL_NPES` | `16` |
+
+显式双机入口在固定上游 GPU Engram 存储路径持有原张量和 scale，避免加载时发生重复拷贝。单机仍使用 DeepInfer 本地 spawn、原 CP 命令队列和 Engram 拷贝路径。模型模式和启动示例由 DeepInfer plugin 提供。
 
 ## 验证状态
 

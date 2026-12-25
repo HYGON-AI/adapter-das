@@ -35,3 +35,19 @@ def batch_downsample(features, image_ids, crops, cu_down, cu_source, embeds, poo
         pooled.copy_(values.float().sum(1) / valid.sum(1)[:, None])
     else:
         embeds.copy_(values.permute(0, 2, 1).reshape_as(embeds))
+
+
+def prepare_image_attn_pos_id(images_spatial_crop, cu_seqlens_vit, images_global_attn_pos_id):
+    """Compute scanline (row, col) position IDs per ViT patch without host sync."""
+    total = images_global_attn_pos_id.shape[0]
+    if total == 0 or images_spatial_crop.shape[0] == 0:
+        return
+    device = images_spatial_crop.device
+    out_idx = torch.arange(total, dtype=torch.int32, device=device)
+    img_id = torch.searchsorted(cu_seqlens_vit[1:], out_idx, right=True).clamp(
+        max=images_spatial_crop.shape[0] - 1).long()
+    local_idx = out_idx - cu_seqlens_vit.index_select(0, img_id)
+    n_vit_w = images_spatial_crop.index_select(0, img_id)[:, 0].clamp_min(1)
+    row = torch.div(local_idx, n_vit_w, rounding_mode="floor")
+    col = local_idx % n_vit_w
+    images_global_attn_pos_id.copy_(torch.stack((row, col), dim=-1))

@@ -12,9 +12,9 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from hcu_adapter import extensions as ext
+from hcu_adapter.infra import extensions as ext
 from hcu_adapter.bridges import vllm as bridge
-from hcu_adapter import runtime_lifecycle as lifecycle
+from hcu_adapter.infra import runtime_lifecycle as lifecycle
 
 
 CAP = 'test-capability'
@@ -34,7 +34,11 @@ def activate(actions, checker=lambda: None):
 def test_additive_api1_fields_and_exact_active_report_sink_without_report_schema_change():
     assert ext.EXTENSION_API_VERSION == 1
     assert [f.name for f in fields(ext.ExtensionSpec)] == [
-        'name', 'api_version', 'priority', 'capabilities', 'activate', 'check_health']
+        'name', 'api_version', 'priority', 'capabilities', 'activate', 'check_health',
+        'optional_alternatives']
+    # Legacy six-argument declarations opt out of provider selection.
+    legacy = ext.ExtensionSpec('legacy', 1, 0, set(), lambda _: None, None)
+    assert legacy.optional_alternatives == frozenset()
     calls = []
     checker = lambda: None
     report, = ext.activate_extensions(ext.ExtensionContext('cpu', '0.32.0'), [point(checker)],

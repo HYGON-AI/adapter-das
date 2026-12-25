@@ -1,0 +1,235 @@
+# vLLM L1.5 上游门禁与 L2 模型验收
+
+入口全部归 Adapter，不修改 Core、Plugin 或上游测试。L1 宿主契约、L1.5 组件数值、L2 真实模型分别留证。
+
+## L1 设备用例
+
+单卡 BW1100 车道从 `cpu_contracts.json` 的 `gpu` 分类自动选取
+`tests/kernels/test_vllm_*.py`，与宿主套件一样逐文件启动新解释器。
+仅把适用于该设备且不需要显式启用 Plugin 的用例放入此组。
+每个设备文件必须执行至少一个测试，全部节点通过；空收集、跳过、xfail、
+xpass、过滤、超时或缺少执行统计均记 FAIL。传统宿主套件可按条件跳过，
+没有通过节点时记 EMPTY。夜间 observe 保留失败记录，PR 沿用原阻断策略。
+本地用 `python -m tools.vllm_lane` 查看清单，`bash ci/vllm_host_lane.sh 0` 执行。
+
+## L1.5
+
+`tests/manifests/vllm_l15_v033.json` 绑定官方 v0.33.0 commit `4ba787ec9959e566d3b587a796dff07673324da5`。首批 20 个精确节点覆盖激活 4、RMSNorm 8、RoPE 4、KV cache 4，包含 FP16/BF16、残差、非连续输入及 FP8 cache。
+
+另有 28 个 observe 节点构成五类组件矩阵。Dense 增加 HND 缓存和 head size 80，
+MLA 覆盖非等长序列及带偏移的非对齐 CP gather，MoE 覆盖无效路由与非本地专家映射，
+量化覆盖三维 FP8 分组输入，Mamba 覆盖有无 padding 的变长卷积和状态更新。
+五组都设置 `check_fallback: true`，以未设置总控和
+`VLLM_HCU_USE_CUSTOM_OPS=0` 的独立进程运行同一批上游断言。
+共 48 个唯一节点、76 次调用。回退结果按 `-fallback` 单独留存。
+这只验证对应配置的结果，特定 provider 的实际调用需要独立证据。
+
+CI 只检出固定提交的 `tests/` 和根目录文件。拉取和检出各限时 5 分钟，
+任一步传输失败都换新目录重试，总共最多 3 次。失败不跳过门禁。
+每次 CI 执行使用独立临时目录，只汇总和上传本次的 `vllm-l15/`。
+执行中取消时保留已完成的分组，标记 `interrupted: true` 和 `verdict: FAIL`；
+没有报告时不推断测试从未执行，也不把中断计为一组测试。
+`vllm-l15/workflow-summary.json` 和飞书区分准备阶段（`setup`）、
+上游拉取（`upstream-checkout`）、测试依赖（`upstream-dependencies`）和执行后缺少报告（`execution`）。
+这些状态不是算子用例结果。
+
+测试、配置及 conftest 有 SHA256 绑定，执行前后均校验；tracked 上游源码修改会被拒绝。上游只提供原始 tests 和 fixtures，运行时仍加载安装版 DTK Core，不把 upstream/vllm 加入模块路径。每组独立进程，记录版本、路径、架构、精确节点、argv、JSON、JUnit 和原始日志。
+
+组件用例直接构造 `VllmConfig`，不会进入服务/Worker 的初始化入口。门禁在 pytest 配置阶段先调用官方 `vllm.plugins.load_general_plugins()`，确保公开插件生命周期早于上游 fixture；初始化错误直接使该组失败，不关闭 Adapter 的健康检查。
+
+```bash
+git clone --depth 1 --branch v0.33.0 https://github.com/vllm-project/vllm.git /tmp/vllm-upstream-v033
+python -m pip install --no-deps tblib
+HIP_VISIBLE_DEVICES=0 python -m tools.vllm_upstream_gate \
+  --up-tree /tmp/vllm-upstream-v033 --collect-only --out results/vllm-l15-collect
+
+# 设备必须已保留给本任务并且空闲。
+python -m tools.hcu_ci_preflight --devices 0
+HIP_VISIBLE_DEVICES=0 python -m tools.vllm_upstream_gate \
+  --up-tree /tmp/vllm-upstream-v033 --out results/vllm-l15
+```
+
+空选择、节点漂移、收集错误、超时、缺失报告、skip/xfail/xpass 均不能是 PASS。collect-only 成功只记 `COLLECTED`。首批组是 observe 候选，只有完成相应硬件验证才能改为 blocking；observe 只改变退出码，不改变 artifact 的失败状态，通知仍展示红色结果。当前没有 skip 白名单。
+
+### 分组 FP8 专家回归
+
+`tests/kernels/test_vllm_grouped_fp8.py` 覆盖有符号输入、非连续 scale、
+空专家及空批次回放，对照 FP32 反量化并检查 padding 未写入。
+`tests/adapter/test_vllm_expert_replay.py` 在 gfx938 和 vLLM 0.33.0 下
+用独立子进程启用 Adapter 与 DeepGEMM 桥，执行真实 Core 的标准及
+batched 专家。每种工作区精度检查三种组合、每组连续三轮变输入回放。
+需要 DTK deepgemm，使用合成权重，不验证模型精度或通信。
+
+## L2
+
+`tests/manifests/vllm_l2_models.json` 的三个默认模型复用现有本地目录，均为 TP1：
+
+| ID | 相对于 model-root 的目录 |
+| --- | --- |
+| q25-05b | qwen2.5/Qwen2.5-0.5B-Instruct |
+| q3-32b | qwen3/Qwen3-32B |
+| q3-30b-a3b | qwen3/Qwen3-30B-A3B |
+
+```bash
+python -m tools.hcu_ci_preflight --devices 0
+python -m tools.vllm_model_suite q25-05b --devices 0 \
+  --model-root /public/opendas/DL_DATA/llm-models --out results/vllm-l2
+
+# 省略模型 ID 时，逐个执行完整默认清单。
+python -m tools.vllm_model_suite --devices 0 --out results/vllm-l2-all
+```
+
+实际服务 argv 写入每个模型的 `result.json`，等价启动命令为：
+
+```bash
+vllm serve /public/opendas/DL_DATA/llm-models/qwen2.5/Qwen2.5-0.5B-Instruct \
+  --served-model-name ci-q25-05b-UNIQUE_RUN_ID --host 127.0.0.1 --port 49123 \
+  --trust-remote-code --tensor-parallel-size 1 --dtype bfloat16 \
+  --gpu-memory-utilization 0.80 --max-model-len 8192 \
+  --max-num-batched-tokens 8192 --max-num-seqs 4 --enable-prefix-caching \
+  --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE"}'
+```
+
+控制器创建新进程组、唯一模型名和空闲 loopback 端口，确认 `/v1/models` 返回本次身份后先预热，再验证四项：G1 启动存活、G2 非空正常生成、G3 算术精度锚点、G4 至少 2048 个实际 prompt token 的口令召回。四项全通过才是模型 PASS。HTTP 错误、截断、reasoning-only、缺失权重或缺少结果均不能通过。
+
+G3 仅是 smoke 锚点，不代表 HumanEval、GPQA 或完整精度验收。Graph 的请求配置被留档，不把 CPU 控制器测试当作 Graph 实测。只清理本次创建的进程组，不按名称或端口全局 kill；设备必须已分配给本任务。
+
+## CI 与通知
+
+PR 的 `vllm/ci-vllm/ci-all` 标签选择 L1 与 L1.5。常规 PR 不启动模型服务。
+PR 手动任务沿用公共构建和共享目录。Nightly 使用独立构建产物。
+
+### Nightly 构建与设备
+
+在 HCU Nightly (K8s) 选择 `hosts=vllm` 只运行 vLLM。选择 `sglang` 时不申请
+vLLM 构建和设备。定时或 `all` 运行时两边共用镜像配置，SGLang 标签解析失败只会
+阻断依赖该标签的任务。
+
+`vllm-build` 在构建池执行 L0 并编译一次。产物按运行 ID 和构建尝试号命名，保留
+7 天。各消费任务检出同一提交，核对 L0 提交、Git 树和 wheel 文件名及内容的 SHA256
+摘要后才安装。安装后校验包位置、Adapter 源码和 native 版本互锁。重试消费任务时
+使用原构建输出的产物名。产物过期需重新运行整个工作流。单包 release 布局仅运行
+vLLM L1，配对 wheel 的任务只在双包布局执行。
+
+| Nightly 任务 | 显式设备 | 覆盖 |
+|---|---|---|
+| `vllm-lane`、`vllm-l15` | 各用 0 | 宿主与上游算子 |
+| `vllm-l2` | 0 | 原有 TP1 四门。`vllm_l2_models` 只控制本任务 |
+| `vllm-comm` | 0,1 | 双卡通信和显式 DeepEP LL 桥接 |
+| `vllm-readiness`、`vllm-observe` | 各用 0 | 五类启动与小模型观察。默认 q25-05b，题集与基线按下文设置 |
+| `vllm-numerics` | 0 | 固定 Qwen2.5-0.5B-Instruct，CPU FP32 对照和独立 FP8 探针 |
+| `vllm-parallel` | 0,1 | 顺序启动 Qwen3-32B TP2、Qwen3-30B-A3B TP2 + EP2，各跑四门 |
+
+双卡模型清单为 `tests/manifests/vllm_parallel_models.json`。MoE 使用
+`--tensor-parallel-size 2 --enable-expert-parallel`，DP 为 1。保留命令、设备、
+服务日志和四门结果。这些证据验证所选配置下的服务行为，不能证明命中了特定的
+DeepEP 或 DeepGEMM 算子。可在已预留且空闲的两卡上复测：
+
+```bash
+python3 -m tools.hcu_ci_preflight --devices 0,1
+HCU_ADAPTER_HOST=none VLLM_PLUGINS=hcu_adapter python3 -m tools.vllm_model_suite \
+  --devices 0,1 --manifest tests/manifests/vllm_parallel_models.json --out results/vllm-parallel
+```
+
+新增的通信、就绪、观察、数值对照与双卡模型任务先采用观察模式。只允许测试步骤失败后继续
+汇总，构建、下载、安装、设备检查和上传失败仍会使任务失败。见各任务
+`results/vllm-*/workflow-summary.json` 和飞书卡片。观察失败或缺少报告显示红色。
+安装后再次检查预留设备并创建全新的结果目录，两项均成功后才运行观察用例。
+双卡验收以 `tests/manifests/vllm_parallel_models.json` 为准，每个模型都必须提供
+`items` 判定和 G1–G4 明细。缺失或未通过的检查列在 `failed_checks` 中。
+飞书缺少独立的 `models` 输出时回读 `summary.models`，明细不完整或两份结果
+不一致时标红。手动 PR 扩展任务仍按原退出码判定。
+
+CPU 回归验证控制器、HTTP 替身和进程生命周期。设备算子、模型准确率及性能的通过证据须来自相应硬件运行。
+
+Qwen3 MoE 的真实 L2 另揭示一处宿主资格差异：旧 Core 的 LL BF16 router 预热仅凭 SM capability 和 CUTLASS 可导入就进入 CUDA-only JIT，而正常 GateLinear 前向已经要求 CUDA 后端。Adapter 在已核对的 v0.33 HCU 接口上修正该 kernel 的 `is_available()`，保留函数对象与已缓存别名；其他预热、通用 capability、共享 vendor cache 及 ROCm/Triton 前向不变。未知或已修复的 Core 接口保留原实现。这不是通过安装 quack 或关闭整个预热来跳过问题。
+
+## 可选的单卡与双卡验收
+
+在 `HCU MR CI (K8s)` 选择 workflow_dispatch 的对应 lane，可指定 PR 编号。
+由公共 build 生成配套 wheel，验证任务按 build 输出的提交和 Git 树检出，
+复用 vLLM 安装流程核验包来源及版本互锁。仅跑 vLLM 时无需解析 SGLang tag。
+双卡通信在四卡池显式使用 0,1，模型就绪、小模型观察和数值对照各申请单卡。
+PR 的 vLLM 验证要求 L0 和构建检出相同提交。若两次检出之间 PR 有更新，任务会报错，需基于新提交重新运行。
+这些 PR 扩展任务也纳入 Nightly，常规 PR 标签和 SGLang 保持原有测试范围。
+
+也可在已准备好 vLLM、DTK、Adapter 和 native wheel 的环境执行脚本。使用调度器
+实际预留的物理卡号，输出目录必须是新目录。执行前检查设备，禁止自动换卡。
+各任务只读取本地资源，结果与日志保存到本次输出目录。已安装的 native wheel
+须与待测 checkout 配套，Python 源码从当前 checkout 导入。
+
+| suite | 所需设备 | 验收内容 |
+| --- | --- | --- |
+| `vllm-comm` | 同节点两卡 | 两个总控值各启动一次 torchrun。AllGather 和 AllReduce 执行 eager 与三次变输入回放。显式 DeepEP LL 在两个设置下都需要 ABI 桥，检查 8 行与 3 行输入的专家计数和 BF16/FP8 回传。按 rank、行数与通信精度分别使用固定种子生成符号。每 128 通道一组，幅值取 1、1/2、1/4 或 1/8。前三行的幅值组合可区分全部 32 组，用来检查分组缩放因子错位。两路专家分别返回 x 和 −x，按 0.75 和 0.25 加权后应为 0.5x。 |
+| `vllm-readiness` | 单卡 | 离线构造 Qwen3、Qwen3 MoE、DeepSeek V3 MLA、Qwen3 Next 纯 GDN 层与混合层。每个配置在独立进程分别启动 eager 和 FULL_DECODE_ONLY，校验捕获计数、单请求和混合长度双请求生成、模式间 token 一致性。 |
+| `vllm-numerics` | 单卡 | 总控关闭、开启、默认三个进程，每组检查六条输入的 24 个生成位置 |
+| `vllm-observe` | 单卡 | 对本地模型执行 L2 四门，追加固定算术题、交替后缀的长短请求和可选 GSM8K。默认使用 q25-05b，模型 ID 由 HCU_VLLM_MODEL_ID 选择。 |
+
+```bash
+HCU_GPU_IDS=0,1 OUTPUT_DIR=results/comm-1 bash ci/vllm_extended.sh vllm-comm
+HCU_GPU_IDS=0 OUTPUT_DIR=results/engine-1 bash ci/vllm_extended.sh vllm-readiness
+HCU_GPU_IDS=0 OUTPUT_DIR=results/numeric-1 bash ci/vllm_extended.sh vllm-numerics
+HCU_GPU_IDS=0 OUTPUT_DIR=results/base bash ci/vllm_extended.sh vllm-observe
+HCU_GPU_IDS=0 HCU_VLLM_BASELINE=results/base OUTPUT_DIR=results/candidate \
+  bash ci/vllm_extended.sh vllm-observe
+```
+
+### 真实权重的精度与算子对照
+
+单卡任务 `vllm-numerics` 复用 q25-05b 的本地 safetensors。每个 vLLM 进程在
+BF16 eager 下处理相同的中英文短请求、512 和 2048 token 请求、重复输入与变更口令。
+总控按 0、1、未设置分别启动，显式两组均打开 LightOp 单项开关以隔离总控影响。
+每次运行前后核对权重和 tokenizer 字节摘要。CPU 进程禁用 Adapter 并隐藏设备，
+以 Transformers FP32 eager 对各组自己的生成前缀逐位置重算。
+
+`engine-*.json` 保存 token、Top20、实际观察到的部分 PyTorch 算子名称和调度次数。
+`comparison.json` 记录首次 Top1 分歧的从零开始的位置、采样 logprob 误差、
+greedy regret、Top20 和尾部概率差异。Top1 匹配率只作诊断。每组同时保留两套结果。
+
+- `v1` 原样记录共享策略 `bf16-cpu-fp32-top20-v1` 的六项判定，包括
+  Top20 逐候选最大 logprob 误差上限 0.15。SGLang 的判定保持不变。
+- `decision` 对应 vLLM 观察策略 `vllm-bf16-cpu-fp32-top20-tv-v2`。
+  采样 logprob、greedy regret、JSD、尾部质量和遗漏质量沿用 V1。
+  对 HCU 返回的 20 个 token，依 ID 提取 CPU 概率，两侧分别用第 21 桶
+  表示其余概率。JSD 和总变差 TV 均基于这 21 桶，不能解释为完整词表距离。
+  TV 是各桶概率差绝对值之和的一半。取所有生成位置的最大值，观察上限为
+  0.02，即任意一组桶的概率总量最多相差两个百分点。这样可以区分极低概率
+  候选的相对波动与显著的概率转移。此上限只用于当前固定样本的观察任务。
+- 为捕获单个开关路径的低概率候选回归，V2 另将开启、默认组与关闭组按
+  token ID 对齐，最大 logprob 偏差不得超过 0.15。只比较前缀仍相同的位置，
+  包含首个生成分歧位置。一侧未返回的候选，按该侧第 20 名分数作为上界，
+  只计算能确定的最小差距。分歧之后仍逐位置与各自前缀的 CPU FP32 对照。
+
+独立探针在模型采样结束后直接调用 `QuantFP8.forward_cuda`，检查有符号输入
+的量化类型、逐行 scale、反量化误差和桥内命中计数增量。三行输入的分布和幅值
+各不相同，预期 scale 取该行绝对值最大值除以平台 FP8 上限，再按 Core 的最小
+scale 截断。关闭时预期走 Core，开启及当前默认配置
+各应命中 LightOp 一次。缺少 LightOp、异常回退或禁用后误调用均会标红。
+探针结果与模型调度分列，不能据此推断 BF16 模型或其他后端使用了 FP8。
+工作流与飞书复核策略版本、各项最大值和判定。V2 或探针失败、证据缺失、
+判定矛盾时标红。仅 V1 超限时卡片为橙色，展示原始 FAIL 与误差。
+V2 通过不能视为 V1 通过，也不能据此晋级为阻塞门禁。
+
+### 图回放与请求隔离
+
+`vllm-readiness` 使用五轮请求，单请求 A、混合长度双请求、不同内容的等长单请求 B、
+交换两个请求的位置、再次运行 A。核对每轮生成期间的 `CUDAGraph.replay` Python
+调用数，eager 应为 0，graph 应大于 0。交换后输出应随请求移动，A 的结果应可复现，
+并与 B 有别。两种模式的全部输出必须一致。若运行时改为纯 C++ 回放，需重新核对
+计数方式。记录的 Python 入口次数不等于设备 kernel 执行次数。
+
+### 观察值与升级对比
+
+可将 HCU_VLLM_GSM8K_JSONL 指向本地 GSM8K main/test JSONL。沿用
+`tests/bench/gsm8k_eval.py` 的前 100 题、原始文本提示、16 路客户端并发、
+温度 0 和 512 输出 token 上限，使用 vLLM 的 completions 接口。截断计错并单列，
+同时报告无法提取答案的数量、错题索引和题目指纹。缺少 `####` 时按最后一个数字提取，支持千分位。
+比较时两侧应同时提供或同时省略 GSM8K。若提供，要求题集相同，100 条逐题状态与计数、错题索引一致。
+
+HCU_VLLM_BASELINE 对应上一次输出根目录。升级前后应固定设备、权重版本、
+运行参数和负载；控制器检查模型 ID、路径、config 指纹、设备号和题集，
+不校验完整权重内容。长短请求各预热一次、测六次，记录实际 token 数与端到端
+墙钟中位数，长度变化时不计算延迟比值。重复前缀可能命中缓存。该指标不代表
+TTFT、TPOT 或并发吞吐。比较前会检查两侧 L2 结果、观察错误、8 个算术答案、长短各 6 条采样及中位数。
+即使 L2 通过，带有 `observation_error` 的记录也不能用作基线。参考文件缺失、结果不完整或对照条件错误均使可选任务失败。
+分数和耗时只留档，不对常规 PR 设阈值。随机权重用于启动、回放和状态隔离验证，不能证明真实模型精度。

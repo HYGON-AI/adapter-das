@@ -16,8 +16,8 @@ def validate_dense_nt(a, b, d, c=None):
         raise TypeError("HCU dense NT GEMM output must be BF16 or FP32")
     if not a.is_cuda or a.device != b.device or a.device != d.device:
         raise ValueError("Dense GEMM tensors must share one HCU device")
-    if c is not None and (c.shape != d.shape or c.device != d.device or c.dtype != d.dtype):
-        raise ValueError("Dense GEMM accumulator must match output shape, device and dtype")
+    if c is not None and (c.shape not in (d.shape, (1, d.shape[1])) or c.device != d.device or c.dtype != d.dtype):
+        raise ValueError("Dense GEMM accumulator must match output shape (or [1, N] bias), device and dtype")
 
 
 def cublaslt_gemm_nt(a, b, d, c=None):
@@ -26,7 +26,10 @@ def cublaslt_gemm_nt(a, b, d, c=None):
     if a.shape[0] == 0 or b.shape[0] == 0:
         return
     if a.shape[1] == 0:
-        d.copy_(c) if c is not None else d.zero_()
+        if c is not None:
+            d.copy_(c.expand_as(d).clone() if c.data_ptr() == d.data_ptr() and d.shape[0] > 1 else c)
+        else:
+            d.zero_()
         return
     result = a.float() @ b.float().T
     if c is not None:

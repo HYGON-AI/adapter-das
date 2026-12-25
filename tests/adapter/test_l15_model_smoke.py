@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -27,6 +28,14 @@ def test_tiny_models_are_separate_architectures():
     assert configs[-1]["layer_types"] == ["linear_attention", "full_attention"]
     with pytest.raises(ValueError, match="unknown"):
         tiny_config("typo")
+
+
+def test_tiny_mamba_declares_the_norm_upstream_reads():
+    # sglang's Mamba2DecoderLayer reads config.rms_norm unconditionally and
+    # transformers' Mamba2Config carries no default for it, so a config that
+    # omits the field fails at model build (every dummy-mamba L1.6 run since
+    # #77). The dummy must declare what a real Mamba2 checkpoint declares.
+    assert tiny_config("mamba")["rms_norm"] is True
 
 
 def test_default_binding_manifest_is_anchored_to_repository(tmp_path, monkeypatch):
@@ -350,6 +359,49 @@ def test_tp2_controller_binds_worker_parallelism(tmp_path, monkeypatch, fault, h
     assert report["passed"] is (fault == "clean")
 
 
+def _descendant_stopped(stat, timeout):
+    """True once the task behind a /proc/<pid>/stat is gone or a zombie; False if it is
+    still executing when ``timeout`` runs out.
+
+    The kill is sent before run_job returns; a loaded runner (the CPU job runs four files
+    at once) may still be tearing the descendant down when we look. Give it a bounded wait
+    instead of reading /proc once -- a descendant that survives is still a failure. procfs
+    answers a read with ESRCH when the task is reaped between the stat() that found the file
+    and the read (PR job of #388, 2026-12-19): that is the task being gone, not a failed
+    probe, and it must not fail a kill that worked."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            text = stat.read_text() if stat.exists() else ""
+        except (FileNotFoundError, ProcessLookupError):
+            return True
+        fields = text.split()
+        if not fields or fields[2] == "Z":
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+class _StatOf:
+    """A /proc/<pid>/stat stand-in: ``exists()`` as told, ``read_text()`` as queued (a
+    state letter, or an exception to raise)."""
+
+    def __init__(self, reads, exists=True):
+        self.left = list(reads)
+        self._exists = exists
+
+    def exists(self):
+        return self._exists
+
+    def read_text(self):
+        assert self.left, "read beyond the queued states"
+        item = self.left.pop(0)
+        if isinstance(item, OSError):
+            raise item
+        return f"4242 (python) {item} 1 0 0 0 0"
+
+
 @pytest.mark.skipif(os.name != "posix", reason="remote Linux job lifecycle")
 @pytest.mark.parametrize("nested", [False, True])
 def test_timeout_stops_own_descendants(tmp_path, nested):
@@ -377,9 +429,30 @@ def test_timeout_stops_own_descendants(tmp_path, nested):
     )
     assert result["timed_out"] and result["returncode"] == 124
     child = int(pid_log.read_text().strip())
-    stat = Path(f"/proc/{child}/stat")
-    if stat.exists():
-        assert stat.read_text().split()[2] == "Z", "timed-out child still executing"
+    assert _descendant_stopped(Path(f"/proc/{child}/stat"), 10), "timed-out child still executing"
+
+
+@pytest.mark.parametrize("gone", [
+    ProcessLookupError(3, "No such process"),      # reaped between stat() and read()
+    FileNotFoundError(2, "No such file or directory"),   # gone before stat()
+])
+def test_descendant_probe_reads_a_reaped_task_as_gone(gone):
+    # The PR job of #388 failed the kill check with ProcessLookupError although the kill had
+    # worked: init reaped the orphan between the two calls.
+    assert _descendant_stopped(_StatOf([gone]), 10) is True
+
+
+def test_descendant_probe_passes_a_task_that_is_already_gone():
+    assert _descendant_stopped(_StatOf([], exists=False), 10) is True
+
+
+def test_descendant_probe_polls_a_live_task_and_stays_red_while_it_runs():
+    probe = _StatOf(["R", "S", "Z"])
+    assert _descendant_stopped(probe, 5) is True
+    assert probe.left == []
+    probe = _StatOf(["R"] * 50)
+    assert _descendant_stopped(probe, 0.12) is False
+    assert len(probe.left) < 50, "the probe gave up without polling"
 
 
 @pytest.mark.parametrize("fault", ["clean", "tokens", "batches"])

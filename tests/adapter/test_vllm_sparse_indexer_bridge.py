@@ -18,7 +18,7 @@ import pytest
 
 from hcu_adapter.bridges import vllm as host
 from hcu_adapter.bridges import vllm_sparse_indexer as module
-from hcu_adapter import registry
+from hcu_adapter.infra import registry
 
 
 def test_tools_import_without_arguments_frameworks_or_runtime_side_effects():
@@ -147,6 +147,31 @@ def test_publication_is_idempotent_and_mutates_only_output(seams):
     assert s.records[0]['op'] == 'vllm_sparse_indexer'
     assert s.records[0]['mechanism'] == registry.MECH_SEAM
     assert s.envs.environment_variables[s.m.COMPILE_FACTOR]().startswith('official-c4:')
+
+
+@pytest.mark.parametrize('provider', [False, True])
+def test_publication_accepts_both_inspected_core_abis(seams, provider):
+    import inspect
+
+    function = seams.official.rocm_aiter_sparse_attn_indexer
+    signature = inspect.signature(function)
+    if provider:
+        function.__signature__ = signature.replace(parameters=[
+            *signature.parameters.values(),
+            inspect.Parameter('prefill_logits_provider',
+                              inspect.Parameter.POSITIONAL_OR_KEYWORD, default=''),
+        ])
+        scorer = seams.official.rocm_fp8_mqa_logits
+        scorer.__signature__ = inspect.signature(scorer).replace(parameters=[
+            *inspect.signature(scorer).parameters.values(),
+            inspect.Parameter('provider_path', inspect.Parameter.KEYWORD_ONLY, default=''),
+        ])
+        paged = seams.official.rocm_fp8_paged_mqa_logits_triton
+        paged.__signature__ = inspect.signature(paged).replace(parameters=[
+            *inspect.signature(paged).parameters.values(),
+            inspect.Parameter('cache_layout', inspect.Parameter.KEYWORD_ONLY, default='NORMAL'),
+        ])
+    assert seams.m.install()
 
 
 @pytest.mark.parametrize('arch', ['gfx928', 'gfx92a', 'gfx938', 'gfx942', 'gfx950', None])

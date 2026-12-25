@@ -9,6 +9,23 @@ BACKEND_CATALOG = {'deep_gemm.cublaslt_gemm_nt': {'native': {'status': 'candidat
                                                           'provider, FP32/strided fallback uses FP32 torch '
                                                           'matmul; C/D alias and empty-K semantics; FP16/FP8 '
                                                           'operands unsupported; vision model pending'}},
+ 'tile_kernels.quant.norm_forward': {'triton': {'status': 'candidate',
+                                               'implementation': 'hcu_adapter.kernels.norm.norm_forward',
+                                               'limitations': '2D/3D RMSNorm with optional residual (Triton fast path '
+                                                              'with pure torch fallback); no model/e2e qualification'},
+                                    'torch': {'status': 'candidate',
+                                              'implementation': 'hcu_adapter.kernels.norm_emu.norm_forward',
+                                              'limitations': 'Pure torch 2D/3D RMSNorm with optional residual; '
+                                                             'no model/e2e qualification'}},
+ 'tile_kernels.quant.norm_forward_and_per_token_cast': {'triton': {'status': 'candidate',
+                                                                   'implementation': 'hcu_adapter.kernels.norm.norm_forward_and_per_token_cast',
+                                                                   'limitations': '2D/3D RMSNorm + FP8 E4M3 per32 UE8M0 cast '
+                                                                                  '(TMA col-major, row-packed, MegaMoE); '
+                                                                                  'Triton fast path with torch fallback'},
+                                                        'torch': {'status': 'candidate',
+                                                                  'implementation': 'hcu_adapter.kernels.norm_emu.norm_forward_and_per_token_cast',
+                                                                  'limitations': 'Pure torch 2D/3D RMSNorm + FP8 E4M3 per32 UE8M0 cast '
+                                                                                 '(TMA col-major, row-packed, MegaMoE)'}},
  'tile_kernels.quant.swiglu_forward': {'torch': {'status': 'candidate',
                                                  'implementation': 'hcu_adapter.kernels.quant_emu.swiglu_forward',
                                                  'limitations': 'Standalone BF16/FP32 V4.1 ViT activation; '
@@ -47,20 +64,6 @@ BACKEND_CATALOG = {'deep_gemm.cublaslt_gemm_nt': {'native': {'status': 'candidat
                                       'implementation': 'hcu_adapter.kernels.gather_emu.gather',
                                       'limitations': 'Pinned int8 factory contract; no model/e2e '
                                                      'qualification'}},
- 'tilelang_ops.norm_tl': {'triton': {'status': 'candidate',
-                                     'implementation': 'hcu_adapter.kernels.norm_triton.norm',
-                                     'limitations': 'BF16/FP32, FP8 per32/per128; no model/e2e '
-                                                    'qualification'},
-                          'torch': {'status': 'candidate',
-                                    'implementation': 'hcu_adapter.kernels.norm_emu.norm',
-                                    'limitations': 'BF16/FP32, FP8 per32/per128; no model/e2e qualification'},
-                          'lightop': {'status': 'candidate',
-                                      'implementation': 'hcu_adapter.kernels.norm_lightop.norm',
-                                      'limitations': 'Explicit LightOp b2f8c9d; preserve residual/clamp/FP32 '
-                                                     'intermediate and SF ABI; quant native only rounded '
-                                                     'block32/128 FP8, other formats counted as '
-                                                     'compatibility; mega-MoE shared SF unsupported; finite '
-                                                     'and model qualification recorded separately'}},
  'tilelang_ops.expand_swa_index_tl': {'triton': {'status': 'candidate',
                                                  'implementation': 'hcu_adapter.kernels.index_ops.expand_swa_index',
                                                  'limitations': 'Exact int32 contract incl. '
@@ -71,53 +74,38 @@ BACKEND_CATALOG = {'deep_gemm.cublaslt_gemm_nt': {'native': {'status': 'candidat
                                                 'limitations': 'Exact int32 contract incl. '
                                                                'wraparound/clipping; no model/e2e '
                                                                'qualification'}},
- 'tilelang_ops.fused_norm_rope_hadamard_cast_store_kvcache_tl': {'triton': {'status': 'candidate',
-                                                                            'implementation': 'hcu_adapter.kernels.fused_transform.fused_transform',
-                                                                            'limitations': 'Norm via norm_tl '
-                                                                                           'provider, torch '
-                                                                                           'RoPE/cast '
-                                                                                           'mirroring the '
-                                                                                           'pinned CUDA '
-                                                                                           'rounding; '
-                                                                                           'E4M3/E2M1 with '
-                                                                                           'UE8M0/E4M3/FP32 '
-                                                                                           'scales; no '
-                                                                                           'Hadamard (no '
-                                                                                           'V4.1 caller); no '
-                                                                                           'model/performance '
-                                                                                           'qualification'},
-                                                                 'torch': {'status': 'candidate',
-                                                                           'implementation': 'hcu_adapter.kernels.fused_transform.fused_transform',
-                                                                           'limitations': 'Norm via norm_tl '
-                                                                                          'provider, torch '
-                                                                                          'RoPE/cast '
-                                                                                          'mirroring the '
-                                                                                          'pinned CUDA '
-                                                                                          'rounding; '
-                                                                                          'E4M3/E2M1 with '
-                                                                                          'UE8M0/E4M3/FP32 '
-                                                                                          'scales; no '
-                                                                                          'Hadamard (no V4.1 '
-                                                                                          'caller); no '
-                                                                                          'model/performance '
-                                                                                          'qualification'},
-                                                                 'lightop': {'status': 'candidate',
-                                                                             'implementation': 'hcu_adapter.kernels.fused_transform.fused_transform_lightop',
-                                                                             'limitations': 'Native '
-                                                                                            'norm/RoPE and '
-                                                                                            'block32/128 '
-                                                                                            'FP8; original '
-                                                                                            'BF16 stage '
-                                                                                            'boundaries, FP4 '
-                                                                                            'quantization '
-                                                                                            'and V4.1 paged '
-                                                                                            'scatter '
-                                                                                            'retained; '
-                                                                                            'finite and '
-                                                                                            'model '
-                                                                                            'qualification '
-                                                                                            'recorded '
-                                                                                            'separately'}},
+ 'tilelang_ops.expand_swa_index_remap_tl': {'triton': {'status': 'candidate',
+                                                       'implementation': 'hcu_adapter.kernels.index_ops_emu.expand_swa_index_remap',
+                                                       'limitations': 'CP-aware SWA pivot expansion + reverse_index '
+                                                                      'remap; device-only; no e2e qualification'},
+                                            'torch': {'status': 'candidate',
+                                                      'implementation': 'hcu_adapter.kernels.index_ops_emu.expand_swa_index_remap',
+                                                      'limitations': 'CP-aware SWA pivot expansion + reverse_index '
+                                                                     'remap; device-only; no e2e qualification'}},
+ 'tilelang_ops.fused_norm_rope_cast_store_kvcache_tl': {'triton': {'status': 'candidate',
+                                                                   'implementation': 'hcu_adapter.kernels.fused_transform.fused_transform',
+                                                                   'limitations': 'Norm via norm facade, torch '
+                                                                                  'RoPE/cast mirroring pinned '
+                                                                                  'CUDA rounding; E4M3/E2M1 '
+                                                                                  'with UE8M0/E4M3/FP32 scales; '
+                                                                                  'no model/performance qualification'},
+                                                        'torch': {'status': 'candidate',
+                                                                  'implementation': 'hcu_adapter.kernels.fused_transform.fused_transform',
+                                                                  'limitations': 'Norm via norm facade, torch '
+                                                                                 'RoPE/cast mirroring pinned '
+                                                                                 'CUDA rounding; E4M3/E2M1 '
+                                                                                 'with UE8M0/E4M3/FP32 scales; '
+                                                                                 'no model/performance qualification'},
+                                                        'lightop': {'status': 'candidate',
+                                                                    'implementation': 'hcu_adapter.kernels.fused_transform.fused_transform_lightop',
+                                                                    'limitations': 'Native norm/RoPE and '
+                                                                                   'block32/128 FP8; original '
+                                                                                   'BF16 stage boundaries, '
+                                                                                   'FP4 quantization and V4.1 '
+                                                                                   'paged scatter retained; '
+                                                                                   'finite and model '
+                                                                                   'qualification recorded '
+                                                                                   'separately'}},
  'tile_kernels.transform.apply_rotary': {'triton': {'status': 'candidate',
                                                     'implementation': 'hcu_adapter.kernels.rope_triton.apply_rotary',
                                                     'limitations': 'In-place FP32 fma rotation, '
@@ -255,6 +243,14 @@ BACKEND_CATALOG = {'deep_gemm.cublaslt_gemm_nt': {'native': {'status': 'candidat
                                                                                '(graph-safe); no '
                                                                                'model/performance '
                                                                                'qualification'}},
+ 'tilelang_ops.cp_compress_plan_tl': {'triton': {'status': 'candidate',
+                                                 'implementation': 'hcu_adapter.kernels.context_parallel_rccl.cp_compress_plan',
+                                                 'limitations': 'Device-only compression-group plan indices '
+                                                                '(graph-safe); no e2e qualification'},
+                                      'torch': {'status': 'candidate',
+                                                'implementation': 'hcu_adapter.kernels.context_parallel_rccl.cp_compress_plan',
+                                                'limitations': 'Device-only compression-group plan indices '
+                                                               '(graph-safe); no e2e qualification'}},
  'tilelang_ops.load_kv_index_tl': {'triton': {'status': 'candidate',
                                               'implementation': 'hcu_adapter.kernels.index_ops_emu.load_kv_index',
                                               'limitations': 'Torch index op mirroring the upstream *_ref '
@@ -314,7 +310,7 @@ BACKEND_CATALOG = {'deep_gemm.cublaslt_gemm_nt': {'native': {'status': 'candidat
                                                                                 '(device-only); no '
                                                                                 'performance qualification'}},
  'tile_kernels.quant.batched_transpose_weight_sf': {'torch': {'status': 'candidate',
-                                                              'implementation': 'hcu_adapter.kernels.weight_scale_emu.batched_transpose_weight_sf',
+                                                              'implementation': 'hcu_adapter.kernels.weight_scale.batched_transpose_weight_sf',
                                                               'limitations': 'GPU UE8M0 int32, '
                                                                              'block32/block128, grouped '
                                                                              'layouts and reused outs; no '
@@ -339,7 +335,7 @@ BACKEND_CATALOG = {'deep_gemm.cublaslt_gemm_nt': {'native': {'status': 'candidat
                                         'limitations': 'Contiguous BF16 inputs, K divisible by 32; no e2e '
                                                        'qualification'}},
  'deep_gemm.transform_sf_into_required_layout': {'torch': {'status': 'candidate',
-                                                           'implementation': 'hcu_adapter.kernels.weight_scale_emu.transform_sf_into_required_layout',
+                                                           'implementation': 'hcu_adapter.kernels.weight_scale.transform_sf_into_required_layout',
                                                            'limitations': 'SM100 packed UE8M0 ABI; no PSUM '
                                                                           'gaps or SM90 float-scale mode; no '
                                                                           'model qualification'}},
@@ -625,6 +621,9 @@ BACKEND_CATALOG = {'deep_gemm.cublaslt_gemm_nt': {'native': {'status': 'candidat
                                                                                      'candidate, no model or '
                                                                                      'performance '
                                                                                      'qualification'}},
+ 'tile_kernels.mhc.norm_fn_kernel.default_n_splits': {'torch': {'status': 'candidate',
+                                                                  'implementation': 'hcu_adapter.kernels.mhc_emu.default_n_splits',
+                                                                  'limitations': 'Returns 1 split for HCU FP32 mHC prenorm GEMM'}},
  'tile_kernels.mhc.norm_fn_kernel.mhc_reduce_partials_and_rmsnorm_fwd': {'torch': {'status': 'candidate',
                                                                                    'implementation': 'hcu_adapter.kernels.mhc_emu.mhc_reduce_partials_and_rmsnorm_fwd',
                                                                                    'limitations': 'Pinned '
@@ -645,7 +644,7 @@ BACKEND_CATALOG = {'deep_gemm.cublaslt_gemm_nt': {'native': {'status': 'candidat
                                                                                         'or performance '
                                                                                         'qualification'}},
  'flash_mla.fused_norm_rope_attn_rope_cast.permute_q_b_proj': {'torch': {'status': 'candidate',
-                                                                         'implementation': 'hcu_adapter.kernels.mla_layout_emu.permute_q_b_proj',
+                                                                         'implementation': 'hcu_adapter.kernels.mla_layout.permute_q_b_proj',
                                                                          'limitations': 'Byte-preserving '
                                                                                         'initialization '
                                                                                         'permutation only; '
@@ -653,10 +652,17 @@ BACKEND_CATALOG = {'deep_gemm.cublaslt_gemm_nt': {'native': {'status': 'candidat
                                                                                         'or model '
                                                                                         'qualification'}},
  'flash_mla.fused_norm_rope_attn_rope_cast.permute_wv_proj': {'torch': {'status': 'candidate',
-                                                                        'implementation': 'hcu_adapter.kernels.mla_layout_emu.permute_wv_proj',
+                                                                        'implementation': 'hcu_adapter.kernels.mla_layout.permute_wv_proj',
                                                                         'limitations': 'Byte-preserving '
                                                                                        'initialization '
                                                                                        'permutation only; no '
                                                                                        'fused attention or '
                                                                                        'model '
-                                                                                       'qualification'}}}
+                                                                                       'qualification'}},
+ 'flash_mla.flash_mla_with_kvcache': {'torch': {'status': 'candidate',
+                                               'implementation': 'hcu_adapter.kernels.mla_v41_decode_emu.wrap_flash_mla_with_kvcache',
+                                               'limitations': 'V4.1 528/288-byte paged caches use Torch '
+                                                              'sparse decode; other widths keep the vendor '
+                                                              'kernel; unknown kwargs such as '
+                                                              'enable_batch_invariant are dropped; no '
+                                                              'model/performance qualification'}}}

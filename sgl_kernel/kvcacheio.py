@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""KV-cache transfer ops (pure-torch ports) for HCU.
+"""KV-cache transfer ops for HCU.
 
 These mirror sgl_kernel.kvcacheio's CUDA/HIP kernels with the same calling
 contracts. All transfers are index-based gather/scatter over whole token rows:
@@ -14,14 +14,24 @@ contracts. All transfers are index-based gather/scatter over whole token rows:
     *_lf_pf / *_pf_lf / *_ph_lf : layout bridges between layer-first and
                 page-first buffers; layer rows are strided by the given
                 layout_dim, page/head layouts by page_size / head_num.
-    *direct   : src/dst are per-layer tensor lists (or lists of raw pointer
-                ints) so H2D/D2D can be issued without materializing the
-                all-layer view.
+    *direct   : the host's "direct" io backend. Its indices live on the host
+                (the L2 transfer engine supplies CPU indices even for a device
+                pool) and rows move between a device pool and a host pool:
+                transfer_kv_direct is layer-first on both sides, one index
+                list per side; *_lf_pf takes the per-layer device rows of
+                every layer into the one page-first host buffer
+                (num_pages, num_layers, page_size, ...); *_pf_lf brings one
+                layer of that buffer back to its device rows. An index names a
+                token slot; page_size consecutive slots make a page.
 
-_indices are int32/int64 device tensors of flat token-slot ids; transfers are
+The MLA entrypoints use native AOT operators (compiled into sgl_kernel.native_ops
+from upstream kvcacheio/transfer.cu or provided by a vendor sgl_kernel build)
+and require int64 GPU indices, registered host buffers, and GPU pointer tables
+for all-layer transfers. Other pure-torch entrypoints below retain their
+existing compatibility paths.
+_indices are int32/int64 tensors of flat token-slot ids, on the device of the
+rows they select (on the host for the *direct entrypoints); transfers are
 exact copies (no dtype conversion; item_size is accepted for API parity).
-The scale of these transfers is host<->device hicache traffic; torch ops keep
-them correct-first, triton ports can replace the hot loops later.
 """
 
 from __future__ import annotations
@@ -29,10 +39,11 @@ from __future__ import annotations
 import ctypes
 import glob
 import os
-from functools import lru_cache
 from typing import List, Optional
 
 import torch
+
+from ._native import native_available
 
 __all__ = [
     "get_device_accessible_ptr",
@@ -63,9 +74,20 @@ __all__ = [
 ]
 
 
+def _row_ids(indices: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Flat token-slot ids as int64 on ``device``, whichever device they were handed on."""
+    return indices.to(device=device, dtype=torch.long)
+
+
 def _row_index(t: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
     """Rows of a (N, D) or (N, ...) buffer selected by flat token ids."""
-    return t.index_select(0, indices.to(torch.long))
+    return t.index_select(0, _row_ids(indices, t.device))
+
+
+def _page_and_offset(indices: torch.Tensor, page_size: int):
+    """(page, offset in page) of flat token-slot ids, as int64 on the ids' device."""
+    slots = indices.to(torch.long)
+    return slots.div(page_size, rounding_mode="floor"), slots.remainder(page_size)
 
 
 _HIP_HOST_GET_DEV_PTR = None  # None until resolved; False when unavailable
@@ -264,10 +286,15 @@ def transfer_kv_direct(
     dst_indices: torch.Tensor,
     page_size: int,
 ):
-    src_i = src_indices.to(torch.long)
-    dst_i = dst_indices.to(torch.long)
+    """Layer-first on both sides: ``dst[dst_indices] = src[src_indices]``, one list per side.
+
+    Rows are gathered where they are and written where they go, so either side
+    can be the host pool; the copy that crosses is the only synchronisation.
+    """
     for src, dst in zip(src_layers, dst_layers):
-        dst[dst_i] = _row_index(src, src_i).to(dst.dtype)
+        dst[_row_ids(dst_indices, dst.device)] = _row_index(src, src_indices).to(
+            device=dst.device, dtype=dst.dtype
+        )
 
 
 def transfer_embedding_ranges_direct(
@@ -289,7 +316,14 @@ def transfer_kv_per_layer_direct_pf_lf(
     layer_id: int,
     page_size: int,
 ):
-    transfer_kv_direct(src_ptrs, dst_ptrs, src_indices, dst_indices, page_size)
+    """One layer of the page-first buffer ``src_ptrs[0]`` into the device rows ``dst_ptrs[0]``."""
+    (src,) = src_ptrs
+    (dst,) = dst_ptrs
+    pages, offsets = _page_and_offset(src_indices, page_size)
+    rows = src[pages, layer_id, offsets]
+    dst[_row_ids(dst_indices, dst.device)] = rows.to(
+        device=dst.device, dtype=dst.dtype
+    ).reshape((rows.shape[0],) + tuple(dst.shape[1:]))
 
 
 def transfer_kv_all_layer_direct_lf_pf(
@@ -299,7 +333,19 @@ def transfer_kv_all_layer_direct_lf_pf(
     dst_indices: torch.Tensor,
     page_size: int,
 ):
-    transfer_kv_direct(src_ptrs, dst_ptrs, src_indices, dst_indices, page_size)
+    """The device rows of every layer (``src_ptrs``) into the one page-first buffer ``dst_ptrs[0]``.
+
+    ``dst_ptrs[0]`` is (num_pages, num_layers, page_size, ...); the slot each
+    dst index names gives its page and its place in it. A device row may carry
+    fewer leading axes than a page of the host buffer (it is reshaped to it).
+    """
+    (dst,) = dst_ptrs
+    pages, offsets = _page_and_offset(dst_indices, page_size)
+    page_shape = (pages.numel(),) + tuple(dst.shape[3:])
+    for layer, src in enumerate(src_ptrs):
+        dst[pages, layer, offsets] = _row_index(src, src_indices).to(
+            device=dst.device, dtype=dst.dtype
+        ).reshape(page_shape)
 
 
 def _default_mla_block_quota() -> int:
@@ -313,6 +359,33 @@ def _default_mla_block_quota() -> int:
         return default
 
 
+_MLA_REGISTERED = False
+
+
+def _mla_native_op(name: str):
+    global _MLA_REGISTERED
+    native_available()
+    op = getattr(torch.ops.sgl_kernel, name, None)
+    if op is None:
+        raise RuntimeError(
+            f"sgl_kernel.{name} requires native AOT ops "
+            "(build sgl_kernel.native_ops via setup_hip.py or install a vendor sgl_kernel build)"
+        )
+    if not _MLA_REGISTERED:
+        _MLA_REGISTERED = True
+        try:
+            from hcu_adapter.infra import registry
+
+            registry.register(
+                "hicache_mla_transfer", "cpp",
+                target="sgl_kernel.kvcacheio:transfer_kv_*mla*",
+                mechanism=registry.MECH_SEAM,
+            )
+        except Exception:
+            pass
+    return op.default
+
+
 def transfer_kv_per_layer_mla(
     src: torch.Tensor,
     dst: torch.Tensor,
@@ -324,8 +397,12 @@ def transfer_kv_per_layer_mla(
 ):
     if block_quota is None:
         block_quota = _default_mla_block_quota()
-    dst_i = dst_indices.to(torch.long)
-    dst[dst_i] = _row_index(src, src_indices).to(dst.dtype)
+    if src_indices.numel() == 0 and dst_indices.numel() == 0:
+        return
+    _mla_native_op("transfer_kv_per_layer_mla")(
+        src, dst, src_indices, dst_indices, item_size,
+        block_quota, num_warps_per_block,
+    )
 
 
 def transfer_kv_per_layer_mla_pf_lf(
@@ -339,30 +416,14 @@ def transfer_kv_per_layer_mla_pf_lf(
     block_quota: Optional[int] = None,
     num_warps_per_block: int = 16,
 ):
-    transfer_kv_per_layer_mla(src, dst, src_indices, dst_indices, item_size, block_quota)
-
-
-@lru_cache(maxsize=1)
-def _get_transfer_kv_mla_ptr_table_kernel():
-    # CPU-only environments import this module without Triton installed.
-    import triton
-    import triton.language as tl
-
-    @triton.jit
-    def _transfer_kv_mla_ptr_table(
-        src_layers, dst_layers, src_indices, dst_indices,
-        ROW_BYTES: tl.constexpr, BLOCK_BYTES: tl.constexpr,
-    ):
-        row = tl.program_id(0)
-        layer = tl.program_id(1)
-        cols = tl.arange(0, BLOCK_BYTES)
-        src = tl.load(src_layers + layer).to(tl.pointer_type(tl.uint8))
-        dst = tl.load(dst_layers + layer).to(tl.pointer_type(tl.uint8))
-        src_row = tl.load(src_indices + row).to(tl.int64)
-        dst_row = tl.load(dst_indices + row).to(tl.int64)
-        data = tl.load(src + src_row * ROW_BYTES + cols, cols < ROW_BYTES, other=0)
-        tl.store(dst + dst_row * ROW_BYTES + cols, data, cols < ROW_BYTES)
-    return _transfer_kv_mla_ptr_table
+    if block_quota is None:
+        block_quota = _default_mla_block_quota()
+    if src_indices.numel() == 0 and dst_indices.numel() == 0:
+        return
+    _mla_native_op("transfer_kv_per_layer_mla_pf_lf")(
+        src, dst, src_indices, dst_indices, layer_id, item_size,
+        src_layout_dim, block_quota, num_warps_per_block,
+    )
 
 
 def transfer_kv_all_layer_mla(
@@ -375,28 +436,12 @@ def transfer_kv_all_layer_mla(
     block_quota: int = 2,
     num_warps_per_block: int = 16,
 ):
-    if src_layers.ndim == 1 and dst_layers.ndim == 1:
-        # SGLang's layer-first pools pass tables of GPU-accessible addresses,
-        # including mapped pinned host memory, rather than stacked buffers.
-        if src_indices.numel() == 0 or num_layers == 0:
-            return
-        from triton import next_power_of_2
-
-        device = src_layers.device
-        kernel = _get_transfer_kv_mla_ptr_table_kernel()
-        kernel[(src_indices.numel(), num_layers)](
-            src_layers,
-            dst_layers,
-            src_indices.to(device=device).contiguous(),
-            dst_indices.to(device=device).contiguous(),
-            item_size,
-            next_power_of_2(item_size),
-        )
+    if src_indices.numel() == 0 and dst_indices.numel() == 0:
         return
-    src_i = src_indices.to(torch.long)
-    dst_i = dst_indices.to(torch.long)
-    for l in range(num_layers):
-        dst_layers[l][dst_i] = _row_index(src_layers[l], src_i).to(dst_layers.dtype)
+    _mla_native_op("transfer_kv_all_layer_mla")(
+        src_layers, dst_layers, src_indices, dst_indices, item_size,
+        num_layers, block_quota, num_warps_per_block,
+    )
 
 
 def transfer_kv_all_layer_mla_lf_pf(
@@ -410,8 +455,11 @@ def transfer_kv_all_layer_mla_lf_pf(
     block_quota: int = 2,
     num_warps_per_block: int = 16,
 ):
-    transfer_kv_all_layer_mla(
-        src_layers, dst, src_indices, dst_indices, item_size, num_layers
+    if src_indices.numel() == 0 and dst_indices.numel() == 0:
+        return
+    _mla_native_op("transfer_kv_all_layer_mla_lf_pf")(
+        src_layers, dst, src_indices, dst_indices, item_size,
+        dst_layout_dim, num_layers, block_quota, num_warps_per_block,
     )
 
 

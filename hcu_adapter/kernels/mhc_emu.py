@@ -267,3 +267,8 @@ def mega_mhc(x, residual, shifted_prev_mix, post_mix, comb_res_mix, fn, mix_scal
         q, sf = per_token_cast(y, "e4m3", 32, round_sf=True, use_packed_ue8m0=True)
         y_fp8.copy_(q)
         (y_gemm_sf if y_gemm_sf is not None else y_routed_sf).copy_(sf)
+
+
+def default_n_splits(k: int) -> int:
+    """Return HCU split-K count for mHC prenorm GEMM (single split uses FP32 matmul)."""
+    return 1

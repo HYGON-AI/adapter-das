@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 
 import pytest
+import torch
 
 from hcu_adapter import model_load as api
 from hcu_adapter.bridges import vllm_model_load as host
@@ -21,10 +22,12 @@ from vllm.v1.worker import gpu_model_runner as v1
 from vllm.v1.worker.gpu import model_runner as v2
 from hcu_adapter.bridges.vllm_worker import Worker
 from test_vllm_post_model_load import config
+from test_vllm_bridge import _stub_runtime_owners
 
 
 @pytest.fixture(autouse=True)
 def isolation(monkeypatch):
+    _stub_runtime_owners(monkeypatch)
     envs.disable_envs_cache()
     monkeypatch.setattr(api, "_mutation_guards", api._Callbacks())
     monkeypatch.delenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", raising=False)
@@ -39,7 +42,8 @@ def worker(monkeypatch, version, events):
     runner_type = v1 if version == 1 else v2
     runner = object.__new__(runner_type.GPUModelRunner)
     runner.vllm_config = cfg
-    runner.model = object()
+    runner.model = torch.nn.Module()
+    runner.speculator = None  # No draft checkpoint in this mutation-only fixture.
     runner.reset_lora_state = lambda: events.append("reset-lora")
     runner.reset_encoder_cache = lambda: events.append("reset-encoder")
     runner.reset_mm_cache = lambda: events.append("reset-mm")
@@ -53,6 +57,7 @@ def worker(monkeypatch, version, events):
     monkeypatch.setattr(runner_type, "reload_weights", load)
     result.model_runner = runner
     result.weight_transfer_engine = NS(
+        model=runner.model,
         supports_draft_weight_update=True,
         start_weight_update=lambda: events.append("engine-start"),
         reset_weight_update_target=lambda: events.append("engine-reset"),
@@ -84,7 +89,12 @@ def test_target_mutation_method_provenance_and_signatures():
 
 
 @pytest.mark.parametrize("backend", ["ray", "external_launcher", "contract.Executor", None])
-def test_mutation_guard_query_rejects_uncovered_resolved_workers(backend):
+def test_mutation_guard_query_rejects_uncovered_resolved_workers(monkeypatch, backend):
+    # On a validated gfx93x + vllm-0.33 stack the default mHC mode is
+    # aiter, and enabling the vllm env cache runs the runtime-health gate,
+    # which then demands mHC activation (MhcCompatibilityError). That seam
+    # is not what this file gates -- pin stock to keep the noise out.
+    monkeypatch.setenv("HCU_VLLM_MHC", "stock")
     cfg = config(backend)
     assert cfg.parallel_config.worker_cls == host.OFFICIAL_MODEL_LOAD_WORKER
     envs.enable_envs_cache()
@@ -96,6 +106,9 @@ def test_mutation_guard_query_rejects_uncovered_resolved_workers(backend):
 @pytest.mark.parametrize("operation", ["reload", "target", "draft"])
 @pytest.mark.parametrize("refuse", [False, True])
 def test_real_worker_guards_before_mutation_or_delegates(monkeypatch, version, operation, refuse):
+    # Same mHC/env-cache interaction as above: stock keeps the health gate
+    # quiet so the guard-under-test is the only thing that can reject.
+    monkeypatch.setenv("HCU_VLLM_MHC", "stock")
     events = []
     value = worker(monkeypatch, version, events)
     original_model_config = value.vllm_config.model_config
@@ -128,6 +141,63 @@ def test_real_worker_guards_before_mutation_or_delegates(monkeypatch, version, o
             assert events == (["guard", "draft-retarget", "engine-start"] if operation == "draft" else ["guard", "engine-start"])
             assert value._weight_update_active is True
             assert value._weight_update_is_draft is (operation == "draft")
+
+
+@pytest.mark.parametrize("draft", [False, True])
+@pytest.mark.parametrize("failure", [None, "start", "receive", "drain", "validate", "finish"])
+def test_worker_weight_session(monkeypatch, draft, failure):
+    """Hooks stay bound to the selected model even after Core resets the engine."""
+    monkeypatch.setenv("HCU_VLLM_MHC", "stock")
+    events = []
+    value = worker(monkeypatch, 1, events)
+    engine = value.weight_transfer_engine
+    target, speculative = engine.model, torch.nn.Module()
+    selected = speculative if draft else target
+    value.get_draft_model = lambda: speculative
+    value._set_draft_weight_update_target = lambda: setattr(engine, "model", speculative)
+
+    def event(name):
+        events.append(name)
+        if name == failure:
+            raise RuntimeError(f"failed {name}")
+
+    def hook(action):
+        if action == "start":
+            assert engine.model is selected
+        event(action)
+
+    def reset():
+        events.append("reset")
+        engine.model = target
+
+    selected._hcu_ple_weight_update = hook
+    if draft:
+        target._hcu_ple_weight_update = lambda action: pytest.fail("called target for draft")
+    engine.reset_weight_update_target = reset
+    engine.update_weights = lambda info: event("receive")
+    engine.drain_pending = lambda: event("drain")
+    engine.finish_weight_update = lambda: event("finish")
+
+    def transfer():
+        invoke(value, "draft" if draft else "target")
+        value.update_weights({})
+        value.update_weights({})
+        value.finish_weight_update()
+
+    if failure:
+        with pytest.raises(RuntimeError, match=f"failed {failure}"):
+            transfer()
+        assert events.count("abort") == events.count("reset") == 1
+        assert "end" not in events and not value._weight_update_active
+        assert engine.model is target
+        failure = None
+        events.clear()
+    transfer()
+    assert events == [
+        "engine-start", "start", "receive", "receive", "drain", "validate",
+        "finish", "reset", *([] if draft else ["reset-lora"]), "end",
+    ]
+    assert engine.model is target and not value._weight_update_active
 
 
 def test_guard_owners_order_conflict_and_non_none_result():

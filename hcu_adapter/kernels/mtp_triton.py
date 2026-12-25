@@ -28,7 +28,8 @@ def _store_proposals(SLOTS, TOKENS, PROBS, INDEX, CONF, TOKEN_POOL, PROB_POOL, I
                      tl.load(INDEX + row * WIDTH + col, col < WIDTH, other=0), col < WIDTH)
 
 
-def store_proposals(slots, tokens, probs, index, confidence, token_pool, prob_pool, index_pool, confidence_pool):
+def store_proposals(slots, tokens, probs, index, confidence, token_pool, prob_pool, index_pool, confidence_pool,
+                    emitted_stop_token=None, *, mask_stop=False):
     requests, steps = tokens.shape
     if not requests:
         return
@@ -36,3 +37,5 @@ def store_proposals(slots, tokens, probs, index, confidence, token_pool, prob_po
     _store_proposals[(requests * steps, triton.cdiv(width, 512))](
         slots, tokens, probs, index, confidence, token_pool, prob_pool, index_pool, confidence_pool,
         steps, width, index is not None, confidence is not None, 512)
+    if mask_stop and emitted_stop_token is not None and confidence is not None:
+        confidence.masked_fill_(emitted_stop_token[:, None], 0.0)

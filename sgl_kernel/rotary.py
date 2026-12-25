@@ -19,7 +19,11 @@ Layouts (both must match the CUDA kernel exactly):
 
 from __future__ import annotations
 
+import logging
+
 import torch
+
+_INTERLEAVED_AUDITED = False
 
 from .compat import HAS_TRITON, check_cuda_tensor
 
@@ -36,32 +40,35 @@ if HAS_TRITON:
         num_heads,
         HEAD_SIZE: tl.constexpr,
         ROTARY_DIM: tl.constexpr,
+        BLOCK_DIM: tl.constexpr,
         BLOCK_HEADS: tl.constexpr,
     ):
         token = tl.program_id(0).to(tl.int64)
         head_blk = tl.program_id(1)
         half: tl.constexpr = ROTARY_DIM // 2
-        half_idx = tl.arange(0, half)
+        half_idx = tl.arange(0, BLOCK_DIM)
+        dmask = half_idx < half
 
         pos = tl.load(POS + token)
-        c = tl.load(COS_SIN + pos * ROTARY_DIM + half_idx)
-        s = tl.load(COS_SIN + pos * ROTARY_DIM + half + half_idx)
+        c = tl.load(COS_SIN + pos * ROTARY_DIM + half_idx, mask=dmask, other=0.0)
+        s = tl.load(COS_SIN + pos * ROTARY_DIM + half + half_idx, mask=dmask, other=0.0)
 
         heads = head_blk * BLOCK_HEADS + tl.arange(0, BLOCK_HEADS)
         hmask = heads < num_heads
+        mask = hmask[:, None] & dmask[None, :]
         off = tl.where(hmask, heads, 0) * HEAD_SIZE
 
         base = T + token * t_stride
         x1 = tl.load(base + off[:, None] + half_idx[None, :],
-                     mask=hmask[:, None], other=0.0).to(tl.float32)
+                     mask=mask, other=0.0).to(tl.float32)
         x2 = tl.load(base + off[:, None] + (half + half_idx)[None, :],
-                     mask=hmask[:, None], other=0.0).to(tl.float32)
+                     mask=mask, other=0.0).to(tl.float32)
         y1 = x1 * c[None, :] - x2 * s[None, :]
         y2 = x1 * s[None, :] + x2 * c[None, :]
         tl.store(base + off[:, None] + half_idx[None, :],
-                 y1.to(base.dtype.element_ty), mask=hmask[:, None])
+                 y1.to(base.dtype.element_ty), mask=mask)
         tl.store(base + off[:, None] + (half + half_idx)[None, :],
-                 y2.to(base.dtype.element_ty), mask=hmask[:, None])
+                 y2.to(base.dtype.element_ty), mask=mask)
 
 
 def rotary_embedding(
@@ -83,6 +90,26 @@ def rotary_embedding(
     use_triton = HAS_TRITON and query.is_cuda and cos_sin_cache.is_cuda and is_neox
     if key is not None and use_triton:
         use_triton = key.is_cuda
+    if not use_triton and query.is_cuda:
+        # governance 3b-8 (2026-11-19, refined): interleaved layout has NO
+        # kernel tier in this package -- a static call fact. AUTO mode
+        # routes to the torch face with ONE audited line per process
+        # (selection by fact, visible); a triton kernel for interleaved is
+        # the tracked gap (tier-disposition). CUDA+neox+triton-missing
+        # still raises: that tier SHOULD exist and its absence is a bug.
+        if not is_neox:
+            global _INTERLEAVED_AUDITED
+            if not _INTERLEAVED_AUDITED:
+                _INTERLEAVED_AUDITED = True
+                logging.getLogger("hcu.adapter").warning(
+                    "rotary_embedding: interleaved layout has no kernel "
+                    "tier -- serving on the torch face (audited auto "
+                    "selection; triton kernel is the tracked gap)")
+        else:
+            raise RuntimeError(
+                "rotary_embedding: neox layout should have the triton "
+                "tier but triton is unavailable (governance 3b-8) -- fix "
+                "the triton install")
     if not use_triton:
         impl = (
             _rotary_embedding_neox_torch
@@ -115,6 +142,7 @@ def rotary_embedding(
         q_heads,
         HEAD_SIZE=head_size,
         ROTARY_DIM=rotary_dim,
+        BLOCK_DIM=triton.next_power_of_2(rotary_dim // 2),
         BLOCK_HEADS=BLOCK_HEADS,
         num_warps=4,
     )
@@ -129,6 +157,7 @@ def rotary_embedding(
             k_heads,
             HEAD_SIZE=head_size,
             ROTARY_DIM=rotary_dim,
+            BLOCK_DIM=triton.next_power_of_2(rotary_dim // 2),
             BLOCK_HEADS=BLOCK_HEADS,
             num_warps=4,
         )

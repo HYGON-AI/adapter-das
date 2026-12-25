@@ -107,10 +107,14 @@ def _store_quantize(kv, fmt, group, sf_format, sf_width):
     return _narrow(scaled.flatten(-2), fmt), sf
 
 
-def store_paged(kv, cache_value, cache_sf, slot_mapping, *, block_size, fmt, group, sf_format):
+def store_paged(kv, cache_value, cache_sf, slot_mapping, swa_cu_seqlens=None, swa_row_mapping=None,
+                *, block_size, fmt, group, sf_format):
     """Store BF16 rows kv[n, D] into a paged cache by slot (-1 / out of range skipped)."""
-    if not kv.shape[0]:
+    del swa_cu_seqlens  # SWA callers already set non-tail slots to -1.
+    if not kv.shape[0] or not slot_mapping.shape[0]:
         return
+    if swa_row_mapping is not None:
+        kv = kv.index_select(0, swa_row_mapping.clamp(0, kv.shape[0] - 1).long())
     if fmt is None:
         _store(cache_value, slot_mapping, kv.to(cache_value.dtype), block_size)
         return

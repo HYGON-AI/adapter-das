@@ -1,14 +1,22 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
-# Run on the host from the directory bind-mounted as /workspace/glm54.
+# Run on the host from the shared workspace containing both checkouts.
 set -euo pipefail
 umask 077
 : "${MODEL:?set the checkpoint directory inside the container}"
-: "${CONTAINER:=xiesl_glm54_vllm033_w4a8}"
+: "${CONTAINER:?set the running container name}"
+: "${GLM54_WORKSPACE:?set the path of this shared directory inside the container}"
+: "${GLM54_HUMANEVAL_PARQUET:?set the container path of the HumanEval parquet}"
+: "${GLM54_JUDGE_IMAGE:?set the local CPU judge image with Python 3}"
+export CONTAINER GLM54_HUMANEVAL_PARQUET GLM54_JUDGE_IMAGE
 : "${RUN:?relative path to the live candidate directory with the API pid}"
 : "${FIXTURE:?relative path to the fixed_inputs.py output}"
 : "${PLACEMENT:?relative path to the static placement file}"
-[[ "$CONTAINER" == xiesl_glm54_vllm033_w4a8 && -f "$RUN/pid" && ! -e "$RUN/exit" ]]
+# Keep artifacts relative so host and container can share the same arguments.
+[[ "$GLM54_WORKSPACE" = /* && "$RUN" != /* && "$FIXTURE" != /* && "$PLACEMENT" != /* ]]
+[[ -f "$RUN/pid" && ! -e "$RUN/exit" ]]
+docker exec "$CONTAINER" test -s "$GLM54_HUMANEVAL_PARQUET"
+docker image inspect "$GLM54_JUDGE_IMAGE" >/dev/null
 test -s "$FIXTURE/manifest.json"
 test -s "$PLACEMENT"
 base=adapter-das/examples/glm5.4-w4a8
@@ -34,7 +42,8 @@ if [[ "${GLM54_PREFILL_53:-0}" == 1 || "${GLM54_CASE:-}" == c4_rr4.000_s42 ]]; t
           >> "$GLM54_GATE/candidate.sha256"
     fi
 fi
-client=(docker exec -e GLM54_PREFILL_53="${GLM54_PREFILL_53:-0}" -e GLM54_CASE="${GLM54_CASE:-}" -w /workspace/glm54 -e MODEL="$MODEL" -e GLM54_GATE="$GLM54_GATE"
+client=(docker exec -e GLM54_PREFILL_53="${GLM54_PREFILL_53:-0}" -e GLM54_CASE="${GLM54_CASE:-}" -w "$GLM54_WORKSPACE" -e MODEL="$MODEL" -e GLM54_GATE="$GLM54_GATE"
+        -e GLM54_HUMANEVAL_PARQUET="$GLM54_HUMANEVAL_PARQUET"
         -e HIP_VISIBLE_DEVICES="" -e OMP_NUM_THREADS=1 "$CONTAINER")
 "${client[@]}" curl -fsS --max-time 5 http://127.0.0.1:8054/health
 result=0

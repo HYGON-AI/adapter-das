@@ -4,14 +4,11 @@ This entry point selects the v2 worker and native dual-chunk PCP partitioner wit
 
 ## Reproduce the placement
 
-Use the matching adapter and plugin in editable mode and the same gfx938 container. Work from /workspace/glm54. The host directory on nmz105 is /public/share/xiesl-glm54/glm54. Set MODEL to the original Channel INT4 W4A8 checkpoint. Reserve physical devices 0 through 7 and verify availability before starting the owner. With an active matching owner, leave it running and reuse the existing placement.
+Use the matching adapter and plugin in editable mode and the same gfx938 container. Work from the shared workspace containing both checkouts. Set MODEL to the original Channel INT4 W4A8 checkpoint. Reserve physical devices 0 through 7 and verify availability before starting the owner. With an active matching owner, leave it running and reuse the existing placement.
 
 ```bash
 base=adapter-das/examples/glm5.4-w4a8
-export GLM54_STATIC_MAP=/workspace/glm54/evidence/pcp_routes01/static.json
-# For an offline rebuild only, write a fresh file and compare it to the manifest.
-python3 -m hcu_vllm_das.parallel.glm54_placement evidence/pcp_routes01/counts.json evidence/rebuilt.json
-cmp evidence/rebuilt.json "$GLM54_STATIC_MAP"
+export GLM54_STATIC_MAP="$PWD/$base/pcp_c4_08.json"
 # Start only when the existing owner is absent. Leave running in its own terminal.
 bash "$base/preload.sh"
 ```
@@ -28,6 +25,7 @@ export HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export RUN=evidence/pcp_candidate
 export FIXTURE=evidence/glm_fixture01
 # Only when this fixture has not yet been prepared
+# Set GLM54_SHAREGPT_JSON to the ShareGPT file matching SOURCE_SHA in fixed_inputs.py.
 python3 "$base/fixed_inputs.py" "$FIXTURE"
 mkdir "$RUN"
 bash "$base/serve_pcp.sh" > "$RUN/serve.log" 2>&1 &
@@ -38,8 +36,12 @@ wait "$!" || echo $? > "$RUN/exit"
 The API binds to loopback and enables the prefix reset endpoint for this benchmark. In another terminal on the host, after the server is ready, set MODEL to the container checkpoint path. Set RUN and FIXTURE to the same relative paths. The judge uses disposable read-only, network-disabled CPU containers with resource limits.
 
 ```bash
-cd /public/share/xiesl-glm54/glm54
-export PLACEMENT=evidence/pcp_routes01/static.json
+# Run from the host workspace containing both checkouts.
+# Export CONTAINER and GLM54_WORKSPACE for the running service.
+# Export GLM54_HUMANEVAL_PARQUET as an absolute path inside that container.
+# Use the parquet matching SHA in gate_generate.py.
+# Set GLM54_JUDGE_IMAGE to a local image containing Python 3 and standard libraries.
+export PLACEMENT=adapter-das/examples/glm5.4-w4a8/pcp_c4_08.json
 export RUN=evidence/pcp_candidate FIXTURE=evidence/glm_fixture01
 bash adapter-das/examples/glm5.4-w4a8/qualify_pcp.sh
 ```

@@ -2,11 +2,11 @@
 
 Use the original [PCP setup](PCP.md), its static HIPC preload, the matching plugin checkout and vLLM 0.33 on gfx938. The candidate is opt-in. Run these commands in separate terminals from the same bind-mounted workspace. Choose a fresh RUN for each attempt. Verify that the only existing card users are the eight matching producers and the loopback API port 8054 is free.
 
-Inside the container at /workspace/glm54, set MODEL to the checkpoint. Keep the matching owner on port 8053 alive.
+Inside the shared workspace mounted in the container, set MODEL to the checkpoint. Keep the matching owner on port 8053 alive.
 
 ## Communication candidate 08
 
-The example below uses the 08 placement in [pcp_c4_08.json](pcp_c4_08.json). Its SHA-256 is `0af5bebc99053a1b83e987d143707a567f1f92cc1cef784a70cc9b62a971adf9`. This map was fitted to estimated per-expert counts from a previous 2048-row C4R4 suffix. It is workload-specific. The producer and consumer both bind the layout digest. To reproduce on an empty node, start the PCP preload with the same absolute GLM54_STATIC_MAP as the consumer. On nmz105 the matching owner was started with an identical copy at evidence/hipc_owner02/static.json. Set PLACEMENT to the same file relative to the host workspace.
+The example below uses the 08 placement in [pcp_c4_08.json](pcp_c4_08.json). Its SHA-256 is `0af5bebc99053a1b83e987d143707a567f1f92cc1cef784a70cc9b62a971adf9`. This map was fitted to estimated per-expert counts from a previous 2048-row C4R4 suffix. It is workload-specific. The producer and consumer both bind the layout digest. To reproduce on an empty node, start the PCP preload with the same absolute GLM54_STATIC_MAP as the consumer. Set PLACEMENT to the same file relative to the host workspace.
 
 GLM54_C4_EARLY_AG=1 starts the index and KV gathers before MQA on the 21 indexed suffix slots. GLM54_C4_EP_SCHEDULE=1 uses the compiled Top-8 selector, independent layout buffers for the two 1024-row waves, and a delayed shared MLP for the three 2048-row waves. Only the 6144-row suffix prefers already required peers when choosing between copies. The EP flag defaults to 0 for compatibility with earlier HIP libraries. The timing flag records device intervals without Torch profiler. For the 07 baseline use the original placement in PCP.md with its corresponding preload, set both communication flags to 0, and retain the timing flag.
 
@@ -15,12 +15,11 @@ set -euo pipefail
 export RUN=evidence/pcp_c4_replay
 mkdir "$RUN"
 base=adapter-das/examples/glm5.4-w4a8
-pl=vllm-plugin-das/adapter_extension/src/hcu_vllm_das
 export GLM54_C4=1 GLM54_C4_LIB="$PWD/$RUN/glm54_c4.so"
 export GLM54_STATIC_MAP="$PWD/$base/pcp_c4_08.json"
 export GLM54_C4_EARLY_AG=1 GLM54_C4_EP_SCHEDULE=1 GLM54_C4_TIMING=1 NCCL_IB_DISABLE=1
 export HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 NCCL_IB_DISABLE=1
-hipcc -O3 -std=c++17 -ffp-contract=off -fno-fast-math --offload-arch=gfx938 -shared -fPIC "$pl/csrc/glm54_c4.hip" -o "$GLM54_C4_LIB"
+bash "$base/build_kernels.sh" "$RUN"
 HIP_VISIBLE_DEVICES="" python3 "$base/check_c4_layout.py"
 bash "$base/serve_pcp.sh" > "$RUN/serve.log" 2>&1 &
 pid=$!
@@ -30,7 +29,7 @@ wait "$pid" || result=$?
 echo "$result" > "$RUN/exit"
 ```
 
-On the host in /public/share/xiesl-glm54/glm54, set MODEL to the same container path and wait for 8054 to be healthy.
+On the host, enter the shared workspace and set MODEL to the same container path. Configure the container, dataset and judge image as in [PCP.md](PCP.md) and wait for 8054 to be healthy.
 
 ```bash
 export RUN=evidence/pcp_c4_replay FIXTURE=evidence/glm_fixture01
@@ -48,7 +47,7 @@ Use the same 08 owner, placement and HIP library for the entire matrix. Set
 `GLM54_PREFILL_53=1` in both shells **before** starting the server or
 qualification. This mode enables the 08 communication options and Radix,
 and clears the MegaMoE settings in the consumer. Run `test_prefill_matrix.py`
-and `check_c4_layout.py` in the image first. The three supported suffix
+and `check_c4_layout.py` in the image first. Run `check_prefill_ep8.sh` on eight available gfx938 devices with the built `GLM54_C4_LIB` for the synthetic LT, restore, attention and DeepEP checks. The three supported suffix
 steps are 16384, 32768 and 49152 uncached tokens. With PCP8 each rank gets
 2048, 4096 or 6144 rows. The latter two use 2048-row DeepEP waves, 12 SM,
 replica affinity and a delayed shared expert. The 2048-row step retains

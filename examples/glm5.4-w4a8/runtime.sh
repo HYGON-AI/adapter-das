@@ -13,6 +13,6 @@ if [[ -n "${GLM54_STATIC_MAP:-}" ]]; then
     CACHE=/tmp/g54-hipc-static-ipc
 fi
 COMMON=(--tensor-parallel-size 8 --enable-expert-parallel --distributed-executor-backend mp
- --enforce-eager --max-model-len 8192 --max-num-batched-tokens "${GLM54_BATCH_TOKENS:-128}" --max-num-seqs "${GLM54_SEQS:-4}"
+ --enforce-eager --max-model-len "${GLM54_MAX_LEN:-8192}" --max-num-batched-tokens "${GLM54_BATCH_TOKENS:-128}" --max-num-seqs "${GLM54_SEQS:-4}"
  --enable-chunked-prefill --no-enable-prefix-caching --dtype bfloat16
  --kv-cache-memory-bytes 8589934592 --disable-custom-all-reduce)

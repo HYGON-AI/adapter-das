@@ -9,7 +9,6 @@ import sys
 import numpy as np
 from tokenizers import Tokenizer
 
-SOURCE = Path("/public/opendas/DL_DATA/llm-models/vllm-datasets/ShareGPT_V3_unfiltered_cleaned_split.json")
 SOURCE_SHA = "35f0e213ce091ed9b9af2a1f0755e9d39f9ccec34ab281cd4ca60d70f6479ba4"
 PREFIX, SUFFIX, COUNT = 131072, 16384, 144
 
@@ -21,11 +20,12 @@ def sha(path):
 
 def prepare(folder):
     os.umask(0o077)
+    source = Path(os.environ["GLM54_SHAREGPT_JSON"])
+    assert sha(source) == SOURCE_SHA
     folder.mkdir()
-    assert sha(SOURCE) == SOURCE_SHA
     model = Path(os.environ["MODEL"]) / "tokenizer.json"
     tokenizer = Tokenizer.from_file(str(model))
-    raw = json.loads(SOURCE.read_bytes())
+    raw = json.loads(source.read_bytes())
     random.Random(42).shuffle(raw)
     ids = []
     for i,row in enumerate(raw):
@@ -40,7 +40,7 @@ def prepare(folder):
     assert len({r[:16].tobytes() for r in x[PREFIX:].reshape(COUNT,SUFFIX)}) == COUNT
     f = folder/"ids.bin"
     x.tofile(f)
-    info = dict(source=SOURCE.name,source_sha256=SOURCE_SHA,tokenizer_sha256=sha(model),
+    info = dict(source=source.name,source_sha256=SOURCE_SHA,tokenizer_sha256=sha(model),
                 tokens_sha256=sha(f),prefix=PREFIX,suffix=SUFFIX,count=COUNT,seed=42,
                 sessions_examined=i+1,format="shared prefix then independent suffixes, <i4")
     (folder/"manifest.json").write_text(json.dumps(info,indent=2)+"\n")

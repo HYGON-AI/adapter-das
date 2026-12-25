@@ -55,3 +55,7 @@ python3 bench_phase.py warm single chunk batch8 long sparse
 - EP8 使用 all-gather、各卡 32 个本地专家和异步 reduce-scatter，与共享专家计算重叠。N=6144 的投影按 [#760](https://github.com/HYGON-AI/vllm-plugin-das/pull/760) 获取无工作区的 hipBLASLt 方案。无合格方案时使用补齐后的 INT8 乘法。融合 Q/KV-A、gate/up 和 SiLU 乘法量化均保留 W8 与 CT W4 的不同缩放。
 - `python3 check_phase.py` 检查顺序、稀疏窗口和缓存切换。另行在可用卡上运行 `python3 check_phase.py --gpu` 校验 GEMM 和 MoE。基准固定贪心解码并强制忽略 EOS，比较语义时只取首次 EOS 之前的 token。TPOT 包含同批其他请求的调度时间。
 - 采样时可设置 `GLM54_TRACE_DIR` 为新建的可写绝对目录。各 rank 分别记录首次本地宽度大于 96 的 CP 步和首次 8 行 DP 步。采样可能明显增加耗时。正式测试使用无采样请求。
+
+## FP8 FlashMLA and offline Graph
+
+See [DECODE.md](DECODE.md) for the C16 online profile, HIP build and long-history Fake PD replay. See [PCP_C4.md](PCP_C4.md) for the separate fixed-prefix Prefill qualification.

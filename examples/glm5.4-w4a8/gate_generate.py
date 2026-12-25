@@ -11,7 +11,7 @@ import urllib.request
 import pyarrow.parquet as pq
 from tokenizers import Tokenizer
 
-DATA = Path('/public/opendas/DL_DATA/ci_datasets/humaneval/openai_humaneval/test-00000-of-00001.parquet')
+DATA = Path(os.environ["GLM54_HUMANEVAL_PARQUET"])
 SHA = '2f2871a15fbc95b6c683043359f4ed8e144c5a1c4f24f25f66bc51f598dfcfb6'
 BASE = 'http://127.0.0.1:8054'
 RUN = Path(os.environ['GLM54_GATE'])

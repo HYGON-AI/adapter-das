@@ -11,13 +11,14 @@ import sys
 import time
 
 D = Path(os.environ['GLM54_GATE'])
-IMAGE = 'sha256:0a4d23875dca8b802aabbedbf6132036f24bc5a84787b8e4a58149f7b31dc29d'
-CONTAINER = 'xiesl_glm54_vllm033_w4a8'
+IMAGE = os.environ['GLM54_JUDGE_IMAGE']
+CONTAINER = os.environ['CONTAINER']
+DATA = os.environ['GLM54_HUMANEVAL_PARQUET']
 # Tests are not available to the generator. Only the test runner loads this file's test column.
 READ_TESTS = """
 from pathlib import Path
-import hashlib, json, pyarrow.parquet as pq
-p=Path('/public/opendas/DL_DATA/ci_datasets/humaneval/openai_humaneval/test-00000-of-00001.parquet')
+import hashlib, json, sys, pyarrow.parquet as pq
+p=Path(sys.argv[1])
 assert hashlib.sha256(p.read_bytes()).hexdigest()=='2f2871a15fbc95b6c683043359f4ed8e144c5a1c4f24f25f66bc51f598dfcfb6'
 print(json.dumps(pq.read_table(p, columns=['task_id','entry_point','test','prompt']).to_pylist()))
 """
@@ -48,7 +49,7 @@ def sandbox(program):
            '--security-opt','no-new-privileges','--user','65534:65534','--pids-limit','32',
            '--memory','512m','--memory-swap','512m','--cpus','1','--tmpfs',
            '/tmp:rw,noexec,nosuid,nodev,size=32m','-w','/tmp','--log-driver','none',
-           '-e','OPENBLAS_NUM_THREADS=1','--entrypoint','/usr/local/bin/python3',IMAGE,
+           '-e','OPENBLAS_NUM_THREADS=1','--entrypoint','python3',IMAGE,
            '-I','-S','-B','-c',RUNNER]
     r=subprocess.run(cmd,input=json.dumps(program).encode(),timeout=40,
                      stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
@@ -81,7 +82,7 @@ def main():
     os.umask(0o077)
     lock=(D/'judge.lock').open('a')
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    rows=json.loads(subprocess.check_output(['docker','exec',CONTAINER,'python3','-c',READ_TESTS]))
+    rows=json.loads(subprocess.check_output(['docker','exec',CONTAINER,'python3','-c',READ_TESTS,DATA]))
     assert [r['task_id'] for r in rows]==['HumanEval/'+str(i) for i in range(164)]
     assert sandbox('assert sum([1,2])==3')=='passed'
     assert sandbox('assert False')=='assertion'

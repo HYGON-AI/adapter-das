@@ -178,5 +178,5 @@ workflow 副本；Dockerfile 从 `packaging/hcu-adapter/VERSION` 读取本线路
 （main 为 `0.0.1`，发版线为各自线版本），不再在 Dockerfile 里写死。
 镜像的 sglang 依赖、镜像 tag 和插件 pin 中，release 线统一由 `ci/line_version`
 标识并等于 sglang 版本；main 的镜像 tag/插件版本由 `ci/line_version` 标识
-（`1.0.0.dev0`），sglang 依赖安装公网最新版本。
+（`1.0.1.dev0`），sglang 依赖安装公网最新版本。
 手动触发 wheel 构建只保留 artifact，不做上传后版本改写。

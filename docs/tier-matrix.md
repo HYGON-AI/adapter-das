@@ -1,12 +1,12 @@
 # 算子档位矩阵（自动生成，勿手改）
 
-> 生成：`python tools/gen_tier_matrix.py`（最近 2026-12-22）；事实源 = `BACKEND_CATALOG`（hcu_adapter/infra/hcu_config.py）。
+> 生成：`python tools/gen_tier_matrix.py`（最近 2026-12-25）；事实源 = `BACKEND_CATALOG`（hcu_adapter/infra/hcu_config.py）。
 > L0 `impl-naming` 做新鲜度校验改表须随 catalog 同 commit（governance §3b）。
 > 文件命名导航规则见 governance §3b；缺档 = 该行空白——那是实现排期的直接输入。
 
 ## sglang_qwen3_parsers
 
-Qwen3 non-streaming tool parsing on SGLang 1.0.0
+Qwen3 non-streaming tool parsing on SGLang 1.0.0 and 1.0.1
 
 | 档位 | 状态 / 备注 |
 |---|---|

@@ -595,7 +595,7 @@ Adapter 不保存 Plugin backend 路径，正式 registry 发布与健康检查�
 - **workflow 的上游版本**：sglang 侧 `pr-hcu-test.yml` 与 `hcu-nightly-test.yml` 现在把
   `SGLANG_REF` 写死在 `release/v0.5.22`；改成读线卡之前，新 sglang 线上的 PR 与夜间
   workflow 仍按 0.5.22 的上游树跑，不能当作对该线的验证。L1.5 的 binding manifest 已按
-  版本备好：`tests/manifests/l15_v0522.json`、`l15_v0523.json`、`l15_v100.json`。vLLM 侧
+  版本备好：`tests/manifests/l15_v0522.json`、`l15_v0523.json`、`l15_v100.json`、`l15_v101.json`。vLLM 侧
   独立走 `vllm-validation.yml`，与 sglang 线互不干扰。
 - **过渡例外**：`release/sglang_v0.5.22` 继续与 main 一起维护，不补线卡。
 - **出包**：`kind == "release"` 的发版线上，`packaging/build.sh` 从 `ci/line_card.json`

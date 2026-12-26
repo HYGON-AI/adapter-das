@@ -421,6 +421,7 @@ def test_mooncake_window_excludes_probe_and_retries(tmp_path, fault):
     ("reset", "counter reset"),
     ("hidden_error", "counter reset or error"),
     ("engine_gone", "engine set changed"),
+    ("unexposed", "Expected 8 decode engines, observed 7"),
     ("model_changed", "engine set changed"),
     ("gauge_only", "missing metric"),
     ("missing_error", "missing metric"),
@@ -436,7 +437,7 @@ def test_mooncake_dspark_per_engine_window(tmp_path, fault, error):
     def snapshot(side, after):
         rows = []
         for engine in range(8 if side == "d" else 1):
-            if engine == 7 and after and fault == "engine_gone":
+            if engine == 7 and (fault == "unexposed" or (after and fault == "engine_gone")):
                 continue
             model = "other" if engine == 7 and after and fault == "model_changed" else "ds,flash"
             labels = [f'model_name="{model}"', f'engine="{engine}"']
@@ -472,15 +473,44 @@ def test_mooncake_dspark_per_engine_window(tmp_path, fault, error):
         return dest
 
     paths = [snapshot(side, after) for side in ("p", "d") for after in (False, True)]
+    options = dict(draft_width=5, transfers_per_task=8)
+    if fault == "unexposed":
+        # Both windows omit the same D engine while P still reports 256 transfers.
+        assert inspect_mooncake(paths, **options)["engines_checked"]["decode"] == 7
+        inspect_mooncake(paths, expected_decode_engines=7, **options)
     if error:
         with pytest.raises(ValueError, match=error):
-            inspect_mooncake(paths, draft_width=5, transfers_per_task=8)
+            inspect_mooncake(paths, expected_decode_engines=8, **options)
     else:
-        delta = inspect_mooncake(paths, draft_width=5, transfers_per_task=8)
+        delta = inspect_mooncake(paths, expected_decode_engines=8, **options)
+        with pytest.raises(ValueError, match="Expected 7 decode engines, observed 8"):
+            inspect_mooncake(paths, expected_decode_engines=7, **options)
         assert delta["engines_checked"] == {"prefill": 1, "decode": 8}
         assert delta["prefill"][probe.TRANSFERS] == 256
         assert delta["decode"][probe.EXTERNAL] == 100
         assert delta["speculative"][probe.ACCEPTED] == 6
+
+
+def test_mooncake_expected_decode_engines_cli_requires_labels(tmp_path, monkeypatch):
+    from tools.vllm_evalscope import main
+
+    make_run(tmp_path)
+    paths = _mooncake_window(tmp_path, 256)
+    monkeypatch.setattr("sys.argv", [
+        "check", str(tmp_path), "--model", "/models/model",
+        "--mooncake-metrics", *map(str, paths), "--transfers-per-task", "8",
+        "--expected-decode-engines", "8",
+    ])
+    with pytest.raises(ValueError, match="engine labels"):
+        main()
+
+
+@pytest.mark.parametrize("value", [0, -1, 1.5, True, "8"])
+def test_mooncake_expected_decode_engines_requires_positive_integer(value):
+    from tools.vllm_evalscope import inspect_mooncake
+
+    with pytest.raises(ValueError, match="positive integer"):
+        inspect_mooncake([], expected_decode_engines=value)
 
 
 def test_mooncake_explicit_two_transfers_preserves_accuracy_gate(tmp_path, monkeypatch, capsys):
@@ -522,18 +552,19 @@ def test_mooncake_requires_positive_integer_transfers(value):
         inspect_mooncake([], transfers_per_task=value)
 
 
+@pytest.mark.parametrize("option", ["--transfers-per-task", "--expected-decode-engines"])
 @pytest.mark.parametrize("value,metrics", [("0", True), ("-1", True), ("2.5", True), ("2", False)])
-def test_mooncake_invalid_transfer_cli(monkeypatch, capsys, value, metrics):
+def test_mooncake_invalid_transfer_cli(monkeypatch, capsys, option, value, metrics):
     from tools.vllm_evalscope import main
 
     options = ["--mooncake-metrics", "p0", "p1", "d0", "d1"] if metrics else []
     monkeypatch.setattr("sys.argv", [
-        "check", ".", "--model", "model", *options, "--transfers-per-task", value,
+        "check", ".", "--model", "model", *options, option, value,
     ])
     with pytest.raises(SystemExit) as exc:
         main()
     assert exc.value.code == 2
-    assert "--transfers-per-task" in capsys.readouterr().err
+    assert option in capsys.readouterr().err
 
 
 def test_isolated_grader_counts_one_boolean_per_matching_task():

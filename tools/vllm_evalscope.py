@@ -163,7 +163,8 @@ def inspect_run(root, model, *, require_thinking=False, require_reasoning_conten
     return result
 
 
-def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1):
+def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1,
+                     expected_decode_engines=None):
     """Check the isolated transfer total after validating each visible engine.
 
     Core aggregates worker statistics before exporting them. Engine counts do
@@ -173,8 +174,18 @@ def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1):
 
     if type(transfers_per_task) is not int or transfers_per_task < 1:
         raise ValueError("transfers_per_task must be a positive integer")
+    if expected_decode_engines is not None and (
+        type(expected_decode_engines) is not int or expected_decode_engines < 1
+    ):
+        raise ValueError("expected_decode_engines must be a positive integer")
     p0, p1, d0, d1 = (probe.metrics(path.read_text(encoding="utf-8")) for path in paths)
     delta = probe.transfer_deltas(dict(prefill=p0, decode=d0), dict(prefill=p1, decode=d1))
+    if expected_decode_engines is not None:
+        checked = delta.get("engines_checked", {}).get("decode")
+        if checked is None:
+            raise ValueError("Expected per-engine decode metrics with engine labels")
+        if checked != expected_decode_engines:
+            raise ValueError(f"Expected {expected_decode_engines} decode engines, observed {checked}")
     expected = len(TASKS) * transfers_per_task
     observed = delta["prefill"][probe.TRANSFERS]
     if observed != expected:
@@ -204,6 +215,9 @@ def main():
                              "or totals for legacy unlabeled snapshots")
     parser.add_argument("--transfers-per-task", type=int,
                         help="Expected successful producer transfers per task (default 1)")
+    parser.add_argument("--expected-decode-engines", type=int,
+                        help="Require complete labeled metrics for exactly this many decode "
+                             "engines in both snapshots (e.g. 8 for DP8)")
     parser.add_argument("--draft-width", type=int,
                         help="Verify the observed decode draft width from metrics")
     parser.add_argument("--graph-logs", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
@@ -219,6 +233,10 @@ def main():
         not args.mooncake_metrics or args.transfers_per_task < 1
     ):
         parser.error("--transfers-per-task requires a positive integer and --mooncake-metrics")
+    if args.expected_decode_engines is not None and (
+        not args.mooncake_metrics or args.expected_decode_engines < 1
+    ):
+        parser.error("--expected-decode-engines requires a positive integer and --mooncake-metrics")
     result = inspect_run(args.run, args.model, require_thinking=args.require_thinking,
                          require_reasoning_content=args.require_reasoning_content,
                          expected_generation=args.expected_generation)
@@ -226,6 +244,7 @@ def main():
         result["mooncake"] = inspect_mooncake(
             args.mooncake_metrics, draft_width=args.draft_width,
             transfers_per_task=1 if args.transfers_per_task is None else args.transfers_per_task,
+            expected_decode_engines=args.expected_decode_engines,
         )
     if args.graph_logs:
         from tools.vllm_model_suite import graph_evidence

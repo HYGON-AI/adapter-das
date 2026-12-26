@@ -85,7 +85,8 @@ TP2+EP 对称双机 MooncakeConnector 每个生产 rank 提交一次，使用
 保留原始 Prometheus 标签。先按 `model_name` 与 `engine` 比较两次快照，再聚合。
 任一引擎缺失、重启导致计数倒退或发生新增错误均判失败。空闲引擎的草稿增量可为零。
 V4.1 Flash 的 PCP8 → DP8 分层传输已观测到 P 暴露 1 个引擎、D 暴露 8 个。
-这个拓扑的 DSpark5 实测命令使用 `--draft-width 5 --transfers-per-task 8`。
+这个拓扑的 DSpark5 验收使用 `--draft-width 5 --transfers-per-task 8 --expected-decode-engines 8`。
+若两次快照都只采集到部分 DP 引擎，即使传输总数正常也不能通过。
 引擎数和每题发送数独立核对，逐 rank 归属还需对齐两端传输 ID 和分层日志。
 
 GLM-5.4 用 glm47 解析推理和工具，先检查权重中的模板是否默认 max 且保留历史思考。

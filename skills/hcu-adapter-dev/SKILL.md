@@ -24,6 +24,9 @@ HumanEval 优先用 EvalScope，按模型官方配置开启思考、推理解析
 分别验收 auto、required、named。按 vLLM 0.36 的 resolve_finish_reason，
 强制指定单个函数时检查 stop，另外两种成功调用检查 tool_calls。任何模式都
 要求函数名、参数和类型正确。强制调用成功不能证明自动选工具成功。
+若原生模板的工具格式与解析器不符，先对照固定版本的官方模板。单函数场景用
+`--no-parallel-tool-calls` 请求 `parallel_tool_calls=false`，独立验证 auto、named、
+required，并保留未设置该字段的对照结果。单函数通过不代表并行工具调用通过。
 核对 `empty_answers` 和 `truncated` 两个独立集合，两者可以重叠。
 即使返回 stop 或达到分数阈值，缺失最终文本也必须阻断。按同一模型、同一采样参数
 分别测试 DCP+EP、TP+EP+MTP3 和 DCP+EP+MTP3，不能用对照组代替组合的精度。

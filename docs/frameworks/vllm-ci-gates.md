@@ -180,6 +180,24 @@ python -m tools.vllm_evalscope "$RUN" --model "$MODEL" --require-thinking
 P 前、P 后、D 前、D 后。Hy4-preview MTP3 填 3，正式版 Hy4 DFly5 填 5。同步核对
 请求日志、重试和网卡增量。多生产端需按实际拓扑计数，不能沿用一题一笔的假设。
 
+### GLM-4-32B-0414 单函数调用
+
+从官方 vLLM v0.36.0 检出目录取得模板，使用相同的 Hermes 解析器。先启动服务。
+
+```bash
+vllm serve /model/GLM-4-32B-0414 -tp 2 --enable-auto-tool-choice --tool-call-parser hermes --chat-template "$UPSTREAM/examples/tool_chat_template_hermes.jinja" --max-model-len 8192 --cudagraph-metrics --host 127.0.0.1 --port 19056
+```
+
+另开终端，从 Adapter 根目录分别检查自动选择、指定函数和必选函数。每次只允许一次调用，期望函数为 lookup_order，order_id 是整数 4731。该检查不会执行模型给出的函数。
+
+```bash
+python -m tools.vllm_tool_probe 19056 /model/GLM-4-32B-0414 --without-thinking --tool-choice auto --no-parallel-tool-calls
+python -m tools.vllm_tool_probe 19056 /model/GLM-4-32B-0414 --without-thinking --tool-choice named --no-parallel-tool-calls
+python -m tools.vllm_tool_probe 19056 /model/GLM-4-32B-0414 --without-thinking --tool-choice required --no-parallel-tool-calls
+```
+
+另跑一次去掉 `--no-parallel-tool-calls` 的三条命令，保留默认行为对照。该选项只向 API 请求写入 `parallel_tool_calls=false`。本轮在 gfx936 上单函数三项通过，默认行为下 required 达到长度上限。不要由单函数结果推断多函数能力。
+
 ## CI 与通知
 
 PR 的 `vllm/ci-vllm/ci-all` 标签选择 L1 与 L1.5。常规 PR 不启动模型服务。

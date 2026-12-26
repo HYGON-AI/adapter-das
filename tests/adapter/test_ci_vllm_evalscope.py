@@ -193,7 +193,8 @@ def test_parsed_tool_call_requires_one_typed_argument_and_reasoning():
 @pytest.mark.parametrize("mode,finish", [
     ("auto", "tool_calls"), ("required", "tool_calls"), ("named", "stop"),
 ])
-def test_tool_finish_matches_official_choice(monkeypatch, capsys, mode, finish):
+@pytest.mark.parametrize("single", [False, True])
+def test_tool_finish_matches_official_choice(monkeypatch, capsys, mode, finish, single):
     import io
     import sys
     from tools import vllm_tool_probe as probe
@@ -203,13 +204,22 @@ def test_tool_finish_matches_official_choice(monkeypatch, capsys, mode, finish):
 
     def reply(request, timeout):
         expected = dict(type="function", function=dict(name="lookup_order")) if mode == "named" else mode
-        assert json.loads(request.data)["tool_choice"] == expected
+        payload = json.loads(request.data)
+        assert payload["tool_choice"] == expected
+        if single:
+            assert payload["parallel_tool_calls"] is False
+        else:
+            assert "parallel_tool_calls" not in payload
         return io.BytesIO(json.dumps(dict(choices=[choice])).encode())
 
     monkeypatch.setattr(probe.urllib.request, "urlopen", reply)
-    monkeypatch.setattr(sys, "argv", ["probe", "8000", "model", "--without-thinking", "--tool-choice", mode])
+    options = ["--no-parallel-tool-calls"] if single else []
+    monkeypatch.setattr(sys, "argv", ["probe", "8000", "model", "--without-thinking",
+                                     "--tool-choice", mode, *options])
     probe.main()
-    assert json.loads(capsys.readouterr().out)["tool_ok"]
+    result = json.loads(capsys.readouterr().out)
+    assert result["tool_ok"]
+    assert result.get("parallel_tool_calls") is (False if single else None)
     for bad in {"stop", "tool_calls", "length"} - {finish}:
         choice["finish_reason"] = bad
         with pytest.raises(SystemExit):

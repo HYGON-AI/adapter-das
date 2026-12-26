@@ -38,6 +38,8 @@ def main():
     parser.add_argument("port", type=int)
     parser.add_argument("model")
     parser.add_argument("--tool-choice", choices=("auto", "required", "named"), default="auto")
+    parser.add_argument("--no-parallel-tool-calls", action="store_true",
+                        help="request at most one call without changing tool choice")
     parser.add_argument("--temperature", type=float, default=0)
     parser.add_argument("--top-p", type=float)
     parser.add_argument("--top-k", type=int)
@@ -80,6 +82,8 @@ def main():
             if args.tool_choice == "named" else args.tool_choice
         ),
     }
+    if args.no_parallel_tool_calls:
+        payload["parallel_tool_calls"] = False
     if args.seed is not None:
         payload.update(seed=args.seed, top_p=1.0)
     if args.top_p is not None:
@@ -98,6 +102,8 @@ def main():
     result = check_call(reply, require_thinking=not args.without_thinking,
                         tool_choice=args.tool_choice)
     result["tool_choice"] = args.tool_choice
+    if args.no_parallel_tool_calls:
+        result["parallel_tool_calls"] = False
     print(json.dumps(result))
     if not result["tool_ok"]:
         raise SystemExit(1)

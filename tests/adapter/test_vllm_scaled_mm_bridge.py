@@ -444,3 +444,35 @@ def test_int8_biased_cold_fallback_uses_logical_scales(startup, monkeypatch, whi
     if min(b.shape) < 512:
         expected_calls.append('triton')
     assert calls == expected_calls
+
+
+def test_v036_int8_preserves_zero_point_semantics(startup):
+    module, _ = startup
+    exec("""
+def triton_scaled_mm(input, weight, scale_a, scale_b, out_dtype, bias=None,
+                     azp_adj=None, azp=None):
+    return (azp_adj, azp)
+def _int8_scaled_mm_func(*args, **kwargs):
+    return triton_scaled_mm(*args, **kwargs)
+""", module.__dict__)
+    assert bridge.install()
+    call = module._int8_scaled_mm_func
+    args = (None,) * 6
+    assert call(*args, azp_adj=None, azp=None) == 'custom-op'
+    assert call(*args, None, None) == 'custom-op'
+    assert call(*args, azp_adj=12, azp=None) == (12, None)
+    assert call(*args, None, 4) == (None, 4)
+    with pytest.raises(TypeError):
+        call(*args, None, azp_adj=None)
+    with pytest.raises(TypeError):
+        call(*args, unknown=None)
+
+
+def test_v036_zero_points_follow_tuning_parameters():
+    params = ("block_size_m", "block_size_n", "block_size_k", "use_heuristic",
+              "use_td", "azp_adj", "azp")
+    empty = dict(azp_adj=None, azp=None)
+    assert not bridge.requires_native_scaled_mm(params, (), empty)
+    assert bridge.requires_native_scaled_mm(params, (None,), empty)
+    assert bridge.requires_native_scaled_mm(params, (), dict(use_td=None))
+    assert bridge.requires_native_scaled_mm(params, (), dict(azp_adj=torch.tensor(0)))

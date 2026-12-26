@@ -52,6 +52,20 @@ def _markov_uses_lt(rows, device):
         return current_lt_route(rows, 129280, 256, device, capture_group=group)
 
 
+def requires_native_scaled_mm(corrections, args, kwargs):
+    """Keep asymmetric, unknown and invalid argument lists on the Core path."""
+    if not args and not kwargs:
+        return False
+    return not (
+        corrections[-2:] == ("azp_adj", "azp")
+        # Triton tuning parameters may precede the two zero points.
+        and (not args or len(corrections) == 2)
+        and len(args) <= 2 and all(value is None for value in args)
+        and all(name in corrections[-2:][len(args):] and value is None
+                for name, value in kwargs.items())
+    )
+
+
 def install() -> bool:
     from hcu_adapter.infra import registry
     from hcu_adapter.infra import hcu_config, hcu_env
@@ -208,8 +222,12 @@ def install() -> bool:
     )
     op.register_fake(fake)
 
+    # Core 0.36 passes both optional corrections, even for symmetric INT8.
+    # Unknown parameters and malformed calls must preserve upstream behavior.
+    corrections = tuple(p.name for p in parameters[6:])
+
     def routed(input, weight, scale_a, scale_b, out_dtype, bias=None, *args, **kwargs):
-        if args or kwargs:
+        if requires_native_scaled_mm(corrections, args, kwargs):
             return original(input, weight, scale_a, scale_b, out_dtype, bias, *args, **kwargs)
         return op(input, weight, scale_a, scale_b, out_dtype, bias)
 

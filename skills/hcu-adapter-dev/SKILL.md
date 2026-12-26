@@ -747,3 +747,8 @@ modify vLLM's shared installation.
 
 - Run the upstream gate with its model root. Count JUnit executions and list blocking and observation groups separately. The expanded gfx938 run covered 21 groups and 176 executions, including the 9 synthetic acceptance and 42 DecodeBench tests. Keep simulation separate from model accuracy.
 - Keep module-level WeightReloadValidator in Core. Packed quant methods need a Worker check before checkpoint, kernel and transfer writes. Exercise target and draft selection and verify rejected updates leave the iterator, parameters and engine state intact. Run tests/adapter/test_model_mutation.py in the vLLM host lane.
+
+### 0.36 INT8 dispatch verification
+
+- Keep Triton tuning arguments and nonempty azp/azp_adj on the native path. Accept only omitted or explicitly null corrections after checking the signature. Both the host bridge and optional Plugin route use requires_native_scaled_mm.
+- On gfx938 run tests/tools/_probe_vllm_scaled_mm_lightop.py with --output pointing to a fresh directory. Verify the dispatch observation, output error and changed-input graph replay separately. Vendor-eligible shapes are not a call count. The mixed INT8/FP8 probe belongs on gfx938. Test the master switch and malformed calls with tests/adapter/test_vllm_scaled_mm_bridge.py.

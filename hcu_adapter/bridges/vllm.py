@@ -768,6 +768,10 @@ def hcu_runtime_plugin() -> None:
         from hcu_adapter.bridges.vllm_minimax_sparse import install as install_minimax_sparse
 
         install_minimax_sparse()
+        if Version(vllm_version).release[:2] == (0, 33):
+            from hcu_adapter.features.glm54 import register as register_glm54
+
+            register_glm54()
         context = ExtensionContext(
             adapter_version=_installed_adapter_version(),
             vllm_version=vllm_version,

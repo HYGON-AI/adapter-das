@@ -16,9 +16,12 @@ def bindings(log, source):
             for rank, n, size, stamp in sorted(rows)}
 
 
-def check(producer, services):
+LAYOUT_BYTES = {"tp8": 51_327_240_332, "08": 52_795_041_932}
+
+
+def check(producer, services, layout="tp8"):
     published = bindings(producer.read_text(), "published")
-    if not all(row["tensors"] == 2166 and row["nbytes"] == 51327240332
+    if not all(row["tensors"] == 2166 and row["nbytes"] == LAYOUT_BYTES[layout]
                for row in published.values()):
         raise ValueError("unexpected GLM54 W4A8 layout")
     results = []
@@ -40,7 +43,9 @@ def check(producer, services):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--layout", choices=LAYOUT_BYTES, default="tp8",
+                        help="expected producer layout (default: tp8, static HIPC: 08)")
     parser.add_argument("producer", type=Path)
     parser.add_argument("services", nargs="+", type=Path)
     args = parser.parse_args()
-    print(json.dumps(check(args.producer, args.services), indent=2))
+    print(json.dumps(check(args.producer, args.services, args.layout), indent=2))

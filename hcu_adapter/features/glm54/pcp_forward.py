@@ -75,6 +75,29 @@ class PCPForward:
     def collect(self, x):
         return ops.gather(x, self.text.tp).index_select(0, self.restore)
 
+    def _full_suffix(self, batch, segments, rows):
+        # Decide eligibility from the global batch. A cold prompt or an
+        # intermediate chunk can have exactly the same shape as a suffix.
+        c4 = self.c4
+        if not c4 or not batch.has_prefill:
+            return False
+        scheduled = batch.num_scheduled_tokens
+        expected = len(scheduled) * 2 * c4.PART
+        if (expected not in c4.SUFFIX_ROWS or batch.num_tokens != expected * 8
+                or (expected == 4096 and self.ep.mls is not None)
+                or not all(batch.is_prefilling_np)
+                or not all(n == 16384 for n in scheduled)
+                or not all(n == c4.PREFIX for n in batch.num_computed_tokens_np)):
+            return False
+        # Each rank must cover both chunks of every request, in order.
+        # Thus self.common >= PREFIX tests the same physical pages on all
+        # ranks, even though the portion after PREFIX varies by rank.
+        if (rows != expected or self.real != expected or len(segments) != 2 * len(scheduled)
+                or any(seg.global_batch_req_idx != i // 2 or seg.num_tokens != c4.PART
+                       for i, seg in enumerate(segments))):
+            raise RuntimeError("unexpected PCP8 suffix partition")
+        return self.common >= c4.PREFIX
+
     def __call__(self, x, positions, manager):
         g = manager.global_batch
         self.restore = manager._hidden_restore_idx
@@ -113,15 +136,7 @@ class PCPForward:
                 base = self.parts[0][1][:width]
                 same = torch.stack([r[:width] == base for _,r,_ in self.parts[1:]]).all(0)
                 self.common = int(same.int().cumprod(0).sum().item())
-        if (self.c4 and g.has_prefill and len(x) in self.c4.SUFFIX_ROWS and
-                (len(x) != 4096 or self.ep.mls is None) and
-                g.num_tokens == len(x)*8 and all(int(n)==16384 for n in g.num_scheduled_tokens)):
-            # Every rank follows the same collective path. Only complete
-            # dual-chunk suffix layouts may enter the remapped attention path.
-            if (self.real != len(x) or self.common < 131072 or len(segments)*1024 != len(x)
-                    or any(segments[i].global_batch_req_idx != segments[i+1].global_batch_req_idx
-                           for i in range(0,len(segments),2))):
-                raise RuntimeError("C4 batch does not share the expected physical prefix")
+        if self._full_suffix(g, segments, len(x)):
             if not hasattr(self, "workspace"):
                 mls = self.ep.mls
                 self.workspace = (mls.workspace() if mls is not None and mls.compact

@@ -14,6 +14,13 @@ L2 保留原有四道门，另记实际执行后端、题集、并行配置和�
 并行回归使用 tests/manifests/vllm_hcu_v036.json。先单卡 TRITON_MLA，再以相同模型测 PCP2 或 TP2+DCP2 加 EP、MTP3，逐项核对实际 rank、草稿接受量和精度。
 扩容时不能设置固定 KV 字节数。NUMA 绑定核对实际进程。preload 开启后禁止磁盘回退，重启消费端复核张量映射。单卡和双卡的 L1.5 清单分开执行，分配的设备数须与清单一致。
 
+### 复核 L1 和 L1.5
+
+- L1 安装 Adapter 后先检查 entry point，发现探针与带 Plugin 的服务环境隔离。慢速节点可以设置 `HCU_L1_TIMEOUT_SCALE=3`，记录超时值。逐文件核对 `VLLM-RESULT`，缺任何文件都不能判定整轮通过。
+- 在 gfx938 校验专家重放，先检查真实 ROCm 平台、Adapter DeepGEMM 桥和实际重放结果。不要伪造 NVIDIA capability，官方的 CUDA 工具链探针不能证明 HCU 后端可用。
+- L1.5 分别审查单卡、双卡报告中的 cases 和 results。0.36 首轮单卡 19 组共 125 次执行，去除相同 node ID 后是 90 条，双卡 preload 另有 3 条。更新清单后重新统计，保留默认和强制回退两条路径。
+- 发布前分别记录构建用的 Git 提交、两仓 wheel、安装后的包位置、目标架构和真机结果。五个编译目标不等于五种卡都已实测。
+
 ### 新版本的 CI 顺序
 
 L2 的 `--compare-frontends` 依次验证 Python 和 Rust，要求输出原始选择日志、Rust 启动证据和逐例输入长度。使用 `tests/manifests/vllm_frontends_v036.json` 复现。

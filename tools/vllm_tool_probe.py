@@ -5,7 +5,7 @@ import json
 import urllib.request
 
 
-def check_call(reply, *, require_thinking=True):
+def check_call(reply, *, require_thinking=True, tool_choice="auto"):
     """Require one structured call. Do not execute it or print model text."""
     choices = reply.get("choices") or []
     choice = choices[0] if len(choices) == 1 else {}
@@ -17,12 +17,14 @@ def check_call(reply, *, require_thinking=True):
         arguments = json.loads(function.get("arguments", "{}"))
     except (TypeError, ValueError):
         arguments = {}
+    # Mirror vLLM's resolve_finish_reason for a forced single function.
+    expected_finish = "stop" if tool_choice == "named" else "tool_calls"
     structured = (
         len(calls) == 1 and calls[0].get("type") == "function"
         and function.get("name") == "lookup_order"
         and arguments == {"order_id": 4731}
         and type(arguments["order_id"]) is int
-        and choice.get("finish_reason") == "tool_calls"
+        and choice.get("finish_reason") == expected_finish
     )
     has_reasoning = bool(reasoning.strip())
     return dict(reasoning_chars=len(reasoning), structured_ok=structured,
@@ -35,6 +37,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("port", type=int)
     parser.add_argument("model")
+    parser.add_argument("--tool-choice", choices=("auto", "required", "named"), default="auto")
     parser.add_argument("--temperature", type=float, default=0)
     parser.add_argument("--top-p", type=float)
     parser.add_argument("--top-k", type=int)
@@ -72,7 +75,10 @@ def main():
                 },
             },
         }],
-        "tool_choice": "auto",
+        "tool_choice": (
+            {"type": "function", "function": {"name": "lookup_order"}}
+            if args.tool_choice == "named" else args.tool_choice
+        ),
     }
     if args.seed is not None:
         payload.update(seed=args.seed, top_p=1.0)
@@ -89,7 +95,9 @@ def main():
     )
     with urllib.request.urlopen(request, timeout=420) as response:
         reply = json.load(response)
-    result = check_call(reply, require_thinking=not args.without_thinking)
+    result = check_call(reply, require_thinking=not args.without_thinking,
+                        tool_choice=args.tool_choice)
+    result["tool_choice"] = args.tool_choice
     print(json.dumps(result))
     if not result["tool_ok"]:
         raise SystemExit(1)

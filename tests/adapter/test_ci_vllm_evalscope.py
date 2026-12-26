@@ -190,6 +190,33 @@ def test_parsed_tool_call_requires_one_typed_argument_and_reasoning():
     assert not check_call(reply, require_thinking=False)["tool_ok"]
 
 
+@pytest.mark.parametrize("mode,finish", [
+    ("auto", "tool_calls"), ("required", "tool_calls"), ("named", "stop"),
+])
+def test_tool_finish_matches_official_choice(monkeypatch, capsys, mode, finish):
+    import io
+    import sys
+    from tools import vllm_tool_probe as probe
+
+    call = dict(type="function", function=dict(name="lookup_order", arguments='{"order_id":4731}'))
+    choice = dict(message=dict(tool_calls=[call]), finish_reason=finish)
+
+    def reply(request, timeout):
+        expected = dict(type="function", function=dict(name="lookup_order")) if mode == "named" else mode
+        assert json.loads(request.data)["tool_choice"] == expected
+        return io.BytesIO(json.dumps(dict(choices=[choice])).encode())
+
+    monkeypatch.setattr(probe.urllib.request, "urlopen", reply)
+    monkeypatch.setattr(sys, "argv", ["probe", "8000", "model", "--without-thinking", "--tool-choice", mode])
+    probe.main()
+    assert json.loads(capsys.readouterr().out)["tool_ok"]
+    for bad in {"stop", "tool_calls", "length"} - {finish}:
+        choice["finish_reason"] = bad
+        with pytest.raises(SystemExit):
+            probe.main()
+        assert not json.loads(capsys.readouterr().out)["tool_ok"]
+
+
 @pytest.mark.parametrize('options,expected', [
     ([], {'top_p': 1.0}),
     (['--top-p', '0.95', '--top-k', '0'], {'top_p': 0.95, 'top_k': 0}),

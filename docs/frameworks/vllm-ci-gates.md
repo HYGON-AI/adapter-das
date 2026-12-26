@@ -20,6 +20,19 @@ python -m tools.vllm_model_suite glm53-sparse --manifest tests/manifests/vllm_fp
 重叠，任意一组非空时检查失败。对于结构化输出，仅将非空的 text 段作为最终
 回答。普通字符串也需包含非空白字符。CI 摘要不复制生成内容。
 
+### 工具调用
+
+下列三条命令用于没有独立思考字段的 GLM-4-32B-0414。服务启用工具解析后，
+在另一终端分别运行。默认模式为 auto。named 的结束原因为 stop，另外两种
+实际调用函数时应为 tool_calls。每次都校验唯一调用、函数名和整型参数。
+自动选择与强制调用分开记录。
+
+```bash
+python -m tools.vllm_tool_probe 8000 /model/GLM-4-32B-0414 --without-thinking --tool-choice named
+python -m tools.vllm_tool_probe 8000 /model/GLM-4-32B-0414 --without-thinking --tool-choice required
+python -m tools.vllm_tool_probe 8000 /model/GLM-4-32B-0414 --without-thinking
+```
+
 ## L1 设备用例
 
 单卡 BW1100 车道从 `cpu_contracts.json` 的 `gpu` 分类自动选取

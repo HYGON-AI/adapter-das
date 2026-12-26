@@ -33,16 +33,30 @@ failure. Kill+required with a valid provider remains healthy and OFF.
 Existing `HCU_AITER_AR=1` opts in independently of global AITER, while the
 official child `VLLM_ROCM_USE_AITER_CUSTOM_AR=0` vetoes it. Kill
 `HCU_DISABLE_OPS=aiter_ar` wins over either. Registered config/yaml is resolved
-through `hcu_env`; `resolve(..., host='vllm')` uses vLLM's conservative unvalidated
-auto rule, never the SGLang source marker. No new equivalent enable variable is
+through `hcu_env`. Before the serve command runs, the host-independent environment
+resolver does not infer device support from SGLang. No new enable variable is
 introduced. Controls and source provenance are exposed by framework-free
 `hcu_adapter.allreduce.effective_sources()`.
 
+For vLLM 0.33, the CLI makes one decision at `vllm serve` dispatch, after
+argument validation and before Core creates ParallelConfig. With no explicit
+selection, local MP on two, four or eight gfx936 80-CU devices connected by one-hop
+HSL selects AITER IPC. Visible HIP ordinals are mapped to SMI devices by PCI
+address. This applies across models. It requires one node, PP/DP/PCP/DCP of
+one, no EP, no batch invariance, and the standard copy-in IPC policy. An
+explicit disable, a disabled custom-op switch, an unknown topology or a
+missing provider leaves the official fallback in place. The parent supplies
+`HCU_AITER_AR=1` to spawned workers only after the CLI checks. The provider
+performs its own group checks. Partial registration failures remain fatal.
+Library calls and other CLI commands retain their existing defaults.
+TP8 inherits the 8 MiB limit. Its admission has CPU test coverage, and
+eight-device performance and numerical validation remain outstanding.
+
 Full-model admission also uses the public HcuPlatform.use_custom_allreduce
 method. Official super behavior is retained. On otherwise unsupported HCU it
-adds only explicit environment or registered config selection with an already
+adds only an environment (including the serve decision) or config selection with an already
 installed healthy, available AITER ABI and an actually supported HCU architecture.
-Default, auto selection, OFF, kill, child veto and missing ABI do not extend that
+Unselected startup, OFF, kill, child veto and missing ABI do not extend that
 platform gate. Fatal/drift checks precede admission. Batch-invariant mode
 is unsupported for selected HCU AITER and refused before registration; a late
 mode change is refused by state/getter/factor readers too. Its communicator
@@ -68,8 +82,13 @@ execute the installed provider's two getter definitions and small-message read
 expression, without importing/booting the provider or claiming constructor,
 native or GPU execution. Config-only non-default support remains unavailable.
 
-Ordinary admission defaults64MiB, staging128MiB, transportIPC, graph registration
-False (copy-in). Explicit provider size/transport/small-message/registration
+For vLLM, ordinary AITER AllReduce defaults to an 8 MiB message limit. The
+selected wrapper supplies this default once in the worker environment at
+construction because the standalone provider would otherwise use 64 MiB.
+Explicit environment settings take precedence. This applies across models and
+does not select a backend by itself. The default staging buffer remains
+128 MiB with IPC transport and graph registration disabled (copy-in).
+Explicit provider size/transport/small-message/registration
 inputs are registered and remain opt-in; fabric requires its public capability.
 They must agree across ranks according to the provider's existing contract.
 The official default staging is128MiB. Ordinary admission is capped by
@@ -126,7 +145,8 @@ scenario rather than claiming all gate consumers passed.
 
 | Case | Owned mutation / outcome |
 | --- | --- |
-| Default auto, no explicit/config/kill input | No install, no factor, no optional provider import; baseline preserved |
+| Validated local serve with no selection | Parent selects AITER IPC before ParallelConfig and workers inherit the selection. Ordinary limit defaults to 8 MiB. |
+| Other default startup | No install, factor or optional provider import from the AR bridge. |
 | Kill or HCU/official-child OFF | Gate false; optional vendor knobs neutral; direct native constructor refused; official fallback chain |
 | Required ABI + OFF/kill | ABI/provider/native identity admitted, available=True and selected=False; no fused publication; missing ABI remains a clean availability failure |
 | Invalid selected size/transport, config not consumed by provider environment, missing/async public ABI, provider unavailable, group initialized, env cached, factor/binding/registry foreign owner, missing fabric capability | Clean preparation failure before owned factors/bindings/records |

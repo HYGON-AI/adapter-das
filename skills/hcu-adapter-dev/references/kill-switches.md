@@ -11,10 +11,17 @@
 靠压测+serving 双证据，出问题先快关二分再定罪。
 
 上段生产结论仅指历史 **SGLang** 路径。**vLLM** AR 兼容仍为 candidate，
-auto 默认不选，不调用 SGLang provider 探测。`HCU_AITER_AR=1` 的 opt-in
+0.33 的 `vllm serve` 仅在单机 MP、TP2/4/8、各卡 gfx936 80 CU、单跳 HSL
+全互连、其他并行维度为 1 且未启用 EP 时自动选择 IPC。两个变量都可省略。
+先检查总开关、子开关、批次不变模式和 `--disable-custom-all-reduce`，
+由父进程在 ParallelConfig 构造前统一决定，禁止各 rank 单独选路。
+其他场景不调用 SGLang provider 探测。`HCU_AITER_AR=1` 的 opt-in
 仍受 `HCU_DISABLE_OPS=aiter_ar` 和官方子开关的 veto；OFF 保留官方
 fallback 顺序，不保证纯 RCCL。注册 fused ops、实际 fusion pass、native
 数学、变输入 Graph 与模型须分项取证；见 `docs/frameworks/vllm032-allreduce.md`。
+vLLM 选中 AITER 后，普通 AllReduce 默认上限为 8 MiB，构造通信器时才补
+`AITER_AR_MAX_SIZE_MB`。显式环境变量优先。该值不控制是否启用 AITER，
+也不改变默认 128 MiB staging 和 64 MiB fused 上限。
 
 ## HCU_DISABLE_OPS（快关总闸）
 

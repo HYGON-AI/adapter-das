@@ -196,6 +196,10 @@ def _install(*, require_available=False):
             _check_owner_state()
             if not policy.selected:
                 raise AllReduceCompatibilityError("AITER AR dispatch is OFF; use the official fallback chain")
+            # AITER reads ordinary admission from the worker environment at
+            # construction. Its max_size argument controls shared staging instead.
+            # Publish only the registered default, never a config override.
+            os.environ.setdefault("AITER_AR_MAX_SIZE_MB", str(policy_api.DEFAULT_AR_MIB))
             _attempted = True
             try:
                 return original(self, group, device,
@@ -259,6 +263,73 @@ def install(*, require_available=False):
             return _install(require_available=require_available)
         finally:
             _installing = False
+
+
+def _validated_ipc_group(tp):
+    """Match the HIP ordinals used by local MP to physical SMI devices."""
+    import amdsmi
+    from vllm.platforms.rocm import RocmPlatform, with_amdsmi_context
+    from hcu_adapter.infra import hip_metadata
+
+    @with_amdsmi_context
+    def physical_indices():
+        handles = amdsmi.amdsmi_get_processor_handles()
+        by_bus = {amdsmi.amdsmi_get_gpu_device_bdf(h).lower(): i
+                  for i, h in enumerate(handles)}
+        if len(by_bus) != len(handles):
+            return []
+        indices = []
+        for ordinal in range(tp):
+            index = by_bus[hip_metadata.pci_bus_id(ordinal)]
+            arch = amdsmi.amdsmi_get_gpu_asic_info(handles[index])["target_graphics_version"]
+            if arch != "gfx936" or hip_metadata.multiprocessor_count(ordinal) != 80:
+                return []
+            indices.append(index)
+        return indices
+
+    ids = physical_indices()
+    return len(set(ids)) == tp and RocmPlatform.is_fully_connected(ids)
+
+
+def prepare_serve(args):
+    """One local CLI decision before workers spawn, never a rank-local guess."""
+    from .vllm import LOG, _installed_vllm_version
+
+    tp = getattr(args, "tensor_parallel_size", None)
+    if (tp not in (2, 4, 8)
+            or any(getattr(args, key, None) != 1 for key in (
+                "nnodes", "pipeline_parallel_size", "data_parallel_size",
+                "prefill_context_parallel_size", "decode_context_parallel_size"))
+            or getattr(args, "data_parallel_rank", None) is not None
+            or getattr(args, "data_parallel_backend", None) != "mp"
+            or getattr(args, "distributed_executor_backend", None) not in (None, "mp")
+            or getattr(args, "enable_expert_parallel", True)
+            or getattr(args, "disable_custom_all_reduce", True)
+            or not (_installed_vllm_version() or "").startswith("0.33.")
+            or not policy_api.allow_serve_default()
+            or import_module("vllm.envs").VLLM_BATCH_INVARIANT
+            or state().installed):
+        return
+    try:
+        if not _validated_ipc_group(tp):
+            return
+    except Exception as exc:
+        LOG.info("AITER AR topology unavailable, preserving vLLM defaults (%s)", exc)
+        return
+
+    # Workers inherit the same selection through the existing registered input.
+    # A missing optional provider may decline before publishing any bindings.
+    # Once publication has begun, install() raises a fatal ExtensionCommitError.
+    os.environ["HCU_AITER_AR"] = "1"
+    try:
+        install()
+    except ExtensionCommitError:
+        raise
+    except Exception as exc:
+        os.environ.pop("HCU_AITER_AR", None)
+        LOG.info("AITER AR auto-selection unavailable, preserving vLLM defaults (%s)", exc)
+        return
+    LOG.info("Enabled AITER AR automatically for local gfx936 TP%d IPC", tp)
 
 
 def prepare_runtime():

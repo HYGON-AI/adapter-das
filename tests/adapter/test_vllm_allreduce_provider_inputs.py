@@ -94,23 +94,63 @@ def test_empty_provider_environment_refused_before_mutation(monkeypatch, provide
     assert compat._installed is None and compat._commit_failure is None
 
 
-def test_provider_defaults_match_policy_without_importing_provider(provider_read):
+@pytest.mark.parametrize('explicit,expected', [(None, 8), ('4', 4), ('64', 64), ('96', 96)])
+def test_vllm_ordinary_limit_reaches_provider_at_construction(
+        monkeypatch, provider, provider_read, explicit, expected):
+    from vllm.distributed.device_communicators.aiter_custom_all_reduce import AiterCustomAllreduce
     from hcu_adapter.features.aiter import allreduce
-    assert provider_read('AITER_AR_MAX_SIZE_MB') == allreduce.Policy(True).admission_bytes
+    from hcu_adapter.infra import hcu_env
+
+    name = 'AITER_AR_MAX_SIZE_MB'
+    enable(monkeypatch)
+    if explicit is not None:
+        monkeypatch.setenv(name, explicit)
+    base = provider[2].CustomAllreduce
+
+    class ReadAtInit(base):
+        def __init__(self, *args, **kwargs):
+            self.admission = provider_read(name)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(provider[2], 'CustomAllreduce', ReadAtInit)
+    assert hcu_env.resolve(name, host='vllm') == (str(expected), 'explicit' if explicit else 'default')
+    assert allreduce.requested_policy().admission_bytes == expected * 1024**2
+    assert compat.install().selected
+    factor = compat.effective_compile_factor()
+    assert os.getenv(name) == explicit
+    assert provider_read(name) == int(explicit or '64') * 1024**2
+    ar = AiterCustomAllreduce('group', 'cuda:0')
+    assert ar.aiter_ca.admission == expected * 1024**2
+    assert ar.aiter_ca.max_size == max(128, 2 * expected) * 1024**2
+    assert ar.effective_max_size() == 64 * 1024**2
+    assert compat.effective_compile_factor() == factor
+
+
+def test_unselected_leaves_provider_default_untouched(monkeypatch, provider, provider_read):
+    monkeypatch.setenv('HCU_AITER_AR', '0')
+    assert not compat.install().selected
+    assert 'AITER_AR_MAX_SIZE_MB' not in os.environ
+    assert provider_read('AITER_AR_MAX_SIZE_MB') == 64 * 1024**2
+
+
+def test_other_provider_defaults_match_policy_without_importing_provider(provider_read):
+    from hcu_adapter.features.aiter import allreduce
     assert provider_read('AITER_AR_TRANSPORT') == allreduce.Policy(True).transport
     assert provider_read('AITER_AR_SMALL_MESSAGE') == allreduce.Policy(True).small_message
 
 
 @pytest.mark.parametrize('name,value,expected', [
-    ('AITER_AR_MAX_SIZE_MB', '64', 64 * 1024**2),
+    ('AITER_AR_MAX_SIZE_MB', '8', 8 * 1024**2),
     ('AITER_AR_TRANSPORT', 'ipc', 'ipc'),
     ('AITER_AR_SMALL_MESSAGE', 'off', 'off'),
 ])
 def test_config_matching_provider_default_is_safe(monkeypatch, tmp_path, provider, provider_read, name, value, expected):
     enable(monkeypatch)
     configured(monkeypatch, tmp_path, name, value)
-    assert provider_read(name) == expected
     assert compat.install().selected
+    from vllm.distributed.device_communicators.aiter_custom_all_reduce import AiterCustomAllreduce
+    AiterCustomAllreduce('group', 'cuda:0')
+    assert provider_read(name) == expected
 
 
 def test_kill_ignores_unconsumable_provider_config(monkeypatch, tmp_path, provider):

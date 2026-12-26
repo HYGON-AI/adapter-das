@@ -3,6 +3,7 @@
 
 import argparse
 from dataclasses import dataclass
+from functools import partial
 from threading import RLock
 
 
@@ -31,13 +32,24 @@ def register_config_switch(flag, key, *, help, validate):
         _switches[flag] = switch
 
 
+def _dispatch_serve(dispatch, args):
+    # Keep parsing, --help and non-serving entry points free of runtime changes.
+    # ParallelConfig consults the platform before check_and_update_config.
+    args.dispatch_function = dispatch
+    from .vllm_allreduce import prepare_serve
+
+    prepare_serve(args)
+    return dispatch(args)
+
+
 def add_config_switches(parser):
     """Called on the engine parser by the upstream platform hook."""
     if parser is None or getattr(parser, "_hcu_cli_switches_added", False):
         return
     with _lock:
         switches = tuple(_switches.values())
-    if not switches or parser.get_default("additional_config") is None:
+    serve = getattr(parser, "prog", "").endswith(" serve")
+    if not serve and (not switches or parser.get_default("additional_config") is None):
         return
     bindings = {}
     for switch in switches:
@@ -64,6 +76,11 @@ def add_config_switches(parser):
                     parser.error(f"{switch.flag} conflicts with --additional-config {switch.key}")
             extra[switch.key] = enabled
             parsed.additional_config = extra
+        dispatch = getattr(parsed, "dispatch_function", None)
+        if (serve and not remaining
+                and getattr(dispatch, "__module__", None) == "vllm.entrypoints.cli.serve"
+                and getattr(dispatch, "__qualname__", None) == "ServeSubcommand.cmd"):
+            parsed.dispatch_function = partial(_dispatch_serve, dispatch)
         return parsed, remaining
 
     parser.parse_known_args = parse_known_args

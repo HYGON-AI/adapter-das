@@ -15,6 +15,7 @@ from ...infra import kill_switch
 from hcu_adapter.infra import hcu_env
 
 MIB = 1024 * 1024
+DEFAULT_AR_MIB = int(hcu_env.REGISTRY["AITER_AR_MAX_SIZE_MB"]["default"])
 
 
 class AllReduceCompatibilityError(RuntimeError):
@@ -24,7 +25,7 @@ class AllReduceCompatibilityError(RuntimeError):
 @dataclass(frozen=True)
 class Policy:
     selected: bool
-    admission_bytes: int = 64 * MIB
+    admission_bytes: int = DEFAULT_AR_MIB * MIB
     staging_bytes: int = 128 * MIB
     transport: str = "ipc"
     register_graph_buffers: bool = False
@@ -64,6 +65,19 @@ def _flag(name):
     if value in ("0", "false", "no", "off", ""):
         return False
     raise AllReduceCompatibilityError(f"{name} must be a boolean")
+
+
+def allow_serve_default():
+    """An explicit backend or veto always wins over local IPC auto-selection."""
+    return (
+        hcu_env.resolve("HCU_AITER_AR", host="vllm")[1] not in ("explicit", "config")
+        and not kill_switch.op_disabled("aiter_ar")
+        and hcu_env.vllm_custom_ops_allowed()
+        and _flag("VLLM_ROCM_USE_AITER_CUSTOM_AR")
+        and _value("AITER_AR_TRANSPORT").strip().lower() == "ipc"
+        and _value("AITER_AR_SMALL_MESSAGE").strip().lower() == "off"
+        and not _flag("AITER_AR_ENABLE_REG_CAPTURE")
+    )
 
 
 def requested_policy():

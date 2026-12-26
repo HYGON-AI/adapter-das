@@ -484,7 +484,7 @@ REGISTRY = {
         "about": "Official skip sentinel; HCU unquantized AITER normalizes to 0 before workers spawn",
     },
     "AITER_AR_MAX_SIZE_MB": {
-        "env": "AITER_AR_MAX_SIZE_MB", "default": "64", "hosts": ("vllm",),
+        "env": "AITER_AR_MAX_SIZE_MB", "default": "8", "hosts": ("vllm",),
         "about": "Existing provider ordinary-AR admission MiB; staging >=128 MiB and >=2x admission",
     },
     "AITER_AR_TRANSPORT": {

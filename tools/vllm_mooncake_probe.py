@@ -63,6 +63,11 @@ def speculative_deltas(before, after, width):
 def validate(before, after, reference, answer, expected):
     if reference != expected or answer != reference:
         raise ValueError(f"unexpected answer {reference=!r}, {answer=!r}")
+    return transfer_deltas(before, after)
+
+
+def transfer_deltas(before, after):
+    """Validate both ends of a transfer window with no other traffic."""
     receipt = {}
     for side in ("prefill", "decode"):
         deltas = {}

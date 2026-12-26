@@ -58,7 +58,7 @@ def _generation(root, expected):
     path = _one(root, "configs/task_config.yaml")
     config = yaml.safe_load(path.read_text(encoding="utf-8"))["generation_config"]
     keys = ("max_tokens", "temperature", "top_p", "top_k", "min_p", "seed",
-            "repetition_penalty", "presence_penalty", "batch_size")
+            "repetition_penalty", "presence_penalty", "batch_size", "timeout", "retries")
     actual = {k: config[k] for k in keys if type(config.get(k)) in (int, float)}
     extra = config.get("extra_body") or {}
     template = extra.get("chat_template_kwargs") or {}
@@ -125,6 +125,20 @@ def inspect_run(root, model, *, require_thinking=False, expected_generation=None
     return result
 
 
+def inspect_mooncake(paths, *, draft_width=None):
+    """Check one transfer per task on an isolated single-producer P/D pair."""
+    from tools import vllm_mooncake_probe as probe
+
+    p0, p1, d0, d1 = (probe.metrics(path.read_text(encoding="utf-8")) for path in paths)
+    delta = probe.transfer_deltas(dict(prefill=p0, decode=d0), dict(prefill=p1, decode=d1))
+    if (delta["prefill"][probe.TRANSFERS] != len(TASKS)
+            or delta["prefill"][probe.BYTES] <= 0):
+        raise ValueError("Expected exactly one producer transfer per HumanEval task")
+    if draft_width is not None:
+        delta["speculative"] = probe.speculative_deltas(d0, d1, draft_width)
+    return delta
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
@@ -133,9 +147,18 @@ def main():
     parser.add_argument("--minimum-passed", type=int, choices=range(33))
     parser.add_argument("--expected-generation", type=json.loads,
                         help="JSON subset to check against EvalScope task_config.yaml")
+    parser.add_argument("--mooncake-metrics", nargs=4, type=Path,
+                        metavar=("P_BEFORE", "P_AFTER", "D_BEFORE", "D_AFTER"),
+                        help="Isolated run with one producer transfer per task")
+    parser.add_argument("--draft-width", type=int,
+                        help="Verify the observed decode draft width from metrics")
     args = parser.parse_args()
+    if args.draft_width is not None and (not args.mooncake_metrics or args.draft_width < 1):
+        parser.error("--draft-width requires positive width and --mooncake-metrics")
     result = inspect_run(args.run, args.model, require_thinking=args.require_thinking,
                          expected_generation=args.expected_generation)
+    if args.mooncake_metrics:
+        result["mooncake"] = inspect_mooncake(args.mooncake_metrics, draft_width=args.draft_width)
     print(json.dumps(result, indent=2))
     if result["truncated"] or (
         args.minimum_passed is not None and result["passed"] < args.minimum_passed

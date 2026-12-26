@@ -74,7 +74,8 @@ def test_generation_settings(tmp_path):
     make_run(tmp_path)
     directory = tmp_path / "configs"
     directory.mkdir()
-    config = {"seed": 0, "temperature": 0.6, "max_tokens": 7168, "extra_body": {
+    config = {"seed": 0, "timeout": 1800, "retries": 0,
+              "temperature": 0.6, "max_tokens": 7168, "extra_body": {
         "chat_template_kwargs": {"reasoning_effort": "high", "enable_thinking": True},
         "private": "omit-this-value",
     }}
@@ -83,11 +84,13 @@ def test_generation_settings(tmp_path):
     }))
     report = inspect_run(tmp_path, "/models/model", expected_generation={
         "seed": 0, "reasoning_effort": "high", "enable_thinking": True,
+        "timeout": 1800, "retries": 0,
     })
     assert report["generation"]["max_tokens"] == 7168
     assert "omit-this-value" not in json.dumps(report)
     assert report["repeated_tail"] == []
     for invalid in ({"seed": 42}, {"seed": False}, {"enable_thinking": 1},
+                    {"timeout": 600}, {"retries": False},
                     {"top_p": 1.0}, {"reasoning_effort": "xhigh"}, {}):
         with pytest.raises(ValueError):
             inspect_run(tmp_path, "/models/model", expected_generation=invalid)
@@ -147,3 +150,35 @@ def test_calculated_order_keeps_tool_schema_and_sampling(monkeypatch, capsys):
     assert 'private' not in output
     result = json.loads(output)
     assert result['tool_ok'] and result['structured_ok'] and result['has_reasoning']
+
+
+@pytest.mark.parametrize('fault', [None, 'retry', 'miss', 'local', 'reset', 'failure', 'width'])
+def test_mooncake_window_excludes_probe_and_retries(tmp_path, fault):
+    from tools import vllm_mooncake_probe as probe
+    from tools.vllm_evalscope import inspect_mooncake
+
+    def snapshot(name, **counts):
+        fields = (probe.TRANSFERS, probe.BYTES, probe.EXTERNAL,
+                  *probe.ERRORS, *probe.SPEC_COUNTERS)
+        dest = tmp_path / name
+        dest.write_text(''.join(
+            f'vllm:{key}{{source="external_kv_transfer"}} {counts.get(key, 0)}\n'
+            for key in fields))
+        return dest
+
+    # One probe before the measurement. Ignore previous failures but flag new ones.
+    p0 = snapshot('p0', **{probe.TRANSFERS: 1, probe.BYTES: 33})
+    p1 = snapshot('p1', **{
+        probe.TRANSFERS: {'retry': 34, 'miss': 32}.get(fault, 33),
+        probe.BYTES: 0 if fault == 'reset' else 200})
+    d0 = snapshot('d0', **{probe.ERRORS[0]: 1})
+    d1 = snapshot('d1', **{probe.EXTERNAL: 0 if fault == 'local' else 140,
+                            probe.ERRORS[0]: 2 if fault == 'failure' else 1,
+                            probe.DRAFTS: 100, probe.DRAFT_TOKENS: 300, probe.ACCEPTED: 42})
+    if fault is None:
+        delta = inspect_mooncake([p0, p1, d0, d1], draft_width=3)
+        assert delta['prefill'][probe.TRANSFERS] == 32
+        assert delta['speculative'][probe.ACCEPTED] == 42
+    else:
+        with pytest.raises(ValueError):
+            inspect_mooncake([p0, p1, d0, d1], draft_width=5 if fault == 'width' else 3)

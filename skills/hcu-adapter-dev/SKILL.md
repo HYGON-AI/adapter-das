@@ -25,6 +25,13 @@ tool_ok。可另加 `--compute-order`，要求先算出同一个订单号再调�
 截断或未执行必须调查后复测。双节点使用 P 端 PCP8+EP8 HT 和 D 端 DP8+EP8 LL，
 区分 Hy4-preview 的 MTP3 与正式 Hy4 的 DFly5，记录真实服务端的 KV 与 RDMA 计数。
 
+双节点 EvalScope 在工具和独立对照请求完成后采集 P、D 各自的 /metrics，评测结束后
+再次采集。独占、每题一次 P 端传输时，在报告校验中传入
+`--mooncake-metrics P.before P.after D.before D.after --draft-width 3`。
+正式版 DFly5 用 5。命令核对 32 次传输、外部 KV、失败、过期与提议宽度。
+仅凭聚合计数无法证明每个请求的对应关系，保留两端超时和客户端重试日志。
+其他拓扑不得套用单生产端计数。通过 expected-generation 检查 timeout、retries。
+
 Step-5 先核对模型仓库版本、分片索引和 SHA-256。W4A8/W8A8 混合权重须区分
 路由专家、主干线性层、输出头及保留 BF16 的层。不得根据模型名推断所有层的格式。
 单卡 L1.5 的 step5-csa 组固定 57 项上游测试。BF16 和 E4M3FN 的内核结果不代表

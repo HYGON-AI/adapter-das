@@ -7,7 +7,6 @@ base=$(cd "$(dirname "$0")" && pwd)
 export GLM54_SEQS=16 GLM54_BATCH_TOKENS=256 GLM54_MAX_LEN=2048
 source "$base/runtime.sh" --static
 cd "$launch_dir"
-export GLM54_IPC_ONLY=1
 export NCCL_IB_DISABLE="${NCCL_IB_DISABLE:-1}" ROCSHMEM_BACKEND=ipc ROCSHMEM_GDR_DISABLE_HDP=1
 export HIP_GRAPH_ACCUMULATE_DISPATCH=0
 curl -fsS --max-time 4 http://127.0.0.1:8053/health

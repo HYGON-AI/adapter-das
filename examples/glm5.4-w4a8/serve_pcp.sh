@@ -17,7 +17,7 @@ case "$GLM54_C4" in
 esac
 source "$base/runtime.sh"
 cd "$launch_dir"
-export GLM54_IPC_ONLY=1 GLM54_PCP=1 VLLM_USE_V2_MODEL_RUNNER=1 LIGHTOP_MQA_LOGITS_BETA=1
+export GLM54_PCP=1 VLLM_USE_V2_MODEL_RUNNER=1 LIGHTOP_MQA_LOGITS_BETA=1
 export GLM54_HOST_KV=1 GLM54_FP8_WIRE=1 VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
 # A single 64K step spans all 106 execution slots in eager mode.
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3600

@@ -42,6 +42,47 @@ class TestAdapter(unittest.TestCase):
                 register()
                 activate.assert_called_once_with()
 
+    def test_ipc_guard_before_checkpoint_access(self):
+        from types import SimpleNamespace as NS
+        from hcu_adapter.features.glm54 import engine, preload
+        from hcu_vllm_das.parallel import glm54_decode
+
+        cfg = NS(
+            speculative_config=None,
+            model_config=NS(model=os.environ["MODEL"], max_model_len=2048,
+                            dtype=torch.bfloat16, enforce_eager=True),
+            parallel_config=NS(tensor_parallel_size=8, enable_expert_parallel=True,
+                               data_parallel_size=1, pipeline_parallel_size=1, enable_eplb=False),
+            scheduler_config=NS(max_num_seqs=8),
+            cache_config=NS(block_size=16, enable_prefix_caching=False, cache_dtype="auto"),
+        )
+        group = NS(device_group=None)
+        with (patch.object(model.dist, "get_rank", return_value=0),
+              patch.object(model.dist, "get_world_size", return_value=8),
+              patch.object(engine, "get_tp_group", return_value=group),
+              patch.object(engine, "get_ep_group", return_value=group),
+              patch.object(engine, "Attention", side_effect=lambda *a, **kw: torch.nn.Identity()),
+              patch.object(glm54_decode, "library_path"), patch.object(preload, "use_default_08"),
+              patch.object(model, "checkpoint_id", side_effect=AssertionError("disk access")) as disk):
+            for fmt, fp8 in (("ipc_cache", False), ("ipc_cache", True), ("auto", True), ("auto", False)):
+                cfg.load_config = NS(load_format=fmt)
+                cfg.additional_config = {"glm54_decode": {"profile": "fp8_flashmla"}} if fp8 else {}
+                with self.subTest(fmt=fmt, fp8=fp8), patch.dict(os.environ, {}, clear=True):
+                    net = engine.GlmLoopForConditionalGeneration(vllm_config=cfg)
+                    disk.reset_mock()
+                    if fmt == "ipc_cache" or fp8:
+                        for value in (None, "0"):
+                            if value:
+                                os.environ["GLM54_IPC_ONLY"] = value
+                            with self.assertRaisesRegex(RuntimeError, "Checkpoint reload disabled"):
+                                net.load_weights(())
+                        disk.assert_not_called()
+                    else:
+                        # A normal preload must still reach the checkpoint reader.
+                        with self.assertRaisesRegex(AssertionError, "disk access"):
+                            net.load_weights(())
+                        disk.assert_called_once()
+
     def test_ipc_views(self):
         root = Path(os.environ["MODEL"])
         producer = torch.nn.Module()

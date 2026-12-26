@@ -62,7 +62,9 @@ class GlmLoopForConditionalGeneration(nn.Module):
             raise ValueError("fp8_flashmla profile is validated for max length 2048 and up to 16 sequences")
         self.pcp = os.getenv("GLM54_PCP") == "1"
         if self.decode_profile:
+            from hcu_vllm_das.parallel.glm54_decode import library_path
             from .preload import use_default_08
+            library_path()  # Reject source-only plugins before accepting requests.
             use_default_08()
         self.decode_fp8 = self.decode_profile or os.getenv("GLM54_DECODE_FP8") == "1"
         if self.decode_fp8 and (self.pcp or not (
@@ -101,7 +103,12 @@ class GlmLoopForConditionalGeneration(nn.Module):
                 and cfg.model_config.dtype == torch.bfloat16
                 and cfg.cache_config.cache_dtype in ("auto", "bfloat16")):
             raise ValueError("GLM54 text path requires eager TP8+EP8, BF16, multi-wave batches require phase FlashMLA, no prefix cache or MTP")
-        self.text = LoopText(cfg.model_config.model, group.device_group, get_ep_group().device_group)
+        # The preload daemon uses the regular loader. IPC consumers must never
+        # read the checkpoint, even if the loader attempts a fallback.
+        self.text = LoopText(
+            cfg.model_config.model, group.device_group, get_ep_group().device_group,
+            ipc_only=self.decode_profile or cfg.load_config.load_format == "ipc_cache",
+        )
         self.phased = self.decode_profile or os.environ.get("HCU_ADAPTER_GLM54_PHASE_PARALLEL") == "1"
         self.runner = None
         self.block_size = cfg.cache_config.block_size

@@ -233,3 +233,19 @@ HCU_VLLM_BASELINE 对应上一次输出根目录。升级前后应固定设备�
 TTFT、TPOT 或并发吞吐。比较前会检查两侧 L2 结果、观察错误、8 个算术答案、长短各 6 条采样及中位数。
 即使 L2 通过，带有 `observation_error` 的记录也不能用作基线。参考文件缺失、结果不完整或对照条件错误均使可选任务失败。
 分数和耗时只留档，不对常规 PR 设阈值。随机权重用于启动、回放和状态隔离验证，不能证明真实模型精度。
+
+### 海光 HCU 上的 0.36 并行回归
+
+在 Adapter 根目录逐条执行。第一、二条使用 gfx936 的模型目录，后两条使用 gfx938 的模型目录。
+清单中的相对路径以各自的挂载点为准。每个用例独占相应的卡，结束后再启动下一个。
+单独启动服务时使用官方参数即可。CI 会把调度器给出的可用设备列表裁剪到用例所需长度。
+
+```bash
+python -m tools.vllm_model_suite pp2 --manifest tests/manifests/vllm_hcu_v036.json --model-root /model --devices 0,1 --out results/pp
+python -m tools.vllm_model_suite rust-triton --manifest tests/manifests/vllm_hcu_v036.json --model-root /model --out results/rust
+python -m tools.vllm_model_suite triton-mla --manifest tests/manifests/vllm_hcu_v036.json --model-root /llm-models --out results/mla
+python -m tools.vllm_model_suite pcp2-ep-mtp3 dcp2-ep-mtp3 --manifest tests/manifests/vllm_hcu_v036.json --model-root /llm-models --devices 0,1 --out results/parallel
+```
+
+按 TP × PP × PCP 计算进程数，DCP 复用 TP 组并要求整除。保留上游关于 KV 头、注意力后端和模型的限制。
+对照服务日志确认实际层后端、各 rank 和草稿接受量。另行记录 HumanEval 结果，不能用短请求替代。

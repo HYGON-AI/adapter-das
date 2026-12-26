@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "models": [
+    {"id":"pp2", "path":"qwen3/Qwen3-0.6B", "tp":1, "pp":2, "attention_backend":"FLASH_ATTN", "eager":true},
+    {"id":"triton-mla", "path":"ZhipuAI/GLM-4.7-Flash", "tp":1, "attention_backend":"TRITON_MLA", "eager":true},
+    {"id":"pcp2-ep-mtp3", "path":"ZhipuAI/GLM-4.7-Flash", "tp":1, "pcp":2, "enable_expert_parallel":true, "mtp":3, "attention_backend":"TRITON_MLA", "eager":true},
+    {"id":"dcp2-ep-mtp3", "path":"ZhipuAI/GLM-4.7-Flash", "tp":2, "dcp":2, "enable_expert_parallel":true, "mtp":3, "attention_backend":"TRITON_MLA", "eager":true},
+    {"id":"rust-triton", "path":"qwen3/Qwen3-0.6B", "tp":1, "rust":true, "attention_backend":"TRITON_ATTN", "eager":true}
+  ]
+}

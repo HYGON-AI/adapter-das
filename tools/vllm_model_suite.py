@@ -60,6 +60,11 @@ def free_port():
         return probe.getsockname()[1]
 
 
+# DCP reuses TP ranks. EP redistributes experts over existing ranks.
+def worker_count(case):
+    return case["tp"] * case.get("pp", 1) * case.get("pcp", 1)
+
+
 def server_argv(case, path, port, model_name):
     command = [
         "vllm", "serve", str(path), "--served-model-name", model_name,
@@ -67,9 +72,23 @@ def server_argv(case, path, port, model_name):
         "--tensor-parallel-size", str(case["tp"]), "--dtype", "bfloat16",
         "--gpu-memory-utilization", "0.80", "--max-model-len", "8192",
         "--max-num-batched-tokens", "8192", "--max-num-seqs", "4",
-        "--enable-prefix-caching", "--compilation-config",
-        '{"cudagraph_mode":"FULL_AND_PIECEWISE"}',
+        "--enable-prefix-caching",
     ]
+    if case.get("eager"):
+        command.append("--enforce-eager")
+    else:
+        command.extend(["--compilation-config", '{"cudagraph_mode":"FULL_AND_PIECEWISE"}'])
+    for axis, flag in (("pp", "--pipeline-parallel-size"),
+                       ("pcp", "--prefill-context-parallel-size"),
+                       ("dcp", "--decode-context-parallel-size")):
+        if case.get(axis, 1) > 1:
+            command.extend([flag, str(case[axis])])
+    for key in ("attention_backend", "moe_backend", "kv_cache_dtype"):
+        if key in case:
+            command.extend(["--" + key.replace("_", "-"), case[key]])
+    if case.get("mtp"):
+        command.extend(["--speculative-config", json.dumps(
+            {"method": "mtp", "num_speculative_tokens": case["mtp"]})])
     if "kv_cache_memory_bytes" in case:
         command.extend(["--kv-cache-memory-bytes", str(case["kv_cache_memory_bytes"])])
     if case.get("enable_expert_parallel"):
@@ -150,18 +169,23 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
         path = (root / case["path"]).resolve()
         if not path.is_relative_to(root) or not (path / "config.json").is_file():
             raise SuiteError(f"local checkpoint missing or outside model root: {path}")
-        if len(devices) < case["tp"]:
+        workers = worker_count(case)
+        if len(devices) < workers:
             raise SuiteError("insufficient explicitly assigned devices")
         port = free_port() if port is None else port
         require_free_port(port)
         name = "ci-" + case["id"] + "-" + uuid.uuid4().hex
         command = _command_builder(case, path, port, name)
         result.update(tp=case["tp"], enable_expert_parallel=case.get("enable_expert_parallel", False))
-        result.update(command=command, model_path=str(path), devices=devices[:case["tp"]], served_model_name=name,
+        result.update(command=command, model_path=str(path), devices=devices[:workers], served_model_name=name,
                       model_config_sha256=hashlib.sha256((path/"config.json").read_bytes()).hexdigest())
-        visibility = ",".join(map(str, devices[:case["tp"]]))
+        visibility = ",".join(map(str, devices[:workers]))
         env = {"HIP_VISIBLE_DEVICES": visibility, "CUDA_VISIBLE_DEVICES": visibility, "HCU_ADAPTER_HOST": "vllm",
                "VLLM_ENGINE_READY_TIMEOUT_S": str(startup_timeout), "HF_HUB_OFFLINE": "1"}
+        if case.get("rust"):
+            env["VLLM_USE_RUST_FRONTEND"] = "1"
+        result["rust_requested"] = case.get("rust", False)
+        result["workers"] = workers
         base = f"http://127.0.0.1:{port}"
         with OwnedServer(command, output/"server.log", env) as server:
             result["pid"] = server.process.pid
@@ -239,8 +263,28 @@ def load_models(path):
             budget = model["kv_cache_memory_bytes"]
             if type(budget) is not int or budget <= 0:
                 raise SuiteError(f"invalid KV cache byte budget: {mid}")
+        for axis in ("pp", "pcp", "dcp", "mtp"):
+            value = model.get(axis, 1)
+            if type(value) is not int or value < 1:
+                raise SuiteError(f"invalid {axis} width: {mid}")
+        if tp % model.get("dcp", 1) or worker_count(model) > 8:
+            raise SuiteError(f"invalid single-node topology: {mid}")
+        for flag in ("eager", "rust"):
+            if flag in model and type(model[flag]) is not bool:
+                raise SuiteError(f"invalid {flag} flag: {mid}")
+        for key, choices in (
+            ("attention_backend", ("FLASH_ATTN", "FLASHMLA", "FLASHMLA_SPARSE",
+                                   "TRITON_ATTN", "TRITON_MLA")),
+            ("moe_backend", ("auto", "aiter", "triton", "deep_gemm")),
+            ("kv_cache_dtype", ("auto", "fp8_e4m3", "fp8_e5m2", "fp8_ds_mla")),
+        ):
+            if key in model and model[key] not in choices:
+                raise SuiteError(f"invalid {key}: {mid}")
+        if (model.get("attention_backend") == "FLASHMLA_SPARSE"
+                and model.get("kv_cache_dtype") == "fp8_e5m2"):
+            raise SuiteError(f"packed sparse MLA does not encode E5M2: {mid}")
         ep = model.get("enable_expert_parallel", False)
-        if type(ep) is not bool or (ep and tp < 2):
+        if type(ep) is not bool or (ep and tp * model.get("pcp", 1) < 2):
             raise SuiteError(f"invalid expert parallel settings: {mid}")
         ids.add(mid)
     return data["models"]

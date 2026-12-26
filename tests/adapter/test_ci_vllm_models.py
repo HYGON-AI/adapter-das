@@ -77,6 +77,32 @@ class ModelSuiteTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             suite.main(["--devices", "0,00", "--manifest", str(manifest)])
 
+    def test_v036_matrix_rank_count_and_cli(self):
+        manifest = suite.DEFAULT_MANIFEST.with_name("vllm_hcu_v036.json")
+        cases = suite.load_models(manifest)
+        self.assertEqual([suite.worker_count(c) for c in cases], [2, 1, 2, 2, 1])
+        for case in cases:
+            cmd = suite.server_argv(case, "local", 8000, "test")
+            self.assertEqual("--compilation-config" in cmd, not case.get("eager"))
+            self.assertEqual("--enable-expert-parallel" in cmd, bool(case.get("mtp")))
+            if case.get("mtp"):
+                spec = json.loads(cmd[cmd.index("--speculative-config") + 1])
+                self.assertEqual(spec, {"method": "mtp", "num_speculative_tokens": 3})
+                self.assertIn("--attention-backend", cmd)
+        self.assertEqual(suite.worker_count({"tp": 4, "dcp": 2}), 4)
+
+    def test_invalid_matrix_fails_before_serve(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            for opts in ({"pcp": True}, {"pp": 0}, {"dcp": 3}, {"mtp": -3},
+                         {"pp": 4, "pcp": 2}, {"rust": "false"}, {"eager": 1},
+                         {"moe_backend": "--port"}, {"attention_backend": "FAKE"},
+                         {"attention_backend": "FLASHMLA_SPARSE", "kv_cache_dtype": "fp8_e5m2"}):
+                case = {"id": "bad", "path": "local", "tp": 2, **opts}
+                path.write_text(json.dumps({"schema_version": 1, "models": [case]}))
+                with self.subTest(opts=opts), self.assertRaises(suite.SuiteError):
+                    suite.load_models(path)
+
     def test_parallel_refuses_one_device_before_launch(self):
         case = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_parallel_models.json"))[1]
         with tempfile.TemporaryDirectory() as temp, patch.object(suite, "OwnedServer") as server:

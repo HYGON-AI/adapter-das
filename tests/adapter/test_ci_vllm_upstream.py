@@ -34,8 +34,8 @@ class UpstreamGateTests(unittest.TestCase):
             self.assertEqual(base["nodeids"], fallback["nodeids"])
             self.assertEqual(base["mode"], fallback["mode"])
         self.assertEqual(runs["activation"][1][key], "1")
-        self.assertEqual(sum(len(c["nodeids"]) for c, _ in runs.values()), 176)
-        for name, n in (("synthetic-acceptance", 9), ("decode-bench-fill", 42)):
+        self.assertEqual(sum(len(c["nodeids"]) for c, _ in runs.values()), 233)
+        for name, n in (("synthetic-acceptance", 9), ("decode-bench-fill", 42), ("step5-csa", 57)):
             self.assertEqual(len(runs[name][0]["nodeids"]), n)
             self.assertEqual(runs[name][0]["mode"], "blocking")
         self.assertEqual(env[key], "1")

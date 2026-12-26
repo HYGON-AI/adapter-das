@@ -252,6 +252,12 @@ python -m tools.vllm_model_suite pcp2-ep-mtp3 dcp2-ep-mtp3 --manifest tests/mani
 
 ## 0.36 CI 回归
 
+Step-5 先核对模型仓库版本、分片索引和 SHA-256。W4A8/W8A8 混合权重须区分
+路由专家、主干线性层、输出头及保留 BF16 的层。不得根据模型名推断所有层的格式。
+单卡 L1.5 的 step5-csa 组固定 57 项上游测试。BF16 和 E4M3FN 的内核结果不代表
+E4M3FNUZ 可用，也不代表整模型支持。gfx936 上这些 FP8 数据仅用于算子合成测试，
+模型权重用 BF16 或整数，KV 按各后端实际支持范围选择。
+
 单卡 L1.5 清单覆盖官方 KV 容量计算、NUMA、权重守护进程的 rank 映射以及两种总开关下的 AWQ。TP2 启动失败、运行中退出、无响应进程清理使用双卡清单。单卡离线目录应含 Qwen/Qwen3-0.6B、Qwen/Qwen3.5-0.8B 和 facebook/opt-125m，双卡目录应含 facebook/opt-125m。每次只分配对应数量的卡。每组完成后检查 summary.json 中的 items，观察模式退出码不能证明通过。
 
 ```bash

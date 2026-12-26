@@ -275,6 +275,9 @@ def prepare_wrapper(monkeypatch, cfg, runner, events, callback, *, real_plugins=
     monkeypatch.setattr(worker_base, "worker_receiver_cache_from_config", lambda *args: None)
     def initialize(self, **kwargs):
         self.vllm_config = kwargs["vllm_config"]
+        self.cache_config = self.vllm_config.cache_config
+        # This fixture uses a CPU model runner and no device memory pool.
+        self.cache_config.enable_extensible_kv_cache = False
         self.model_runner = runner
         self._pp_transport = NS()
         self._incomplete_weight_updates = set()

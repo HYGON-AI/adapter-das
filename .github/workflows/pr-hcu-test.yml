@@ -24,7 +24,7 @@ on:
         lane:
             description: '选择常规车道或单独执行 vLLM 扩展验收'
             type: choice
-            options: [sglang, vllm, all, vllm-comm, vllm-readiness, vllm-observe, vllm-numerics]
+            options: [sglang, vllm, all, vllm-mooncake, vllm-comm, vllm-readiness, vllm-observe, vllm-numerics]
             default: sglang
         full-kernels:
             description: 'kernels 段跑全量（不按 tools/l1_affected.py 的受影响选集）'
@@ -675,7 +675,7 @@ jobs:
     needs: [image, l0, build]
     if: >-
       github.event_name == 'workflow_dispatch' &&
-      contains(fromJSON('["vllm-comm","vllm-readiness","vllm-observe","vllm-numerics"]'), inputs.lane)
+      contains(fromJSON('["vllm-mooncake","vllm-comm","vllm-readiness","vllm-observe","vllm-numerics"]'), inputs.lane)
     uses: ./.github/workflows/vllm-validation.yml
     with:
       image: ${{ needs.image.outputs.image }}

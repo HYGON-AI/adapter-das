@@ -7,6 +7,14 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ## 海光 HCU 升级到 vLLM 0.36
 
+PD 分离和 KV 卸载的首选 CI 为 `vllm-mooncake`。用配套 wheel 及固定版本的
+上游代理，在两卡上分别跑 MooncakeConnector 和 MooncakeStoreConnector。
+PD 必须核对答案、外部 KV 和传输字节。Store 通过独立写入、回读进程排除本地命中，
+检查 save_put、load_get、失败数和相同随机前缀的答案。CPU 内存和磁盘卸载分开报告。
+单机双卡通过后再验证双节点 RDMA、MTP 和 HumanEval。检查环境中只存在与网卡匹配的
+Mooncake 发行包，避免重复的 dist-info。新环境变量只用于上游配置不能表达的功能，
+接入总控开关。参考官方 recipe 及 cookbook 时核对实际量化、拓扑和默认值。
+
 每次升级固定官方提交和配套 wheel，先跑源码契约、安装态单测、上游 L1.5、
 单节点 L2，再按空闲资源并行补齐图模式、精度和跨机用例。旧版报告保留原路径。
 Adapter 只负责公共后端、算子和上游接口差异，模型注册和配置归 Plugin。

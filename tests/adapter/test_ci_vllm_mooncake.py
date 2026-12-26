@@ -100,3 +100,49 @@ def test_speculative_reject_missing_reset_or_inconsistent_evidence(values):
     with pytest.raises(ValueError):
         probe.speculative_deltas(dict.fromkeys(probe.SPEC_COUNTERS, 0),
                                  dict(zip(probe.SPEC_COUNTERS, values)), 3)
+
+
+def test_mooncake_store_metrics_do_not_count_cached_queries():
+    from tools.vllm_mooncake_store_probe import snapshot, changes, verify
+
+    def report(op, status="ok"):
+        labels = f'{{engine="0",operation="{op}",status="{status}"}}'
+        return (f"vllm:mooncake_store_operation_bytes_total{labels} 1024\n"
+                f"vllm:mooncake_store_operation_total{labels} 1\n")
+
+    zero = snapshot("")
+    write = changes(zero, snapshot(report("save_put")))
+    read = changes(zero, snapshot(report("load_get") +
+        'vllm:prompt_tokens_by_source_total{source="external_kv_transfer"} 64\n'))
+    assert verify(write, read, "42", "42", "42")["verdict"] == "PASS"
+    for invalid in (dict(read, external=0), dict(read, load_get=0), dict(read, errors=1)):
+        with pytest.raises(ValueError):
+            verify(write, invalid, "42", "42", "42")
+    with pytest.raises(ValueError):
+        verify(read, read, "42", "42", "42")
+    with pytest.raises(ValueError):
+        verify(write, read, "42", "42", "24")
+    with pytest.raises(ValueError):
+        changes(write, zero)
+    with pytest.raises(ValueError):
+        changes(zero, snapshot(report("save_put", "partial_failure")))
+
+
+def test_mooncake_ci_keeps_store_result_if_pd_fails(tmp_path, monkeypatch):
+    import sys
+    import json
+    from tools import vllm_mooncake_ci as lane
+
+    monkeypatch.setattr(sys, "argv", ["lane", "--devices", "0,1", "--model", "fixture",
+        "--upstream", str(tmp_path), "--out", str(tmp_path)])
+
+    def run(args, mode):
+        if mode == "pd":
+            raise RuntimeError("prefill unavailable")
+        return dict(verdict="PASS")
+
+    monkeypatch.setattr(lane, "phase", run)
+    assert lane.main() == 1
+    report = json.loads((tmp_path / "summary.json").read_text())
+    assert report["items"] == {"pd": "FAIL", "store": "PASS"}
+    assert report["verdict"] == "FAIL"

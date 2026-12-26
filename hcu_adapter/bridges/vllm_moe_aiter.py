@@ -164,7 +164,9 @@ class HcuUnquantizedAiterCompatibility:
         if self.architecture == "gfx938" and parallel.ep_size == 2:
             return (
                 parallel.use_ep and 0 <= parallel.ep_rank < 2
-                and (num_experts, hidden_size, intermediate_size, topk) == (128, 2048, 768, 8)
+                and (num_experts, hidden_size, intermediate_size, topk) in (
+                    (128, 2048, 768, 8), (256, 2048, 512, 8),
+                )
                 and parallel.tp_size == parallel.dp_size == parallel.pcp_size == parallel.sp_size == 1
                 and not parallel.enable_eplb
                 and parallel.all2all_backend == "allgather_reducescatter"

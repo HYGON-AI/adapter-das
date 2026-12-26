@@ -45,3 +45,36 @@ def localize_kv_cache_config(config, cache_config):
     if not isinstance(result, type(cache_config)):
         raise TypeError('KV cache localizer must preserve the config type')
     return result
+
+
+def configure_extensible_allocator(worker):
+    """Keep the native allocator on gfx938/DTK 26.10 for vLLM 0.36 VMM KV.
+
+    After sizing the cache Core caps the torch pool. Switching to a separate
+    expandable pool under this cap strands the free blocks from graph capture.
+    Use Core's explicit-setting guard in the worker, preserving user choices.
+    """
+    if not getattr(worker.cache_config, "enable_extensible_kv_cache", False):
+        return
+    import os
+    from pathlib import Path
+
+    import torch
+    from vllm.device_allocator import alloc_conf
+
+    props = torch.cuda.get_device_properties(worker.device)
+    if getattr(props, "gcnArchName", "").split(":")[0] != "gfx938":
+        return
+    try:
+        version = Path("/opt/dtk/.info/version-dev").read_text().strip()
+    except OSError:
+        return
+    if version != "26.10":
+        return
+    conf = alloc_conf.alloc_conf_from_env()
+    flag = alloc_conf.EXPANDABLE_SEGMENTS
+    if flag in conf or alloc_conf.expandable_segments_enabled() is not False:
+        return
+    keys = alloc_conf.ALLOC_CONF_ENV_VARS
+    target = next((key for key in keys if os.environ.get(key)), keys[0])
+    os.environ[target] = alloc_conf.with_conf_flag(conf, flag, False)

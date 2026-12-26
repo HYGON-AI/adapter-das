@@ -551,6 +551,10 @@ def _hcu_platform_class() -> type:
                                                 POST_MODEL_LOAD_WORKER)):
                 parallel.worker_cls = cls._worker_selector(parallel.worker_cls, vllm_config)
 
+            from .vllm_gemm import validate as validate_gemm
+
+            validate_gemm(vllm_config)
+
         @classmethod
         def support_deep_gemm(cls) -> bool:
             # Only advertise the installed HCU grouped provider, not any
@@ -719,7 +723,9 @@ def hcu_runtime_plugin() -> None:
         _require_vllm_hip_runtime_abi()
         if Version(vllm_version).release[:2] == (0, 36):
             import sys
+            from . import vllm_gemm
 
+            vllm_gemm.register()
             if sys.argv[1:2] == ["preload"]:
                 from .vllm_preload import install_native_preload
 

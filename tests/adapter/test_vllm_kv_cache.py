@@ -69,3 +69,40 @@ assert r.localize_kv_cache_config(None, cache) is cache
     env = dict(os.environ, HCU_ADAPTER_HOST='none', VLLM_PLUGINS='__disabled__')
     subprocess.run([sys.executable, '-c', code], env=env, check=True,
                    capture_output=True, text=True, timeout=30)
+
+
+@pytest.mark.parametrize("arch,version,explicit,live,enabled,should_set", [
+    ("gfx938", "26.10", "", False, True, True),
+    ("gfx938", "26.10", "expandable_segments:True", False, True, False),
+    ("gfx938", "26.10", "expandable_segments:False", False, True, False),
+    ("gfx936", "26.10", "", False, True, False),
+    ("gfx938", "26.11", "", False, True, False),
+    ("gfx938", "26.10", "", True, True, False),
+    ("gfx938", "26.10", "", None, True, False),
+    ("gfx938", "26.10", "", False, False, False),
+])
+def test_extensible_allocator_guard(monkeypatch, arch, version, explicit, live, enabled, should_set):
+    from pathlib import Path
+
+    keys = ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF")
+    for key in keys:
+        monkeypatch.delenv(key, raising=False)
+    original = explicit or "max_split_size_mb:256"
+    monkeypatch.setenv(keys[-1], original)
+    allocator = SimpleNamespace(
+        ALLOC_CONF_ENV_VARS=keys, EXPANDABLE_SEGMENTS="expandable_segments",
+        alloc_conf_from_env=lambda: os.environ[keys[-1]],
+        expandable_segments_enabled=lambda: live,
+        with_conf_flag=lambda cfg, key, enabled: f"{cfg},{key}:{enabled}",
+    )
+    monkeypatch.setitem(sys.modules, "vllm.device_allocator", SimpleNamespace(alloc_conf=allocator))
+    props = SimpleNamespace(gcnArchName=arch + ":sramecc+")
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
+        cuda=SimpleNamespace(get_device_properties=lambda device: props)))
+    monkeypatch.setattr(Path, "read_text", lambda self: version)
+    worker = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_extensible_kv_cache=enabled), device=0)
+    registry.configure_extensible_allocator(worker)
+    registry.configure_extensible_allocator(worker)
+    assert os.environ[keys[-1]] == original + (",expandable_segments:False" if should_set else "")
+    assert all(key not in os.environ for key in keys[:-1])

@@ -16,6 +16,7 @@
   "tests/adapter/test_ci_runtime_deps.py",
   "tests/adapter/test_ci_vllm_extended.py",
   "tests/adapter/test_ci_vllm_lane.py",
+  "tests/adapter/test_hcu_gemm_cli.py",
   "tests/adapter/test_ci_vllm_models.py",
   "tests/adapter/test_ci_vllm_mooncake.py",
   "tests/adapter/test_ci_vllm_numerics.py",

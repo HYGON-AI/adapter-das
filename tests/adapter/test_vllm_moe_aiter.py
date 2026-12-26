@@ -259,7 +259,7 @@ def test_bf16_ep_contract(arch, monkeypatch, ep4_method, size, experts, hidden, 
         return True, None
 
     monkeypatch.setattr(bridge, "_raw_layout_support", record_layout)
-    if arch == "gfx938" and (size, experts, hidden, width, topk) != (2, 128, 2048, 768, 8):
+    if arch == "gfx938" and size != 2:
         assert not provider.supports_config(moe)[0]
         return
     assert provider.supports_config(moe) == (True, None)

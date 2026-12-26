@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+import os
+
+
+def create_llm(worker_extension_cls, *, fixed=False):
+    from vllm import LLM
+    from hcu_adapter.features.glm54.runtime import ipc_config
+
+    if os.getenv("GLM54_DECODE_LL") != "0":
+        raise RuntimeError("aligned replay requires RCCL")
+    return LLM(
+        worker_extension_cls=worker_extension_cls,
+        model=os.environ["MODEL"],
+        trust_remote_code=True,
+        dtype="bfloat16",
+        enforce_eager=True,
+        tensor_parallel_size=8,
+        enable_expert_parallel=True,
+        distributed_executor_backend="mp",
+        disable_custom_all_reduce=True,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=False,
+        max_model_len=2048 if fixed else 128,
+        max_num_seqs=8,
+        max_num_batched_tokens=256,
+        kv_cache_memory_bytes=2**30 if fixed else 2**27,
+        gpu_memory_utilization=0.80,
+        load_format="ipc_cache",
+        model_loader_extra_config=ipc_config(),
+    )

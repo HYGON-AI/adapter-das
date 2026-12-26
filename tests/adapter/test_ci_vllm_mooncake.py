@@ -2,10 +2,15 @@
 """A successful HTTP request alone cannot qualify Mooncake."""
 
 from copy import deepcopy
+import json
+import sys
 
 import pytest
 
 from tools import vllm_mooncake_probe as probe
+
+PROBE = ["probe", "--model", "fixture", "--prefill", "8000", "--decode", "8001",
+         "--proxy", "8002"]
 
 
 @pytest.fixture
@@ -30,6 +35,51 @@ vllm:prompt_tokens_by_source_total{source="external_kv_transfer",engine="1"} 1
 
 def test_success(counters):
     assert probe.validate(*counters, "42", "42", "42")["decode"][probe.EXTERNAL] == 128
+
+
+@pytest.mark.parametrize("options, ports, limit", [
+    (["--reference", "8003"], [8003, 8002], 32),
+    (["--direct-decode-reference", "--max-tokens", "512"], [8002, 8001], 512),
+])
+def test_probe_generation_limit_on_both_requests(monkeypatch, counters, options, ports, limit):
+    monkeypatch.setattr(sys, "argv", PROBE + options)
+    monkeypatch.setattr(probe.secrets, "randbelow", lambda _: 0)
+    snapshots = iter(side for pair in counters for side in pair.values())
+    calls = []
+
+    def request(url, data=None):
+        if url.endswith("/metrics"):
+            return json.dumps(next(snapshots))
+        calls.append((url, data["max_tokens"]))
+        parts = [{"type": "reasoning", "text": "ignored"},
+                 {"type": "text", "text": "10"}, {"type": "text", "text": "000"}]
+        message = {"content": " 10000 " if len(calls) == 1 else parts}
+        return json.dumps({"choices": [{"finish_reason": "stop", "message": message}]})
+
+    monkeypatch.setattr(probe, "request", request)
+    monkeypatch.setattr(probe, "metrics", json.loads)
+    probe.main()
+    assert calls == [(f"http://127.0.0.1:{port}/v1/chat/completions", limit) for port in ports]
+
+
+@pytest.mark.parametrize("limit", ["0", "-1", "1.5"])
+def test_probe_invalid_max_tokens(monkeypatch, capsys, limit):
+    monkeypatch.setattr(sys, "argv", PROBE + ["--reference", "8003", "--max-tokens", limit])
+    with pytest.raises(SystemExit) as exc:
+        probe.main()
+    assert exc.value.code == 2
+    assert "--max-tokens" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("content", [None, "", "  ", [], [{"type": "text", "text": " "}],
+                                     [{"type": "reasoning", "text": "10000"}]])
+def test_probe_rejects_reasoning_without_final_text(monkeypatch, content):
+    monkeypatch.setattr(sys, "argv", PROBE + ["--reference", "8003"])
+    message = {"content": content, "reasoning": "10000", "reasoning_content": "10000"}
+    response = {"choices": [{"finish_reason": "stop", "message": message}]}
+    monkeypatch.setattr(probe, "request", lambda *_: json.dumps(response))
+    with pytest.raises(ValueError, match=r"reference returned no final text in message\.content"):
+        probe.main()
 
 
 @pytest.mark.parametrize("field", (probe.EXTERNAL, probe.BYTES, probe.TRANSFERS,
@@ -129,8 +179,6 @@ def test_mooncake_store_metrics_do_not_count_cached_queries():
 
 
 def test_mooncake_ci_keeps_store_result_if_pd_fails(tmp_path, monkeypatch):
-    import sys
-    import json
     from tools import vllm_mooncake_ci as lane
 
     monkeypatch.setattr(sys, "argv", ["lane", "--devices", "0,1", "--model", "fixture",

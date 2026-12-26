@@ -131,6 +131,8 @@ def main():
     parser.add_argument("--chat-template-kwargs", type=json.loads,
                         default={"enable_thinking": False},
                         help="JSON object accepted by the checkpoint chat template")
+    parser.add_argument("--max-tokens", type=int, default=32,
+                        help="generation limit for both reference and proxy (default: 32)")
     parser.add_argument("--draft-width", type=int, help="require this many proposed tokens per draft")
     for name in ("prefill", "decode", "proxy", "reference"):
         if name != "reference":
@@ -140,6 +142,8 @@ def main():
     parser.add_argument("--rdma-port", type=int, default=1)
     parser.add_argument("--rdma-side", choices=["prefill", "decode"], default="decode")
     args = parser.parse_args()
+    if args.max_tokens < 1:
+        parser.error("--max-tokens must be a positive integer")
     if not isinstance(args.chat_template_kwargs, dict):
         parser.error("--chat-template-kwargs must be a JSON object")
     try:
@@ -156,16 +160,27 @@ def main():
                 for side in ("prefill", "decode")}
 
     def chat(side):
-        data = {"model": args.model, "temperature": 0, "max_tokens": 32,
+        data = {"model": args.model, "temperature": 0, "max_tokens": args.max_tokens,
                 "chat_template_kwargs": args.chat_template_kwargs,
                 "messages": [{"role": "user", "content": prompt}]}
         if side == "reference" and args.direct_decode_reference:
             data["cache_salt"] = secrets.token_hex(16)
         result = json.loads(request(urls[side] + "/v1/chat/completions", data))
         choice = result["choices"][0]
-        if choice["finish_reason"] != "stop":
-            raise ValueError("incomplete generation")
-        return choice["message"]["content"].strip()
+        reason = choice.get("finish_reason")
+        if reason != "stop":
+            raise ValueError(f"incomplete generation on {side} (finish_reason={reason!r}, "
+                             f"--max-tokens={args.max_tokens})")
+        message = choice.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list):
+            content = "".join(part["text"] for part in content
+                              if isinstance(part, dict) and part.get("type") == "text"
+                              and isinstance(part.get("text"), str))
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError(f"{side} returned no final text in message.content "
+                             f"(--max-tokens={args.max_tokens})")
+        return content.strip()
 
     # A direct request also increments the consumer's draft counters.
     # Take both transfer snapshots first in this mode.

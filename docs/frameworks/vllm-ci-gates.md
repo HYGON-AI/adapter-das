@@ -174,6 +174,10 @@ python -m tools.vllm_evalscope "$RUN" --model "$MODEL" --require-thinking
 ```
 
 
+`python -m tools.vllm_mooncake_probe` 默认给参考端和代理端各 32 个生成 token。
+MiniMax M2 等始终开启思考的模型可在探针命令中追加 `--max-tokens 512`，两端共用这一正整数上限。
+两端均须以 `stop` 结束，且 `message.content` 的正文或其中的 `text` 段拼接后须精确匹配回执号，只有思考内容时检查失败。
+
 对于独占且每题一次生产端传输的 Mooncake P/D 评测，先完成直接与代理工具对照，再对
 两端的 /metrics 各取一次快照。32 题结束后立即再次采集。检查命令追加
 `--mooncake-metrics P.before P.after D.before D.after --draft-width 3`。参数顺序为

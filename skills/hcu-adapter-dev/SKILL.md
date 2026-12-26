@@ -7,6 +7,14 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ## 海光 HCU 升级到 vLLM 0.36
 
+双机 Mooncake 在隔离窗口内先用随机回执核对代理和独立缓存的直连结果。
+对总是先思考的模型，用 `tools/vllm_mooncake_probe.py --max-tokens 2048`
+同时给两条路径留出生成空间。只返回思考文本仍判失败。长上下文再用相同和
+不同的 cache_salt 对照，分别报告本地命中、外部 KV token 与发送字节。
+例如 gfx936 的 Qwen3.6 MTP3 对 8,033 token 的输入可复用 7 个 1,088 token
+页，仍传输 416 token。混合注意力的发送字节降幅不能由 token 数直接推算。
+固定每题传输数只适用于无缓存命中且分片组数稳定的独立评测窗口。
+
 模型 L2 遇到强制思考的模板，先检查模型模板与前端日志。用清单的
 `reasoning_parser` 选择官方解析器，在 Python 和 Rust 核对独立的思考字段，
 只对最终答案做严格判定。GLM-5.3-Flash 使用 `glm47`。不要用字符串截断、

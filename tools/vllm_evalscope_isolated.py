@@ -51,7 +51,7 @@ def judge(image, source, payload):
         "os.execl(sys.executable,sys.executable,'-I','-S','-B','/tmp/check.py')",
     ]
     try:
-        result = sp.run(args, input=json.dumps([source, payload]), text=True,
+        result = sp.run(args, input=json.dumps([source, payload]), universal_newlines=True,
                         stdout=sp.PIPE, timeout=30, check=True)
     except sp.TimeoutExpired:
         sp.run(["docker", "rm", "-f", name], check=False)
@@ -75,7 +75,7 @@ def main(container, venv, *args):
     if not root.is_absolute() or container.startswith("-"):
         raise SystemExit("Expected a container and an absolute virtual environment path")
     python = str(root / "bin/python")
-    image = sp.check_output(["docker", "inspect", "--format", "{{.Image}}", container], text=True).strip()
+    image = sp.check_output(["docker", "inspect", "--format", "{{.Image}}", container], universal_newlines=True).strip()
     path = root / "lib/python3.12/site-packages/evalscope/benchmarks/humaneval/utils.py"
     utils = sp.check_output(["docker", "exec", container, "cat", str(path)])
     if hashlib.sha256(utils).hexdigest() != "912739f5b439505aaf616de316793782d2a08405e82e1b9025190362c7ca406b":
@@ -87,7 +87,7 @@ def main(container, venv, *args):
            container, python,
            "-u", "-c", DRIVER, "eval", "--datasets", "humaneval", *args]
     seen = {}
-    with sp.Popen(cmd, text=True, stdin=sp.PIPE, stdout=sp.PIPE) as proc:
+    with sp.Popen(cmd, universal_newlines=True, stdin=sp.PIPE, stdout=sp.PIPE) as proc:
         try:
             for line in proc.stdout:
                 if not line.startswith("HE_ISOLATE="):

@@ -18,7 +18,10 @@
     "tests/kernels/quantization/test_fp8_quant_group.py": "c5b6903c2b074f6417f3773a8e73b4a9aa28fde54244b492e5115167d17def1f",
     "tests/model_executor/model_loader/test_weight_cache.py": "e3cd9c3da1132b339492ad390b673f30a7c3771e13fcbfca37b1d89ed013ffac",
     "tests/utils_/test_numa_utils.py": "9e7fcc8cb211d8db5e6fd5babab7ed956f9dc899854f431788ae93757a112d70",
-    "tests/v1/worker/test_extensible_kv_cache.py": "1b760d7acbddb830893aaa81e6d7f94009b6ab8d28d3921c02915a18260e7b0c"
+    "tests/v1/worker/test_extensible_kv_cache.py": "1b760d7acbddb830893aaa81e6d7f94009b6ab8d28d3921c02915a18260e7b0c",
+    "tests/v1/spec_decode/test_synthetic_rejection_sampler_utils.py": "521a7c071eeb3cd4acc5a4d9ec1777f53f0f0fcaa47b7adc7fffb96919e05e53",
+    "tests/v1/kv_connector/unit/test_decode_bench_connector.py": "68722e6a6a29a5d50361b61e0668c8596781bd994fd25e274c33c981730be533",
+    "tests/v1/kv_connector/unit/offloading_connector/utils.py": "bdcb6621f2c1af17679e8ed7186ac086b4cbafb23ce197a6460c288637ce177d"
   },
   "cases": [
     {
@@ -207,6 +210,71 @@
       "timeout": 600,
       "mode": "observe",
       "check_fallback": true
+    },
+    {
+      "id": "synthetic-acceptance",
+      "nodeids": [
+        "tests/v1/spec_decode/test_synthetic_rejection_sampler_utils.py::test_unconditional_to_conditional_rates_basic",
+        "tests/v1/spec_decode/test_synthetic_rejection_sampler_utils.py::test_unconditional_to_conditional_rates_handles_zero",
+        "tests/v1/spec_decode/test_synthetic_rejection_sampler_utils.py::test_unconditional_to_conditional_rates_all_ones",
+        "tests/v1/spec_decode/test_synthetic_rejection_sampler_utils.py::test_acceptance_length_to_rates[2.6-3-expected0]",
+        "tests/v1/spec_decode/test_synthetic_rejection_sampler_utils.py::test_acceptance_length_to_rates[1.0-3-expected1]",
+        "tests/v1/spec_decode/test_synthetic_rejection_sampler_utils.py::test_acceptance_length_to_rates[4.0-3-expected2]",
+        "tests/v1/spec_decode/test_synthetic_rejection_sampler_utils.py::test_acceptance_length_to_rates[2.0-3-expected3]",
+        "tests/v1/spec_decode/test_synthetic_rejection_sampler_utils.py::test_acceptance_length_to_rates[3.5-4-expected4]",
+        "tests/v1/spec_decode/test_synthetic_rejection_sampler_utils.py::test_resolve_length_produces_minvariance_schedule"
+      ],
+      "timeout": 900,
+      "mode": "blocking"
+    },
+    {
+      "id": "decode-bench-fill",
+      "nodeids": [
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_basic",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_prefill_bench_connector_schedules_uncached_prompt_suffix[48-32-False]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_prefill_bench_connector_schedules_uncached_prompt_suffix[48-32-True]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_prefill_bench_connector_schedules_uncached_prompt_suffix[49-33-False]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_prefill_bench_connector_schedules_uncached_prompt_suffix[16-0-False]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_prefill_bench_connector_schedules_uncached_prompt_suffix[8-0-False]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_prefill_bench_connector_rejects_invalid_config[extra_config0-False-positive integer]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_prefill_bench_connector_rejects_invalid_config[extra_config1-False-positive integer]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_prefill_bench_connector_rejects_invalid_config[extra_config2-False-positive integer]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_prefill_bench_connector_rejects_invalid_config[extra_config3-False-positive integer]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_prefill_bench_connector_rejects_invalid_config[extra_config4-True---no-enable-prefix-caching]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_prefill_bench_connector_refills_preempted_request",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_prefix_hit_fills_only_suffix_blocks",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_fills_each_hma_group",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_zero_fills_circular_buffer_groups",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_selects_external_blocks_per_group",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_skips_non_transfer_groups",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_selects_unaligned_external_block",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_skips_null_padding",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_uses_per_group_dcp_block_sizes",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_no_refill",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_single_token",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_two_tokens",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_large_context",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_multiple_requests",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_partial_block",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_concurrent_requests",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_fills_fp8_caches[0.0-fp8-spec_dtype0-1-fp8_dtype0]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_fills_fp8_caches[0.0-fp8_e5m2-spec_dtype1-1-fp8_dtype1]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_fills_fp8_caches[0.0-auto-spec_dtype2-0-fp8_dtype2]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_fills_fp8_caches[0.1-fp8-spec_dtype0-1-fp8_dtype0]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_fills_fp8_caches[0.1-fp8_e5m2-spec_dtype1-1-fp8_dtype1]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_fills_fp8_caches[0.1-auto-spec_dtype2-0-fp8_dtype2]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_zero_fills_packed_uint8_caches",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_startup_fill_fills_registered_caches[0.0]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_startup_fill_fills_registered_caches[0.1]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_startup_fill_encodes_fp8_caches[0.0]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_startup_fill_encodes_fp8_caches[0.1]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_startup_fill_keeps_zeroed_groups_per_request",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_startup_fill_skips_per_step_fill",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_startup_fill_keeps_circular_buffer_zero_fill",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_hybrid_model_near_full_pool"
+      ],
+      "timeout": 900,
+      "mode": "blocking"
     }
   ]
 }

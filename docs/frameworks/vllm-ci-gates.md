@@ -252,7 +252,7 @@ python -m tools.vllm_model_suite pcp2-ep-mtp3 dcp2-ep-mtp3 --manifest tests/mani
 
 ## 0.36 CI 回归
 
-单卡 L1.5 清单覆盖官方 KV 容量计算、NUMA、权重守护进程的 rank 映射以及两种总开关下的 AWQ。TP2 启动失败、运行中退出、无响应进程清理使用双卡清单。单卡离线目录应含 Qwen/Qwen3.5-0.8B，双卡目录应含 facebook/opt-125m。每次只分配对应数量的卡。每组完成后检查 summary.json 中的 items，观察模式退出码不能证明通过。
+单卡 L1.5 清单覆盖官方 KV 容量计算、NUMA、权重守护进程的 rank 映射以及两种总开关下的 AWQ。TP2 启动失败、运行中退出、无响应进程清理使用双卡清单。单卡离线目录应含 Qwen/Qwen3-0.6B、Qwen/Qwen3.5-0.8B 和 facebook/opt-125m，双卡目录应含 facebook/opt-125m。每次只分配对应数量的卡。每组完成后检查 summary.json 中的 items，观察模式退出码不能证明通过。
 
 ```bash
 python -m pytest -q tests/adapter/test_ci_vllm_*.py
@@ -290,3 +290,39 @@ python -m tools.vllm_model_suite q3-e5m2 --manifest tests/manifests/vllm_fp8_v03
 python -m tools.vllm_model_suite q3-e4m3 --manifest tests/manifests/vllm_fp8_v036.json --model-root /models --out results/e4m3
 python -m tools.vllm_model_suite glm53-sparse --manifest tests/manifests/vllm_fp8_v036.json --model-root /llm-models --devices 0,1,2,3 --out results/glm53
 ```
+
+### vLLM 0.36 模拟负载回归
+
+用于独占的本地测试服务。不要用模拟 KV 或合成接受率生成精度报告。下方固定显存和调度规模是复测条件。服务就绪后，在 Adapter 仓库根目录另开终端运行对应探针。
+
+#### DecodeBenchConnector 模拟填充
+
+```bash
+vllm serve /models/Qwen3-8B --host 127.0.0.1 --port 18526 --max-model-len 4096 --max-num-seqs 8 --cudagraph-metrics --kv-cache-memory-bytes 2147483648 --kv-transfer-config '{"kv_connector":"DecodeBenchConnector","kv_role":"kv_both","kv_connector_extra_config":{"fill_mean":0.015,"fill_std":0.0}}'
+```
+
+```bash
+python -m tools.vllm_simulation_probe fill --port 18526 --out results/fill.json
+```
+
+三条不同的 257 token 输入，检查增量中外部 KV 为 768、本地计算为 3、本地前缀命中为 0。重复使用完全相同的输入会命中本地前缀，因此探针每次更换 token。
+
+#### 固定 MTP3 接受率
+
+```bash
+vllm serve /llm-models/ZhipuAI/GLM-4.7-Flash --host 127.0.0.1 --port 18527 --max-model-len 4096 --max-num-seqs 8 --cudagraph-metrics --kv-cache-memory-bytes 4294967296 --attention-backend TRITON_MLA --speculative-config '{"method":"mtp","num_speculative_tokens":3,"rejection_sample_method":"synthetic","synthetic_acceptance_rates":[1.0,1.0,0.0]}'
+```
+
+```bash
+python -m tools.vllm_simulation_probe mtp3 --port 18527 --out results/mtp3.json
+```
+
+每个请求固定生成 97 个 token。三个位置的无条件概率依次为 1、1、0。三条请求预期产生 96 轮提议、288 个草稿 token 并接受 192 个，按位置为 96、96、0。指定目标平均接受长度时，可以把 synthetic_acceptance_rates 换成 synthetic_acceptance_length。两项互斥，长度包含每轮的额外 token。
+
+#### DP 空闲 rank 和不均匀预填充
+
+```bash
+vllm serve /llm-models/ZhipuAI/GLM-4.7-Flash --host 127.0.0.1 --port 18528 -dp 2 --enable-expert-parallel --all2all-backend deepep_low_latency --enable-dbo --max-num-batched-tokens 256 --max-model-len 4096 --max-num-seqs 8 --kv-cache-memory-bytes 4294967296 --attention-backend TRITON_MLA --cudagraph-metrics
+```
+
+先单发 1537 token，再并发 257、1025、2049 token 三个请求，各生成 24 token。检查两名 EP worker、DeepEPLLPrepareAndFinalize、请求结果和 /health。这个测试与 DecodeBenchConnector 模拟填充分别记录。

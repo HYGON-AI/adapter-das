@@ -178,7 +178,9 @@ def expose_model_configs(view, root, *, preload=False):
     """Allow Core to check local shards referenced by its model indexes."""
     if root is None:
         return
-    paths = ("facebook/opt-125m",) if preload else ("Qwen/Qwen3-0.6B", "Qwen/Qwen3.5-0.8B")
+    paths = ("facebook/opt-125m",) if preload else (
+        "facebook/opt-125m", "Qwen/Qwen3-0.6B", "Qwen/Qwen3.5-0.8B",
+    )
     for relative in paths:
         src = root / relative
         if not (src / "config.json").is_file():

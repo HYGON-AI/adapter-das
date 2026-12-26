@@ -21,7 +21,7 @@ MLA 覆盖非等长序列及带偏移的非对齐 CP gather，MoE 覆盖无效�
 量化覆盖三维 FP8 分组输入，Mamba 覆盖有无 padding 的变长卷积和状态更新。
 五组都设置 `check_fallback: true`，以未设置总控和
 `VLLM_HCU_USE_CUSTOM_OPS=0` 的独立进程运行同一批上游断言。
-共 48 个唯一节点、76 次调用。回退结果按 `-fallback` 单独留存。
+以上九组共 48 个唯一节点、76 次调用。回退结果按 `-fallback` 单独留存。
 这只验证对应配置的结果，特定 provider 的实际调用需要独立证据。
 
 CI 只检出固定提交的 `tests/` 和根目录文件。拉取和检出各限时 5 分钟，
@@ -93,6 +93,53 @@ vllm serve /public/opendas/DL_DATA/llm-models/qwen2.5/Qwen2.5-0.5B-Instruct \
 控制器创建新进程组、唯一模型名和空闲 loopback 端口，确认 `/v1/models` 返回本次身份后先预热，再验证四项：G1 启动存活、G2 非空正常生成、G3 算术精度锚点、G4 至少 2048 个实际 prompt token 的口令召回。四项全通过才是模型 PASS。HTTP 错误、截断、reasoning-only、缺失权重或缺少结果均不能通过。
 
 G3 仅是 smoke 锚点，不代表 HumanEval、GPQA 或完整精度验收。Graph 的请求配置被留档，不把 CPU 控制器测试当作 Graph 实测。只清理本次创建的进程组，不按名称或端口全局 kill；设备必须已分配给本任务。
+
+## EvalScope 1.16.0 的 32 题验收
+
+模型配置先看官方说明和实际权重模板。思考模型要保留原生思考，分别核对推理解析器、
+工具解析器和停止原因。HumanEval 使用原生代码题，另发一次真实工具请求。记录同一
+轮的 32 项得分，不拼接不同种子或不同思考强度下的最佳结果。
+
+以下示例在已安装配套 wheel 的推理容器中使用 Qwen3-8B。各终端从 Adapter 根目录
+运行。容器中另外准备 Python 3.12 的评测环境和本地测试集。数据目录应包含原生
+HumanEval 格式的 test.jsonl，题号为 HumanEval/0 至 HumanEval/31。核对两端文件哈希。
+
+```bash
+python3.12 -m venv /tmp/he036/env
+/tmp/he036/env/bin/python -m pip install 'evalscope==1.16.0' 'datasets==4.1.1' pyyaml
+sha256sum /tmp/he036/he32/test.jsonl
+vllm serve /models/Qwen3-8B --reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser hermes
+```
+
+在容器另一个终端检查结构化工具调用。先算订单号的探针能区分直接返回参数与经过
+推理后的调用。返回值仅保留状态、长度和用量，不执行模型请求的工具。
+
+```bash
+python -m tools.vllm_tool_probe 8000 /models/Qwen3-8B --compute-order --temperature 0.6 --top-p 0.95 --top-k 20 --seed 0
+```
+
+在 Docker **宿主机**签出的 Adapter 仓库运行下一条命令。先把 `CONTAINER` 设为自己
+的推理容器名。只对可信镜像和已审核的工具代码执行。镜像需提供 /usr/local/bin/python。
+评测驱动使用 EvalScope 自己的提示、提取器、测试和评分逻辑。每题在新的只读、无网络、
+无宿主挂载的受限容器内运行。不要把 Docker socket 挂入模型容器。执行前核对固定评分器，
+变更 EvalScope 版本要先复审隔离调用。每轮使用新目录，避免读取缓存。
+
+```bash
+python3 -m tools.vllm_evalscope_isolated "$CONTAINER" /tmp/he036/env --model /models/Qwen3-8B --api-url http://127.0.0.1:8000/v1 --api-key EMPTY --eval-type openai_api --dataset-args '{"humaneval":{"dataset_id":"/tmp/he036/he32"}}' --limit 32 --eval-batch-size 8 --generation-config '{"max_tokens":32768,"temperature":0.6,"top_p":0.95,"top_k":20,"presence_penalty":1.5,"seed":0,"timeout":1800,"retries":0}' --work-dir qwen3 --no-timestamp
+```
+
+回到推理容器，从 Adapter 仓库运行。这里以 32 为严格门槛。正式 CI 要在运行前确定
+对应场景的门槛。报告检查遇到截断、缺题、计分不一致或思考证据不足时返回非零。
+
+```bash
+/tmp/he036/env/bin/python -m tools.vllm_evalscope /tmp/he036/qwen3 --model /models/Qwen3-8B --require-thinking --minimum-passed 32 --expected-generation '{"max_tokens":32768,"temperature":0.6,"top_p":0.95,"top_k":20,"presence_penalty":1.5,"seed":0,"timeout":1800,"retries":0}' > /tmp/he036/qwen3-summary.json
+```
+
+对于独占且每题一次生产端传输的 Mooncake P/D 评测，先完成直接与代理工具对照，再对
+两端的 /metrics 各取一次快照。32 题结束后立即再次采集。检查命令追加
+`--mooncake-metrics P.before P.after D.before D.after --draft-width 3`。参数顺序为
+P 前、P 后、D 前、D 后。Hy4-preview MTP3 填 3，正式版 Hy4 DFly5 填 5。同步核对
+请求日志、重试和网卡增量。多生产端需按实际拓扑计数，不能沿用一题一笔的假设。
 
 ## CI 与通知
 

@@ -187,3 +187,54 @@ def test_mooncake_window_excludes_probe_and_retries(tmp_path, fault):
     else:
         with pytest.raises(ValueError):
             inspect_mooncake([p0, p1, d0, d1], draft_width=5 if fault == 'width' else 3)
+
+
+def test_isolated_grader_counts_one_boolean_per_matching_task():
+    from tools.vllm_evalscope_isolated import record
+
+    seen = {}
+    first = {"task_id": "HumanEval/0", "passed": False}
+    record(seen, first["task_id"], first)
+    for task, result in (
+        (first["task_id"], first), ("HumanEval/1", first),
+        ("HumanEval/1", {"task_id": "HumanEval/1", "passed": 1}),
+        ("HumanEval/32", {"task_id": "HumanEval/32", "passed": True}),
+    ):
+        with pytest.raises(RuntimeError):
+            record(seen, task, result)
+    assert seen == {"HumanEval/0": False}
+
+
+def test_humaneval_judge_uses_a_fresh_offline_container(monkeypatch):
+    from types import SimpleNamespace
+    from tools import vllm_evalscope_isolated as isolated
+
+    names = set()
+
+    def execute(args, **kwargs):
+        assert args[:3] == ["docker", "run", "--rm"]
+        assert "--read-only" in args and "--privileged" not in args
+        assert not set(args).intersection({"-v", "--volume", "--mount", "--device"})
+        for flag, value in (("--network", "none"), ("--user", "65534:65534"),
+                            ("--cap-drop", "ALL"), ("--security-opt", "no-new-privileges")):
+            assert args[args.index(flag) + 1] == value
+        assert kwargs["timeout"] == 30 and kwargs["check"]
+        assert json.loads(kwargs["input"]) == ["source", "payload"]
+        names.add(args[args.index("--name") + 1])
+        return SimpleNamespace(stdout='{"passed": true}')
+
+    monkeypatch.setattr(isolated.sp, "run", execute)
+    for _ in range(2):
+        assert isolated.judge("image", "source", "payload") == {"passed": True}
+    assert len(names) == 2
+
+
+def test_changed_grader_stops_before_inference(monkeypatch):
+    from tools import vllm_evalscope_isolated as isolated
+
+    def read(args, **kwargs):
+        return "image" if args[1] == "inspect" else b"different"
+
+    monkeypatch.setattr(isolated.sp, "check_output", read)
+    with pytest.raises(SystemExit, match="EvalScope 1.16.0"):
+        isolated.main("model", "/tmp/eval/env")

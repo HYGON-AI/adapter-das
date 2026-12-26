@@ -12,6 +12,7 @@ L1 用独立进程执行 `ci/vllm_host_lane.sh`。L1.5 绑定官方源码、测�
 先收集再执行，逐项查看 `summary.json`，observe 进程退出成功不能替代数值验收。
 L2 保留原有四道门，另记实际执行后端、题集、并行配置和显卡。
 并行回归使用 tests/manifests/vllm_hcu_v036.json。先单卡 TRITON_MLA，再以相同模型测 PCP2 或 TP2+DCP2 加 EP、MTP3，逐项核对实际 rank、草稿接受量和精度。
+扩容时不能设置固定 KV 字节数。NUMA 绑定核对实际进程。preload 开启后禁止磁盘回退，重启消费端复核张量映射。单卡和双卡的 L1.5 清单分开执行，分配的设备数须与清单一致。
 
 通过官方 preload 检查同一个 daemon 和两次独立服务进程，使用 ipc_cache，关闭 fallback，
 核对两次映射数量和输出。卡号重映射后只把物理序号传给 SMI 一次。Rust 前端和 Python

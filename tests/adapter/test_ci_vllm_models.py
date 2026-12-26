@@ -80,7 +80,7 @@ class ModelSuiteTests(unittest.TestCase):
     def test_v036_matrix_rank_count_and_cli(self):
         manifest = suite.DEFAULT_MANIFEST.with_name("vllm_hcu_v036.json")
         cases = suite.load_models(manifest)
-        self.assertEqual([suite.worker_count(c) for c in cases], [2, 1, 2, 2, 1])
+        self.assertEqual([suite.worker_count(c) for c in cases], [1, 1, 2, 1, 2, 2, 1])
         for case in cases:
             cmd = suite.server_argv(case, "local", 8000, "test")
             self.assertEqual("--compilation-config" in cmd, not case.get("eager"))
@@ -91,10 +91,34 @@ class ModelSuiteTests(unittest.TestCase):
                 self.assertIn("--attention-backend", cmd)
         self.assertEqual(suite.worker_count({"tp": 4, "dcp": 2}), 4)
 
+    def test_runtime_requires_backend_evidence(self):
+        case = {"tp": 1, "numa_bind": True, "extensible_kv": True, "awq": True,
+                "dtype": "half", "gpu_memory_utilization": 0.55}
+        cmd = suite.server_argv(case, "local", 8000, "test")
+        self.assertEqual(cmd[cmd.index("--dtype") + 1], "half")
+        self.assertEqual(cmd[cmd.index("--gpu-memory-utilization") + 1], "0.55")
+        self.assertIn("--numa-bind", cmd)
+        self.assertIn("--enable-extensible-kv-cache", cmd)
+        self.assertNotIn("--kv-cache-memory-bytes", cmd)
+        config = {"quantization_config": {"quant_method": "awq", "bits": 4}}
+        lines = ["Launching EngineCore subprocess with numactl --cpunodebind=3 --membind=3",
+                 "Extended KV cache to 14,640 blocks (64.34 GiB).",
+                 "linear    |   320 | TritonW4A16LinearKernel | model"]
+        evidence = suite.runtime_evidence(case, "\n".join(lines), config)
+        self.assertEqual(evidence, {"numa_cpu_nodes": "3", "numa_memory_nodes": "3",
+                                   "extended_blocks": 14640, "triton_w4a16_layers": 320})
+        for missing in [*lines, None]:
+            with self.subTest(missing=missing), self.assertRaises(suite.SuiteError):
+                suite.runtime_evidence(case, "\n".join(x for x in lines if x != missing),
+                                       config if missing else {})
+
     def test_invalid_matrix_fails_before_serve(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "manifest.json"
-            for opts in ({"pcp": True}, {"pp": 0}, {"dcp": 3}, {"mtp": -3},
+            for opts in ({"extensible_kv": True, "kv_cache_memory_bytes": 1024},
+                         {"numa_bind": "1"}, {"awq": 1}, {"dtype": "invalid"},
+                         {"gpu_memory_utilization": True}, {"gpu_memory_utilization": 1.1},
+                         {"pcp": True}, {"pp": 0}, {"dcp": 3}, {"mtp": -3},
                          {"pp": 4, "pcp": 2}, {"rust": "false"}, {"eager": 1},
                          {"moe_backend": "--port"}, {"attention_backend": "FAKE"},
                          {"attention_backend": "FLASHMLA_SPARSE", "kv_cache_dtype": "fp8_e5m2"}):

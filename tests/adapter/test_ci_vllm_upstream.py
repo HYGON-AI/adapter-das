@@ -26,7 +26,7 @@ class UpstreamGateTests(unittest.TestCase):
         key = "VLLM_HCU_USE_CUSTOM_OPS"
         env = {key: "1", "HIP_VISIBLE_DEVICES": "0"}
         runs = {c["id"]: (c, e) for c, e in gate.trials(data["cases"], env)}
-        for name in ("dense-hnd", "mla-gather", "moe-routing", "quantization-fp8", "mamba-state"):
+        for name in ("dense-hnd", "mla-gather", "moe-routing", "quantization-fp8", "mamba-state", "awq-triton"):
             base, normal = runs[name]
             fallback, off = runs[name + "-fallback"]
             self.assertNotIn(key, normal)
@@ -34,8 +34,32 @@ class UpstreamGateTests(unittest.TestCase):
             self.assertEqual(base["nodeids"], fallback["nodeids"])
             self.assertEqual(base["mode"], fallback["mode"])
         self.assertEqual(runs["activation"][1][key], "1")
-        self.assertEqual(sum(len(c["nodeids"]) for c, _ in runs.values()), 76)
+        self.assertEqual(sum(len(c["nodeids"]) for c, _ in runs.values()), 125)
         self.assertEqual(env[key], "1")
+
+    def test_offline_view_links_config_and_shards_without_executable_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = root/"Qwen"/"Qwen3.5-0.8B"
+            model.mkdir(parents=True)
+            for name in ("config.json", "weights.safetensors", "modeling_custom.py"):
+                (model/name).write_text("{}")
+            view = root/"view"
+            gate.expose_model_configs(view, root)
+            files = list((view/"Qwen"/model.name).iterdir())
+            self.assertEqual(sorted(f.name for f in files), ["config.json", "weights.safetensors"])
+            self.assertEqual(files[0].read_text(), "{}")
+            self.assertFalse((view/"Qwen"/"Qwen3-0.6B").exists())
+
+    def test_tp2_daemon_failures_run_in_a_separate_lane(self):
+        path = gate.DEFAULT_MANIFEST.with_name("vllm_l15_preload_tp2_v036.json")
+        data = gate.validate_manifest(json.loads(path.read_text()))
+        self.assertEqual(data["devices"], 2)
+        self.assertEqual(len(data["cases"][0]["nodeids"]), 3)
+        self.assertNotIn("::test_preload_rank_failure", gate.DEFAULT_MANIFEST.read_text())
+        for invalid in (True, 0, "2", 3):
+            with self.subTest(invalid=invalid), self.assertRaises(gate.GateError):
+                gate.validate_manifest(dict(data, devices=invalid))
 
     def test_invalid_or_colliding_fallbacks(self):
         data = self.manifest()

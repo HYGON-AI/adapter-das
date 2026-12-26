@@ -4,6 +4,7 @@
 """Actual Worker mutation entry points; only loaders/transfer providers are doubled."""
 
 import inspect
+from contextlib import ExitStack
 import os
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -18,7 +19,6 @@ pytest.importorskip("vllm")
 from vllm import envs
 from vllm.config import get_current_vllm_config
 from vllm.v1.worker import gpu_worker
-from vllm.v1.worker import gpu_model_runner as v1
 from vllm.v1.worker.gpu import model_runner as v2
 from hcu_adapter.bridges.vllm_worker import Worker
 from test_vllm_post_model_load import config
@@ -39,7 +39,10 @@ def worker(monkeypatch, version, events):
     cfg = config()
     result = object.__new__(Worker)
     result.vllm_config = cfg
-    runner_type = v1 if version == 1 else v2
+    result._incomplete_weight_updates = set()
+    result._weight_update_kv_cache_loan = ExitStack()
+    result._kv_cache_reclaimable = False
+    runner_type = v2
     runner = object.__new__(runner_type.GPUModelRunner)
     runner.vllm_config = cfg
     runner.model = torch.nn.Module()
@@ -78,7 +81,7 @@ def invoke(value, operation):
 
 def test_target_mutation_method_provenance_and_signatures():
     root = Path(os.environ["VLLM_TARGET_ROOT"])
-    for module in (gpu_worker, v1, v2):
+    for module in (gpu_worker, v2):
         assert Path(inspect.getfile(module)).read_bytes() == (
             root / Path(*module.__name__.split(".")).with_suffix(".py")
         ).read_bytes()
@@ -102,7 +105,7 @@ def test_mutation_guard_query_rejects_uncovered_resolved_workers(monkeypatch, ba
         host.require_model_mutation_guard(cfg)
 
 
-@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("version", [2])
 @pytest.mark.parametrize("operation", ["reload", "target", "draft"])
 @pytest.mark.parametrize("refuse", [False, True])
 def test_real_worker_guards_before_mutation_or_delegates(monkeypatch, version, operation, refuse):
@@ -136,7 +139,7 @@ def test_real_worker_guards_before_mutation_or_delegates(monkeypatch, version, o
         assert invoke(value, operation) is None
         if operation == "reload":
             assert events[1][0] == "reload" and events[1][2:] == ("/cpu-new-model", False)
-            assert events[2:] == ["reset-lora", "reset-encoder", "reset-mm"]
+            assert events[2:] == ["reset-encoder", "reset-mm"]
         else:
             assert events == (["guard", "draft-retarget", "engine-start"] if operation == "draft" else ["guard", "engine-start"])
             assert value._weight_update_active is True
@@ -195,7 +198,7 @@ def test_worker_weight_session(monkeypatch, draft, failure):
     transfer()
     assert events == [
         "engine-start", "start", "receive", "receive", "drain", "validate",
-        "finish", "reset", *([] if draft else ["reset-lora"]), "end",
+        "finish", "reset", "end",
     ]
     assert engine.model is target and not value._weight_update_active
 

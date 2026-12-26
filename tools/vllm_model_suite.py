@@ -69,11 +69,15 @@ def server_argv(case, path, port, model_name):
     command = [
         "vllm", "serve", str(path), "--served-model-name", model_name,
         "--host", "127.0.0.1", "--port", str(port), "--trust-remote-code",
-        "--tensor-parallel-size", str(case["tp"]), "--dtype", "bfloat16",
-        "--gpu-memory-utilization", "0.80", "--max-model-len", "8192",
+        "--tensor-parallel-size", str(case["tp"]), "--dtype", case.get("dtype", "bfloat16"),
+        "--gpu-memory-utilization", str(case.get("gpu_memory_utilization", "0.80")), "--max-model-len", "8192",
         "--max-num-batched-tokens", "8192", "--max-num-seqs", "4",
         "--enable-prefix-caching",
     ]
+    if case.get("extensible_kv"):
+        command.append("--enable-extensible-kv-cache")
+    if case.get("numa_bind"):
+        command.append("--numa-bind")
     if case.get("eager"):
         command.append("--enforce-eager")
     else:
@@ -158,6 +162,30 @@ def chat(base, name, prompt):
     })
 
 
+def runtime_evidence(case, log, model_config):
+    """Require evidence from the engine, not just echoed CLI flags."""
+    evidence = {}
+    if case.get("extensible_kv"):
+        match = re.search(r"Extended KV cache to ([0-9,]+) blocks", log)
+        if not match or int(match[1].replace(",", "")) < 1:
+            raise SuiteError("no KV extension recorded after warmup")
+        evidence["extended_blocks"] = int(match[1].replace(",", ""))
+    if case.get("numa_bind"):
+        match = re.search(r"Launching EngineCore .*?numactl .*?--cpunodebind=([0-9,]+).*?--membind=([0-9,]+)", log)
+        if not match:
+            raise SuiteError("strict CPU and memory binding not recorded")
+        evidence["numa_cpu_nodes"], evidence["numa_memory_nodes"] = match.groups()
+    if case.get("awq"):
+        quant = model_config.get("quantization_config") or {}
+        if quant.get("quant_method") != "awq" or quant.get("bits") != 4:
+            raise SuiteError("expected a 4-bit AWQ checkpoint")
+        match = re.search(r"linear\s*\|\s*([1-9][0-9]*)\s*\|\s*TritonW4A16LinearKernel\b", log)
+        if not match:
+            raise SuiteError("no Triton AWQ linear layers recorded")
+        evidence["triton_w4a16_layers"] = int(match[1])
+    return evidence
+
+
 def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=None,
              _command_builder=server_argv, observe=False, baseline=None, gsm8k=None):
     output = Path(output).resolve()
@@ -190,6 +218,11 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
         with OwnedServer(command, output/"server.log", env) as server:
             result["pid"] = server.process.pid
             wait_ready(server, base, name, startup_timeout)
+            if any(case.get(k) for k in ("numa_bind", "extensible_kv", "awq")):
+                result["runtime"] = runtime_evidence(
+                    case, (output/"server.log").read_text(errors="replace"),
+                    json.loads((path/"config.json").read_text()),
+                )
             result["gates"]["G1-launch"] = "PASS"
             # Warmup is not counted as validation.
             completion_text(chat(base, name, "Say hello in one short sentence."))
@@ -269,7 +302,14 @@ def load_models(path):
                 raise SuiteError(f"invalid {axis} width: {mid}")
         if tp % model.get("dcp", 1) or worker_count(model) > 8:
             raise SuiteError(f"invalid single-node topology: {mid}")
-        for flag in ("eager", "rust"):
+        if model.get("extensible_kv") and "kv_cache_memory_bytes" in model:
+            raise SuiteError(f"fixed budget disables extensible KV cache: {mid}")
+        utilization = model.get("gpu_memory_utilization", 0.80)
+        if type(utilization) not in (int, float) or not 0 < utilization <= 1:
+            raise SuiteError(f"invalid GPU memory utilization: {mid}")
+        if model.get("dtype", "bfloat16") not in ("bfloat16", "half", "auto"):
+            raise SuiteError(f"invalid dtype: {mid}")
+        for flag in ("eager", "rust", "extensible_kv", "numa_bind", "awq"):
             if flag in model and type(model[flag]) is not bool:
                 raise SuiteError(f"invalid {flag} flag: {mid}")
         for key, choices in (

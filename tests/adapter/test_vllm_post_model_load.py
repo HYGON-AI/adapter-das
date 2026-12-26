@@ -1,13 +1,13 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Real v0.32/v0.33 Worker/Wrapper/executor/runner APIs, CPU provider doubles.
+"""Real v0.36 Worker/Wrapper/executor/runner APIs, CPU provider doubles.
 
 No copied method bodies, GPU initialization, checkpoints, or engine compilation.
 VLLM_TARGET_ROOT optionally pins installed method bytes to the target checkout.
 """
 
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import inspect
 from pathlib import Path
 import os
@@ -22,14 +22,13 @@ pytest.importorskip("vllm")
 from vllm import envs
 from vllm.config import DeviceConfig, SchedulerConfig, VllmConfig, get_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode, CompilationMode
-from vllm.config.utils import hash_factors
+from vllm.config.utils import hash_config, hash_factors
 from vllm.compilation.caching import aot_compile_hash_factors
 # Core reads an architecture descriptor during import. This CPU-only fixture
 # restores the query before any Worker/config/runner contract executes.
 with patch.object(torch.cuda, "get_device_properties", return_value=NS(gcnArchName="gfx936")):
     from vllm.platforms.rocm import RocmPlatform
 from vllm.v1.worker import gpu_worker, worker_base
-from vllm.v1.worker import gpu_model_runner as v1
 from vllm.v1.worker.gpu import model_runner as v2
 from vllm.v1.worker.gpu.spec_decode import speculator as spec
 from vllm.v1.executor import uniproc_executor as uni, multiproc_executor as mp
@@ -70,7 +69,7 @@ def test_installed_target_methods_match_checkout():
     root = os.environ.get("VLLM_TARGET_ROOT")
     if not root:
         pytest.skip("set VLLM_TARGET_ROOT for exact source provenance")
-    for module in [gpu_worker, worker_base, v1, v2, spec, uni, mp]:
+    for module in [gpu_worker, worker_base, v2, spec, uni, mp]:
         installed = Path(inspect.getfile(module))
         relative = Path(*module.__name__.split(".")).with_suffix(".py")
         assert installed.read_bytes() == (Path(root) / relative).read_bytes(), module.__name__
@@ -181,7 +180,7 @@ def test_elastic_launch_env_is_not_silently_covered(monkeypatch):
 
 def make_runner(monkeypatch, cfg, version, events, fail_at=None):
     """Execute the complete real runner load_model with CPU provider doubles."""
-    module = v1 if version == 1 else v2
+    module = v2
     runner = object.__new__(module.GPUModelRunner)
     # An empty CPU module preserves real weight-update validation/traversal.
     model = torch.nn.Module()
@@ -200,8 +199,8 @@ def make_runner(monkeypatch, cfg, version, events, fail_at=None):
     runner.compilation_config = cfg.compilation_config
     runner.model_config = NS(model="CPU-provider-contract", multimodal_config=None, logits_processors=())
     if cfg.model_config is None:
-        cfg.model_config = NS(compute_hash=lambda: "CPU-provider-contract")
-    cfg.model_config.enable_sleep_mode = False  # v0.33 runtime-pool selection.
+        cfg.model_config = NS(multimodal_config=None, compile_factors=lambda: {"model": "CPU-provider-contract"})
+    cfg.model_config.enable_sleep_mode = False  # v0.36 runtime-pool selection.
     runner.lora_config = None
     runner.jit_warmup_registry = NS(activate=nullcontext)
     runner.device = "cpu"
@@ -210,51 +209,45 @@ def make_runner(monkeypatch, cfg, version, events, fail_at=None):
         events.append("draft-pack")
         if fail_at == "draft":
             raise ValueError("draft provider failed")
-    if version == 1:
-        runner.drafter = NS(load_model=draft_load)
-        runner._setup_eagle3_aux_hidden_state_outputs = lambda: None
-        monkeypatch.setattr(module, "get_mixture_of_experts_model", lambda _: None)
-        monkeypatch.setattr(module, "supports_multimodal_pruning", lambda _: False)
-        monkeypatch.setattr(module, "is_breakable_cudagraph_enabled", lambda: False)
-    else:
-        class Draft(spec.DraftModelSpeculator):
-            def load_draft_model(self, target_model, target_attn_layer_names):
-                draft_load(target_model)
-                # v0.33's real draft update traverses modules to restore the
-                # source LM head. Use an empty CPU module rather than skipping
-                # that official path or replacing its traversal helper.
-                from torch.nn import Module
-                return Module()
-            def init_cudagraph_manager(self, *args): pass
-            def capture(self): pass
-            def propose(self, *args, **kwargs): pass
-        drafter = object.__new__(Draft)
-        drafter.vllm_config = cfg
-        drafter.use_acceptance_estimator = False
-        drafter.use_draft_logits = False  # v0.33 real speculator load contract.
-        drafter.draft_logits = None
-        drafter._validate_local_argmax_reduction = lambda: None
-        monkeypatch.setattr(spec, "get_layers_from_vllm_config", lambda *args: {})
-        # Real DraftModelSpeculator.load_model reads target MM capability.
-        # Avoid creating a real ModelConfig (which would access model metadata).
-        monkeypatch.setattr(spec, "supports_multimodal_embeddings", lambda _: False)
-        draft_cfg = NS(model_config=NS(supports_multimodal_inputs=False))
-        drafter.vllm_config = draft_cfg
-        runner.speculator = drafter
-        runner.speculative_config = NS()
-        runner.eplb = NS(prepare_load=lambda: None, maybe_register_speculator=lambda *args: False,
-                         maybe_register_model=lambda *args: False, maybe_start_async_loop=lambda *args: None)
-        runner.use_aux_hidden_state_outputs = False
-        runner._draft_workspace_lane = 1
-        runner.num_speculative_steps = 1
-        runner.encoder_cache = None
-        runner.req_states = None
-        runner.is_pooling_model = False
-        runner.is_last_pp_rank = False
-        runner.is_first_pp_rank = True
-        monkeypatch.setattr(module, "use_workspace_lane", lambda _: nullcontext())
-        monkeypatch.setattr(module, "init_model_state", lambda *args: NS(num_new_sampled_tokens_per_step=1))
-        monkeypatch.setattr(module, "build_custom_logits_processors", lambda *args: None)
+    class Draft(spec.DraftModelSpeculator):
+        def load_draft_model(self, target_model, target_attn_layer_names):
+            draft_load(target_model)
+            # v0.33's real draft update traverses modules to restore the
+            # source LM head. Use an empty CPU module rather than skipping
+            # that official path or replacing its traversal helper.
+            from torch.nn import Module
+            return Module()
+        def init_cudagraph_manager(self, *args): pass
+        def capture(self): pass
+        def propose(self, *args, **kwargs): pass
+    drafter = object.__new__(Draft)
+    drafter.vllm_config = cfg
+    drafter.use_acceptance_estimator = False
+    drafter.use_draft_logits = False  # v0.36 real speculator load contract.
+    drafter.draft_logits = None
+    drafter._validate_local_argmax_reduction = lambda: None
+    monkeypatch.setattr(spec, "get_layers_from_vllm_config", lambda *args: {})
+    # Real DraftModelSpeculator.load_model reads target MM capability.
+    # Avoid creating a real ModelConfig (which would access model metadata).
+    monkeypatch.setattr(spec, "supports_multimodal_embeddings", lambda _: False)
+    draft_cfg = NS(model_config=NS(supports_multimodal_inputs=False))
+    drafter.vllm_config = draft_cfg
+    runner.speculator = drafter
+    runner.pp_handler = None
+    runner.speculative_config = NS(draft_model_config=draft_cfg.model_config, prefill_context_kv_only=False)
+    runner.eplb = NS(prepare_load=lambda: None, maybe_register_speculator=lambda *args: False,
+                     maybe_register_model=lambda *args: False, maybe_start_async_loop=lambda *args: None)
+    runner.use_aux_hidden_state_outputs = False
+    runner._draft_workspace_lane = 1
+    runner.num_speculative_steps = 1
+    runner.encoder_cache = None
+    runner.req_states = None
+    runner.is_pooling_model = False
+    runner.is_last_pp_rank = False
+    runner.is_first_pp_rank = True
+    monkeypatch.setattr(module, "use_workspace_lane", lambda _: nullcontext())
+    monkeypatch.setattr(module, "init_model_state", lambda *args: NS(num_new_sampled_tokens_per_step=1))
+    monkeypatch.setattr(module, "build_custom_logits_processors", lambda *args: None)
     return runner
 
 
@@ -283,6 +276,11 @@ def prepare_wrapper(monkeypatch, cfg, runner, events, callback, *, real_plugins=
     def initialize(self, **kwargs):
         self.vllm_config = kwargs["vllm_config"]
         self.model_runner = runner
+        self._pp_transport = NS()
+        self._incomplete_weight_updates = set()
+        self._weight_update_kv_cache_loan = ExitStack()
+        self._kv_cache_reclaimable = False
+        self._external_weight_charges = gpu_worker.ExternalWeightCharges()
         self.device = torch.device(runner.device)
     monkeypatch.setattr(gpu_worker.Worker, "__init__", initialize)
     monkeypatch.setattr(gpu_worker.Worker, "init_device", lambda self: events.append("init-device"))
@@ -293,7 +291,7 @@ def prepare_wrapper(monkeypatch, cfg, runner, events, callback, *, real_plugins=
 
 
 @pytest.mark.parametrize("backend", ["ray", "external_launcher"])
-@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("version", [2])
 def test_default_ct_unsupported_executor_keeps_official_load_without_callbacks(monkeypatch, backend, version):
     cfg = config(backend)
     cfg.model_config = NS(quantization="compressed-tensors")
@@ -332,7 +330,7 @@ def test_explicit_quant_policy_requires_covered_executor_before_loading(monkeypa
 
 
 @pytest.mark.parametrize("backend", ["uni", "mp"])
-@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("version", [2])
 @pytest.mark.parametrize("fail_at", [None, "target", "draft"])
 def test_real_startup_load_and_freeze_before_cache(monkeypatch, backend, version, fail_at):
     cfg = config(backend)
@@ -346,7 +344,7 @@ def test_real_startup_load_and_freeze_before_cache(monkeypatch, backend, version
             return "pending"
         return state["frozen"]
     monkeypatch.setitem(envs.environment_variables, factor, policy)
-    initial_config_hash = cfg.compute_hash()  # Intentionally before model load.
+    initial_config_hash = hash_config(cfg)  # Intentionally before model load.
     pending_aot = aot_compile_hash_factors(cfg)
     def freeze(context):
         assert get_current_vllm_config() is cfg
@@ -379,7 +377,7 @@ def test_real_startup_load_and_freeze_before_cache(monkeypatch, backend, version
     assert events == ["activate", "init-device", "target-pack", "draft-pack", "runner-end", "official-worker-end", "freeze"]
     # First ordinary/AOT env-factor reads see the frozen policy even if the
     # config's memoized hash was already read before loading. Real env cache API.
-    assert cfg.compute_hash() == initial_config_hash
+    assert hash_config(cfg) == initial_config_hash
     ordinary = hash_factors(envs.compile_factors())
     aot = aot_compile_hash_factors(cfg)
     assert aot[0] == ordinary and aot[0] != pending_aot[0]
@@ -447,7 +445,7 @@ def test_public_facade_shares_the_neutral_registry_contract():
         inspect.signature(getattr(host, name)).bind(vllm_config=object())
 
 
-@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("version", [2])
 def test_dummy_flag_forwarded_by_real_worker(monkeypatch, version):
     cfg = config()
     events = []

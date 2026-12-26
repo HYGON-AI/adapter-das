@@ -14,7 +14,11 @@
     "tests/kernels/mamba/test_causal_conv1d.py": "4ff47229495c1a8eb68ab8bc59f3f0077131a6a7627930367e552d79570d6189",
     "tests/kernels/moe/conftest.py": "2e0a2dc5a4aeca78c48be7c9a379aee3eacaf0fe74d92fd867159484b1c18935",
     "tests/kernels/moe/test_moe_align_block_size.py": "5206f812107216cc64b821710108414232625155741f9a411ddb5b363949399f",
-    "tests/kernels/quantization/test_fp8_quant_group.py": "c5b6903c2b074f6417f3773a8e73b4a9aa28fde54244b492e5115167d17def1f"
+    "tests/kernels/quantization/test_awq_triton.py": "243ed8658149d36326d7f78bc53fba8932983a4487641a2991b412bb47b62555",
+    "tests/kernels/quantization/test_fp8_quant_group.py": "c5b6903c2b074f6417f3773a8e73b4a9aa28fde54244b492e5115167d17def1f",
+    "tests/model_executor/model_loader/test_weight_cache.py": "e3cd9c3da1132b339492ad390b673f30a7c3771e13fcbfca37b1d89ed013ffac",
+    "tests/utils_/test_numa_utils.py": "9e7fcc8cb211d8db5e6fd5babab7ed956f9dc899854f431788ae93757a112d70",
+    "tests/v1/worker/test_extensible_kv_cache.py": "1b760d7acbddb830893aaa81e6d7f94009b6ab8d28d3921c02915a18260e7b0c"
   },
   "cases": [
     {
@@ -128,6 +132,77 @@
         "tests/kernels/mamba/test_causal_conv1d.py::test_causal_conv1d_update_with_batch_gather[3-False-2064-4-3-True-True-itype1]",
         "tests/kernels/mamba/test_causal_conv1d.py::test_causal_conv1d_varlen[4-True-64-249-4-True-True-itype0]",
         "tests/kernels/mamba/test_causal_conv1d.py::test_causal_conv1d_varlen[4-False-64-249-4-True-True-itype0]"
+      ],
+      "timeout": 600,
+      "mode": "observe",
+      "check_fallback": true
+    },
+    {
+      "id": "extensible-kv",
+      "nodeids": [
+        "tests/v1/worker/test_extensible_kv_cache.py::test_measure_kv_cache_bytes",
+        "tests/v1/worker/test_extensible_kv_cache.py::test_sizing_step_measures_torch_reserve_growth",
+        "tests/v1/worker/test_extensible_kv_cache.py::test_transient_peak_excludes_compilation",
+        "tests/v1/worker/test_extensible_kv_cache.py::test_measured_sizing_caps_torch_memory",
+        "tests/v1/worker/test_extensible_kv_cache.py::test_measured_sizing_warns_when_utilization_withholds_memory[0.9-80-True]",
+        "tests/v1/worker/test_extensible_kv_cache.py::test_measured_sizing_warns_when_utilization_withholds_memory[0.75-80-True]",
+        "tests/v1/worker/test_extensible_kv_cache.py::test_measured_sizing_warns_when_utilization_withholds_memory[None-80-False]",
+        "tests/v1/worker/test_extensible_kv_cache.py::test_measured_sizing_warns_when_utilization_withholds_memory[0.5-80-False]",
+        "tests/v1/worker/test_extensible_kv_cache.py::test_measured_sizing_warns_when_utilization_withholds_memory[0.9-50-False]",
+        "tests/v1/worker/test_extensible_kv_cache.py::test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu",
+        "tests/v1/worker/test_extensible_kv_cache.py::test_freeing_the_cache_lifts_the_torch_memory_cap"
+      ],
+      "timeout": 600,
+      "mode": "observe"
+    },
+    {
+      "id": "preload-daemon",
+      "nodeids": [
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_places_tp_and_dp_ranks_on_local_gpus[placement0-expected0]",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_places_tp_and_dp_ranks_on_local_gpus[placement1-expected1]",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_places_tp_and_dp_ranks_on_local_gpus[placement2-expected2]",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_places_tp_and_dp_ranks_on_local_gpus[placement3-expected3]",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_places_tp_and_dp_ranks_on_local_gpus[placement4-expected4]",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_places_tp_and_dp_ranks_on_local_gpus[placement5-expected5]",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_places_tp_and_dp_ranks_on_local_gpus[placement6-expected6]",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_places_tp_and_dp_ranks_on_local_gpus[placement7-expected7]",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_places_tp_and_dp_ranks_on_local_gpus[placement8-expected8]",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_rejects_unmappable_parallelism[placement0-evenly divide]",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_rejects_unmappable_parallelism[placement1-evenly divide]",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_rejects_unmappable_parallelism[placement2-exceeds]",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_keys_dense_dp_ranks_like_the_engine",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_sets_its_rank_like_engine_workers",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_capture_releases_registered_model_layers"
+      ],
+      "timeout": 600,
+      "mode": "observe"
+    },
+    {
+      "id": "numa-binding",
+      "nodeids": [
+        "tests/utils_/test_numa_utils.py::test_get_numactl_args_with_node_binding",
+        "tests/utils_/test_numa_utils.py::test_get_numactl_args_with_cpu_binding",
+        "tests/utils_/test_numa_utils.py::test_get_numactl_args_engine_core_baseline_single_node_shard",
+        "tests/utils_/test_numa_utils.py::test_get_numactl_args_engine_core_baseline_spans_shard_numa_nodes",
+        "tests/utils_/test_numa_utils.py::test_get_numactl_args_engine_core_baseline_multi_node_within_dp_spans_locals",
+        "tests/utils_/test_numa_utils.py::test_get_numactl_args_user_cpus_override_pct",
+        "tests/utils_/test_numa_utils.py::test_get_numactl_args_uses_dp_offset[1-1]",
+        "tests/utils_/test_numa_utils.py::test_get_numactl_args_uses_dp_offset[2-1]",
+        "tests/utils_/test_numa_utils.py::test_get_numactl_args_uses_dp_offset[2-2]"
+      ],
+      "timeout": 600,
+      "mode": "observe"
+    },
+    {
+      "id": "awq-triton",
+      "nodeids": [
+        "tests/kernels/quantization/test_awq_triton.py::test_dequantize[64-64-128]",
+        "tests/kernels/quantization/test_awq_triton.py::test_dequantize[128-16-128]",
+        "tests/kernels/quantization/test_awq_triton.py::test_dequantize[128-32-256]",
+        "tests/kernels/quantization/test_awq_triton.py::test_gemm[1-128-16-128-1]",
+        "tests/kernels/quantization/test_awq_triton.py::test_gemm[1-128-32-128-32]",
+        "tests/kernels/quantization/test_awq_triton.py::test_gemm[8-128-16-128-2]",
+        "tests/kernels/quantization/test_awq_triton.py::test_gemm[8-128-24-128-17]"
       ],
       "timeout": 600,
       "mode": "observe",

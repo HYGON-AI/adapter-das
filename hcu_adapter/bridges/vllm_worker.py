@@ -3,6 +3,8 @@
 
 """Thin official Worker subclass; runner/loader bodies remain upstream-owned."""
 
+from functools import wraps
+
 from vllm.config import set_current_vllm_config
 from vllm.v1.worker.gpu_worker import Worker as OfficialWorker
 
@@ -84,6 +86,7 @@ class Worker(OfficialWorker):
         self._check_graph_dispatch()
         super().execute_dummy_batch()
 
+    @wraps(OfficialWorker.reload_weights, assigned=("__doc__", "__annotations__"))
     def reload_weights(self, *args, **kwargs) -> None:
         with set_current_vllm_config(self.vllm_config):
             _check_optimized_owners()

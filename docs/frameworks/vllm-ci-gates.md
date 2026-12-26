@@ -249,3 +249,20 @@ python -m tools.vllm_model_suite pcp2-ep-mtp3 dcp2-ep-mtp3 --manifest tests/mani
 
 按 TP × PP × PCP 计算进程数，DCP 复用 TP 组并要求整除。保留上游关于 KV 头、注意力后端和模型的限制。
 对照服务日志确认实际层后端、各 rank 和草稿接受量。另行记录 HumanEval 结果，不能用短请求替代。
+
+## 0.36 CI 回归
+
+单卡 L1.5 清单覆盖官方 KV 容量计算、NUMA、权重守护进程的 rank 映射以及两种总开关下的 AWQ。TP2 启动失败、运行中退出、无响应进程清理使用双卡清单。单卡离线目录应含 Qwen/Qwen3.5-0.8B，双卡目录应含 facebook/opt-125m。每次只分配对应数量的卡。每组完成后检查 summary.json 中的 items，观察模式退出码不能证明通过。
+
+```bash
+python -m pytest -q tests/adapter/test_ci_vllm_*.py
+python -m pytest -q tests/adapter/test_vllm_sleep.py
+python -m pytest -q tests/adapter/test_model_mutation.py
+python -m pytest -q tests/adapter/test_vllm_lifecycle_hooks.py
+python -m pytest -q tests/adapter/test_vllm_post_model_load.py
+python -m pytest -q tests/adapter/test_vllm_fp4_indexer_default.py
+python -m tools.vllm_upstream_gate --up-tree ../vllm-upstream-v036 --model-root /llm-models-2 --out results/l15
+python -m tools.vllm_upstream_gate --up-tree ../vllm-upstream-v036 --manifest tests/manifests/vllm_l15_preload_tp2_v036.json --model-root /models --out results/preload-tp2
+python -m tools.vllm_model_suite q3-extensible-numa --manifest tests/manifests/vllm_hcu_v036.json --model-root /models --out results/extensible
+python -m tools.vllm_model_suite q25-awq --manifest tests/manifests/vllm_hcu_v036.json --model-root /llm-models --out results/awq
+```

@@ -35,6 +35,9 @@ def validate_manifest(data):
         raise GateError("unsupported schema or vLLM version")
     if not re.fullmatch(r"[0-9a-f]{40}", data.get("commit", "")):
         raise GateError("an exact upstream commit is required")
+    devices = data.get("devices", 1)
+    if type(devices) is not int or devices not in (1, 2):
+        raise GateError("upstream gate requires one or two devices")
     files, cases = data.get("files", {}), data.get("cases", [])
     if not files or not cases:
         raise GateError("empty source binding or case selection")
@@ -119,7 +122,7 @@ def execute(command, cwd, env, log, timeout):
         terminate_owned_group(process)
 
 
-def runtime_inventory(version, env, out):
+def runtime_inventory(version, env, out, devices=1):
     script = """
 import hashlib, importlib.metadata as m, importlib.util as u, json
 from pathlib import Path
@@ -133,11 +136,11 @@ for name in ('vllm', 'hcu-adapter', 'sgl-kernel', 'hcu-vllm-das-plugin', 'torch'
     try: rows[name] = m.version(name)
     except m.PackageNotFoundError: rows[name] = None
 import torch
-assert torch.version.hip and torch.cuda.device_count() == 1, 'requires exactly one visible HCU'
+assert torch.version.hip and torch.cuda.device_count() == %d, 'visible HCU count must match the manifest'
 props = torch.cuda.get_device_properties(0)
 print(json.dumps(dict(packages=rows, core_origin=str(origin),
     core_sha256=hashlib.sha256(origin.read_bytes()).hexdigest(), architecture=props.gcnArchName)))
-""" % version
+""" % (version, devices)
     result = subprocess.run([sys.executable, "-c", script], env={**env, "HCU_ADAPTER_HOST": "none"},
                             cwd=out, capture_output=True, text=True, timeout=120)
     (out / "inventory.log").write_text(result.stdout + result.stderr, encoding="utf-8")
@@ -171,7 +174,23 @@ def trials(cases, env):
         }
 
 
-def run(data, upstream, output, *, collect_only=False):
+def expose_model_configs(view, root, *, preload=False):
+    """Allow Core to check local shards referenced by its model indexes."""
+    if root is None:
+        return
+    paths = ("facebook/opt-125m",) if preload else ("Qwen/Qwen3-0.6B", "Qwen/Qwen3.5-0.8B")
+    for relative in paths:
+        src = root / relative
+        if not (src / "config.json").is_file():
+            continue
+        dest = view / relative
+        dest.mkdir(parents=True)
+        for path in src.iterdir():
+            if path.is_file() and path.suffix in (".json", ".txt", ".safetensors", ".bin"):
+                (dest / path.name).symlink_to(path.resolve())
+
+
+def run(data, upstream, output, *, collect_only=False, model_root=None):
     validate_manifest(data)
     upstream, output = Path(upstream).resolve(), Path(output).resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -182,8 +201,9 @@ def run(data, upstream, output, *, collect_only=False):
             view = Path(temporary)
             # Expose fixtures without exposing upstream/vllm on sys.path.
             (view / "tests").symlink_to(upstream / "tests", target_is_directory=True)
+            expose_model_configs(view, model_root, preload=data.get("devices") == 2)
             env = execution_environment(view)
-            inventory = runtime_inventory(data["version"], env, output)
+            inventory = runtime_inventory(data["version"], env, output, data.get("devices", 1))
             summary["runtime"] = inventory
             summary["upstream_commit"] = data["commit"]
             for case, trial_env in trials(data["cases"], env):
@@ -230,12 +250,13 @@ def run(data, upstream, output, *, collect_only=False):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
+    parser.add_argument("--model-root", type=Path, help="local parent of Qwen/ or facebook/ model directories")
     parser.add_argument("--up-tree", type=Path, required=True)
     parser.add_argument("--out", type=Path, default=Path("results/vllm-l15"))
     parser.add_argument("--collect-only", action="store_true")
     args = parser.parse_args(argv)
     data = json.loads(args.manifest.read_text(encoding="utf-8"))
-    return run(data, args.up_tree, args.out, collect_only=args.collect_only)
+    return run(data, args.up_tree, args.out, collect_only=args.collect_only, model_root=args.model_root)
 
 
 if __name__ == "__main__":

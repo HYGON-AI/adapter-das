@@ -96,9 +96,12 @@ def server_argv(case, path, port, model_name):
     command = [
         "vllm", "serve", str(path), "--served-model-name", model_name,
         "--host", "127.0.0.1", "--port", str(port),
-        # Bound context and concurrency for this shared L2 fixture only.
-        "--max-model-len", str(case.get("max_model_len", 8192)), "--max-num-seqs", "4",
+        "--max-model-len", str(case.get("max_model_len", 8192)),
     ]
+    # Preserve the shared fixture budget except when testing Core's default
+    # concurrency. A limit of four hides failures at six and seven rows.
+    if not case.get("verify_sampling"):
+        command.extend(["--max-num-seqs", "4"])
     if case["tp"] > 1:
         command.extend(["--tensor-parallel-size", str(case["tp"])])
     if case.get("dtype", "auto") != "auto":
@@ -150,6 +153,17 @@ def serve_entrypoint():
         expected = Path(sys.executable).absolute().parent
         if Path(entry).absolute().parent != expected:
             raise SuiteError(f"vllm CLI {entry} does not belong to {expected}")
+        # Copying a venv preserves the old interpreter in console scripts.
+        # Compare bin directories before following the python symlink. Two
+        # environments often share the same underlying executable.
+        if Path(entry).is_file():
+            with open(entry, "rb") as script:
+                first = script.readline(4096)
+            if first.startswith(b"#!") and first[2:].strip():
+                interpreter = Path(os.fsdecode(first[2:].strip().split(maxsplit=1)[0]))
+                if (interpreter.is_absolute() and interpreter.name.startswith("python")
+                        and interpreter.parent != expected):
+                    raise SuiteError(f"vllm CLI interpreter {interpreter} is outside {expected}")
         # A correct console script can still import a system copy from
         # PYTHONPATH. Only enforce a location when a local wheel is present,
         # since editable builds legitimately load from a source checkout.
@@ -375,6 +389,28 @@ def exercise_graphs(base, name):
     return outputs
 
 
+def exercise_sampling(base, name):
+    """Vary batch width after KV warmup and require every completion to finish."""
+    evidence = []
+    for turn, count in enumerate((8, 7, 6, 1, 8)):
+        prompts = [f"Round {turn}, row {i}. Count from 1 to 100:" for i in range(count)]
+        response = http_json(base, "/v1/completions", {
+            "model": name, "prompt": prompts, "temperature": 0.6, "seed": 0,
+            "top_k": 20, "top_p": 0.95, "ignore_eos": True, "max_tokens": 32,
+        })
+        choices = response.get("choices") or []
+        tokens = (response.get("usage") or {}).get("completion_tokens")
+        if (len(choices) != count or tokens != 32 * count
+                or any(not isinstance(c, dict) or type(c.get("index")) is not int
+                       or c.get("finish_reason") != "length"
+                       or not isinstance(c.get("text"), str) or not c["text"].strip()
+                       for c in choices)
+                or {c["index"] for c in choices} != set(range(count))):
+            raise SuiteError(f"incomplete sampling response for {count} prompts")
+        evidence.append({"prompts": count, "completion_tokens": tokens})
+    return evidence
+
+
 def wait_graph_metrics(log_file, process, timeout=30):
     deadline = time.monotonic() + timeout
     while True:
@@ -385,10 +421,16 @@ def wait_graph_metrics(log_file, process, timeout=30):
         time.sleep(1)
 
 
+def _paired_gates(first, second):
+    left, right = first["gates"], second["gates"]
+    return {key: "PASS" if left.get(key) == right.get(key) == "PASS" else "FAIL"
+            for key in (*GATES, "MTP", "sampling")
+            if key in GATES or key in left or key in right}
+
+
 def compare_graphs(eager, default):
     """Check graph coverage and deterministic probe parity for the same model."""
-    gates = {g: "PASS" if eager["gates"][g] == default["gates"][g] == "PASS" else "FAIL"
-             for g in GATES}
+    gates = _paired_gates(eager, default)
     same_config = bool(eager.get("model_config_sha256")) and (
         eager["model_config_sha256"] == default.get("model_config_sha256"))
     probes = eager.get("graph_probes")
@@ -525,6 +567,10 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                     result["gates"][gate] = "PASS" if judge(response) else "FAIL"
                 except (OSError, ValueError, TypeError) as exc:
                     result.setdefault("errors", {})[gate] = str(exc)
+            if case.get("verify_sampling"):
+                result["gates"]["sampling"] = "FAIL"
+                result["sampling"] = exercise_sampling(base, name)
+                result["gates"]["sampling"] = "PASS"
             if case.get("mtp"):
                 result["gates"]["MTP"] = "FAIL"
                 result["speculation"] = check_mtp(case, server, output, base)
@@ -611,7 +657,8 @@ def load_models(path):
             requested = model.get("dtype", "auto")
             if requested != "auto" and expected != ("float16" if requested == "half" else requested):
                 raise SuiteError(f"conflicting model dtypes: {mid}")
-        for flag in ("eager", "rust", "extensible_kv", "numa_bind", "awq", "trust_remote_code"):
+        for flag in ("eager", "rust", "extensible_kv", "numa_bind", "awq", "trust_remote_code",
+                     "verify_sampling"):
             if flag in model and type(model[flag]) is not bool:
                 raise SuiteError(f"invalid {flag} flag: {mid}")
         for key, choices in (
@@ -636,8 +683,7 @@ def load_models(path):
 
 def compare_frontends(first, second):
     """Both servers must pass. Report free-text differences separately."""
-    gates = {name: "PASS" if first["gates"][name] == second["gates"][name] == "PASS"
-             else "FAIL" for name in GATES}
+    gates = _paired_gates(first, second)
     same_config = (first.get("model_config_sha256") is not None and
                    first["model_config_sha256"] == second.get("model_config_sha256"))
     observed = [r.get("runtime", {}).get("frontend") for r in (first, second)]

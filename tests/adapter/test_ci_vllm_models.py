@@ -147,6 +147,11 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                                    for g in suite.GATES[1:]})
         first, second = result("python"), result("rust")
         self.assertEqual(suite.compare_frontends(first, second)["verdict"], "PASS")
+        for gate in ("sampling", "MTP"):
+            first["gates"][gate] = "PASS"
+            self.assertEqual(suite.compare_frontends(first, second)["verdict"], "FAIL")
+            second["gates"][gate] = "PASS"
+            self.assertEqual(suite.compare_frontends(first, second)["gates"][gate], "PASS")
         for bad in (dict(second, runtime={}), first, dict(second, responses={}),
                     dict(second, model_config_sha256="other"), dict(second, verdict="FAIL")):
             self.assertEqual(suite.compare_frontends(first, bad)["verdict"], "FAIL")
@@ -261,6 +266,20 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 lookup.return_value.origin = str(init)
                 self.assertEqual(suite.serve_entrypoint(), binary)
 
+    def test_copied_console_script_keeps_stale_interpreter(self):
+        with tempfile.TemporaryDirectory() as prefix, patch.object(sys, "prefix", prefix):
+            cli = Path(prefix) / "bin/vllm"
+            cli.parent.mkdir()
+            python = cli.with_name("python")
+            with patch.object(sys, "executable", str(python)), \
+                    patch.object(suite.shutil, "which", return_value=str(cli)), \
+                    patch("sysconfig.get_path", return_value=prefix):
+                cli.write_text(f"#!{prefix}/old/bin/python3.12\n")
+                with self.assertRaisesRegex(suite.SuiteError, "interpreter"):
+                    suite.serve_entrypoint()
+                cli.write_text(f"#!{python}\n")
+                self.assertEqual(suite.serve_entrypoint(), str(cli))
+
     def test_cli_must_belong_to_current_venv(self):
         with patch.object(sys, "prefix", "/env/new"), patch.object(sys, "base_prefix", "/base"), \
                 patch.object(sys, "executable", "/env/new/bin/python"):
@@ -369,6 +388,48 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                         line + "\n" + line.replace(kv, "auto")):
                 with self.subTest(log=bad), self.assertRaises(suite.SuiteError):
                     suite.runtime_evidence(case, bad, {})
+
+    def test_sampling_probe_uses_default_concurrency_and_validates_every_row(self):
+        nightly = {c["id"]: c for c in suite.load_models(suite.DEFAULT_MANIFEST)}
+        self.assertTrue(nightly["q25-05b"]["verify_sampling"])
+        case = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_autofit_v036.json"))[1]
+        self.assertTrue(case["verify_sampling"])
+        cmd = suite.server_argv(case, "model", 8888, "q")
+        self.assertNotIn("--max-num-seqs", cmd)
+        self.assertNotIn("--enforce-eager", cmd)
+        self.assertIn("--enable-extensible-kv-cache", cmd)
+        calls = []
+
+        def complete(base, path, body):
+            self.assertEqual(path, "/v1/completions")
+            self.assertEqual((body["top_k"], body["top_p"], body["seed"]), (20, 0.95, 0))
+            count = len(body["prompt"])
+            calls.append(count)
+            return {"choices": [{"index": i, "finish_reason": "length", "text": "ok"}
+                                for i in reversed(range(count))],
+                    "usage": {"completion_tokens": count * body["max_tokens"]}}
+
+        with patch.object(suite, "http_json", side_effect=complete):
+            evidence = suite.exercise_sampling("base", "q")
+        self.assertEqual(calls, [8, 7, 6, 1, 8])
+        self.assertEqual([row["prompts"] for row in evidence], calls)
+        for fault in ("missing", "duplicate", "short", "empty"):
+            def broken(*args):
+                response = complete(*args)
+                row = response["choices"][-1]
+                if fault == "missing":
+                    response["choices"].pop()
+                elif fault == "duplicate":
+                    row["index"] = 1
+                elif fault == "short":
+                    response["usage"]["completion_tokens"] -= 1
+                else:
+                    row["text"] = ""
+                return response
+
+            with self.subTest(fault=fault), patch.object(suite, "http_json", side_effect=broken):
+                with self.assertRaises(suite.SuiteError):
+                    suite.exercise_sampling("base", "q")
 
     def test_auto_fit_uses_final_served_length(self):
         case = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_autofit_v036.json"))[0]

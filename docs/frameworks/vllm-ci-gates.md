@@ -328,6 +328,23 @@ python -m tools.vllm_model_suite q3-extensible-numa --manifest tests/manifests/v
 python -m tools.vllm_model_suite q25-awq --manifest tests/manifests/vllm_hcu_v036.json --model-root /llm-models --out results/awq
 ```
 
+### 默认并发下的多行采样
+
+在 L2 的 `q25-05b` 和可扩展 KV 的 `q3-8b-auto-extensible` 用例中，
+`verify_sampling` 保留 Core 默认并发。按 8、7、6、1、8 条提示分批发送请求，
+设置温度 0.6、top-k 20、top-p 0.95 和 seed 0。每条请求生成 32 个 token，
+核对返回索引、每条文本、停止原因和整批 token 数。缺失或重复的行均判失败。
+响应中的提示数只能证明 API 批量请求，实际图调度宽度须另查图运行记录。
+
+```bash
+python -m tools.vllm_model_suite q25-05b --out results/sampling
+python -m tools.vllm_model_suite q3-8b-auto-extensible --manifest tests/manifests/vllm_autofit_v036.json --model-root /models --out results/autofit
+```
+
+如从其他虚拟环境复制了 CLI，请先检查 `head -n 1 "$(command -v vllm)"`。
+指向旧环境的 Python 启动脚本会在加载权重前报错。在当前环境用配套 wheel
+重新安装 CLI 后，重跑受影响的用例。
+
 ### 同一模型对照 Python 和 Rust 前端
 
 在 `models` 工作流调用时传入 `compare-frontends: true`，或在本地按顺序执行下列命令。需使用包含官方 Rust 前端的 HCU wheel。

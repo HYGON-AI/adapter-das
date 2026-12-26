@@ -48,10 +48,11 @@ def localize_kv_cache_config(config, cache_config):
 
 
 def configure_extensible_allocator(worker):
-    """Keep the native allocator on gfx938/DTK 26.10 for vLLM 0.36 VMM KV.
+    """Keep the native allocator on gfx936/gfx938 with DTK 26.10 and VMM KV.
 
     After sizing the cache Core caps the torch pool. Switching to a separate
     expandable pool under this cap strands the free blocks from graph capture.
+    On gfx936 the transition also breaks batched HIP radix sort during sampling.
     Use Core's explicit-setting guard in the worker, preserving user choices.
     """
     if not getattr(worker.cache_config, "enable_extensible_kv_cache", False):
@@ -63,7 +64,7 @@ def configure_extensible_allocator(worker):
     from vllm.device_allocator import alloc_conf
 
     props = torch.cuda.get_device_properties(worker.device)
-    if getattr(props, "gcnArchName", "").split(":")[0] != "gfx938":
+    if getattr(props, "gcnArchName", "").split(":")[0] not in {"gfx936", "gfx938"}:
         return
     try:
         version = Path("/opt/dtk/.info/version-dev").read_text().strip()

@@ -205,6 +205,8 @@ def test_tool_finish_matches_official_choice(monkeypatch, capsys, mode, finish, 
     def reply(request, timeout):
         expected = dict(type="function", function=dict(name="lookup_order")) if mode == "named" else mode
         payload = json.loads(request.data)
+        assert request.full_url == "http://127.0.0.1:8000/v1/chat/completions"
+        assert "cache_salt" not in payload
         assert payload["tool_choice"] == expected
         if single:
             assert payload["parallel_tool_calls"] is False
@@ -225,6 +227,71 @@ def test_tool_finish_matches_official_choice(monkeypatch, capsys, mode, finish, 
         with pytest.raises(SystemExit):
             probe.main()
         assert not json.loads(capsys.readouterr().out)["tool_ok"]
+
+
+@pytest.mark.parametrize("host,authority", [
+    ("prefill-1.example", "prefill-1.example"), ("192.0.2.10", "192.0.2.10"),
+    ("::1", "[::1]"), ("[2001:db8::1]", "[2001:db8::1]"),
+])
+def test_tool_remote_host_and_cold_cache(monkeypatch, capsys, host, authority):
+    import io
+    import sys
+    from tools import vllm_tool_probe as probe
+
+    call = dict(type="function", function=dict(name="lookup_order", arguments='{"order_id":4731}'))
+    message = dict(tool_calls=[call], reasoning="private reasoning")
+
+    def reply(request, timeout):
+        assert request.full_url == f"http://{authority}:8000/v1/chat/completions"
+        payload = json.loads(request.data)
+        assert payload["cache_salt"] == "cold-run-01"
+        assert "host" not in payload
+        return io.BytesIO(json.dumps(dict(choices=[
+            dict(message=message, finish_reason="tool_calls")])).encode())
+
+    monkeypatch.setattr(probe.urllib.request, "urlopen", reply)
+    monkeypatch.setattr(sys, "argv", ["probe", "8000", "model", "--host", host,
+                                      "--cache-salt", "cold-run-01"])
+    probe.main()
+    output = capsys.readouterr().out
+    assert json.loads(output)["tool_ok"]
+    assert "private reasoning" not in output and "cold-run-01" not in output
+    message["tool_calls"] = []
+    with pytest.raises(SystemExit) as exc:
+        probe.main()
+    output = capsys.readouterr().out
+    assert exc.value.code == 1 and not json.loads(output)["tool_ok"]
+    assert "private reasoning" not in output
+
+
+@pytest.mark.parametrize("option,value", [
+    ("--cache-salt", ""), ("--host", ""), ("--host", " "), ("--host", "p:8000"),
+    ("--host", "http://p"), ("--host", "user@p"), ("--host", "p/path"),
+    ("--host", "p?query"), ("--host", "p#fragment"), ("--host", "p\\path"),
+    ("--host", "p\nother"), ("--host", "[::1]@other"), ("--host", "::1%zone/path"),
+])
+def test_tool_rejects_invalid_host_or_empty_salt_before_request(monkeypatch, capsys, option, value):
+    import sys
+    from tools import vllm_tool_probe as probe
+
+    monkeypatch.setattr(probe.urllib.request, "urlopen", lambda *a, **kw: pytest.fail("network"))
+    monkeypatch.setattr(sys, "argv", ["probe", "8000", "model", option, value])
+    with pytest.raises(SystemExit) as exc:
+        probe.main()
+    assert exc.value.code == 2 and option in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("body", [b"", b"null", b"{}", b'{"choices":[]}'])
+def test_tool_rejects_empty_response_even_without_thinking(monkeypatch, body):
+    import io
+    import sys
+    from tools import vllm_tool_probe as probe
+
+    monkeypatch.setattr(probe.urllib.request, "urlopen", lambda *a, **kw: io.BytesIO(body))
+    monkeypatch.setattr(sys, "argv", ["probe", "8000", "model", "--without-thinking"])
+    with pytest.raises(SystemExit) as exc:
+        probe.main()
+    assert exc.value.code
 
 
 @pytest.mark.parametrize('options,expected', [

@@ -33,6 +33,13 @@ python -m tools.vllm_tool_probe 8000 /model/GLM-4-32B-0414 --without-thinking --
 python -m tools.vllm_tool_probe 8000 /model/GLM-4-32B-0414 --without-thinking
 ```
 
+直连远端预填充服务时，将示例中的 `192.0.2.10` 换成 P 端的主机名或 IP，端口仍单独传入。
+冷缓存对照每次使用新的 `--cache-salt`。省略这两个选项时，探针连接 `127.0.0.1` 且请求中不包含 `cache_salt`。
+
+```bash
+python -m tools.vllm_tool_probe 8000 /model/GLM-4-32B-0414 --without-thinking --host 192.0.2.10 --cache-salt "$(cat /proc/sys/kernel/random/uuid)"
+```
+
 ## L1 设备用例
 
 单卡 BW1100 车道从 `cpu_contracts.json` 的 `gpu` 分类自动选取

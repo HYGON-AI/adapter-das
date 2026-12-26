@@ -15,6 +15,12 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 页，仍传输 416 token。混合注意力的发送字节降幅不能由 token 数直接推算。
 固定每题传输数只适用于无缓存命中且分片组数稳定的独立评测窗口。
 
+工具调用分开验收冷缓存、复用前缀、auto、required 和具名选择。探针用
+`--host` 直连 P，用每条请求独立的 `--cache-salt` 排除缓存命中。
+先按模型的采样设置运行，再保留贪心对照。MiniMax M2.5 用
+`--temperature 1 --top-p 0.95 --top-k 40`。即使参数正确，正文出现 JSON
+也不能代替结构化 tool_calls。记录调用是否成功，不保存模型思考文本。
+
 模型 L2 遇到强制思考的模板，先检查模型模板与前端日志。用清单的
 `reasoning_parser` 选择官方解析器，在 Python 和 Rust 核对独立的思考字段，
 只对最终答案做严格判定。GLM-5.3-Flash 使用 `glm47`。不要用字符串截断、

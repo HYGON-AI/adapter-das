@@ -70,6 +70,38 @@ def test_truncated_exact_cycle(tmp_path, field, period):
     assert sample not in json.dumps(report)
 
 
+def test_structured_evidence_is_independent_of_token_accounting(tmp_path):
+    make_run(tmp_path, "thinking")
+    path = next(tmp_path.glob("predictions/*/*.jsonl"))
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    for row in rows:
+        parts = [dict(type="reasoning", reasoning="private"), dict(type="text", text="answer")]
+        row["model_output"]["choices"][0]["message"] = {"content": parts}
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    result = inspect_run(tmp_path, "/models/model", require_reasoning_content=True)
+    assert all(r["reasoning_chars"] == 7 and r["reasoning_tokens"] == 0 for r in result["results"])
+    assert "private" not in json.dumps(result)
+    with pytest.raises(ValueError, match="missing reasoning evidence"):
+        inspect_run(tmp_path, "/models/model", require_reasoning_content=True, require_thinking=True)
+
+
+@pytest.mark.parametrize("content", [
+    "ordinary text", [], [dict(type="text", reasoning="other")],
+    [dict(type="reasoning", reasoning="  ")], [dict(type="reasoning", reasoning=1)],
+    [dict(type="reasoning", reasoning="hidden", redacted=True)],
+])
+def test_reject_unusable_reasoning_content_even_with_tokens(tmp_path, content):
+    make_run(tmp_path)
+    path = next(tmp_path.glob("predictions/*/*.jsonl"))
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    for i, row in enumerate(rows):
+        valid = [dict(type="reasoning", reasoning="private")]
+        row["model_output"]["choices"][0]["message"] = {"content": valid if i != 31 else content}
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    with pytest.raises(ValueError, match="HumanEval/31"):
+        inspect_run(tmp_path, "/models/model", require_reasoning_content=True)
+
+
 def test_generation_settings(tmp_path):
     make_run(tmp_path)
     directory = tmp_path / "configs"

@@ -135,6 +135,14 @@ python3 -m tools.vllm_evalscope_isolated "$CONTAINER" /tmp/he036/env --model /mo
 /tmp/he036/env/bin/python -m tools.vllm_evalscope /tmp/he036/qwen3 --model /models/Qwen3-8B --require-thinking --minimum-passed 32 --expected-generation '{"max_tokens":32768,"temperature":0.6,"top_p":0.95,"top_k":20,"presence_penalty":1.5,"seed":0,"timeout":1800,"retries":0}' > /tmp/he036/qwen3-summary.json
 ```
 
+当 Step-5 等模型的聊天模板已包含思考起始标记时，上游解析器可能返回思考段却把思考 token 记成零。使用相同报告分别核对内容与计量。前者要求每题含非空、未遮蔽的结构化思考段，只保存字符数。后者仍要求服务端记录正数，不能用字符数替代。两个参数一起指定时必须同时满足两项要求。
+
+```bash
+python -m tools.vllm_evalscope "$RUN" --model "$MODEL" --require-reasoning-content
+python -m tools.vllm_evalscope "$RUN" --model "$MODEL" --require-thinking
+```
+
+
 对于独占且每题一次生产端传输的 Mooncake P/D 评测，先完成直接与代理工具对照，再对
 两端的 /metrics 各取一次快照。32 题结束后立即再次采集。检查命令追加
 `--mooncake-metrics P.before P.after D.before D.after --draft-width 3`。参数顺序为

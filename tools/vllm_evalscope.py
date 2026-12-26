@@ -34,6 +34,21 @@ def _index(rows, field):
     return found
 
 
+def _reasoning_chars(choice):
+    """Count structured, unredacted content separately from server token usage."""
+    message = choice.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, list):
+        return 0
+    return sum(
+        len(part["reasoning"])
+        for part in content
+        if isinstance(part, dict) and part.get("type") == "reasoning"
+        and not part.get("redacted") and isinstance(part.get("reasoning"), str)
+        and part["reasoning"].strip()
+    )
+
+
 def _repeated_tail(choice):
     """Report a short exact cycle in the last 2048 chars, without retaining text."""
     content = choice.get("message", {}).get("content")
@@ -75,7 +90,8 @@ def _generation(root, expected):
     return actual
 
 
-def inspect_run(root, model, *, require_thinking=False, expected_generation=None):
+def inspect_run(root, model, *, require_thinking=False, require_reasoning_content=False,
+                expected_generation=None):
     report = _one(root, "reports/*/humaneval.json")
     summary = json.loads(report.read_text(encoding="utf-8"))
     if (summary["dataset_name"] != "humaneval" or summary["num"] != 32
@@ -99,7 +115,9 @@ def inspect_run(root, model, *, require_thinking=False, expected_generation=None
                 or score["status"] != "success" or type(score["value"]["acc"]) is not bool):
             raise ValueError(f"Invalid inference or scoring evidence for {task}")
         usage = output["usage"]
-        reasoning = usage.get("reasoning_tokens") or 0
+        reasoning = usage.get("reasoning_tokens")
+        if reasoning is None:
+            reasoning = 0
         length = usage["output_tokens"]
         reason = output["choices"][0]["stop_reason"]
         if (type(length) is not int or length < 1 or type(reasoning) is not int
@@ -108,6 +126,11 @@ def inspect_run(root, model, *, require_thinking=False, expected_generation=None
             raise ValueError(f"Invalid generation or missing reasoning evidence for {task}")
         items.append(dict(task_id=task, passed=score["value"]["acc"], stop=reason,
                           output_tokens=length, reasoning_tokens=reasoning))
+        if require_reasoning_content:
+            chars = _reasoning_chars(output["choices"][0])
+            if not chars:
+                raise ValueError(f"Missing structured reasoning content for {task}")
+            items[-1]["reasoning_chars"] = chars
     passed = sum(x["passed"] for x in items)
     metrics = [m for m in summary["metrics"] if m["identity"] == {
         "name": "accuracy", "aggregation": "pass_at_k", "dimensions": {"k": 1},
@@ -143,7 +166,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
     parser.add_argument("--model", required=True)
-    parser.add_argument("--require-thinking", action="store_true")
+    parser.add_argument("--require-thinking", action="store_true",
+                        help="require positive server-reported reasoning token counts")
+    parser.add_argument("--require-reasoning-content", action="store_true",
+                        help="require structured nonempty reasoning content on every task")
     parser.add_argument("--minimum-passed", type=int, choices=range(33))
     parser.add_argument("--expected-generation", type=json.loads,
                         help="JSON subset to check against EvalScope task_config.yaml")
@@ -156,6 +182,7 @@ def main():
     if args.draft_width is not None and (not args.mooncake_metrics or args.draft_width < 1):
         parser.error("--draft-width requires positive width and --mooncake-metrics")
     result = inspect_run(args.run, args.model, require_thinking=args.require_thinking,
+                         require_reasoning_content=args.require_reasoning_content,
                          expected_generation=args.expected_generation)
     if args.mooncake_metrics:
         result["mooncake"] = inspect_mooncake(args.mooncake_metrics, draft_width=args.draft_width)

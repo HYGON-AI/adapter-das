@@ -381,8 +381,12 @@ def test_fork_adopts_healthy_binding_but_preserves_failure(setup, monkeypatch, f
 
 
 def test_fresh_interpreter_has_stock_policy_and_no_host_import():
+    from packaging import version
+
+    # -S ignores .pth files. The actual dependency may live in a vendor
+    # directory rather than a path named site-packages.
     root = str(Path(__file__).resolve().parents[2])
-    paths = [root] + [p for p in sys.path if p.endswith(('site-packages', 'dist-packages'))]
+    paths = [root, str(Path(version.__file__).resolve().parents[1])]
     code = f'''import sys
 sys.path[:0] = {paths!r}
 from hcu_adapter.bridges import vllm_flashmla_decode as b

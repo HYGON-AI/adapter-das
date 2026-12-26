@@ -12,6 +12,9 @@ HumanEval 优先用 EvalScope，按模型官方配置开启思考、推理解析
 及被截断的题号。单独的无思考探针不能替代正式精度。使用独立目录保存每次运行，
 容器隔离执行生成的代码，核对 0–31 题、pass@1 与完整输出。对 1.16.0 报告执行
 `python -m tools.vllm_evalscope "$RUN" --model "$MODEL" --require-thinking`。
+对模板已经写入思考起始标记的模型，例如 Step-5，独立执行
+`--require-reasoning-content`，逐题检查结构化思考段。保留原始 token 数，若为零，
+报告内容验收和计量失败两种结果。两个参数同时传入时两项都必须通过。
 可加 `--expected-generation '{"temperature":0.6,"seed":0}'` 检查真实任务采样配置，
 按模型修改参数。只核对 generation_config 内的种子。截断时检查 repeated_tail，
 它标记末尾 2048 个字符内周期不超过 32 的连续重复，不记录推理内容。

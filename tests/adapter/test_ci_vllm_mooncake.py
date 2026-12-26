@@ -49,3 +49,24 @@ def test_fail_closed(counters, field):
     with pytest.raises(ValueError):
         probe.validate(before, after, "41" if field == "both" else "42",
                        "41" if field in ("answer", "both") else "42", "42")
+
+
+def test_cross_node_endpoints():
+    from types import SimpleNamespace
+
+    args = SimpleNamespace(prefill=8000, decode=8000, proxy=8001, reference=8002,
+                           prefill_host="192.0.2.10", decode_host="192.0.2.31",
+                           proxy_host="127.0.0.1", reference_host="::1")
+    assert probe.endpoints(args)["reference"] == "http://[::1]:8002"
+    args.prefill_host = args.decode_host
+    with pytest.raises(ValueError, match="distinct"):
+        probe.endpoints(args)
+
+
+def test_hca_direction_and_units(monkeypatch):
+    counters = {"port_xmit_data": "13", "port_rcv_data": "21"}
+    monkeypatch.setattr(probe.Path, "read_text", lambda path: counters[path.name])
+    assert probe.rdma_bytes("mlx5_1", "decode", 1) == 84
+    assert probe.rdma_bytes("mlx5_6", "prefill", 1) == 52
+    with pytest.raises(ValueError):
+        probe.rdma_bytes("../other", "decode", 1)

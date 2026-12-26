@@ -758,3 +758,9 @@ modify vLLM's shared installation.
 - Validate the four Core cache schemas and HIP dispatch before enabling HiSparse. Never load the legacy fragment into a Core 0.36 process, including when the Core wheel is incomplete.
 - For QSA, ask Core to check the shared memory requirement before graph capture. Exercise a small Core case and the 10752-slot, 4 × 2051 union on a 64 KiB HCU. Only the latter needs the HCU global hash resolver in its own namespace. Keep Core gather and test changing resident and host rows on replay.
 - Run the CPU provider tests and build both native fragments. Check installed wheels in fresh processes, including the disabled-op path. A valid schema alone cannot certify numerical results or device launch capacity.
+
+### Cross-node Mooncake evidence
+
+- Check the active HCA, link layer, source route and GID on each host before serving. Test RDMA read and write in both directions inside the intended containers. A RoCEv2 port uses Ethernet even when verbs reports transport IB.
+- For P/D, use one fresh request, a standalone reference and isolated P/D counters. Require an exact answer match, completed KV transfers, external tokens and no failed or expired requests. Correlate the local HCA counter with the Engine's protocol and device logs. A busy shared port alone does not identify the transfer.
+- Compare HumanEval at the same concurrency and cache state. Report both results and failing task IDs. Keep device tests and model acceptance separate.

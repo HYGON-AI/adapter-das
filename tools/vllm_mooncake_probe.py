@@ -2,8 +2,11 @@
 """Check one isolated vLLM Mooncake P/D pair against a standalone server."""
 
 import argparse
+import ipaddress
 import json
 import math
+from pathlib import Path
+import re
 import secrets
 import time
 import urllib.request
@@ -62,16 +65,43 @@ def request(url, data=None):
         return response.read().decode()
 
 
+def endpoints(args):
+    urls = {}
+    for name in ("prefill", "decode", "proxy", "reference"):
+        host = ipaddress.ip_address(getattr(args, name + "_host"))
+        port = getattr(args, name)
+        if not 1 <= port <= 65535:
+            raise ValueError("invalid service port")
+        address = f"[{host}]" if host.version == 6 else str(host)
+        urls[name] = f"http://{address}:{port}"
+    if len(set(urls.values())) != len(urls):
+        raise ValueError("use distinct service endpoints")
+    return urls
+
+
+def rdma_bytes(device, side, port):
+    """Local HCA counters are in units of four octets, including other traffic."""
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", device) or port < 1:
+        raise ValueError("invalid local RDMA device or port")
+    counter = "port_rcv_data" if side == "decode" else "port_xmit_data"
+    path = Path("/sys/class/infiniband", device, "ports", str(port), "counters", counter)
+    return 4 * int(path.read_text())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
     for name in ("prefill", "decode", "proxy", "reference"):
         parser.add_argument("--" + name, type=int, required=True)
+        parser.add_argument("--" + name + "-host", default="127.0.0.1")
+    parser.add_argument("--rdma-device", help="local HCA, e.g. mlx5_1")
+    parser.add_argument("--rdma-port", type=int, default=1)
+    parser.add_argument("--rdma-side", choices=["prefill", "decode"], default="decode")
     args = parser.parse_args()
-    ports = {name: value for name, value in vars(args).items() if name != "model"}
-    if len(set(ports.values())) != 4:
-        parser.error("use four distinct ports on localhost")
-    urls = {name: f"http://127.0.0.1:{port}" for name, port in ports.items()}
+    try:
+        urls = endpoints(args)
+    except ValueError as exc:
+        parser.error(str(exc))
     expected = str(10000 + secrets.randbelow(90000))
     prompt = (f"The receipt number is {expected}. " +
               "This line contains no numbers. " * 150 +
@@ -93,11 +123,21 @@ def main():
 
     reference = chat("reference")
     before = snapshot()
+    if args.rdma_device:
+        start = rdma_bytes(args.rdma_device, args.rdma_side, args.rdma_port)
     answer = chat("proxy")
     # Worker statistics can lag the HTTP response by a logging interval.
     for attempt in range(31):
         try:
             deltas = validate(before, snapshot(), reference, answer, expected)
+            if args.rdma_device:
+                end = rdma_bytes(args.rdma_device, args.rdma_side, args.rdma_port)
+                if end < start:
+                    raise ValueError("RDMA counter reset")
+                if end - start < max(side[BYTES] for side in deltas.values()):
+                    raise ValueError("no matching local RDMA traffic")
+                deltas["rdma"] = dict(device=args.rdma_device, port=args.rdma_port,
+                                      side=args.rdma_side, counter_bytes=end - start)
         except ValueError as error:
             if attempt == 30 or not str(error).startswith("no "):
                 raise

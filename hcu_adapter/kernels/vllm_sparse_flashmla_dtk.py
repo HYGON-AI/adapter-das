@@ -241,6 +241,9 @@ def build_backend(vendor):
     class HcuSparseFlashMLAMetadataBuilder(NativeBuilder):
         def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
             super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+            # v0.36 determines HiSparse from the attention config. The HCU
+            # PCP workspace also uses this flag to exclude host-backed layers.
+            self.use_hisparse = vllm_config.attention_config.hisparse_config is not None
             self.supports_draft_decode_metadata_update = (
                 self.pcp_world_size == self.dcp_world_size == 1
                 and not self.use_hisparse

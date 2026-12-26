@@ -389,3 +389,26 @@ def test_glm5next_gfx938_pd(monkeypatch, role, pcp, dp):
     pc.data_parallel_size = 4
     with pytest.raises(ValueError, match="gfx938.*P/D"):
         impl(head_size=512, kv_cache_dtype="fp8_ds_mla")
+
+
+@pytest.mark.parametrize("hisparse", [None, object()])
+@pytest.mark.parametrize("pcp,dcp,dtype", [(1, 1, "fp8_ds_mla"), (2, 1, "fp8_ds_mla"),
+                                           (1, 2, "fp8_ds_mla"), (1, 1, "auto")])
+def test_builder_draft_update_uses_attention_config(monkeypatch, hisparse, pcp, dcp, dtype):
+    from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseMetadataBuilder
+
+    def init(self, spec, names, config, device):
+        self.pcp_world_size = pcp
+        self.dcp_world_size = dcp
+
+    monkeypatch.setattr(FlashMLASparseMetadataBuilder, "__init__", init)
+    vendor = SimpleNamespace(flash_mla_sparse_fwd=vendor_sparse,
+                             flash_mla_with_kvcache=lambda **kw: None,
+                             get_mla_metadata=lambda *a, **kw: None)
+    builder = kernel.build_backend(vendor).get_builder_cls()
+    cfg = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=hisparse),
+                          cache_config=SimpleNamespace(cache_dtype=dtype))
+    metadata = builder(None, ["layer"], cfg, "cpu")
+    assert metadata.use_hisparse is (hisparse is not None)
+    expected = hisparse is None and pcp == dcp == 1 and dtype == "fp8_ds_mla"
+    assert metadata.supports_draft_decode_metadata_update is expected

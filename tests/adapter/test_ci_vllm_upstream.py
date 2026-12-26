@@ -73,6 +73,23 @@ class UpstreamGateTests(unittest.TestCase):
             self.assertEqual(gate.expose_model_configs(root / "tp2", root, preload=True), {})
             self.assertEqual(gate.expose_model_configs(root / "empty", None), {})
 
+    def test_split_mounts_do_not_mix_checkpoint_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first, second = root / "models", root / "fixtures"
+            opt, qwen = "facebook/opt-125m", "Qwen/Qwen3.5-0.8B"
+            name = Path(qwen).name
+            for model in (first / name / name, second / opt, second / qwen):
+                model.mkdir(parents=True)
+                (model / "config.json").write_text("{}")
+            (second / qwen / "other.safetensors").touch()
+            view = root / "view"
+            self.assertEqual(gate.expose_model_configs(view, [first, second]), {
+                opt: f"root[1]/{opt}", qwen: f"root[0]/{name}/{name}",
+            })
+            self.assertEqual((view / opt / "config.json").resolve(), second / opt / "config.json")
+            self.assertFalse((view / qwen / "other.safetensors").exists())
+
     def test_tp2_daemon_failures_run_in_a_separate_lane(self):
         path = gate.DEFAULT_MANIFEST.with_name("vllm_l15_preload_tp2_v036.json")
         data = gate.validate_manifest(json.loads(path.read_text()))

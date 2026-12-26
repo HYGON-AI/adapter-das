@@ -178,6 +178,7 @@ def expose_model_configs(view, root, *, preload=False):
     """Allow Core to check local shards referenced by its model indexes."""
     if root is None:
         return {}
+    roots = root if isinstance(root, (tuple, list)) else [root]
     layouts = {}
     paths = ("facebook/opt-125m",) if preload else (
         "facebook/opt-125m", "Qwen/Qwen3-0.6B", "Qwen/Qwen3.5-0.8B",
@@ -186,11 +187,15 @@ def expose_model_configs(view, root, *, preload=False):
         # Prefer an exact Hub layout. Some HCU model mounts drop the
         # namespace and some have an extra directory named like the model.
         name = Path(relative).name
-        choices = (root / relative, root / relative / name, root / name, root / name / name)
-        src = next((p for p in choices if (p / "config.json").is_file()), None)
-        if src is None:
+        choices = (relative, f"{relative}/{name}", name, f"{name}/{name}")
+        match = next(((i, path) for i, base in enumerate(roots) for path in choices
+                      if (base / path / "config.json").is_file()), None)
+        if match is None:
             continue
-        layouts[relative] = src.relative_to(root).as_posix()
+        index, layout = match
+        # A checkpoint and its shards must always come from the same mount.
+        src = roots[index] / layout
+        layouts[relative] = layout if len(roots) == 1 else f"root[{index}]/{layout}"
         dest = view / relative
         dest.mkdir(parents=True)
         for path in src.iterdir():
@@ -261,7 +266,8 @@ def run(data, upstream, output, *, collect_only=False, model_root=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
-    parser.add_argument("--model-root", type=Path, help="local root containing Hub-style or model-name directories")
+    parser.add_argument("--model-root", type=Path, action="append",
+                        help="local model mount, repeat in priority order for split fixtures")
     parser.add_argument("--up-tree", type=Path, required=True)
     parser.add_argument("--out", type=Path, default=Path("results/vllm-l15"))
     parser.add_argument("--collect-only", action="store_true")

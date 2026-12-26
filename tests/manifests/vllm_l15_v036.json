@@ -21,6 +21,7 @@
     "tests/v1/worker/test_extensible_kv_cache.py": "1b760d7acbddb830893aaa81e6d7f94009b6ab8d28d3921c02915a18260e7b0c",
     "tests/v1/spec_decode/test_synthetic_rejection_sampler_utils.py": "521a7c071eeb3cd4acc5a4d9ec1777f53f0f0fcaa47b7adc7fffb96919e05e53",
     "tests/v1/kv_connector/unit/test_decode_bench_connector.py": "68722e6a6a29a5d50361b61e0668c8596781bd994fd25e274c33c981730be533",
+    "tests/v1/kv_connector/unit/utils.py": "6277fb0e439ed0fa0bc9ffa58524950afa951a8d6ae1eb7b8bdc33483f064f67",
     "tests/v1/kv_connector/unit/offloading_connector/utils.py": "bdcb6621f2c1af17679e8ed7186ac086b4cbafb23ce197a6460c288637ce177d",
     "tests/models/step5/test_amd_csa_indexer_scores.py": "d9f5d61636b66330bd8b8a873cd9aaf1b35529fbc30645bf5a3551d1358192ab",
     "tests/models/step5/test_amd_csa_metadata.py": "01dba25eb096f5f391e389bfafde0857b3de5419bcd9b1261716830bcfa24546",

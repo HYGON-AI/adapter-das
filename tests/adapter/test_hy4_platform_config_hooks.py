@@ -91,3 +91,22 @@ def test_graph_default_for_sharded_mla_verification(monkeypatch, dcp, method, ba
                 compilation_config=NS(cudagraph_mode=mode))
     bridge._configure_036_defaults(config)
     assert config.compilation_config.cudagraph_mode == expected
+
+
+@pytest.mark.parametrize("dcp,pcp,method,asynchronous,full,chosen", [
+    (2, 1, "mtp", True, False, True),
+    (1, 1, "mtp", True, False, False),
+    (2, 2, "mtp", True, False, False),
+    (2, 1, "eagle", True, False, False),
+    (2, 1, "mtp", False, False, False),
+    (2, 1, "mtp", True, True, False),
+])
+def test_async_dcp_verification_scope(dcp, pcp, method, asynchronous, full, chosen):
+    cfg = NS(
+        parallel_config=NS(decode_context_parallel_size=dcp, prefill_context_parallel_size=pcp),
+        speculative_config=NS(method=method, num_speculative_tokens=3),
+        scheduler_config=NS(async_scheduling=asynchronous),
+        compilation_config=NS(cudagraph_mode=NS(has_full_cudagraphs=lambda: full)),
+    )
+    assert bridge._use_dcp_mtp_rows(cfg) is chosen
+    assert not bridge._use_dcp_mtp_rows(None)

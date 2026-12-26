@@ -420,6 +420,22 @@ def _configure_036_defaults(config):
         )
 
 
+def _use_dcp_mtp_rows(config) -> bool:
+    """Specialize causal verification only where the prefill bound is unsafe."""
+    if config is None:
+        return False
+    spec = config.speculative_config
+    parallel = config.parallel_config
+    return (
+        parallel.decode_context_parallel_size > 1
+        and parallel.prefill_context_parallel_size == 1
+        and getattr(spec, "method", None) == "mtp"
+        and bool(spec.num_speculative_tokens)
+        and config.scheduler_config.async_scheduling
+        and not config.compilation_config.cudagraph_mode.has_full_cudagraphs()
+    )
+
+
 def _dense_triton_mla_fallback():
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
@@ -663,6 +679,14 @@ def _hcu_platform_class() -> type:
                 num_heads,
             )
             # Keep Core validation and respect any registered third-party provider.
+            if (backend == "vllm.v1.attention.backends.mla.triton_mla.TritonMLABackend"
+                    and uses_mla and not uses_sparse and hcu_env.vllm_custom_ops_allowed()):
+                from vllm.config import get_current_vllm_config_or_none
+
+                version = _installed_vllm_version()
+                if (version and Version(version).release[:2] == (0, 36)
+                        and _use_dcp_mtp_rows(get_current_vllm_config_or_none())):
+                    return "hcu_adapter.bridges.vllm_dcp_mtp.HcuTritonMLABackend"
             if (
                 backend == "vllm.v1.attention.backends.triton_attn.TritonAttentionBackend"
                 and getattr(attn_selector_config, "kv_cache_dtype", None) == "fp8_e5m2"

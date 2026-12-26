@@ -42,3 +42,20 @@ class TestPreloadLogs(unittest.TestCase):
                     hashes.replace("rank=7", "rank=0"), hashes.splitlines()[0]):
             with self.assertRaises(ValueError):
                 verify_08(bad + "\n" + auto, False)
+
+    def test_adjacent_08_records(self):
+        from check_preload import MAP_08, verify_08
+
+        hashes = [f"rank={r} GLM54 IPC map_hash={MAP_08}" for r in range(8)]
+        policies = [f"GLM54_C4 EP policy rank={r} active=1 reason=auto_08" for r in range(8)]
+        self.assertEqual(verify_08("".join(hashes), True), "map_hash")
+        self.assertEqual(verify_08("".join(policies), True), "auto_08")
+        self.assertEqual(verify_08("".join(h + p for h, p in zip(hashes, policies)), True), "map_hash")
+        self.assertEqual(verify_08("".join(p + "rank=0 GLM54 IPC bound=2166" for p in policies),
+                                   True), "auto_08")
+
+        for records, suffix in ((hashes, "a"), (policies, "x")):
+            for invalid in (records[:-1], records[:-1] + [records[0]],
+                            [records[0] + suffix] + records[1:]):
+                with self.subTest(first=invalid[0], last=invalid[-1]), self.assertRaises(ValueError):
+                    verify_08("".join(invalid), True)

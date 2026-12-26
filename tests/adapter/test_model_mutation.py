@@ -272,3 +272,33 @@ def test_mutation_guards_keep_declarations_and_reset_locks_after_fork():
         if process.is_alive(): process.terminate()
         process.join(5)
         reader.close()
+
+
+@pytest.mark.parametrize("operation", ["checkpoint_reload", "kernel_reload", "target", "draft"])
+def test_quant_method_preflight_before_worker_writes(monkeypatch, operation):
+    events = []
+    value = worker(monkeypatch, 2, events)
+    draft = torch.nn.Module()
+    value.get_draft_model = lambda: draft
+    model = draft if operation == "draft" else value.model_runner.get_model()
+    layer = torch.nn.Linear(2, 2)
+    model.add_module("packed", layer)
+    expected = operation if operation.endswith("_reload") else "weight_transfer"
+
+    def reject(module, *, operation):
+        assert module is layer and operation == expected
+        raise RuntimeError("packed storage")
+
+    layer.quant_method = NS(validate_weight_update=reject)
+    before = layer.weight.detach().clone()
+    updates = iter([("packed.weight", torch.zeros_like(before))])
+    with pytest.raises(RuntimeError, match="packed storage"):
+        if operation == "checkpoint_reload":
+            value.reload_weights(weights_iterator=updates)
+        elif operation == "kernel_reload":
+            value.reload_weights(updates, None, False)
+        else:
+            invoke(value, operation)
+    assert not events and not value._weight_update_active
+    assert next(updates)[0] == "packed.weight"
+    torch.testing.assert_close(layer.weight, before)

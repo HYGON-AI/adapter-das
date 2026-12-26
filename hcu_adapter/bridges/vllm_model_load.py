@@ -119,3 +119,18 @@ def dispatch_model_mutation(worker, *, operation: str, role: str) -> None:
     ) or (operation == "reload_weights" and role != "target"):
         raise ValueError("unsupported model-mutation operation/role")
     _shared.dispatch_model_mutation(worker, operation=operation, role=role)
+
+
+def validate_model_weight_update(model, *, operation: str) -> None:
+    """Ask packed quant methods before Worker changes any target tensors.
+
+    Core still dispatches its own module-level WeightReloadValidator during
+    reload. Quant methods are not modules, and transfer bypasses that loop.
+    """
+    if operation not in ("kernel_reload", "checkpoint_reload", "weight_transfer"):
+        raise ValueError(f"unsupported weight update: {operation}")
+    for layer in model.modules():
+        method = getattr(layer, "quant_method", None)
+        check = getattr(method, "validate_weight_update", None)
+        if check is not None:
+            check(layer, operation=operation)

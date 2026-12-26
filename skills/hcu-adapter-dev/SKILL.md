@@ -742,3 +742,8 @@ modify vLLM's shared installation.
 - Prefer Core initial_placement with rebalance=false when the loader supports it. Verify EP world, model layer IDs, replica multiplicity, a map round trip and changed-input HCU graph replay. Keep existing hcu_static_eplb for dedicated loaders, separate from --enable-eplb. Do not use map-only checks as model qualification.
 - Use Core DecodeBenchConnector for synthetic KV. Compare external KV, local compute and local hit deltas, with fresh prompts each run. Separately run uneven prefills on DP + EP with idle ranks. Confirm actual DeepEP backend and health.
 - Use Core synthetic rejection sampling. For MTP3 [1,1,0], check per-position accepted counters, total accepted tokens, drafts and draft tokens. A target average length includes the bonus token. Never mix these runs into HumanEval scores.
+
+### vLLM 0.36 Worker and upgrade checks
+
+- Run the upstream gate with its model root. Count JUnit executions and list blocking and observation groups separately. The expanded gfx938 run covered 21 groups and 176 executions, including the 9 synthetic acceptance and 42 DecodeBench tests. Keep simulation separate from model accuracy.
+- Keep module-level WeightReloadValidator in Core. Packed quant methods need a Worker check before checkpoint, kernel and transfer writes. Exercise target and draft selection and verify rejected updates leave the iterator, parameters and engine state intact. Run tests/adapter/test_model_mutation.py in the vLLM host lane.

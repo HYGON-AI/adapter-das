@@ -7,6 +7,14 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ## 海光 HCU 升级到 vLLM 0.36
 
+L1 设备测试单独运行 `python -m pytest -p tools.vllm_lane -q tests/kernels/test_vllm_boltops_gemm.py`。
+记录已安装 BoltOps 的版本和计算架构。验证 BF16、批量 BF16、FP32、逐通道和分块 INT8、AWQ，
+仅在 gfx938 补测 E4M3 权重。使用非均匀缩放和 AWQ 零点，对比 FP32 参考和两次换输入图回放。
+区分 A16W4 的 AWQ int32 打包与原生 FP4。只有导入成功、MoE 通过或存在配置目录，都不能证明 GEMM 精度。
+不要因单算子通过而替换模型默认后端。新增设备文件后运行 `python -m tools.cpu_contracts check`，
+核对测试选取和实际执行数，防止 CPU 用例因文件名前缀而被跳过。
+
+
 先核对官方提交 `770a0d5eab903ce8c34f7fd24334cb190dabae94`、已装 wheel 及两个扩展的来源。
 L1 用独立进程执行 `ci/vllm_host_lane.sh`。L1.5 绑定官方源码、测试文件摘要和完整 node ID，
 先收集再执行，逐项查看 `summary.json`，observe 进程退出成功不能替代数值验收。

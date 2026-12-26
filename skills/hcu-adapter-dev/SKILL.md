@@ -105,6 +105,14 @@ v0.36 的直接 Triton 入口只读块平铺布局，SHUFFLE 多 token 解码走
 
 PD 分离和 KV 卸载的首选 CI 为 `vllm-mooncake`。用配套 wheel 及固定版本的
 上游代理，在两卡上分别跑 MooncakeConnector 和 MooncakeStoreConnector。
+双节点上卡前，在各自实际推理容器中运行
+`python -m tools.vllm_pd_checkpoint scan "$MODEL"`，在模型目录外分别保存为
+`p.json` 和 `d.json`。收集到同一目录后运行
+`python -m tools.vllm_pd_checkpoint compare p.json d.json`。默认只比较配置、分词器、
+索引和分片结构。不同来源的权重需要在两端扫描时加 `--full` 做完整字节复核，
+或比较已验证的逐分片 SHA-256 清单。不能用目录名、权重总量或 header 证明内容一致。
+共享盘迟挂载时，宿主机和容器可能看到不同目录。先核实容器内实际文件和卡的使用者，
+启动期间有其他任务抢先占卡时撤下自己冲突的一端，待可用再启动。
 PD 必须核对答案、外部 KV 和传输字节。Store 通过独立写入、回读进程排除本地命中，
 检查 save_put、load_get、失败数和相同随机前缀的答案。CPU 内存和磁盘卸载分开报告。
 单机双卡通过后再验证双节点 RDMA、MTP 和 HumanEval。检查环境中只存在与网卡匹配的

@@ -21,6 +21,7 @@
   "tests/adapter/test_ci_vllm_models.py",
   "tests/adapter/test_ci_vllm_mooncake.py",
   "tests/adapter/test_ci_vllm_numerics.py",
+  "tests/adapter/test_ci_vllm_pd_checkpoint.py",
   "tests/adapter/test_ci_vllm_simulation.py",
   "tests/adapter/test_ci_vllm_upstream.py",
   "tests/adapter/test_vllm_capabilities.py",

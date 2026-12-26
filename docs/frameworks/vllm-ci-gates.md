@@ -466,6 +466,38 @@ vllm serve /llm-models/ZhipuAI/GLM-4.7-Flash --host 127.0.0.1 --port 18528 -dp 2
 
 先单发 1537 token，再并发 257、1025、2049 token 三个请求，各生成 24 token。检查两名 EP worker、DeepEPLLPrepareAndFinalize、请求结果和 /health。这个测试与 DecodeBenchConnector 模拟填充分别记录。
 
+## 双节点 PD 启动前核对权重
+
+在两个推理容器里进入 Adapter 仓库。将 `MODEL` 指向该端实际加载的目录。
+检查结果应写到权重目录以外。下列路径以 DeepSeek-V4.1-Flash 的整数权重为例。
+
+P 端执行
+
+```bash
+MODEL=/model/DeepSeek-V4.1-Flash-1017-Channel-INT4-w4a8
+python -m tools.vllm_pd_checkpoint scan "$MODEL" > /tmp/p.json
+```
+
+D 端执行
+
+```bash
+MODEL=/model/DeepSeek-V4.1-Flash-1017-Channel-INT4-w4a8
+python -m tools.vllm_pd_checkpoint scan "$MODEL" > /tmp/d.json
+```
+
+将两份结果收集到同一台机器的 `/tmp`，在 Adapter 仓库执行
+
+```bash
+python -m tools.vllm_pd_checkpoint compare /tmp/p.json /tmp/d.json
+```
+
+检查失败时先排查挂载点、量化配置、分词器和分片索引。比如两份 W4A8 的
+`wo_a`、Markov head 或 `lm_head` 可能分别采用 BF16 和 INT8。
+默认模式校验资产和张量布局，无法检测等长权重值变化。独立副本要在两端
+都加 `scan --full "$MODEL"` 或核对可信的逐分片 SHA-256。完整模式对所有
+文件流式读取两遍以检查扫描期间的变化，避免与加载计时重叠。CPU CI 运行
+`tests/adapter/test_ci_vllm_pd_checkpoint.py`，不需要模型和 HCU。
+
 ## vLLM 0.36 权重加载和升级验证
 
 - 日常使用官方 `vllm serve /models/Qwen3-8B`。不要默认加加载参数、平台选择变量或可见卡掩码。CI 仅在隔离并发作业时指定分配的卡。按实际挂载点确认文件系统，不能根据目录名或卡型猜测。

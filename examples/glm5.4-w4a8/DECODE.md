@@ -2,6 +2,8 @@
 
 Use vLLM 0.33, DTK 26.10, eight gfx938 devices and matching adapter and plugin versions. Use the bundled 08 static placement when starting the TP8 + EP8 weight preload. With a matching healthy preload, reuse the eight IPC workers on port 8053. The examples disable checkpoint reload on IPC failure.
 
+For the optimized offline DP8 + EP8 benchmark, see [aligned HIP Graph replay](graph/aligned/README.md). It accepts physical batches from 8 to 128 in steps of 8 and includes a separate fixed BS64 profile.
+
 ## Build
 
 Install the plugin from its wheel or in editable mode. The package includes its HIP sources. In the adapter example directory, run the following commands inside the serving environment.

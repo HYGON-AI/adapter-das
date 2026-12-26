@@ -1,0 +1,29 @@
+{
+  "label": "lt_ipc_repeat",
+  "features": [
+    "c4_index",
+    "direct_wv",
+    "fused_absorb_q",
+    "fused_ep_packet",
+    "gate_schedule",
+    "gemm",
+    "greedy_reduce",
+    "index",
+    "ipc_merge",
+    "kv",
+    "kv_direct_match",
+    "kv_frames",
+    "kv_packed",
+    "native_fp8_mla",
+    "norm_aligned",
+    "proj_qb",
+    "proj_qkv",
+    "proj_qkv_index",
+    "proj_shared_gate",
+    "rope",
+    "rope_io",
+    "row_quant_tiled",
+    "serial_shared",
+    "wire_ep"
+  ]
+}

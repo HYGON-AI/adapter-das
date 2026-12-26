@@ -957,3 +957,16 @@ def test_gfx936_torch_post_uses_native_residual():
     op = vllm_mhc._torch_post(SimpleNamespace(MHCPostOp=object),
                               SimpleNamespace(mhc_post_torch=lambda *values: values))()
     assert op.forward_hip(*args) == args
+
+
+@pytest.mark.parametrize("arch,expected", [
+    ("gfx936", "torch"), ("gfx938", "stock"), ("gfx928", "stock"),
+    ("gfx92a", "stock"), ("gfx946", "stock"),
+])
+def test_v036_mhc_default_respects_target(monkeypatch, arch, expected):
+    _clean_mode_environment(monkeypatch)
+    monkeypatch.setattr(host, "detect_hcu", lambda: host.HcuDetection(True, arch, "test"))
+    monkeypatch.setattr(host, "_installed_vllm_version", lambda: "0.36.0+dtk2610")
+    assert module.selected_mode() == expected
+    monkeypatch.setenv("HCU_DISABLE_OPS", "vllm_mhc")
+    assert module.selected_mode() == "stock"

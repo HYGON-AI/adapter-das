@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Opt-in vLLM 0.33 mHC compatibility via public OOT and official Torch math.
+"""vLLM 0.33 and 0.36 mHC compatibility via public OOT and official Torch math.
 
 This host bridge owns registration and ABI checks. On gfx936 it selects Core's
 Triton head and, in Torch mode, the native residual post operation.
@@ -68,7 +68,9 @@ def selected_mode() -> str:
     value, source = hcu_env.resolve(MODE_VARIABLE, host='vllm')
     if value not in ('stock', 'torch', 'aiter'):
         raise ValueError(f'{MODE_VARIABLE} must be stock, torch or aiter')
-    if source == 'default' and _publication is None:
+    if source == 'default':
+        if _publication is not None:
+            return _publication.mode
         # General plugins run before model construction on every HCU host.
         # A feature default must not impose V4.1-only admission on that host.
         # Environment/config requests still go through the strict install checks.
@@ -77,6 +79,11 @@ def selected_mode() -> str:
         if not detected.detected or detected.architecture not in VALIDATED_ARCHES:
             return 'stock'
         version = Version(_installed_vllm_version() or '0')
+        # v0.36 uses TileLang for mHC pre/fused when AITER cannot handle
+        # the signature. Its packed BF16 conversion cannot compile on gfx936.
+        # Keep the native choice on architectures that support that opcode.
+        if not version.epoch and version.release[:2] == (0, 36):
+            return 'torch' if detected.architecture == 'gfx936' else 'stock'
         if version.epoch or version.release[:2] != (0, 33):
             return 'stock'
     return value
@@ -649,8 +656,8 @@ def install() -> bool:
                 f'official Torch mHC requires real HCU arch in {sorted(VALIDATED_ARCHES)}; '
                 f'got detected={detected.detected}, arch={detected.architecture!r}')
         parsed = Version(_installed_vllm_version())
-        if parsed.epoch or parsed.release[:2] != (0,33):
-            raise MhcCompatibilityError('official Torch mHC requires the vLLM 0.33 release line')
+        if parsed.epoch or parsed.release[:2] not in ((0, 33), (0, 36)):
+            raise MhcCompatibilityError('official Torch mHC requires the vLLM 0.33 or 0.36 release line')
         if _publication is not None:
             _check_publication(_publication)
             _publication = replace(_publication, pid=os.getpid())
@@ -803,14 +810,14 @@ def install() -> bool:
                 mode, split_k, delayed_fusion_requested, provider, mega_provider, mega,
                 mega_requires_pcp)
             _check_publication(_publication)
-            detail = (f'candidate {detected.architecture}/v0.33 AITER HIP mHC '
+            detail = (f'candidate {detected.architecture}/v{parsed.major}.{parsed.minor} AITER HIP mHC '
                       f'pre/delayed/fused/post via public OOT; split-K={split_k}; '
                       f'TileLang-stage2={provider.tilelang_enabled}; provider={impl}; '
                       f'delayed-fusion={runtime.pre_mix_collapse is not None}; '
                       f'mega-shifted-seam={mega is not None}; '
                       f'gfx938 W4A8 eager validated; Graph and other models pending'
                       if aiter_mode else
-                      f'candidate {detected.architecture}/v0.33 official Torch pre/post and '
+                      f'candidate {detected.architecture}/v{parsed.major}.{parsed.minor} official Torch pre/post and '
                       f'public IR RMS via public OOT')
             if triton_head:
                 detail += '; HC head via Core Triton'

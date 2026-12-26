@@ -53,3 +53,66 @@ def test_invalid_evidence(tmp_path, fault):
     make_run(tmp_path, fault)
     with pytest.raises(ValueError):
         inspect_run(tmp_path, "/models/model", require_thinking=True)
+
+
+@pytest.mark.parametrize("field", ["text", "reasoning"])
+@pytest.mark.parametrize("period", [1, 2, 32])
+def test_truncated_exact_cycle(tmp_path, field, period):
+    make_run(tmp_path)
+    path = next(tmp_path.glob("predictions/*/*.jsonl"))
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    sample = ("q" * (period - 1) + "z") * 2048
+    for row in rows[:2]:
+        row["model_output"]["choices"][0]["message"] = {"content": [{field: sample}]}
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    report = inspect_run(tmp_path, "/models/model")
+    assert report["repeated_tail"] == ["HumanEval/0"]
+    assert sample not in json.dumps(report)
+
+
+def test_generation_settings(tmp_path):
+    make_run(tmp_path)
+    directory = tmp_path / "configs"
+    directory.mkdir()
+    config = {"seed": 0, "temperature": 0.6, "max_tokens": 7168, "extra_body": {
+        "chat_template_kwargs": {"reasoning_effort": "high", "enable_thinking": True},
+        "private": "omit-this-value",
+    }}
+    (directory / "task_config.yaml").write_text(json.dumps({
+        "generation_config": config, "api_key": "omit-this-value", "seed": 42,
+    }))
+    report = inspect_run(tmp_path, "/models/model", expected_generation={
+        "seed": 0, "reasoning_effort": "high", "enable_thinking": True,
+    })
+    assert report["generation"]["max_tokens"] == 7168
+    assert "omit-this-value" not in json.dumps(report)
+    assert report["repeated_tail"] == []
+    for invalid in ({"seed": 42}, {"seed": False}, {"enable_thinking": 1},
+                    {"top_p": 1.0}, {"reasoning_effort": "xhigh"}, {}):
+        with pytest.raises(ValueError):
+            inspect_run(tmp_path, "/models/model", expected_generation=invalid)
+
+
+def test_parsed_tool_call_requires_one_typed_argument_and_reasoning():
+    from tools.vllm_tool_probe import check_call
+
+    function = dict(name="lookup_order", arguments='{"order_id":4731}')
+    call = dict(type="function", function=function)
+    message = dict(reasoning_content="not for export", tool_calls=[call])
+    choice = dict(finish_reason="tool_calls", message=message)
+    reply = dict(choices=[choice])
+    assert check_call(reply)["tool_ok"]
+    assert "not for export" not in json.dumps(check_call(reply))
+    for arguments in ('{"order_id":4731.0}', '{"order_id":"4731"}', '{}', 'broken',
+                      '{"order_id":4731,"extra":true}', None):
+        assert not check_call(dict(choices=[dict(choice, message=dict(
+            message, tool_calls=[dict(call, function=dict(function, arguments=arguments))],
+        ))]))["tool_ok"]
+    for invalid in ([], [choice, choice], [dict(choice, finish_reason="stop")],
+                    [dict(choice, message=dict(message, tool_calls=[call, call]))]):
+        assert not check_call(dict(choices=invalid))["tool_ok"]
+    message["reasoning_content"] = " "
+    assert not check_call(reply)["tool_ok"]
+    assert check_call(reply, require_thinking=False)["tool_ok"]
+    function["name"] = "other_tool"
+    assert not check_call(reply, require_thinking=False)["tool_ok"]

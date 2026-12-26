@@ -12,7 +12,13 @@ HumanEval 优先用 EvalScope，按模型官方配置开启思考、推理解析
 及被截断的题号。单独的无思考探针不能替代正式精度。使用独立目录保存每次运行，
 容器隔离执行生成的代码，核对 0–31 题、pass@1 与完整输出。对 1.16.0 报告执行
 `python -m tools.vllm_evalscope "$RUN" --model "$MODEL" --require-thinking`。
-没有思考功能的模型省略最后一个选项。正确率门槛使用事先确定的基线，
+可加 `--expected-generation '{"temperature":0.6,"seed":0}'` 检查真实任务采样配置，
+按模型修改参数。只核对 generation_config 内的种子。截断时检查 repeated_tail，
+它标记末尾 2048 个字符内周期不超过 32 的连续重复，不记录推理内容。
+逐轮保留原始结果，改变随机种子或思考强度后重测整组，不合并不同轮次的正确题。
+另外用 `python -m tools.vllm_tool_probe "$PORT" "$MODEL"` 检查结构化工具请求。
+非思考模型给探针加 `--without-thinking`，报告检查时去掉 `--require-thinking`。
+正确率门槛使用事先确定的基线，
 截断或未执行必须调查后复测。双节点使用 P 端 PCP8+EP8 HT 和 D 端 DP8+EP8 LL，
 区分 Hy4-preview 的 MTP3 与正式 Hy4 的 DFly5，记录真实服务端的 KV 与 RDMA 计数。
 

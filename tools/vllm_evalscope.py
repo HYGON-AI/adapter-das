@@ -34,7 +34,48 @@ def _index(rows, field):
     return found
 
 
-def inspect_run(root, model, *, require_thinking=False):
+def _repeated_tail(choice):
+    """Report a short exact cycle in the last 2048 chars, without retaining text."""
+    content = choice.get("message", {}).get("content")
+    if isinstance(content, str):
+        content = [{"text": content}]
+    for part in reversed(content or []):
+        if not isinstance(part, dict):
+            continue
+        value = part.get("text") or part.get("reasoning")
+        if not isinstance(value, str) or len(value) < 2048:
+            continue
+        tail = value[-2048:]
+        if any(tail[period:] == tail[:-period] for period in range(1, 33)):
+            return True
+    return False
+
+
+def _generation(root, expected):
+    # Never copy the whole task configuration. It may contain API credentials.
+    import yaml
+
+    path = _one(root, "configs/task_config.yaml")
+    config = yaml.safe_load(path.read_text(encoding="utf-8"))["generation_config"]
+    keys = ("max_tokens", "temperature", "top_p", "top_k", "min_p", "seed",
+            "repetition_penalty", "presence_penalty", "batch_size")
+    actual = {k: config[k] for k in keys if type(config.get(k)) in (int, float)}
+    extra = config.get("extra_body") or {}
+    template = extra.get("chat_template_kwargs") or {}
+    if template.get("reasoning_effort") in ("low", "medium", "high", "xhigh"):
+        actual["reasoning_effort"] = template["reasoning_effort"]
+    if type(template.get("enable_thinking")) is bool:
+        actual["enable_thinking"] = template["enable_thinking"]
+    if not isinstance(expected, dict) or not expected:
+        raise ValueError("Expected generation settings must be a nonempty JSON object")
+    for key, value in expected.items():
+        if (key not in actual or actual[key] != value
+                or isinstance(actual[key], bool) != isinstance(value, bool)):
+            raise ValueError(f"Unexpected or missing generation option: {key}")
+    return actual
+
+
+def inspect_run(root, model, *, require_thinking=False, expected_generation=None):
     report = _one(root, "reports/*/humaneval.json")
     summary = json.loads(report.read_text(encoding="utf-8"))
     if (summary["dataset_name"] != "humaneval" or summary["num"] != 32
@@ -74,9 +115,14 @@ def inspect_run(root, model, *, require_thinking=False):
     if (len(metrics) != 1 or metrics[0]["num"] != 32
             or not math.isclose(metrics[0]["score"], passed / 32, abs_tol=0.000051)):
         raise ValueError("EvalScope pass@1 disagrees with individual reviews")
-    return dict(model=model, passed=passed, total=len(items),
-                truncated=[x["task_id"] for x in items if x["stop"] == "max_tokens"],
-                results=items)
+    truncated = [x["task_id"] for x in items if x["stop"] == "max_tokens"]
+    repeated = [task for task in truncated
+                if _repeated_tail(preds[task]["model_output"]["choices"][0])]
+    result = dict(model=model, passed=passed, total=len(items), truncated=truncated,
+                  repeated_tail=repeated, results=items)
+    if expected_generation is not None:
+        result["generation"] = _generation(root, expected_generation)
+    return result
 
 
 def main():
@@ -85,8 +131,11 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--require-thinking", action="store_true")
     parser.add_argument("--minimum-passed", type=int, choices=range(33))
+    parser.add_argument("--expected-generation", type=json.loads,
+                        help="JSON subset to check against EvalScope task_config.yaml")
     args = parser.parse_args()
-    result = inspect_run(args.run, args.model, require_thinking=args.require_thinking)
+    result = inspect_run(args.run, args.model, require_thinking=args.require_thinking,
+                         expected_generation=args.expected_generation)
     print(json.dumps(result, indent=2))
     if result["truncated"] or (
         args.minimum_passed is not None and result["passed"] < args.minimum_passed

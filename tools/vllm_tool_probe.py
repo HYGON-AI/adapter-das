@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Check structured tool use via a local vLLM service without logging reasoning."""
+import argparse
+import json
+import urllib.request
+
+
+def check_call(reply, *, require_thinking=True):
+    """Require one structured call. Do not execute it or print model text."""
+    choices = reply.get("choices") or []
+    choice = choices[0] if len(choices) == 1 else {}
+    message = choice.get("message") or {}
+    calls = message.get("tool_calls") or []
+    reasoning = message.get("reasoning") or message.get("reasoning_content") or ""
+    function = calls[0].get("function", {}) if len(calls) == 1 else {}
+    try:
+        arguments = json.loads(function.get("arguments", "{}"))
+    except (TypeError, ValueError):
+        arguments = {}
+    ok = (
+        function.get("name") == "lookup_order"
+        and arguments == {"order_id": 4731}
+        and type(arguments["order_id"]) is int
+        and choice.get("finish_reason") == "tool_calls"
+        and (not require_thinking or bool(reasoning.strip()))
+    )
+    return dict(reasoning_chars=len(reasoning), tool_ok=ok,
+                finish_reason=choice.get("finish_reason"), tokens=reply.get("usage"))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("port", type=int)
+    parser.add_argument("model")
+    parser.add_argument("--temperature", type=float, default=0)
+    parser.add_argument("--max-tokens", type=int, default=1536)
+    parser.add_argument("--seed", type=int)
+    parser.add_argument("--effort", choices=("high", "xhigh", "low"))
+    parser.add_argument("--without-thinking", action="store_true",
+                        help="Do not require reasoning from a non-reasoning checkpoint")
+    args = parser.parse_args()
+
+    payload = {
+        "model": args.model,
+        "messages": [{
+            "role": "user",
+            "content": "Call lookup_order now for order id 4731. Do not answer in words.",
+        }],
+        "temperature": args.temperature,
+        "max_tokens": args.max_tokens,
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "lookup_order",
+                "description": "Look up order details",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"order_id": {"type": "integer"}},
+                    "required": ["order_id"],
+                },
+            },
+        }],
+        "tool_choice": "auto",
+    }
+    if args.seed is not None:
+        payload.update(seed=args.seed, top_p=1.0)
+    if args.effort:
+        payload["chat_template_kwargs"] = {"reasoning_effort": args.effort}
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{args.port}/v1/chat/completions",
+        json.dumps(payload).encode(),
+        {"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=420) as response:
+        reply = json.load(response)
+    result = check_call(reply, require_thinking=not args.without_thinking)
+    print(json.dumps(result))
+    if not result["tool_ok"]:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

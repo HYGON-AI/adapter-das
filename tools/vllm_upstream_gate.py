@@ -177,19 +177,26 @@ def trials(cases, env):
 def expose_model_configs(view, root, *, preload=False):
     """Allow Core to check local shards referenced by its model indexes."""
     if root is None:
-        return
+        return {}
+    layouts = {}
     paths = ("facebook/opt-125m",) if preload else (
         "facebook/opt-125m", "Qwen/Qwen3-0.6B", "Qwen/Qwen3.5-0.8B",
     )
     for relative in paths:
-        src = root / relative
-        if not (src / "config.json").is_file():
+        # Prefer an exact Hub layout. Some HCU model mounts drop the
+        # namespace and some have an extra directory named like the model.
+        name = Path(relative).name
+        choices = (root / relative, root / relative / name, root / name, root / name / name)
+        src = next((p for p in choices if (p / "config.json").is_file()), None)
+        if src is None:
             continue
+        layouts[relative] = src.relative_to(root).as_posix()
         dest = view / relative
         dest.mkdir(parents=True)
         for path in src.iterdir():
             if path.is_file() and path.suffix in (".json", ".txt", ".safetensors", ".bin"):
                 (dest / path.name).symlink_to(path.resolve())
+    return layouts
 
 
 def run(data, upstream, output, *, collect_only=False, model_root=None):
@@ -203,7 +210,9 @@ def run(data, upstream, output, *, collect_only=False, model_root=None):
             view = Path(temporary)
             # Expose fixtures without exposing upstream/vllm on sys.path.
             (view / "tests").symlink_to(upstream / "tests", target_is_directory=True)
-            expose_model_configs(view, model_root, preload=data.get("devices") == 2)
+            summary["local_models"] = expose_model_configs(
+                view, model_root, preload=data.get("devices") == 2
+            )
             env = execution_environment(view)
             inventory = runtime_inventory(data["version"], env, output, data.get("devices", 1))
             summary["runtime"] = inventory
@@ -252,7 +261,7 @@ def run(data, upstream, output, *, collect_only=False, model_root=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
-    parser.add_argument("--model-root", type=Path, help="local parent of Qwen/ or facebook/ model directories")
+    parser.add_argument("--model-root", type=Path, help="local root containing Hub-style or model-name directories")
     parser.add_argument("--up-tree", type=Path, required=True)
     parser.add_argument("--out", type=Path, default=Path("results/vllm-l15"))
     parser.add_argument("--collect-only", action="store_true")

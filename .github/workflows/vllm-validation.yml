@@ -188,7 +188,7 @@ jobs:
         if: inputs.suite == 'upstream'
         env:
           UPSTREAM_TREE: ${{ steps.upstream_checkout.outputs.tree }}
-        run: python3 -m tools.vllm_upstream_gate --up-tree "$UPSTREAM_TREE" --out "${UPSTREAM_ROOT:?}/vllm-l15"
+        run: python3 -m tools.vllm_upstream_gate --up-tree "$UPSTREAM_TREE" --model-root /public/opendas/DL_DATA/llm-models --out "${UPSTREAM_ROOT:?}/vllm-l15"
       - name: vLLM L2 real server suite
         if: inputs.suite == 'models'
         env:

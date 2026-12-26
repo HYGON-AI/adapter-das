@@ -124,7 +124,7 @@ HCU_AITER_AR=1 python -m torch.distributed.run --standalone --nproc_per_node=2 -
 
 - L1 安装 Adapter 后先检查 entry point，发现探针与带 Plugin 的服务环境隔离。慢速节点可以设置 `HCU_L1_TIMEOUT_SCALE=3`，记录超时值。逐文件核对 `VLLM-RESULT`，缺任何文件都不能判定整轮通过。
 - 在 gfx938 校验专家重放，先检查真实 ROCm 平台、Adapter DeepGEMM 桥和实际重放结果。不要伪造 NVIDIA capability，官方的 CUDA 工具链探针不能证明 HCU 后端可用。
-- L1.5 分别审查单卡、双卡报告中的 cases 和 results。0.36 首轮单卡 19 组共 125 次执行，去除相同 node ID 后是 90 条，双卡 preload 另有 3 条。更新清单后重新统计，保留默认和强制回退两条路径。
+- L1.5 分别审查单卡、双卡报告中的 cases 和 results。0.36 当前单卡清单含 Step-5 CSA，共 22 组 233 次执行，双卡 preload 另有 3 条。离线节点检查 summary.json 的 local_models 是否解析到正确的 Qwen3.5-0.8B 或 opt-125m，保留首轮失败和完整复跑结果。更新清单后重新统计，保留默认和强制回退两条路径。
 - 发布前分别记录构建用的 Git 提交、两仓 wheel、安装后的包位置、目标架构和真机结果。五个编译目标不等于五种卡都已实测。
 
 ### 新版本的 CI 顺序

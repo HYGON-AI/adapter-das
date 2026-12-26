@@ -305,7 +305,7 @@ Step-5 先核对模型仓库版本、分片索引和 SHA-256。W4A8/W8A8 混合�
 E4M3FNUZ 可用，也不代表整模型支持。gfx936 上这些 FP8 数据仅用于算子合成测试，
 模型权重用 BF16 或整数，KV 按各后端实际支持范围选择。
 
-单卡 L1.5 清单覆盖官方 KV 容量计算、NUMA、权重守护进程的 rank 映射以及两种总开关下的 AWQ。TP2 启动失败、运行中退出、无响应进程清理使用双卡清单。单卡离线目录应含 Qwen/Qwen3-0.6B、Qwen/Qwen3.5-0.8B 和 facebook/opt-125m，双卡目录应含 facebook/opt-125m。每次只分配对应数量的卡。每组完成后检查 summary.json 中的 items，观察模式退出码不能证明通过。
+单卡 L1.5 清单覆盖官方 KV 容量计算、NUMA、权重守护进程的 rank 映射以及两种总开关下的 AWQ。TP2 启动失败、运行中退出、无响应进程清理使用双卡清单。单卡清单中的两项 preload 测试读取 Qwen/Qwen3.5-0.8B 配置，双卡清单使用 facebook/opt-125m。CI 使用与 L2 一致的模型根目录。离线运行可传入 --model-root /model，按组织名/模型名、组织名/模型名/模型名、模型名、模型名/模型名的顺序选择第一个含 config.json 的目录。例如 /model/Qwen3.5-0.8B/Qwen3.5-0.8B 可直接使用。报告 local_models 记录实际选中的相对路径。未找到本地配置时仍由上游自行解析。每次只分配对应数量的卡。每组完成后检查 summary.json 中的 items，观察模式退出码不能证明通过。
 
 ```bash
 python -m pytest -q tests/adapter/test_ci_vllm_*.py

@@ -54,6 +54,25 @@ class UpstreamGateTests(unittest.TestCase):
             self.assertEqual(files[0].read_text(), "{}")
             self.assertFalse((view/"Qwen"/"Qwen3-0.6B").exists())
 
+    def test_mounted_model_layouts_and_order(self):
+        model = "Qwen3.5-0.8B"
+        hub = "Qwen/" + model
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            # Add candidates in ascending priority. Only link from the winner.
+            for i, layout in enumerate([model + "/" + model, model, hub + "/" + model, hub]):
+                with self.subTest(layout=layout):
+                    src = root / layout
+                    src.mkdir(parents=True, exist_ok=True)
+                    (src / "config.json").write_text("{}")
+                    (src / "modeling.py").write_text("ignored")
+                    view = root / str(i)
+                    self.assertEqual(gate.expose_model_configs(view, root), {hub: layout})
+                    self.assertEqual((view / hub / "config.json").resolve(), src / "config.json")
+                    self.assertFalse((view / hub / "modeling.py").exists())
+            self.assertEqual(gate.expose_model_configs(root / "tp2", root, preload=True), {})
+            self.assertEqual(gate.expose_model_configs(root / "empty", None), {})
+
     def test_tp2_daemon_failures_run_in_a_separate_lane(self):
         path = gate.DEFAULT_MANIFEST.with_name("vllm_l15_preload_tp2_v036.json")
         data = gate.validate_manifest(json.loads(path.read_text()))

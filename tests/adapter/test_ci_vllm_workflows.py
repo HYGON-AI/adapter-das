@@ -186,6 +186,7 @@ class WorkflowTests(unittest.TestCase):
         upload = next(s for s in steps if s.get("uses") == "actions/upload-artifact@v4")
         self.assertIn("always()", prepare["if"])
         self.assertIn('${UPSTREAM_ROOT:?}/vllm-l15', gate["run"])
+        self.assertIn("--model-root /public/opendas/DL_DATA/llm-models", gate["run"])
         self.assertIn("env.UPSTREAM_ROOT", upload["with"]["path"])
         with tempfile.TemporaryDirectory() as temp:
             env = {**os.environ, "RUNNER_TEMP": ".", "GITHUB_ENV": "env"}

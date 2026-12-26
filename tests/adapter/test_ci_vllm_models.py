@@ -481,7 +481,16 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 child = "import os,time;from pathlib import Path;Path(os.environ['CI_OWNED_PID']).write_text(str(os.getpid()));time.sleep(60)"
                 if kind == "models":
                     wrapper = """
-import importlib.metadata, os, runpy, subprocess, sys
+import importlib.metadata, os, runpy, shutil, subprocess, sys
+from pathlib import Path
+# There is no vLLM distribution in CPU CI. Match the stub process below
+# with a console entry in this interpreter's bin directory only.
+which = shutil.which
+def resolve(name, *args, **kwargs):
+    if name == 'vllm':
+        return str(Path(sys.executable).with_name('vllm'))
+    return which(name, *args, **kwargs)
+shutil.which = resolve
 importlib.metadata.version = lambda name: 'cpu-fixture'
 original = subprocess.Popen
 def launch(command, *args, **kwargs):
@@ -518,7 +527,11 @@ with open(os.devnull, 'w') as log:
                             owned_pid = _read_pid(pid_file)
                             if owned_pid is None:
                                 time.sleep(.05)
-                        self.assertIsNotNone(owned_pid, (root/"controller.log").read_text())
+                        if owned_pid is None:
+                            result = root/"out/cpu/result.json"
+                            self.fail((root/"controller.log").read_text() + (
+                                result.read_text() if result.is_file() else ""
+                            ))
                         controller.send_signal(signal.SIGTERM)
                         controller.wait(timeout=12)
                         self.assertNotEqual(controller.returncode, 0)

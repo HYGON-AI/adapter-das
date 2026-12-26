@@ -414,7 +414,10 @@ def _configure_036_defaults(config):
         # Sharded DCP metadata forces a one-token decode threshold. MTP
         # verification uses multiple tokens and cannot enter a FULL graph.
         cc.cudagraph_mode = CUDAGraphMode.PIECEWISE
-        LOG.warning("Using PIECEWISE graphs for TRITON_MLA with DCP and MTP")
+        LOG.warning(
+            "Using PIECEWISE graphs for TRITON_MLA with DCP and MTP",
+            extra={"once_per_service": True},
+        )
 
 
 def _dense_triton_mla_fallback():

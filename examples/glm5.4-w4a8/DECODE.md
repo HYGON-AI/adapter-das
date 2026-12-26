@@ -6,18 +6,58 @@ For the optimized offline DP8 + EP8 benchmark, see [aligned HIP Graph replay](gr
 
 ## Build
 
-Install the companion plugin from a gfx938 wheel or install its `adapter_extension` in editable mode with DTK 26.10. Installation builds the FP8 Decode library when hipcc supports gfx938. Confirm the installed path and set the checkpoint directory.
+Upgrade the companion hcu-vllm-das-plugin **before** upgrading the Adapter.
+The 0.33.0 version string alone does not identify a compatible wheel. Fast
+Decode requires Decode ABI 1 and the packaged gfx938 library. Install a verified
+platform wheel or run the following from the plugin repository with DTK 26.10.
 
 ```sh
-python3 -c 'from hcu_vllm_das.parallel.glm54_decode import library_path; print(library_path())'
+HCU_REQUIRE_GLM54_GFX938=1 python3 -m pip install --no-build-isolation --no-deps -e ./adapter_extension
+```
+
+To check a release pair in Adapter CPU CI, run the workflow with
+`glm54_plugin_ref` set to the companion plugin revision. This tests both
+current and legacy wheels on CPU. The gfx938 release job separately checks
+the compiled library in an isolated environment.
+
+After installing the Adapter, check the ABI, dynamic loader and symbols.
+
+```sh
+python3 -c 'from hcu_adapter.features.glm54.runtime import decode_library; print(decode_library())'
 export MODEL=/path/to/GLM-5.4-Channel-INT4-w4a8
 ```
+
+Use the same user, temporary directory and MODEL for preload, serving and replay.
+By default vLLM manages a private per-user socket directory and uses zero-copy
+loading. For an existing custom preload, export the same absolute
+`GLM54_IPC_DIR` in all launcher shells (owner-only 0700, no symlink).
+Direct vLLM commands must instead pass the matching `--weight-cache-socket-dir`
+on preload and `socket_dir` in the loader JSON on serve. Keep `fallback` false.
+A preload in a different directory or with a different layout cannot be reused.
 
 Set the same MODEL in the preload shell. Run `bash preload.sh --static` only when the matching preload is absent and all eight devices are available. This selects the packaged 08 placement for both profiles.
 
 ## Online FlashMLA
 
 Run `bash serve_fp8.sh` in this example directory. The vLLM entry uses `--additional-config '{"glm54_decode":{"profile":"fp8_flashmla"}}'`. The profile loads the plugin's packaged library and enforces IPC-only weights, including when launched directly. No extra kernel build or library path is needed for online Decode.
+
+The equivalent single-node invocation below uses the native IPC directory.
+Check the preload health first. Keep the communication settings until verified
+on your hardware. Set CPU threads, offline mode and Triton caching as needed.
+
+```bash
+export HCU_ADAPTER_GLM54_W4A8=1
+export NCCL_IB_DISABLE=1 ROCSHMEM_BACKEND=ipc ROCSHMEM_GDR_DISABLE_HDP=1
+export HIP_GRAPH_ACCUMULATE_DISPATCH=0 VLLM_WORKER_MULTIPROC_METHOD=spawn
+curl -fsS http://127.0.0.1:8053/health
+vllm serve "$MODEL" --served-model-name glm54 --host 127.0.0.1 --port 8054 \
+  --tensor-parallel-size 8 --enable-expert-parallel --distributed-executor-backend mp \
+  --dtype bfloat16 --enforce-eager --max-model-len 2048 --max-num-seqs 16 \
+  --max-num-batched-tokens 256 --enable-chunked-prefill --no-enable-prefix-caching \
+  --disable-custom-all-reduce --kv-cache-memory-bytes 8589934592 --gpu-memory-utilization 0.80 \
+  --load-format ipc_cache --model-loader-extra-config '{"fallback":false}' \
+  --additional-config '{"glm54_decode":{"profile":"fp8_flashmla"}}'
+```
 
 The profile enables native FP8 KV with unit scale, FlashMLA and DeepEP LL on eligible decode groups. The scheduler supports 16 live sequences in two DP8 waves, a 256-token step budget, 2,048 positions per sequence and 8 GiB of KV memory per device. Speculation is disabled in this profile.
 

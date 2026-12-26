@@ -4,6 +4,7 @@ import os
 
 def create_llm(worker_extension_cls, *, fixed=False):
     from vllm import LLM
+    from hcu_adapter.features.glm54.runtime import ipc_config
 
     if os.getenv("GLM54_DECODE_LL") != "0":
         raise RuntimeError("aligned replay requires RCCL")
@@ -25,9 +26,5 @@ def create_llm(worker_extension_cls, *, fixed=False):
         kv_cache_memory_bytes=2**30 if fixed else 2**27,
         gpu_memory_utilization=0.80,
         load_format="ipc_cache",
-        model_loader_extra_config={
-            "socket_dir": "/tmp/g54-hipc-static-ipc",
-            "mode": "zero_copy",
-            "fallback": False,
-        },
+        model_loader_extra_config=ipc_config(),
     )

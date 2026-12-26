@@ -12,10 +12,9 @@ for b in "$@"; do
     case "$b" in 8|16|32|64) ;; *) echo "unsupported batch $b" >&2; exit 2;; esac
 done
 [[ "${MODEL:?set the model directory}" = /* && -s "$MODEL/config.json" ]]
-decode_lib=$(python3 -c 'from hcu_vllm_das.parallel.glm54_decode import library_path; print(library_path())')
+decode_lib=$(python3 -c 'from hcu_adapter.features.glm54.runtime import decode_library; print(decode_library())')
 export GLM54_C4=1
-cache=/tmp/g54-hipc-static-ipc
-[[ ! -L "$cache" && "$(stat -c '%a:%u' "$cache")" == "700:$(id -u)" ]]
+python3 -c 'from hcu_adapter.features.glm54.runtime import ipc_directory; ipc_directory()'
 curl -fsS --max-time 5 http://127.0.0.1:8053/health
 if curl -s --max-time 4 http://127.0.0.1:8054/health; then
     echo "Stop the HTTP consumer before replay" >&2

@@ -18,7 +18,7 @@ fi
 [[ "${MODEL:?set absolute model path}" = /* && -s "$MODEL/config.json" ]]
 export GLM54_STATIC_MAP="${GLM54_STATIC_MAP:-$base/../../pcp_c4_08.json}"
 export GLM54_C4_LIB="${GLM54_C4_LIB:-$base/../../lib/glm54_c4.so}"
-decode_lib=$(python3 -c 'from hcu_vllm_das.parallel.glm54_decode import library_path; print(library_path())')
+decode_lib=$(python3 -c 'from hcu_adapter.features.glm54.runtime import decode_library; print(decode_library())')
 for file in "$GLM54_C4_LIB" "$decode_lib" "$GLM54_STATIC_MAP"; do
     [[ "$file" = /* && -s "$file" ]]
 done
@@ -32,12 +32,21 @@ export GLM54_C4=1 GLM54_DECODE_FAST=1 GLM54_DECODE_LL=0 GLM54_DECODE_VERIFY=1
 export GLM54_DECODE_FLASHMLA=1 GLM54_MLA_KV_SCALE=1 GLM54_DECODE_FP8=1
 export BS64_PIN_HOST_NUMA=1 BS64_RMS_DIV=rn
 check() {
-    local cache=/tmp/g54-hipc-static-ipc
-    [[ ! -L "$cache" && "$(stat -c '%a:%u' "$cache")" == "700:$(id -u)" ]]
     curl -fsS --max-time 4 -o /dev/null -w '8053 %{http_code}\n' http://127.0.0.1:8053/health
     if curl -s --max-time 2 -o /dev/null http://127.0.0.1:8054/health; then exit 3; else test "$?" = 7; fi
-    find "$cache" -type s -printf '%i\n' | sort -n > "$1.ipc"
-    test "$(wc -l < "$1.ipc")" = 8
+    python3 - "$1.ipc" <<'PY'
+from pathlib import Path
+import sys
+from hcu_adapter.features.glm54.runtime import ipc_directory
+from vllm.model_executor.model_loader.weight_cache.protocol import get_socket_dir, verify_private_dir
+
+directory = get_socket_dir(ipc_directory())
+verify_private_dir(directory)
+sockets = sorted(p.stat().st_ino for p in Path(directory).iterdir() if not p.is_symlink() and p.is_socket())
+if len(sockets) != 8:
+    raise SystemExit(f"Expected eight IPC sockets in {directory}, found {len(sockets)}")
+Path(sys.argv[1]).write_text("".join(f"{inode}\n" for inode in sockets))
+PY
 }
 check before
 sha256sum "$base/../devices.sh" "$base"/*.py "$base"/*.sh "$base"/*.json "$base/ep_ipc.hip" \

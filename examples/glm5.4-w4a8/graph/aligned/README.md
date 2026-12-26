@@ -4,7 +4,7 @@ This example runs GLM-5.4 W4A8 with eight gfx938 devices, vLLM 0.33, DTK 26.10 a
 
 ## Running a check
 
-Run these commands from `examples/glm5.4-w4a8`. Use a matching healthy preload and leave the HTTP consumer stopped. See the [build and preload instructions](../../DECODE.md). The environment needs the plugin's FP8 Decode and C4 libraries, DeepGEMM with HIP IPC support, LightOp, FlashMLA, Triton and `aicc`. The default library directory is `lib` under this example. Use absolute paths for `MODEL` and any overrides of `GLM54_C4_LIB`, `GLM54_DECODE_LIB` and `GLM54_STATIC_MAP`.
+Run these commands from `examples/glm5.4-w4a8`. Use a matching healthy preload and leave the HTTP consumer stopped. See the [build and preload instructions](../../DECODE.md). The environment needs the plugin's FP8 Decode and C4 libraries, DeepGEMM with HIP IPC support, LightOp, FlashMLA, Triton and `aicc`. FP8 Decode uses the installed plugin library. Run `bash build_kernels.sh` once for C4 under this example’s `lib` directory. Use absolute paths for `MODEL` and any overrides of `GLM54_C4_LIB` and `GLM54_STATIC_MAP`.
 
 ```bash
 python3 -B graph/aligned/test_aligned.py

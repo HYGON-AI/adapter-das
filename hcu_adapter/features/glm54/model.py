@@ -240,20 +240,21 @@ class Reader:
 
 
 class LoopText(nn.Module):
-    def __init__(self, path, tp, ep):
+    def __init__(self, path, tp, ep, *, ipc_only=False):
         super().__init__()
         self.path = Path(path)
         config = json.loads((self.path / "config.json").read_text())
         check_config(config)
         self.indexers = config["text_config"]["indexer_types"]
         self.tp, self.ep = tp, ep
+        self.ipc_only = ipc_only
         self.rank = dist.get_rank(tp)
         if dist.get_world_size(tp) != 8 or dist.get_world_size(ep) != 8 or self.rank != dist.get_rank(ep):
             raise ValueError("requires aligned TP8 and EP8 groups")
         self.layers = []
 
     def read(self):
-        if os.environ.get("GLM54_IPC_ONLY") == "1" or self.layers:
+        if self.ipc_only or self.layers or os.environ.get("GLM54_IPC_ONLY") == "1":
             raise RuntimeError("Checkpoint reload disabled for an IPC consumer or loaded model")
         stamp = checkpoint_id(self.path, self.rank)
         with ExitStack() as stack:

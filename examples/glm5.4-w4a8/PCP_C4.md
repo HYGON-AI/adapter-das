@@ -38,7 +38,7 @@ echo "$result" > "$RUN/exit"
 For normal C4 serving, run `bash "$base/build_kernels.sh"` once without an
 output argument, then start `bash "$base/serve_pcp.sh"` from the same
 working directory. The default is `./lib/glm54_c4.so`, relative to the launch
-directory. Rebuild the libraries when the plugin or DTK changes. Serving only
+directory. Rebuild the C4 library when the plugin or DTK changes. Serving only
 loads an existing artifact. If you manage the artifact separately, pass its
 path as the optional argument to
 `serve_pcp.sh` or use

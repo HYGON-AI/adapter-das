@@ -18,8 +18,8 @@ fi
 [[ "${MODEL:?set absolute model path}" = /* && -s "$MODEL/config.json" ]]
 export GLM54_STATIC_MAP="${GLM54_STATIC_MAP:-$base/../../pcp_c4_08.json}"
 export GLM54_C4_LIB="${GLM54_C4_LIB:-$base/../../lib/glm54_c4.so}"
-export GLM54_DECODE_LIB="${GLM54_DECODE_LIB:-$base/../../lib/glm54_decode_fp8.so}"
-for file in "$GLM54_C4_LIB" "$GLM54_DECODE_LIB" "$GLM54_STATIC_MAP"; do
+decode_lib=$(python3 -c 'from hcu_vllm_das.parallel.glm54_decode import library_path; print(library_path())')
+for file in "$GLM54_C4_LIB" "$decode_lib" "$GLM54_STATIC_MAP"; do
     [[ "$file" = /* && -s "$file" ]]
 done
 unset GLM54_DFLASH2 GLM54_PCP GLM54_HOST_KV GLM54_TRACE_DIR
@@ -27,7 +27,7 @@ export HSA_USERPTR_FOR_PAGED_MEM=1
 export OMP_NUM_THREADS=2 HF_HUB_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 export VLLM_WORKER_MULTIPROC_METHOD=spawn NCCL_IB_DISABLE=1 GPU_MAX_HW_QUEUES=8
 export ROCSHMEM_BACKEND=ipc ROCSHMEM_GDR_DISABLE_HDP=1 HIP_GRAPH_ACCUMULATE_DISPATCH=0
-export HCU_ADAPTER_GLM54_W4A8=1 HCU_ADAPTER_GLM54_PHASE_PARALLEL=1 GLM54_IPC_ONLY=1
+export HCU_ADAPTER_GLM54_W4A8=1 HCU_ADAPTER_GLM54_PHASE_PARALLEL=1
 export GLM54_C4=1 GLM54_DECODE_FAST=1 GLM54_DECODE_LL=0 GLM54_DECODE_VERIFY=1
 export GLM54_DECODE_FLASHMLA=1 GLM54_MLA_KV_SCALE=1 GLM54_DECODE_FP8=1
 export BS64_PIN_HOST_NUMA=1 BS64_RMS_DIV=rn
@@ -41,7 +41,7 @@ check() {
 }
 check before
 sha256sum "$base/../devices.sh" "$base"/*.py "$base"/*.sh "$base"/*.json "$base/ep_ipc.hip" \
-    "$GLM54_DECODE_LIB" "$GLM54_C4_LIB" "$GLM54_STATIC_MAP" > source.sha256
+    "$decode_lib" "$GLM54_C4_LIB" "$GLM54_STATIC_MAP" > source.sha256
 for m in $widths; do
     aicc -DGLM54_EP_ROWS="$m" -std=c++17 -O3 -fno-fast-math -ffp-contract=off \
         -mcode-object-version=5 --offload-arch=gfx938 -fPIC -shared "$base/ep_ipc.hip" -o "ep$m.so"

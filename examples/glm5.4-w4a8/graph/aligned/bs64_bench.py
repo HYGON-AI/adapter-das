@@ -5,8 +5,8 @@ import os
 def create_llm(worker_extension_cls, *, fixed=False):
     from vllm import LLM
 
-    if os.getenv("GLM54_DECODE_LL") != "0" or os.getenv("GLM54_IPC_ONLY") != "1":
-        raise RuntimeError("requires RCCL and verified IPC weights")
+    if os.getenv("GLM54_DECODE_LL") != "0":
+        raise RuntimeError("aligned replay requires RCCL")
     return LLM(
         worker_extension_cls=worker_extension_cls,
         model=os.environ["MODEL"],

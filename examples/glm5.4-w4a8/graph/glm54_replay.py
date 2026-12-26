@@ -68,6 +68,7 @@ def main(batches):
         raise RuntimeError("Graph replay requires RCCL. Use run_graph.sh.")
     capacity(max(batches))
     from vllm import LLM
+    from hcu_adapter.features.glm54.runtime import ipc_config
 
     llm = LLM(
         worker_extension_cls="glm54_replay.ReplayWorker",
@@ -87,9 +88,7 @@ def main(batches):
         kv_cache_memory_bytes=2**30,
         gpu_memory_utilization=0.80,
         load_format="ipc_cache",
-        model_loader_extra_config=dict(
-            socket_dir="/tmp/g54-hipc-static-ipc", mode="zero_copy", fallback=False
-        ),
+        model_loader_extra_config=ipc_config(),
     )
     for batch in batches:
         print("BEGIN", batch, flush=True)

@@ -5,7 +5,7 @@ set -euo pipefail
 : "${GLM54_STATIC_MAP:?set the producer placement manifest}"
 export GLM54_DECODE_FAST="${GLM54_DECODE_FAST:-1}"
 if [[ $GLM54_DECODE_FAST == 1 ]]; then
-    [[ "${GLM54_DECODE_LIB:?set the absolute path to the gfx938 decode library}" = /* && -s "$GLM54_DECODE_LIB" ]]
+    python3 -c 'from hcu_adapter.features.glm54.runtime import decode_library; print(decode_library())' >/dev/null
 fi
 export GLM54_DECODE_LL="${GLM54_DECODE_LL:-$GLM54_DECODE_FAST}"
 unset GLM54_PCP GLM54_TRACE_DIR
@@ -16,12 +16,11 @@ if [[ -n "${GLM54_DFLASH2:-}" ]]; then
     export GLM54_DECODE_FP8=1 GLM54_DECODE_FLASHMLA=1
     export HCU_ADAPTER_GLM54_PHASE_PARALLEL=1
     source "$(dirname "${BASH_SOURCE[0]}")/runtime.sh"
-    export GLM54_IPC_ONLY=1
     curl -fsS --max-time 4 http://127.0.0.1:8053/health
-    [[ ! -L "$CACHE" && "$(stat -c '%a:%u' "$CACHE")" == "700:$(id -u)" ]]
+    loader_config=$(ipc_config)
     exec vllm serve "$MODEL" --served-model-name glm54 --host 127.0.0.1 --port 8054 \
       "${COMMON[@]}" --max-model-len 2048 --gpu-memory-utilization 0.80 --load-format ipc_cache \
-      --model-loader-extra-config "{\"socket_dir\":\"$CACHE\",\"mode\":\"zero_copy\",\"fallback\":false}" \
+      --model-loader-extra-config "$loader_config" \
       --no-async-scheduling --speculative-config '{"method":"custom_class","model":"hcu_adapter.features.glm54.dflash2.Proposer","num_speculative_tokens":7}'
 fi
 exec bash "$(dirname "${BASH_SOURCE[0]}")/serve_phase.sh"

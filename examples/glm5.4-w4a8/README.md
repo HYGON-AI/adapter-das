@@ -23,7 +23,7 @@ python3 -m pip install --no-build-isolation --no-deps -e packaging/hcu-adapter
 ## 缓存约束
 
 - 使用原生 `vllm preload` 和 `ipc_cache`。每个 rank 把完成分片、打包和类型转换的权重注册为 buffer。消费者按名字重建 Python 视图，使用 `zero_copy`，不复制完整权重。KV、DSA 索引页和请求状态由消费者独立分配。IPC 只省去重复加载，启动时仍有 Python 导入、通信初始化和预热开销。
-- 在容器内使用私有目录 `/tmp/g54-ipc`。原生加载器校验 GPU 与并行配置，插件另校验布局版本、rank、配置和索引内容、各分片文件名、大小、inode 和修改时间。服务设置 `fallback=false` 和 `GLM54_IPC_ONLY=1`。未就绪或不匹配时中止启动。此检查不等于逐文件校验内容。
+- 默认交给 vLLM 管理每用户私有 IPC 目录。生产者、在线服务与 Graph 必须使用同一用户、同一系统临时目录和同一布局。复用已有自定义目录时，在各终端设置相同的 `GLM54_IPC_DIR` 绝对路径，要求为本人所有、权限 0700、非符号链接。切换布局前先确认原 preload 已退出。原生加载器校验 GPU 与并行配置，插件另校验布局版本、rank、配置和索引内容、各分片文件名、大小、inode 和修改时间。服务设置 `fallback=false`，Adapter 默认禁止 `ipc_cache`、`glm54_pcp_ipc` 消费者和 FP8 Decode 配方从磁盘重读权重。未就绪或不匹配时中止启动。此检查不等于逐文件校验内容。
 - 每卡的 `GLM54 published` 与 `GLM54 IPC bound` 日志应具有相同的张量数、字节数和标识。只改 forward 或算子可以复用 preload。更改权重、并行布局、加载或打包规则时，先停止服务和 preload，更新 `hcu_adapter/features/glm54/preload.py` 的布局版本并重新预加载。禁止原地修改共享权重。
 - 可将上面各进程的标准输出和错误输出分别保存到日志，在工作区执行 `python3 check_preload.py preload.log serve1.log serve2.log` 核对同一批权重的两次映射。消费者设置 `--gpu-memory-utilization 0.80`，单卡 KV 预算固定为 8 GiB。脚本不自动清理其他进程。
 

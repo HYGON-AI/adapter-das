@@ -15,6 +15,23 @@ from hcu_adapter.features.glm54.model import attention, check_config, rotary, in
 
 
 class TestAdapter(unittest.TestCase):
+    def test_static_expert_routes(self):
+        from check_static_layer import local_routes
+
+        for slots in (32, 33):
+            order = list(range(256)) if slots == 32 else [
+                e for rank in range(8)
+                for e in [*range(rank * 32, rank * 32 + 32), (rank * 32 + 32) % 256]
+            ]
+            row, ids, weights, counts = local_routes([order] * 75, "cpu")
+            self.assertEqual(row, order[:slots])
+            self.assertEqual(ids.shape, (slots, 8))
+            self.assertEqual(ids[:, 0].tolist(), list(range(slots)))
+            self.assertEqual(torch.bincount(ids.flatten()).tolist(), counts)
+            self.assertEqual(weights.sum(1).tolist(), [1] * slots)
+        with self.assertRaisesRegex(ValueError, "static layout"):
+            local_routes(None, "cpu")
+
     def test_registration_is_opt_in(self):
         from hcu_adapter.features.glm54 import register
         with patch("hcu_adapter.features.glm54.plugin.register") as activate:
@@ -24,6 +41,82 @@ class TestAdapter(unittest.TestCase):
             with patch.dict(os.environ, {"HCU_ADAPTER_GLM54_W4A8": "1"}):
                 register()
                 activate.assert_called_once_with()
+
+    def test_ipc_guard_before_checkpoint_access(self):
+        from types import SimpleNamespace as NS
+        from hcu_adapter.features.glm54 import engine, preload
+        from hcu_vllm_das.parallel import glm54_decode
+
+        cfg = NS(
+            speculative_config=None,
+            model_config=NS(model=os.environ["MODEL"], max_model_len=2048,
+                            dtype=torch.bfloat16, enforce_eager=True),
+            parallel_config=NS(tensor_parallel_size=8, enable_expert_parallel=True,
+                               data_parallel_size=1, pipeline_parallel_size=1, enable_eplb=False),
+            scheduler_config=NS(max_num_seqs=8),
+            cache_config=NS(block_size=16, enable_prefix_caching=False, cache_dtype="auto"),
+        )
+        group = NS(device_group=None)
+        with (patch.object(model.dist, "get_rank", return_value=0),
+              patch.object(model.dist, "get_world_size", return_value=8),
+              patch.object(engine, "get_tp_group", return_value=group),
+              patch.object(engine, "get_ep_group", return_value=group),
+              patch.object(engine, "Attention", side_effect=lambda *a, **kw: torch.nn.Identity()),
+              patch.object(glm54_decode, "library_path"), patch.object(preload, "use_default_08"),
+              patch.object(model, "checkpoint_id", side_effect=AssertionError("disk access")) as disk):
+            for fmt, fp8 in (("glm54_pcp_ipc", False), ("ipc_cache", False), ("ipc_cache", True), ("auto", True), ("auto", False)):
+                cfg.load_config = NS(load_format=fmt)
+                cfg.additional_config = {"glm54_decode": {"profile": "fp8_flashmla"}} if fp8 else {}
+                with self.subTest(fmt=fmt, fp8=fp8), patch.dict(os.environ, {}, clear=True):
+                    net = engine.GlmLoopForConditionalGeneration(vllm_config=cfg)
+                    disk.reset_mock()
+                    if fmt in ("ipc_cache", "glm54_pcp_ipc") or fp8:
+                        for value in (None, "0"):
+                            if value:
+                                os.environ["GLM54_IPC_ONLY"] = value
+                            with self.assertRaisesRegex(RuntimeError, "Checkpoint reload disabled"):
+                                net.load_weights(())
+                        disk.assert_not_called()
+                    else:
+                        # A normal preload must still reach the checkpoint reader.
+                        with self.assertRaisesRegex(AssertionError, "disk access"):
+                            net.load_weights(())
+                        disk.assert_called_once()
+
+    def test_native_ipc_sockets(self):
+        import socket
+        import tempfile
+        from types import SimpleNamespace
+        from vllm.model_executor.model_loader.weight_cache import protocol
+        from vllm.model_executor.model_loader.weight_cache.ipc_loader import IpcModelLoader
+        from hcu_adapter.features.glm54.runtime import ipc_config, ipc_directory
+
+        # Keep the real per-user cache untouched, even with a live preload.
+        with tempfile.TemporaryDirectory() as root, patch.object(tempfile, "tempdir", root):
+            for override in ("", str(Path(root) / "private")):
+                with self.subTest(directory=override), patch.dict(os.environ, {"GLM54_IPC_DIR": override}):
+                    producer = ipc_directory(producer=True)
+                    directory = protocol.get_socket_dir(producer)
+                    protocol.ensure_private_socket_dir(directory, strict_perms=producer is None)
+                    loader = IpcModelLoader(SimpleNamespace(model_loader_extra_config=ipc_config()))
+                    self.assertFalse(loader.fallback)
+                    self.assertEqual(loader.mode, "zero_copy")
+                    self.assertEqual(loader.socket_dir, override or None)
+                    for rank in range(8):
+                        uid = f"test-device-{rank}"
+                        path = protocol.get_socket_path(uid, producer)
+                        target = protocol.get_socket_path(uid, loader.socket_dir)
+                        self.assertEqual(path, target)
+                        with socket.socket(socket.AF_UNIX) as server, socket.socket(socket.AF_UNIX) as client:
+                            server.bind(path)
+                            os.chmod(path, 0o600)
+                            server.listen(1)
+                            protocol.verify_socket_owner(target)
+                            client.settimeout(2)
+                            client.connect(target)
+                            with server.accept()[0] as conn:
+                                conn.sendall(bytes([rank]))
+                                self.assertEqual(client.recv(1), bytes([rank]))
 
     def test_ipc_views(self):
         root = Path(os.environ["MODEL"])

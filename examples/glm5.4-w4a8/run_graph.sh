@@ -4,6 +4,7 @@
 set -euo pipefail
 umask 077
 base=$(cd "$(dirname "$0")" && pwd)
+source "$base/graph/devices.sh"
 run=${1:?usage: run_graph.sh NEW_OUTPUT_DIR [8 16 32 64]}
 shift
 if (($# == 0)); then set -- 8 16 32 64; fi
@@ -11,12 +12,9 @@ for b in "$@"; do
     case "$b" in 8|16|32|64) ;; *) echo "unsupported batch $b" >&2; exit 2;; esac
 done
 [[ "${MODEL:?set the model directory}" = /* && -s "$MODEL/config.json" ]]
-decode_lib=${GLM54_DECODE_LIB:-$PWD/lib/glm54_decode_fp8.so}
-test -s "$decode_lib"
-decode_lib=$(cd "$(dirname "$decode_lib")" && pwd)/$(basename "$decode_lib")
-export GLM54_DECODE_LIB="$decode_lib" GLM54_C4=1
-cache=/tmp/g54-hipc-static-ipc
-[[ ! -L "$cache" && "$(stat -c '%a:%u' "$cache")" == "700:$(id -u)" ]]
+decode_lib=$(python3 -c 'from hcu_adapter.features.glm54.runtime import decode_library; print(decode_library())')
+export GLM54_C4=1
+python3 -c 'from hcu_adapter.features.glm54.runtime import ipc_directory; ipc_directory()'
 curl -fsS --max-time 5 http://127.0.0.1:8053/health
 if curl -s --max-time 4 http://127.0.0.1:8054/health; then
     echo "Stop the HTTP consumer before replay" >&2
@@ -24,15 +22,15 @@ if curl -s --max-time 4 http://127.0.0.1:8054/health; then
 fi
 mkdir "$run"
 cd "$run"
-export HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 HSA_USERPTR_FOR_PAGED_MEM=1 NCCL_IB_DISABLE=1
+export HSA_USERPTR_FOR_PAGED_MEM=1 NCCL_IB_DISABLE=1
 export ROCSHMEM_BACKEND=ipc ROCSHMEM_GDR_DISABLE_HDP=1 HIP_GRAPH_ACCUMULATE_DISPATCH=0
 export OMP_NUM_THREADS=2 HF_HUB_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1 VLLM_WORKER_MULTIPROC_METHOD=spawn
 export PYTHONPATH="$base/graph${PYTHONPATH:+:$PYTHONPATH}"
-export HCU_ADAPTER_GLM54_W4A8=1 HCU_ADAPTER_GLM54_PHASE_PARALLEL=1 GLM54_IPC_ONLY=1
+export HCU_ADAPTER_GLM54_W4A8=1 HCU_ADAPTER_GLM54_PHASE_PARALLEL=1
 export GLM54_DECODE_FAST=1 GLM54_DECODE_LL=0 GLM54_DECODE_VERIFY=1
 export GLM54_DECODE_FLASHMLA=1 GLM54_MLA_KV_SCALE=1 GLM54_DECODE_FP8=1
 unset GLM54_DFLASH2 GLM54_PCP GLM54_HOST_KV GLM54_TRACE_DIR
-sha256sum "$base"/graph/*.py "$base/run_graph.sh" "$GLM54_DECODE_LIB" > launch.sha256
+sha256sum "$base"/graph/*.py "$base/graph/devices.sh" "$base/run_graph.sh" "$decode_lib" > launch.sha256
 # Resolve source paths without importing device code in the launcher.
 python3 - <<'PYEOF' > source.sha256
 from hashlib import file_digest

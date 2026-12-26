@@ -98,8 +98,9 @@ C4 HIP 库优先使用 `--additional-config` 下的 `glm54_prefill.c4_library`�
 
 通过 vLLM 的 additional-config 设置 glm54_decode.profile 为 fp8_flashmla，
 启用已验证的 TP8+EP8、在线 DP8 FP8 KV 与 FlashMLA 配置。该配方使用
-adapter 包内的 08 静态布局，默认从启动目录的 ./lib/glm54_decode_fp8.so
-加载内核。沿用 GLM54_DECODE_LIB 作为显式路径覆盖。该配方使用缩放系数 1，
+adapter 包内的 08 静态布局。Decode 内核随 gfx938 版 Plugin 构建并从包内加载，
+无需指定库路径。该配方及 ipc_cache 消费者默认禁止从磁盘重读权重。
+常规 preload 仍可读取权重。该配方使用缩放系数 1，
 启动时会拒绝冲突的 GLM54_MLA_KV_SCALE 覆盖。profiling 验证开关
 GLM54_DECODE_VERIFY 保持关闭，显式设置可在受控检查中开启。GLM54_DECODE_LL
 可显式关闭以使用 RCCL。图回放保留独立离线路径。

@@ -8,6 +8,12 @@ Inside the shared workspace mounted in the container, set MODEL to the checkpoin
 
 The example below uses the 08 placement in [pcp_c4_08.json](pcp_c4_08.json). Its SHA-256 is `0af5bebc99053a1b83e987d143707a567f1f92cc1cef784a70cc9b62a971adf9`. This map was fitted to estimated per-expert counts from a previous 2048-row C4R4 suffix. It is workload-specific. The producer and consumer both bind the layout digest. `preload.sh --static` and the default `serve_pcp.sh` configuration use the 08 placement packaged with the adapter. Set `GLM54_STATIC_MAP` on both sides to use a different placement. Set PLACEMENT to the matching file relative to the host workspace for qualification.
 
+Use `python3 check_preload.py --layout 08 --require-08-map PRODUCER_LOG SERVICE_LOG` from this directory for qualification. The eight consumers must match the producer and report the 08 mapping digest or all eight `auto_08` decisions. The default checker expects ordinary TP8 weights. With `--layout 08` alone, legacy logs without mapping evidence can still verify the 33-slot storage size and rank identities. Their `placement_08` result is `unverified`. A conflicting mapping fails either check.
+
+For custom 256-slot maps, use the companion Plugin with bounded EP8 dispatch. The masked path sends at most 256 rows per rank per round. Each expert can receive at most 2048 tokens. The four padded expert buffers together use at most 1.75 GiB per round. Other allocations and communication buffers are additional. Completion logs show `ep=masked:1` for that path and `ep=contiguous:128` for aligned DeepEP. The static layer checker supports both 32 and 33 slots per rank.
+
+Only full 16384-token suffixes at position 131072 with a shared physical prefix use the remapped attention path. Other requests use regular PCP attention.
+
 The matching 08 layout, local gfx938 EP8 group and HIP route symbol enable the optimized DeepEP schedule by default. The worker reports `GLM54_C4 EP policy ... reason=auto_08`. Complete suffixes use 16 SM and two 1024-row waves at 2048 rows, or 12 SM and 2048-row waves at 4096 and 6144 rows. The latter two use replica affinity and delay the shared MLP to overlap it with Combine. Indexed AllGather starts early and Radix Top-2048 is selected by default when its symbol is available.
 
 For a comparison, use `GLM54_C4_EP_SCHEDULE=0`, `GLM54_C4_EARLY_AG=0`, or `GLM54_C4_RADIX=0` as appropriate before starting a new worker. Use `GLM54_C4_TIMING=1` for device intervals. These overrides are optional.
@@ -32,7 +38,7 @@ echo "$result" > "$RUN/exit"
 For normal C4 serving, run `bash "$base/build_kernels.sh"` once without an
 output argument, then start `bash "$base/serve_pcp.sh"` from the same
 working directory. The default is `./lib/glm54_c4.so`, relative to the launch
-directory. Rebuild the libraries when the plugin or DTK changes. Serving only
+directory. Rebuild the C4 library when the plugin or DTK changes. Serving only
 loads an existing artifact. If you manage the artifact separately, pass its
 path as the optional argument to
 `serve_pcp.sh` or use

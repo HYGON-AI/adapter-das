@@ -61,10 +61,12 @@ class GlmLoopForConditionalGeneration(nn.Module):
                                     or cfg.scheduler_config.max_num_seqs > 16):
             raise ValueError("fp8_flashmla profile is validated for max length 2048 and up to 16 sequences")
         self.pcp = os.getenv("GLM54_PCP") == "1"
+        if self.decode_profile or (os.getenv("HCU_ADAPTER_GLM54_PHASE_PARALLEL") == "1"
+                                   and os.getenv("GLM54_DECODE_FAST") == "1"):
+            from .runtime import decode_library
+            decode_library()
         if self.decode_profile:
-            from hcu_vllm_das.parallel.glm54_decode import library_path
             from .preload import use_default_08
-            library_path()  # Reject source-only plugins before accepting requests.
             use_default_08()
         self.decode_fp8 = self.decode_profile or os.getenv("GLM54_DECODE_FP8") == "1"
         if self.decode_fp8 and (self.pcp or not (
@@ -107,7 +109,7 @@ class GlmLoopForConditionalGeneration(nn.Module):
         # read the checkpoint, even if the loader attempts a fallback.
         self.text = LoopText(
             cfg.model_config.model, group.device_group, get_ep_group().device_group,
-            ipc_only=self.decode_profile or cfg.load_config.load_format == "ipc_cache",
+            ipc_only=self.decode_profile or cfg.load_config.load_format in ("ipc_cache", "glm54_pcp_ipc"),
         )
         self.phased = self.decode_profile or os.environ.get("HCU_ADAPTER_GLM54_PHASE_PARALLEL") == "1"
         self.runner = None

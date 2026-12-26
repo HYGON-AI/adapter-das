@@ -64,13 +64,13 @@ class TestAdapter(unittest.TestCase):
               patch.object(engine, "Attention", side_effect=lambda *a, **kw: torch.nn.Identity()),
               patch.object(glm54_decode, "library_path"), patch.object(preload, "use_default_08"),
               patch.object(model, "checkpoint_id", side_effect=AssertionError("disk access")) as disk):
-            for fmt, fp8 in (("ipc_cache", False), ("ipc_cache", True), ("auto", True), ("auto", False)):
+            for fmt, fp8 in (("glm54_pcp_ipc", False), ("ipc_cache", False), ("ipc_cache", True), ("auto", True), ("auto", False)):
                 cfg.load_config = NS(load_format=fmt)
                 cfg.additional_config = {"glm54_decode": {"profile": "fp8_flashmla"}} if fp8 else {}
                 with self.subTest(fmt=fmt, fp8=fp8), patch.dict(os.environ, {}, clear=True):
                     net = engine.GlmLoopForConditionalGeneration(vllm_config=cfg)
                     disk.reset_mock()
-                    if fmt == "ipc_cache" or fp8:
+                    if fmt in ("ipc_cache", "glm54_pcp_ipc") or fp8:
                         for value in (None, "0"):
                             if value:
                                 os.environ["GLM54_IPC_ONLY"] = value
@@ -82,6 +82,41 @@ class TestAdapter(unittest.TestCase):
                         with self.assertRaisesRegex(AssertionError, "disk access"):
                             net.load_weights(())
                         disk.assert_called_once()
+
+    def test_native_ipc_sockets(self):
+        import socket
+        import tempfile
+        from types import SimpleNamespace
+        from vllm.model_executor.model_loader.weight_cache import protocol
+        from vllm.model_executor.model_loader.weight_cache.ipc_loader import IpcModelLoader
+        from hcu_adapter.features.glm54.runtime import ipc_config, ipc_directory
+
+        # Keep the real per-user cache untouched, even with a live preload.
+        with tempfile.TemporaryDirectory() as root, patch.object(tempfile, "tempdir", root):
+            for override in ("", str(Path(root) / "private")):
+                with self.subTest(directory=override), patch.dict(os.environ, {"GLM54_IPC_DIR": override}):
+                    producer = ipc_directory(producer=True)
+                    directory = protocol.get_socket_dir(producer)
+                    protocol.ensure_private_socket_dir(directory, strict_perms=producer is None)
+                    loader = IpcModelLoader(SimpleNamespace(model_loader_extra_config=ipc_config()))
+                    self.assertFalse(loader.fallback)
+                    self.assertEqual(loader.mode, "zero_copy")
+                    self.assertEqual(loader.socket_dir, override or None)
+                    for rank in range(8):
+                        uid = f"test-device-{rank}"
+                        path = protocol.get_socket_path(uid, producer)
+                        target = protocol.get_socket_path(uid, loader.socket_dir)
+                        self.assertEqual(path, target)
+                        with socket.socket(socket.AF_UNIX) as server, socket.socket(socket.AF_UNIX) as client:
+                            server.bind(path)
+                            os.chmod(path, 0o600)
+                            server.listen(1)
+                            protocol.verify_socket_owner(target)
+                            client.settimeout(2)
+                            client.connect(target)
+                            with server.accept()[0] as conn:
+                                conn.sendall(bytes([rank]))
+                                self.assertEqual(client.recv(1), bytes([rank]))
 
     def test_ipc_views(self):
         root = Path(os.environ["MODEL"])

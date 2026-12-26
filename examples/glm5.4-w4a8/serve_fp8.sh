@@ -5,13 +5,14 @@ set -euo pipefail
 launch_dir=$PWD
 base=$(cd "$(dirname "$0")" && pwd)
 export GLM54_SEQS=16 GLM54_BATCH_TOKENS=256 GLM54_MAX_LEN=2048
-source "$base/runtime.sh" --static
+source "$base/runtime.sh"
 cd "$launch_dir"
 export NCCL_IB_DISABLE="${NCCL_IB_DISABLE:-1}" ROCSHMEM_BACKEND=ipc ROCSHMEM_GDR_DISABLE_HDP=1
 export HIP_GRAPH_ACCUMULATE_DISPATCH=0
+python3 -c 'from hcu_adapter.features.glm54.runtime import decode_library; print(decode_library())' >/dev/null
 curl -fsS --max-time 4 http://127.0.0.1:8053/health
-[[ ! -L "$CACHE" && "$(stat -c '%a:%u' "$CACHE")" == "700:$(id -u)" ]]
+loader_config=$(ipc_config)
 exec vllm serve "$MODEL" --served-model-name glm54 --host 127.0.0.1 --port 8054 \
   "${COMMON[@]}" --gpu-memory-utilization 0.80 --load-format ipc_cache \
-  --model-loader-extra-config "{\"socket_dir\":\"$CACHE\",\"mode\":\"zero_copy\",\"fallback\":false}" \
+  --model-loader-extra-config "$loader_config" \
   --additional-config '{"glm54_decode":{"profile":"fp8_flashmla"}}'

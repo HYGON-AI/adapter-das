@@ -27,3 +27,18 @@ class TestPreloadLogs(unittest.TestCase):
                     service.write_text(invalid)
                     with self.assertRaises(ValueError):
                         check(producer, [service], layout)
+
+    def test_identify_08(self):
+        from check_preload import MAP_08, verify_08
+
+        hashes = "".join(f"rank={r} GLM54 IPC map_hash={MAP_08}\n" for r in range(8))
+        auto = "".join(f"GLM54_C4 EP policy rank={r} active=1 reason=auto_08\n" for r in range(8))
+        self.assertEqual(verify_08(hashes, True), "map_hash")
+        self.assertEqual(verify_08(auto, True), "auto_08")
+        self.assertEqual(verify_08("", False), "unverified")
+        with self.assertRaises(ValueError):
+            verify_08("", True)
+        for bad in ("reason=08_placement_required", hashes.replace(MAP_08, "a" * 64, 1),
+                    hashes.replace("rank=7", "rank=0"), hashes.splitlines()[0]):
+            with self.assertRaises(ValueError):
+                verify_08(bad + "\n" + auto, False)

@@ -86,5 +86,10 @@ def bind_weights(module):
     module.gates = [(buffers[f"gate_w{i}"], buffers[f"gate_b{i}"]) for i in range(2)]
     module.layers = [layer_view(i, kind == "full", lambda name, *_: buffers[name])
                      for i, kind in enumerate(module.indexers)]
+    # checkpoint_id already authenticated this exact layout against the owner.
+    layout = static_layout()
+    if layout is not None:
+        from hcu_vllm_das.parallel.glm54_placement import digest
+        print(f"rank={module.rank} GLM54 IPC map_hash={digest(layout)}", flush=True)
     print(f"rank={module.rank} GLM54 IPC bound={len(buffers)} "
           f"bytes={sum(t.nbytes for t in buffers.values())} id={stamp[6:18]}", flush=True)

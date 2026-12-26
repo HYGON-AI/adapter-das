@@ -24,6 +24,12 @@ def test_empty_rank_has_no_kernel_launch():
     kernel.__getitem__.assert_not_called()
 
 
+def test_nonempty_rank_requires_triton():
+    x = torch.empty((1, 512), dtype=torch.bfloat16)
+    with patch.object(packet, "triton", None), pytest.raises(ModuleNotFoundError, match="triton"):
+        packet.pack_unit_scale_fp8_kv(x, x, x[:, :128], None, 1.0)
+
+
 @pytest.mark.parametrize("rows", [1, 4, 7])
 def test_packet_matches_minimax_cp_layout(rows):
     if os.getenv("TRITON_INTERPRET") == "1":

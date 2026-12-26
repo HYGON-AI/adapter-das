@@ -13,6 +13,13 @@ GLM-5.3-Flash 的模板即使收到 `enable_thinking=false` 也会产生思考�
 python -m tools.vllm_model_suite glm53-sparse --manifest tests/manifests/vllm_fp8_v036.json --devices 0,1,2,3 --model-root /llm-models --compare-frontends --out results/glm53
 ```
 
+### HumanEval 的完整性
+
+`python -m tools.vllm_evalscope "$RUN" --model "$MODEL" --require-thinking`
+保留原始分数，分别列出触及输出上限的题号和没有最终文本的题号。两组可能
+重叠，任意一组非空时检查失败。对于结构化输出，仅将非空的 text 段作为最终
+回答。普通字符串也需包含非空白字符。CI 摘要不复制生成内容。
+
 ## L1 设备用例
 
 单卡 BW1100 车道从 `cpu_contracts.json` 的 `gpu` 分类自动选取

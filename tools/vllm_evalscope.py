@@ -34,6 +34,19 @@ def _index(rows, field):
     return found
 
 
+def _has_final_answer(choice):
+    """A stop token and positive reasoning usage do not imply a final answer."""
+    message = choice.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, str):
+        return bool(content.strip())
+    return isinstance(content, list) and any(
+        isinstance(part, dict) and part.get("type") == "text"
+        and isinstance(part.get("text"), str) and part["text"].strip()
+        for part in content
+    )
+
+
 def _reasoning_chars(choice):
     """Count structured, unredacted content separately from server token usage."""
     message = choice.get("message")
@@ -139,10 +152,12 @@ def inspect_run(root, model, *, require_thinking=False, require_reasoning_conten
             or not math.isclose(metrics[0]["score"], passed / 32, abs_tol=0.000051)):
         raise ValueError("EvalScope pass@1 disagrees with individual reviews")
     truncated = [x["task_id"] for x in items if x["stop"] == "max_tokens"]
+    empty = [task for task in TASKS
+             if not _has_final_answer(preds[task]["model_output"]["choices"][0])]
     repeated = [task for task in truncated
                 if _repeated_tail(preds[task]["model_output"]["choices"][0])]
     result = dict(model=model, passed=passed, total=len(items), truncated=truncated,
-                  repeated_tail=repeated, results=items)
+                  empty_answers=empty, repeated_tail=repeated, results=items)
     if expected_generation is not None:
         result["generation"] = _generation(root, expected_generation)
     return result
@@ -187,7 +202,7 @@ def main():
     if args.mooncake_metrics:
         result["mooncake"] = inspect_mooncake(args.mooncake_metrics, draft_width=args.draft_width)
     print(json.dumps(result, indent=2))
-    if result["truncated"] or (
+    if result["truncated"] or result["empty_answers"] or (
         args.minimum_passed is not None and result["passed"] < args.minimum_passed
     ):
         raise SystemExit(1)

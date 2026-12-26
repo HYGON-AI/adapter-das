@@ -46,6 +46,39 @@ def test_unordered_reviews_and_truncation(tmp_path):
     assert "messages" not in report["results"][0]
 
 
+def test_stop_without_final_text_fails_even_above_minimum(tmp_path, monkeypatch, capsys):
+    from tools.vllm_evalscope import main
+
+    make_run(tmp_path)
+    path = next(tmp_path.glob("predictions/*/*.jsonl"))
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    for row in rows:
+        choice = row["model_output"]["choices"][0]
+        choice.update(stop_reason="stop", message={"content": "answer"})
+    rows[1]["model_output"]["choices"][0]["message"]["content"] = [
+        {"type": "reasoning", "reasoning": "private"},
+        {"type": "text", "text": "answer"},
+    ]
+    monkeypatch.setattr("sys.argv", ["check", str(tmp_path), "--model", "/models/model",
+                                    "--minimum-passed", "31"])
+    for content in (None, "", "  ", [{"type": "reasoning", "reasoning": "private"}],
+                    [{"type": "text", "text": "  "}], [{"type": "reasoning", "text": "x"}]):
+        rows[0]["model_output"]["choices"][0]["message"] = {"content": content}
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 1
+        out = capsys.readouterr().out
+        result = json.loads(out)
+        assert result["empty_answers"] == ["HumanEval/0"]
+        assert result["passed"] == 31 and result["truncated"] == []
+        assert "private" not in out
+    rows[0]["model_output"]["choices"][0]["message"] = {"content": "wrong answer"}
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    main()
+    assert json.loads(capsys.readouterr().out)["empty_answers"] == []
+
+
 @pytest.mark.parametrize("fault", [
     "duplicate", "missing", "mismatch", "transport", "metric", "model", "scorer", "thinking",
 ])

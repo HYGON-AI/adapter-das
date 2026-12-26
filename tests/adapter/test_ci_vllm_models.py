@@ -203,6 +203,24 @@ class ModelSuiteTests(unittest.TestCase):
         self.assertIn("--trust-remote-code", cmd)
         self.assertEqual(cmd[cmd.index("--tensor-parallel-size") + 1], "4")
 
+    def test_cli_detects_shadowed_vllm_in_a_virtualenv(self):
+        with tempfile.TemporaryDirectory() as prefix, patch.object(sys, "prefix", prefix):
+            root = Path(prefix)
+            package = root / "lib" / "vllm"
+            package.mkdir(parents=True)
+            init = package / "__init__.py"
+            init.touch()
+            binary = str(root / "bin/vllm")
+            with patch.object(sys, "executable", str(root / "bin/python")), \
+                    patch.object(suite.shutil, "which", return_value=binary), \
+                    patch("sysconfig.get_path", return_value=str(package.parent)), \
+                    patch("importlib.util.find_spec") as lookup:
+                lookup.return_value.origin = "/system/vllm/__init__.py"
+                with self.assertRaisesRegex(suite.SuiteError, "shadowed"):
+                    suite.serve_entrypoint()
+                lookup.return_value.origin = str(init)
+                self.assertEqual(suite.serve_entrypoint(), binary)
+
     def test_cli_must_belong_to_current_venv(self):
         with patch.object(sys, "prefix", "/env/new"), patch.object(sys, "base_prefix", "/base"), \
                 patch.object(sys, "executable", "/env/new/bin/python"):

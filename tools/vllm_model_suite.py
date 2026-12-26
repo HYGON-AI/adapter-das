@@ -5,14 +5,16 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.metadata
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import socket
 import shutil
-import sys
 import subprocess
+import sys
+import sysconfig
 import time
 import urllib.error
 import urllib.request
@@ -118,6 +120,15 @@ def serve_entrypoint():
         expected = Path(sys.executable).absolute().parent
         if Path(entry).absolute().parent != expected:
             raise SuiteError(f"vllm CLI {entry} does not belong to {expected}")
+        # A correct console script can still import a system copy from
+        # PYTHONPATH. Only enforce a location when a local wheel is present,
+        # since editable builds legitimately load from a source checkout.
+        local = Path(sysconfig.get_path("purelib")) / "vllm" / "__init__.py"
+        if local.is_file():
+            spec = importlib.util.find_spec("vllm")
+            origin = getattr(spec, "origin", None)
+            if not origin or Path(origin).resolve() != local.resolve():
+                raise SuiteError(f"installed vllm {local} shadowed by {origin}")
     return str(Path(entry).absolute())
 
 

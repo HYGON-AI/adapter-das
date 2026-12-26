@@ -695,3 +695,9 @@ The service returned a non-empty transcription with zero request errors. The
 fixed English audio set measured WER `2/36 = 5.56%`; no Chinese audio was
 present, so CER is not applicable. This bridge does not install packages or
 modify vLLM's shared installation.
+
+### Mooncake and PP with speculative decoding
+
+- Use the upstream MooncakeConnector for ordinary P/D. Check which class now owns scheduler and worker creation, request metadata, transfer planning, registration and teardown on each rebase. Reuse the upstream planner when it already coalesces contiguous runs. Qualify custom PCP/PD independently.
+- On isolated endpoints, compare a new long prompt through the upstream proxy and a standalone reference. Require matching content, positive transfer bytes and count, external KV at decode, and no receive, transfer or expiry errors. Record the backend, protocol, host count, KV format and graph mode. A same-host test does not establish cross-host RDMA performance or Mooncake Store coverage.
+- Use the adapter's `python -m tools.vllm_mooncake_probe --help` for the live gate. Preserve nonzero exits and skipped device tests as incomplete. For PP2+MTP3 record both PP ranks, drafts, three draft tokens per draft, accepted tokens by position and actual graph dispatches. Keep precision results separate from smoke gates.

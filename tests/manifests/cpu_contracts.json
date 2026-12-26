@@ -251,6 +251,7 @@
   "tests/adapter/test_vllm_builtin_health.py": "no card: every test skips without a device",
   "tests/adapter/test_vllm_commit_fatal.py": "no card: every test skips without a device",
   "tests/adapter/test_vllm_commit_fatal_discovery.py": "no card: every test skips without a device",
+  "tests/adapter/test_vllm_dcp_mtp.py": "requires the 0.36 vllm metadata builder and an HCU for graph replay",
   "tests/adapter/test_vllm_dsv41_cpu.py": "no card: every test skips without a device",
   "tests/adapter/test_vllm_extension_health.py": "no card: every test skips without a device",
   "tests/adapter/test_vllm_extensions.py": "no card: every test skips without a device",

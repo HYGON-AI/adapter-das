@@ -146,7 +146,7 @@ class PrefillWindows:
         state.pending = (scores, starts, ends)
         return scores
 
-    def top_k_per_row_prefill(self, logits, starts, ends, *args, **kwargs):
+    def row_bounds(self, logits, starts, ends):
         state = self.current.get()
         pending = None if state is None else state.pending
         if pending is not None:
@@ -154,16 +154,56 @@ class PrefillWindows:
                 raise RuntimeError('native indexer changed full-logit ownership')
             starts, ends = pending[1:]
             state.pending = None
+        return starts, ends
+
+    def top_k_per_row_prefill(self, logits, starts, ends, *args, **kwargs):
+        starts, ends = self.row_bounds(logits, starts, ends)
         return self.ops.top_k_per_row_prefill(logits, starts, ends, *args, **kwargs)
+
+    def bind_topk(self, lookup):
+        # Core 0.36 dispatches prefill through the selector. Never replace the
+        # process-wide selector or change decode or DCP backend selection.
+        windows = self
+
+        class WindowedTopK:
+            def __init__(self, selector):
+                self.selector = selector
+
+            def __getattr__(self, attr):
+                return getattr(self.selector, attr)
+
+            def __call__(self, *args, **kwargs):
+                return self.selector(*args, **kwargs)
+
+            def forward_prefill(self, logits, starts, ends, output, count):
+                starts, ends = windows.row_bounds(logits, starts, ends)
+                return self.selector.forward_prefill(logits, starts, ends, output, count)
+
+        def select(backend):
+            return WindowedTopK(lookup(backend))
+
+        return select
 
     def __getattr__(self, name):
         return getattr(self.ops, name)
 
 
+def _score_dtype(requested):
+    # vLLM 0.36 budgets top-k buffers by logits dtype. Local providers emit
+    # FP32; narrow only at the compact output boundary, never on Q/K.
+    import torch
+    if requested is None:
+        return torch.float32
+    if requested not in (torch.float32, torch.bfloat16):
+        raise ValueError(f'unsupported HCU indexer logits dtype: {requested}')
+    return requested
+
+
 def make_prefill(provider, compact, temporary_bytes, *, windows=None):
     """Bound the full vendor result while retaining Core's compressed budget."""
-    def prefill(q, kv, weights, starts, ends, max_seqlen_k):
+    def prefill(q, kv, weights, starts, ends, max_seqlen_k, *, logits_dtype=None):
         import torch
+        dtype = _score_dtype(logits_dtype)
         query, q_scale = q
         keys, scales = kv
         if (q_scale is not None or query.dtype != torch.float8_e4m3fn
@@ -177,13 +217,13 @@ def make_prefill(provider, compact, temporary_bytes, *, windows=None):
         # A single chunk can use the compact output's budget as well as the tile.
         compact_peak_bytes = 4 * rows * max_seqlen_k + step * row_bytes
         full_bytes = rows * row_bytes
-        if (windows is not None and rows and max_seqlen_k and columns
+        if (dtype == torch.float32 and windows is not None and rows and max_seqlen_k and columns
                 and full_bytes <= compact_peak_bytes):
             scores = windows.try_prefill(provider, query, keys, scales, weights, starts, ends,
                                          requires_single_chunk=full_bytes > temporary_bytes)
             if scores is not None:
                 return scores
-        output = torch.empty((rows, max_seqlen_k), dtype=torch.float32, device=query.device)
+        output = torch.empty((rows, max_seqlen_k), dtype=dtype, device=query.device)
         if not rows or not max_seqlen_k:
             return output
         if not columns:
@@ -275,7 +315,7 @@ def make_paged(provider, layout=None):
     except TypeError as error:
         raise RuntimeError('HCU paged MQA provider ABI is unsupported') from error
     def paged(q, kv_cache, weights, context_lens, block_tables,
-              schedule_metadata, max_model_len, indices=None):
+              schedule_metadata, max_model_len, indices=None, *, logits_dtype=None):
         if q[1] is not None or indices is not None:
             raise ValueError('HY4 HCU paged indexer does not support MX or varlen indices')
         if layout is not None:
@@ -283,8 +323,10 @@ def make_paged(provider, layout=None):
         if weights.shape[0] != q[0].shape[0] * q[0].shape[1]:
             raise ValueError('HY4 paged indexer Q and weights have different padded row counts')
         kwargs = {'cache_layout': 'NORMAL'} if takes_layout else {}
-        return provider(q[0], kv_cache, weights, context_lens, block_tables,
-                        max_model_len, **kwargs)
+        dtype = _score_dtype(logits_dtype)
+        scores = provider(q[0], kv_cache, weights, context_lens, block_tables,
+                          max_model_len, **kwargs)
+        return scores if logits_dtype is None else scores.to(dtype)
     return paged
 
 
@@ -338,11 +380,14 @@ def _build():
     budget = min(128, envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB) * 1024 * 1024
     layout = DecodeLayout(PackSeqTritonKernel(), UnpackSeqTritonKernel())
     windows = PrefillWindows(native.ops)
-    body = bind_native(inspect.unwrap(native.sparse_attn_indexer), {
+    substitutions = {
         'fp8_fp4_mqa_logits': make_prefill(provider, compact, budget, windows=windows),
         'fp8_fp4_paged_mqa_logits': make_paged(rocm_fp8_paged_mqa_logits_triton, layout),
         'pack_seq_triton': layout.pack, 'unpack_seq_triton': layout.unpack,
-        'ops': windows})
+        'ops': windows}
+    if hasattr(native, 'get_indexer_topk'):
+        substitutions['get_indexer_topk'] = windows.bind_topk(native.get_indexer_topk)
+    body = bind_native(inspect.unwrap(native.sparse_attn_indexer), substitutions)
     body = windows.scope(body, native._resolve_layer_name)
     body = layout.scope(body, native._resolve_layer_name)
     direct_register_custom_op(op_name=OP_NAME,

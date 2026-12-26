@@ -70,3 +70,33 @@ def test_hca_direction_and_units(monkeypatch):
     assert probe.rdma_bytes("mlx5_6", "prefill", 1) == 52
     with pytest.raises(ValueError):
         probe.rdma_bytes("../other", "decode", 1)
+
+
+def test_direct_reference_never_reuses_proxy_or_prefill():
+    from types import SimpleNamespace
+    args = SimpleNamespace(prefill=8000, decode=8001, proxy=8002,
+                           prefill_host="127.0.0.1", decode_host="127.0.0.1",
+                           proxy_host="127.0.0.1", direct_decode_reference=True)
+    urls = probe.endpoints(args)
+    assert urls["reference"] == urls["decode"]
+    args.proxy = args.decode
+    with pytest.raises(ValueError, match="distinct"):
+        probe.endpoints(args)
+
+
+def test_speculative_metrics_aggregate_dp_engines():
+    before = dict.fromkeys(probe.SPEC_COUNTERS, 12)
+    after = probe.metrics("""
+vllm:spec_decode_num_drafts_total{engine="0"} 8
+vllm:spec_decode_num_drafts_total{engine="1"} 6
+vllm:spec_decode_num_draft_tokens_total{engine="0"} 18
+vllm:spec_decode_num_accepted_tokens_total{engine="0"} 15
+""")
+    assert probe.speculative_deltas(before, after, 3)[probe.ACCEPTED] == 3
+
+
+@pytest.mark.parametrize("values", [(0, 0, 0), (1, 2, 2), (1, 3, 4), (1, 3, -1), ()])
+def test_speculative_reject_missing_reset_or_inconsistent_evidence(values):
+    with pytest.raises(ValueError):
+        probe.speculative_deltas(dict.fromkeys(probe.SPEC_COUNTERS, 0),
+                                 dict(zip(probe.SPEC_COUNTERS, values)), 3)

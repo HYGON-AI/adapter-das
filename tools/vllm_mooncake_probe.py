@@ -22,41 +22,103 @@ DRAFTS = "spec_decode_num_drafts_total"
 DRAFT_TOKENS = "spec_decode_num_draft_tokens_total"
 ACCEPTED = "spec_decode_num_accepted_tokens_total"
 SPEC_COUNTERS = (DRAFTS, DRAFT_TOKENS, ACCEPTED)
+TRANSFER_COUNTERS = (BYTES, TRANSFERS, EXTERNAL, *ERRORS)
+_RUNNING = "num_requests_running"
+_LABEL = re.compile(r'\s*([A-Za-z_]\w*)\s*=\s*("(?:[^"\\]|\\.)*")\s*(?:,|$)')
+
+
+class _Snapshot(dict):
+    """Keep the existing totals API and the series behind each scrape."""
+
+    def __init__(self):
+        super().__init__()
+        self.engines = {}
+
+
+def _labels(raw):
+    labels = {}
+    pos = 0
+    while pos < len(raw):
+        match = _LABEL.match(raw, pos)
+        if not match or match[1] in labels:
+            raise ValueError("invalid Prometheus labels")
+        labels[match[1]] = json.loads(match[2])
+        pos = match.end()
+    return labels
 
 
 def metrics(text):
-    values = {}
+    values = _Snapshot()
+    aggregate = False
     for line in text.splitlines():
         if not line.startswith("vllm:"):
             continue
         key, raw = line.rsplit(None, 1)
-        name = key[5:].split("{", 1)[0]
-        if name not in (BYTES, TRANSFERS, EXTERNAL, *ERRORS, *SPEC_COUNTERS):
+        name, sep, tags = key[5:].partition("{")
+        if name not in (*TRANSFER_COUNTERS, *SPEC_COUNTERS, _RUNNING):
             continue
-        if name == EXTERNAL and 'source="external_kv_transfer"' not in key:
+        if sep and not tags.endswith("}"):
+            raise ValueError(f"invalid metric labels {name}")
+        labels = _labels(tags[:-1])
+        if name == EXTERNAL and labels.get("source") != "external_kv_transfer":
+            continue
+        engine = labels.get("engine")
+        if engine is not None:
+            if not engine:
+                raise ValueError("empty engine label")
+            series = values.engines.setdefault((labels.get("model_name"), engine), {})
+        # Core initializes this gauge for every managed engine, even idle ones.
+        # Its value is not a counter. A filtered scrape can omit the gauge.
+        if name == _RUNNING:
             continue
         value = float(raw)
         if not math.isfinite(value) or value < 0:
             raise ValueError(f"invalid counter {name}")
+        if engine is None:
+            aggregate = True
+        else:
+            if name in series:
+                raise ValueError(f"duplicate metric {name} for engine {engine}")
+            series[name] = value
         values[name] = values.get(name, 0) + value
+    if aggregate and values.engines:
+        raise ValueError("mixed aggregate and per-engine metrics")
     return values
+
+
+def _engine_deltas(before, after, counters, side):
+    # Historical snapshots have only totals. Never mix them with engine data.
+    start = getattr(before, "engines", None) or {None: before}
+    end = getattr(after, "engines", None) or {None: after}
+    if start.keys() != end.keys():
+        raise ValueError(f"{side} metric engine set changed")
+    for identity, previous in start.items():
+        current = end[identity]
+        delta = {}
+        for name in counters:
+            if name not in previous or name not in current:
+                raise ValueError(f"missing metric {side} {identity} {name}")
+            change = current[name] - previous[name]
+            if change < 0 or (name in ERRORS and change):
+                raise ValueError(f"counter reset or error {side} {identity} {name} {change}")
+            delta[name] = change
+        yield delta
 
 
 def speculative_deltas(before, after, width):
     """Only attribute decode work observed between the two snapshots."""
     if width < 1:
         raise ValueError("invalid draft width")
-    if not all(k in before and k in after for k in SPEC_COUNTERS):
-        raise ValueError("missing speculative decoding counters")
-    change = {k: after[k] - before[k] for k in SPEC_COUNTERS}
-    if any(x < 0 for x in change.values()):
-        raise ValueError("speculative decoding counter reset")
+    change = dict.fromkeys(SPEC_COUNTERS, 0)
+    for delta in _engine_deltas(before, after, SPEC_COUNTERS, "decode"):
+        if delta[DRAFT_TOKENS] != width * delta[DRAFTS]:
+            raise ValueError("unexpected draft width")
+        if delta[ACCEPTED] > delta[DRAFT_TOKENS]:
+            raise ValueError("invalid acceptance counters")
+        for key in SPEC_COUNTERS:
+            change[key] += delta[key]
     if not change[DRAFTS] or not change[DRAFT_TOKENS]:
         raise ValueError("no speculative decoding observed")
-    if change[DRAFT_TOKENS] != width * change[DRAFTS]:
-        raise ValueError("unexpected draft width")
-    if change[ACCEPTED] > change[DRAFT_TOKENS]:
-        raise ValueError("invalid acceptance counters")
     return change
 
 
@@ -69,20 +131,24 @@ def validate(before, after, reference, answer, expected):
 def transfer_deltas(before, after):
     """Validate both ends of a transfer window with no other traffic."""
     receipt = {}
+    counts = {side: len(getattr(before[side], "engines", {}))
+              for side in ("prefill", "decode")}
+    if bool(counts["prefill"]) != bool(counts["decode"]):
+        raise ValueError("mixed aggregate and per-engine snapshots")
     for side in ("prefill", "decode"):
-        deltas = {}
-        for key in (BYTES, TRANSFERS, EXTERNAL, *ERRORS):
-            if key not in before[side] or key not in after[side]:
-                raise ValueError(f"missing metric {side} {key}")
-            change = after[side][key] - before[side][key]
-            if change < 0 or (key in ERRORS and change):
-                raise ValueError(f"counter reset or error {side} {key} {change}")
-            deltas[key] = change
-        receipt[side] = deltas
+        totals = dict.fromkeys(TRANSFER_COUNTERS, 0)
+        for delta in _engine_deltas(before[side], after[side], TRANSFER_COUNTERS, side):
+            if bool(delta[BYTES]) != bool(delta[TRANSFERS]):
+                raise ValueError(f"no matching Mooncake transfer count and bytes on {side}")
+            for key in TRANSFER_COUNTERS:
+                totals[key] += delta[key]
+        receipt[side] = totals
     if not any(side[BYTES] > 0 and side[TRANSFERS] > 0 for side in receipt.values()):
         raise ValueError("no completed Mooncake transfer")
     if receipt["decode"][EXTERNAL] <= 0:
         raise ValueError("no external KV consumed on decode")
+    if counts["prefill"]:
+        receipt["engines_checked"] = counts
     return receipt
 
 

@@ -164,7 +164,11 @@ def inspect_run(root, model, *, require_thinking=False, require_reasoning_conten
 
 
 def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1):
-    """Check aggregate transfers against the declared topology of an isolated run."""
+    """Check the isolated transfer total after validating each visible engine.
+
+    Core aggregates worker statistics before exporting them. Engine counts do
+    not determine the expected number of producer transfers per task.
+    """
     from tools import vllm_mooncake_probe as probe
 
     if type(transfers_per_task) is not int or transfers_per_task < 1:
@@ -196,7 +200,8 @@ def main():
                         help="JSON subset to check against EvalScope task_config.yaml")
     parser.add_argument("--mooncake-metrics", nargs=4, type=Path,
                         metavar=("P_BEFORE", "P_AFTER", "D_BEFORE", "D_AFTER"),
-                        help="Check prefill and decode counters for an isolated run")
+                        help="Check prefill and decode counters per exposed engine, "
+                             "or totals for legacy unlabeled snapshots")
     parser.add_argument("--transfers-per-task", type=int,
                         help="Expected successful producer transfers per task (default 1)")
     parser.add_argument("--draft-width", type=int,

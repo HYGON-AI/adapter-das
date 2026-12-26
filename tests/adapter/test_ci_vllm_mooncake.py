@@ -135,14 +135,46 @@ def test_direct_reference_never_reuses_proxy_or_prefill():
 
 
 def test_speculative_metrics_aggregate_dp_engines():
-    before = dict.fromkeys(probe.SPEC_COUNTERS, 12)
-    after = probe.metrics("""
-vllm:spec_decode_num_drafts_total{engine="0"} 8
-vllm:spec_decode_num_drafts_total{engine="1"} 6
-vllm:spec_decode_num_draft_tokens_total{engine="0"} 18
-vllm:spec_decode_num_accepted_tokens_total{engine="0"} 15
-""")
+    def snapshot(values):
+        return probe.metrics("\n".join(
+            f'vllm:{key}{{engine="{engine}"}} {value}'
+            for engine, row in enumerate(values)
+            for key, value in zip(probe.SPEC_COUNTERS, row)
+        ))
+
+    before = snapshot([(6, 6, 6), (6, 6, 6)])
+    after = snapshot([(8, 12, 9), (6, 6, 6)])
     assert probe.speculative_deltas(before, after, 3)[probe.ACCEPTED] == 3
+    with pytest.raises(ValueError, match="engine set changed"):
+        probe.speculative_deltas(dict(before), after, 3)
+
+
+@pytest.mark.parametrize("extra, error", [
+    ('{engine="0"} 3', "duplicate metric"),
+    (' 3', "mixed aggregate"),
+    ('{engine="0",engine="1"} 3', "invalid Prometheus labels"),
+    ('{engine=""} 3', "empty engine"),
+])
+def test_mooncake_rejects_ambiguous_series(extra, error):
+    name = f"vllm:{probe.TRANSFERS}"
+    with pytest.raises(ValueError, match=error):
+        probe.metrics(f'{name}{{engine="0"}} 5\n{name}{extra}\n')
+
+
+def test_mooncake_count_and_bytes_must_match_on_each_engine():
+    def snapshot(rows):
+        return probe.metrics("\n".join(
+            f'vllm:{key}{{engine="{engine}",source="external_kv_transfer"}} {value}'
+            for engine, row in enumerate(rows)
+            for key, value in zip(probe.TRANSFER_COUNTERS, (*row, 0, 0, 0))
+        ))
+
+    before = dict(prefill=snapshot([(0, 0, 0), (0, 0, 0)]), decode=snapshot([(0, 0, 0)]))
+    after = dict(prefill=snapshot([(1024, 0, 0), (0, 1, 0)]), decode=snapshot([(0, 0, 1)]))
+    with pytest.raises(ValueError, match="count and bytes"):
+        probe.transfer_deltas(before, after)
+    with pytest.raises(ValueError, match="mixed aggregate"):
+        probe.transfer_deltas(dict(before, decode=dict(before["decode"])), after)
 
 
 @pytest.mark.parametrize("values", [(0, 0, 0), (1, 2, 2), (1, 3, 4), (1, 3, -1), ()])

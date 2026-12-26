@@ -82,6 +82,12 @@ TP2+EP 对称双机 MooncakeConnector 每个生产 rank 提交一次，使用
 仅凭聚合计数无法证明每个请求的对应关系，保留两端超时和客户端重试日志。
 其他拓扑不得套用单生产端计数。通过 expected-generation 检查 timeout、retries。
 
+保留原始 Prometheus 标签。先按 `model_name` 与 `engine` 比较两次快照，再聚合。
+任一引擎缺失、重启导致计数倒退或发生新增错误均判失败。空闲引擎的草稿增量可为零。
+V4.1 Flash 的 PCP8 → DP8 分层传输已观测到 P 暴露 1 个引擎、D 暴露 8 个。
+这个拓扑的 DSpark5 实测命令使用 `--draft-width 5 --transfers-per-task 8`。
+引擎数和每题发送数独立核对，逐 rank 归属还需对齐两端传输 ID 和分层日志。
+
 GLM-5.4 用 glm47 解析推理和工具，先检查权重中的模板是否默认 max 且保留历史思考。
 Step-5 使用 step5 解析两者，检查生成提示是否带思考起始标记。两者的工具探针和
 EvalScope 编程评测按官方采样核对 temperature 1、top_p 0.95。Step-5 用 top_k 0。

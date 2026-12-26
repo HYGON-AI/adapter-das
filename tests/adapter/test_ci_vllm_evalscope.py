@@ -410,9 +410,77 @@ def test_mooncake_window_excludes_probe_and_retries(tmp_path, fault):
         delta = inspect_mooncake(paths, draft_width=3)
         assert delta['prefill'][probe.TRANSFERS] == 32
         assert delta['speculative'][probe.ACCEPTED] == 42
+        assert "engines_checked" not in delta
     else:
         with pytest.raises(ValueError):
             inspect_mooncake(paths, draft_width=5 if fault == 'width' else 3)
+
+
+@pytest.mark.parametrize("fault, error", [
+    (None, None),
+    ("reset", "counter reset"),
+    ("hidden_error", "counter reset or error"),
+    ("engine_gone", "engine set changed"),
+    ("model_changed", "engine set changed"),
+    ("gauge_only", "missing metric"),
+    ("missing_error", "missing metric"),
+    ("missing_spec", "missing metric"),
+    ("width", "draft width"),
+    ("accepted", "acceptance counters"),
+])
+def test_mooncake_dspark_per_engine_window(tmp_path, fault, error):
+    from tools import vllm_mooncake_probe as probe
+    from tools.vllm_evalscope import inspect_mooncake
+
+    # One P engine with eight workers and eight D engines, six of them idle.
+    def snapshot(side, after):
+        rows = []
+        for engine in range(8 if side == "d" else 1):
+            if engine == 7 and after and fault == "engine_gone":
+                continue
+            model = "other" if engine == 7 and after and fault == "model_changed" else "ds,flash"
+            labels = [f'model_name="{model}"', f'engine="{engine}"']
+            tags = ",".join(reversed(labels) if after else labels)
+            rows.append(f"vllm:num_requests_running{{{tags}}} 0")
+            if engine == 7 and fault == "gauge_only":
+                continue
+            counts = dict.fromkeys(probe.TRANSFER_COUNTERS, 0)
+            if side == "p":
+                if after:
+                    counts.update({probe.TRANSFERS: 256, probe.BYTES: 50000})
+            else:
+                counts.update(dict.fromkeys(probe.SPEC_COUNTERS, 0))
+                if engine == 0:
+                    counts[probe.EXTERNAL] = 0 if after and fault == "reset" else 40
+                    counts[probe.ERRORS[0]] = 0 if after and fault == "hidden_error" else 1
+                if after and engine == 1:
+                    counts[probe.EXTERNAL] = 100
+                    counts[probe.ERRORS[0]] = int(fault == "hidden_error")
+                if after and engine < 2:
+                    counts[probe.DRAFTS] = 1
+                    counts[probe.DRAFT_TOKENS] = (4, 6)[engine] if fault == "width" else 5
+                    counts[probe.ACCEPTED] = (6, 0)[engine] if fault == "accepted" else 3
+                if engine == 7 and fault == "missing_error":
+                    del counts[probe.ERRORS[1]]
+                if engine == 7 and fault == "missing_spec":
+                    del counts[probe.ACCEPTED]
+            for key, value in counts.items():
+                source = ',source="external_kv_transfer"' if key == probe.EXTERNAL else ""
+                rows.append(f"vllm:{key}{{{tags}{source}}} {value}")
+        dest = tmp_path / f"{side}{after}"
+        dest.write_text("\n".join(rows))
+        return dest
+
+    paths = [snapshot(side, after) for side in ("p", "d") for after in (False, True)]
+    if error:
+        with pytest.raises(ValueError, match=error):
+            inspect_mooncake(paths, draft_width=5, transfers_per_task=8)
+    else:
+        delta = inspect_mooncake(paths, draft_width=5, transfers_per_task=8)
+        assert delta["engines_checked"] == {"prefill": 1, "decode": 8}
+        assert delta["prefill"][probe.TRANSFERS] == 256
+        assert delta["decode"][probe.EXTERNAL] == 100
+        assert delta["speculative"][probe.ACCEPTED] == 6
 
 
 def test_mooncake_explicit_two_transfers_preserves_accuracy_gate(tmp_path, monkeypatch, capsys):

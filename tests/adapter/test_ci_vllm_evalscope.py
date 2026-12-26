@@ -113,6 +113,37 @@ def test_parsed_tool_call_requires_one_typed_argument_and_reasoning():
         assert not check_call(dict(choices=invalid))["tool_ok"]
     message["reasoning_content"] = " "
     assert not check_call(reply)["tool_ok"]
+    assert check_call(reply)["structured_ok"] and not check_call(reply)["has_reasoning"]
+    call["type"] = "other"
+    assert not check_call(reply, require_thinking=False)["structured_ok"]
+    call["type"] = "function"
     assert check_call(reply, require_thinking=False)["tool_ok"]
     function["name"] = "other_tool"
     assert not check_call(reply, require_thinking=False)["tool_ok"]
+
+
+def test_calculated_order_keeps_tool_schema_and_sampling(monkeypatch, capsys):
+    import io
+    import sys
+    from tools import vllm_tool_probe as probe
+
+    def reply(request, timeout):
+        payload = json.loads(request.data)
+        prompt = payload['messages'][0]['content']
+        assert '4731' not in prompt and '67 times 71 minus 26' in prompt
+        assert payload['chat_template_kwargs'] == {'reasoning_effort': 'high'}
+        assert payload['seed'] == 0 and payload['temperature'] == 0.9
+        assert payload['tool_choice'] == 'auto'
+        function = dict(name='lookup_order', arguments=json.dumps({'order_id': 67 * 71 - 26}))
+        msg = dict(tool_calls=[dict(type='function', function=function)], reasoning='private')
+        return io.BytesIO(json.dumps(dict(choices=[
+            dict(message=msg, finish_reason='tool_calls')])).encode())
+
+    monkeypatch.setattr(probe.urllib.request, 'urlopen', reply)
+    monkeypatch.setattr(sys, 'argv', ['probe', '18943', 'model', '--compute-order',
+                                     '--effort', 'high', '--temperature', '0.9', '--seed', '0'])
+    probe.main()
+    output = capsys.readouterr().out
+    assert 'private' not in output
+    result = json.loads(output)
+    assert result['tool_ok'] and result['structured_ok'] and result['has_reasoning']

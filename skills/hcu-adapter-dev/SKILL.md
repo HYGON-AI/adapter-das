@@ -17,6 +17,9 @@ HumanEval 优先用 EvalScope，按模型官方配置开启思考、推理解析
 它标记末尾 2048 个字符内周期不超过 32 的连续重复，不记录推理内容。
 逐轮保留原始结果，改变随机种子或思考强度后重测整组，不合并不同轮次的正确题。
 另外用 `python -m tools.vllm_tool_probe "$PORT" "$MODEL"` 检查结构化工具请求。
+直接给出订单号时，可能立即调用工具。分别记录 structured_ok、has_reasoning 和
+tool_ok。可另加 `--compute-order`，要求先算出同一个订单号再调用，保留两组结果。
+双节点分别检查直连 D 端和经过 P、D 代理的结果。采集完工具请求后再取指标基线。
 非思考模型给探针加 `--without-thinking`，报告检查时去掉 `--require-thinking`。
 正确率门槛使用事先确定的基线，
 截断或未执行必须调查后复测。双节点使用 P 端 PCP8+EP8 HT 和 D 端 DP8+EP8 LL，

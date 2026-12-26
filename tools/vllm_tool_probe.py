@@ -17,14 +17,17 @@ def check_call(reply, *, require_thinking=True):
         arguments = json.loads(function.get("arguments", "{}"))
     except (TypeError, ValueError):
         arguments = {}
-    ok = (
-        function.get("name") == "lookup_order"
+    structured = (
+        len(calls) == 1 and calls[0].get("type") == "function"
+        and function.get("name") == "lookup_order"
         and arguments == {"order_id": 4731}
         and type(arguments["order_id"]) is int
         and choice.get("finish_reason") == "tool_calls"
-        and (not require_thinking or bool(reasoning.strip()))
     )
-    return dict(reasoning_chars=len(reasoning), tool_ok=ok,
+    has_reasoning = bool(reasoning.strip())
+    return dict(reasoning_chars=len(reasoning), structured_ok=structured,
+                has_reasoning=has_reasoning,
+                tool_ok=structured and (not require_thinking or has_reasoning),
                 finish_reason=choice.get("finish_reason"), tokens=reply.get("usage"))
 
 
@@ -38,13 +41,20 @@ def main():
     parser.add_argument("--effort", choices=("high", "xhigh", "low"))
     parser.add_argument("--without-thinking", action="store_true",
                         help="Do not require reasoning from a non-reasoning checkpoint")
+    parser.add_argument("--compute-order", action="store_true",
+                        help="Derive the ID before making the same structured call")
     args = parser.parse_args()
 
     payload = {
         "model": args.model,
         "messages": [{
             "role": "user",
-            "content": "Call lookup_order now for order id 4731. Do not answer in words.",
+            "content": (
+                "Determine the integer order ID by computing 67 times 71 minus 26. "
+                "Then call lookup_order with the result. Do not answer in words."
+                if args.compute_order else
+                "Call lookup_order now for order id 4731. Do not answer in words."
+            ),
         }],
         "temperature": args.temperature,
         "max_tokens": args.max_tokens,

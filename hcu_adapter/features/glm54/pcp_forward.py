@@ -166,8 +166,9 @@ class PCPForward:
             if self.ep.mls is not None:
                 self.ep.mls.report(len(x))
             manager.glm_restore = (self.restore,self.text.tp,self.workspace)
+            ep_path = getattr(self.ep, "last_path", "unknown")
             print(f"GLM54_C4 DONE rank={self.text.rank} rows={len(x)} "
-                  "mqa=bf16:1024 mla=2048+128 ep=contiguous:128 strict8 lt=full",flush=True)
+                  f"mqa=bf16:1024 mla=2048+128 ep={ep_path} lt=full",flush=True)
         if self.calibration and self.prefill and self.text.rank == 0:
             import json
             path = Path(self.calibration)

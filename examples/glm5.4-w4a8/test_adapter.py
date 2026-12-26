@@ -15,6 +15,23 @@ from hcu_adapter.features.glm54.model import attention, check_config, rotary, in
 
 
 class TestAdapter(unittest.TestCase):
+    def test_static_expert_routes(self):
+        from check_static_layer import local_routes
+
+        for slots in (32, 33):
+            order = list(range(256)) if slots == 32 else [
+                e for rank in range(8)
+                for e in [*range(rank * 32, rank * 32 + 32), (rank * 32 + 32) % 256]
+            ]
+            row, ids, weights, counts = local_routes([order] * 75, "cpu")
+            self.assertEqual(row, order[:slots])
+            self.assertEqual(ids.shape, (slots, 8))
+            self.assertEqual(ids[:, 0].tolist(), list(range(slots)))
+            self.assertEqual(torch.bincount(ids.flatten()).tolist(), counts)
+            self.assertEqual(weights.sum(1).tolist(), [1] * slots)
+        with self.assertRaisesRegex(ValueError, "static layout"):
+            local_routes(None, "cpu")
+
     def test_registration_is_opt_in(self):
         from hcu_adapter.features.glm54 import register
         with patch("hcu_adapter.features.glm54.plugin.register") as activate:

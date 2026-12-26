@@ -1,3 +1,4 @@
+#!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 # Both replay launchers consume the static preload in physical rank order.
 glm54_replay_devices() {

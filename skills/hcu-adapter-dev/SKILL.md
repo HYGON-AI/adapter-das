@@ -752,3 +752,9 @@ modify vLLM's shared installation.
 
 - Keep Triton tuning arguments and nonempty azp/azp_adj on the native path. Accept only omitted or explicitly null corrections after checking the signature. Both the host bridge and optional Plugin route use requires_native_scaled_mm.
 - On gfx938 run tests/tools/_probe_vllm_scaled_mm_lightop.py with --output pointing to a fresh directory. Verify the dispatch observation, output error and changed-input graph replay separately. Vendor-eligible shapes are not a call count. The mixed INT8/FP8 probe belongs on gfx938. Test the master switch and malformed calls with tests/adapter/test_vllm_scaled_mm_bridge.py.
+
+### v0.36 HiSparse registration and capacity
+
+- Validate the four Core cache schemas and HIP dispatch before enabling HiSparse. Never load the legacy fragment into a Core 0.36 process, including when the Core wheel is incomplete.
+- For QSA, ask Core to check the shared memory requirement before graph capture. Exercise a small Core case and the 10752-slot, 4 × 2051 union on a 64 KiB HCU. Only the latter needs the HCU global hash resolver in its own namespace. Keep Core gather and test changing resident and host rows on replay.
+- Run the CPU provider tests and build both native fragments. Check installed wheels in fresh processes, including the disabled-op path. A valid schema alone cannot certify numerical results or device launch capacity.

@@ -52,3 +52,54 @@ SCHEMAS = (
         'Tensor miss_counts) -> ()'
     ),
 )
+
+# vLLM v0.36.0 csrc/torch_bindings.cpp. Core owns all four device ops.
+CORE036_SCHEMAS = (
+    (
+        'hisparse_resolve_residency(Tensor host_cache, '
+        'Tensor! hot_cache, '
+        'Tensor hot_block_table, '
+        'Tensor global_indices, '
+        'Tensor! hot_indices, '
+        'Tensor! device_global_indices, '
+        'Tensor! lru_slots, '
+        'Tensor? request_state_indices, '
+        'int hot_buffer_stride, '
+        'int max_union_rows, '
+        'Tensor(a!)? stats=None, '
+        'Tensor(b!)? attention_indices=None, '
+        'int attention_block_stride=0, '
+        'Tensor? request_ids=None, '
+        'Tensor? host_block_table=None, '
+        'int host_block_size=0, '
+        'Tensor(c!)? valid_counts=None, '
+        'Tensor(d!)? swap_host_physical_rows=None, '
+        'Tensor(e!)? swap_device_physical_rows=None, '
+        'Tensor(f!)? swap_counts=None, '
+        'Tensor? device_block_table=None, '
+        'int device_block_size=0, '
+        'Tensor? num_valid_rows=None) -> ()'
+    ),
+    (
+        'hisparse_invalidate_written_slots(Tensor device_global_indices_ptrs, '
+        'Tensor request_state_indices, '
+        'Tensor req_id_per_token, '
+        'Tensor written_slots, '
+        'int num_state_rows, '
+        'int hot_buffer_stride) -> ()'
+    ),
+    (
+        'hisparse_gather_plan(Tensor host_cache, '
+        'Tensor! hot_cache, '
+        'Tensor global_indices, '
+        'Tensor hot_indices, '
+        'Tensor miss_mask) -> ()'
+    ),
+    (
+        'hisparse_gather_compact(Tensor host_cache, '
+        'Tensor! hot_cache, '
+        'Tensor miss_global_indices, '
+        'Tensor miss_hot_indices, '
+        'Tensor miss_counts) -> ()'
+    ),
+)

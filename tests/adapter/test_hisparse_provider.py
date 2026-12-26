@@ -18,6 +18,7 @@ def provider(monkeypatch):
     from hcu_adapter.kernels import hisparse
     from hcu_adapter.infra import kill_switch, registry
     module = importlib.reload(hisparse)
+    monkeypatch.setitem(sys.modules, 'vllm', types.SimpleNamespace(__version__='0.33.0'))
     monkeypatch.setattr(kill_switch, 'op_disabled', lambda op: False)
     records = []
     monkeypatch.setattr(registry, 'register', lambda *args: records.append(args))
@@ -244,3 +245,63 @@ def test_package_discovery_does_not_import_sgl_kernel(provider, monkeypatch, tmp
     monkeypatch.setattr(m.importlib.machinery.PathFinder, 'find_spec', find)
     assert m._packaged_library() == str(path.resolve())
     assert calls == ['sgl_kernel', 'sgl_kernel.hisparse_ops']
+
+
+@pytest.mark.parametrize('case, error', [
+    ('complete', None),
+    ('absent', 'Missing HiSparse Core036'),
+    ('partial', 'Partial'),
+    ('legacy', 'schema drift'),
+    ('no_kernel', 'without HIP/CUDA'),
+])
+def test_core036_never_loads_legacy_fragment(provider, case, error):
+    m, _, present, implementations, schemas, calls, records = provider
+    sys.modules['vllm'].__version__ = '0.36.0+hcu'
+    if case != 'legacy':
+        schemas.update({s.partition('(')[0]: s for s in m.CORE036_SCHEMAS})
+    if case != 'absent':
+        present.update(m._NAMES[:1] if case == 'partial' else m._NAMES)
+    if case != 'no_kernel':
+        implementations.update(present)
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            m.ensure_hisparse_ops()
+    else:
+        m.ensure_hisparse_ops()
+        m.ensure_hisparse_ops()
+    assert not calls and not records
+
+
+@pytest.mark.parametrize('large', [False, True])
+def test_resolver_selects_before_capture(provider, monkeypatch, large):
+    m, torch, present, implementations, schemas, calls, _ = provider
+    sys.modules['vllm'].__version__ = '0.36.0'
+    present.update(m._NAMES)
+    implementations.update(m._NAMES)
+    schemas.update({s.partition('(')[0]: s for s in m.CORE036_SCHEMAS})
+    torch.device = lambda _: types.SimpleNamespace(index=2)
+    torch.ops._C_cache_ops = types.SimpleNamespace(hisparse_resolve_residency=object())
+
+    def check(device, config):
+        assert config == (2051, 10752, 2051 * (4 if large else 1))
+        if large:
+            raise ValueError('requires more shared memory per block')
+
+    runtime = types.SimpleNamespace(ResolvedHiSparseConfig=lambda *args: args,
+                                    _check_residency_shared_memory=check)
+    monkeypatch.setitem(sys.modules, 'vllm.v1.hisparse.runtime', runtime)
+    private = types.SimpleNamespace(
+        hcu_hisparse_validate_residency=lambda *args: calls.append(args),
+        hisparse_resolve_residency=lambda **kw: calls.append(kw))
+    torch.ops.hcu_hisparse = private
+    monkeypatch.setattr(m, '_private_ops', lambda _: private)
+    resolve = m.select_hisparse_resolver('cuda:2', 10752, 2051, 4 if large else 1)
+    if large:
+        assert calls == [(2, 10752, 8204)]
+        resolve(host_block_table=1, host_block_size=2,
+                device_block_table=3, device_block_size=4)
+        assert calls[-1] == dict(source_block_table=1, source_block_size=2,
+                                 resident_block_table=3, resident_block_size=4)
+    else:
+        assert resolve is torch.ops._C_cache_ops.hisparse_resolve_residency
+        assert not calls

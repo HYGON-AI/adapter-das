@@ -184,11 +184,13 @@ def _hisparse_build_module():
 
 hisparse_ext = _hisparse_build_module().extension(
     root, libraries=libraries, extra_link_args=extra_link_args)
+hisparse_private = _hisparse_build_module().extension(
+    root, libraries=libraries, extra_link_args=extra_link_args, private=True)
 if "--hisparse-only" in sys.argv:
     sys.argv.remove("--hisparse-only")
-    ext_modules = [hisparse_ext]
+    ext_modules = [hisparse_ext, hisparse_private]
 else:
-    ext_modules.append(hisparse_ext)
+    ext_modules.extend((hisparse_ext, hisparse_private))
     # Separate dispatcher library so the optional provider can coexist with
     # upstream sgl_kernel, and only this extension links hipBLASLt.
     ext_modules.append(CUDAExtension(

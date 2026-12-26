@@ -203,8 +203,6 @@ jobs:
         id: parallel
         if: inputs.suite == 'parallel'
         continue-on-error: ${{ inputs.nightly }}
-        env:
-          VLLM_PLUGINS: hcu_adapter
         run: |
           python3 -m tools.vllm_model_suite --devices "$HIP_VISIBLE_DEVICES" \
             --manifest tests/manifests/vllm_parallel_models.json --out results/vllm-parallel

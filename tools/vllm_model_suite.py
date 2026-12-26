@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 import re
 import socket
+import shutil
+import sys
 import subprocess
 import time
 import urllib.error
@@ -107,10 +109,27 @@ def server_argv(case, path, port, model_name):
     return command
 
 
+def serve_entrypoint():
+    """Reject a stale CLI from another virtual environment before loading weights."""
+    entry = shutil.which("vllm")
+    if not entry:
+        raise SuiteError("vllm CLI missing from PATH")
+    if sys.prefix != sys.base_prefix:
+        expected = Path(sys.executable).absolute().parent
+        if Path(entry).absolute().parent != expected:
+            raise SuiteError(f"vllm CLI {entry} does not belong to {expected}")
+    return str(Path(entry).absolute())
+
+
 class OwnedServer:
     """Never discover/terminate processes by name or port."""
     def __init__(self, command, log_path, env):
         self.command, self.log_path, self.env = command, Path(log_path), {**os.environ, **env}
+        if list(command[:2]) == ["vllm", "serve"]:
+            # The parent pytest/CI job can carry isolation settings. Exercise
+            # installed entry points exactly as a clean CLI invocation would.
+            self.env.pop("HCU_ADAPTER_HOST", None)
+            self.env.pop("VLLM_PLUGINS", None)
         self.process = None
         self.log = None
 
@@ -297,11 +316,14 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
         require_free_port(port)
         name = "ci-" + case["id"] + "-" + uuid.uuid4().hex
         command = _command_builder(case, path, port, name)
+        if list(command[:2]) == ["vllm", "serve"]:
+            result["executable"] = serve_entrypoint()
+            result["python"] = sys.executable
         result.update(tp=case["tp"], enable_expert_parallel=case.get("enable_expert_parallel", False))
         result.update(command=command, model_path=str(path), devices=devices[:workers], served_model_name=name,
                       model_config_sha256=hashlib.sha256((path/"config.json").read_bytes()).hexdigest())
         visibility = ",".join(map(str, devices[:workers]))
-        env = {"HIP_VISIBLE_DEVICES": visibility, "CUDA_VISIBLE_DEVICES": visibility, "HCU_ADAPTER_HOST": "vllm",
+        env = {"HIP_VISIBLE_DEVICES": visibility, "CUDA_VISIBLE_DEVICES": visibility,
                "VLLM_ENGINE_READY_TIMEOUT_S": str(startup_timeout), "HF_HUB_OFFLINE": "1"}
         if "rust" in case:
             env["VLLM_USE_RUST_FRONTEND"] = "1" if case["rust"] else "0"

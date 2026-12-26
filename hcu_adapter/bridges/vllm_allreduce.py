@@ -200,9 +200,22 @@ def _install(*, require_available=False):
                 raise AllReduceCompatibilityError("AITER AR dispatch is OFF; use the official fallback chain")
             _attempted = True
             try:
-                return original(self, group, device,
-                                policy.staging_bytes if max_size is None else max_size,
-                                register_graph_buffers=register_graph_buffers and policy.register_graph_buffers)
+                original(self, group, device,
+                         policy.staging_bytes if max_size is None else max_size,
+                         register_graph_buffers=register_graph_buffers and policy.register_graph_buffers)
+                if policy.dispatch_bytes < policy.admission_bytes:
+                    # Core calls this predicate before ordinary AR. Preserve
+                    # the provider's actual dtype, topology and layout vetoes.
+                    # Do not overwrite process env or resize fused IPC buffers.
+                    from weakref import proxy
+                    owner = proxy(self)
+                    native = cls.should_custom_ar
+                    limit = policy.dispatch_bytes
+
+                    def eligible(inp):
+                        return inp.numel() * inp.element_size() <= limit and native(owner, inp)
+
+                    self.should_custom_ar = eligible
             except BaseException as error:
                 _commit_failure = "HCU AR construction failed; native state may exist; restart process"
                 raise ExtensionCommitError(_commit_failure) from error

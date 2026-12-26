@@ -877,3 +877,34 @@ def test_actual_fork_declarations_safe_but_native_construction_inheritance_refus
     finally:
         os.close(reader)
         os.waitpid(pid, 0)
+
+
+@pytest.mark.parametrize("setting,limit", [(None, 8), ("16", 16), ("64", 64)])
+def test_ordinary_threshold_preserves_vendor_veto_and_fused_cap(monkeypatch, provider, setting, limit):
+    import torch
+    from hcu_adapter.features.aiter import allreduce
+    enable(monkeypatch)
+    monkeypatch.delenv("AITER_AR_MAX_SIZE_MB", raising=False)
+    if setting:
+        monkeypatch.setenv("AITER_AR_MAX_SIZE_MB", setting)
+    before = AiterCustomAllreduce.should_custom_ar
+    compat.install()
+    ar = AiterCustomAllreduce("cpu-group-double", "cuda:0")
+    assert allreduce.requested_policy().dispatch_bytes == limit * MIB
+    assert os.environ.get("AITER_AR_MAX_SIZE_MB") == setting
+    assert ar.effective_max_size() == 64 * MIB
+    assert AiterCustomAllreduce.should_custom_ar is before
+    x = torch.empty(4 * MIB, dtype=torch.bfloat16, device="meta")
+    assert ar.should_custom_ar(x)
+    edge = torch.empty(4 * MIB + 8, dtype=torch.bfloat16, device="meta")
+    assert ar.should_custom_ar(edge) == (limit > 8)
+    provider[1]["decline"] = True
+    assert not ar.should_custom_ar(x)
+
+
+def test_master_veto_precedes_aiter_ar_inputs(monkeypatch, provider):
+    enable(monkeypatch)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    monkeypatch.setenv("AITER_AR_MAX_SIZE_MB", "ignored")
+    assert not compat.install().selected
+    assert provider[0] == []

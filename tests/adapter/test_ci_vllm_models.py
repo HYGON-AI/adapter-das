@@ -203,6 +203,26 @@ class ModelSuiteTests(unittest.TestCase):
         self.assertIn("--trust-remote-code", cmd)
         self.assertEqual(cmd[cmd.index("--tensor-parallel-size") + 1], "4")
 
+    def test_cli_must_belong_to_current_venv(self):
+        with patch.object(sys, "prefix", "/env/new"), patch.object(sys, "base_prefix", "/base"), \
+                patch.object(sys, "executable", "/env/new/bin/python"):
+            with patch.object(suite.shutil, "which", return_value="/env/new/bin/vllm"):
+                self.assertEqual(suite.serve_entrypoint(), "/env/new/bin/vllm")
+            for candidate in (None, "/env/old/bin/vllm"):
+                with patch.object(suite.shutil, "which", return_value=candidate), self.assertRaises(suite.SuiteError):
+                    suite.serve_entrypoint()
+
+    def test_serve_uses_installed_entry_points_with_neutral_ci_parent(self):
+        parent = {"HCU_ADAPTER_HOST": "none", "VLLM_PLUGINS": "none",
+                  "VLLM_HCU_USE_CUSTOM_OPS": "0"}
+        with patch.dict(os.environ, parent):
+            server = suite.OwnedServer(["vllm", "serve", "local"], Path("unused"), {})
+            self.assertNotIn("HCU_ADAPTER_HOST", server.env)
+            self.assertNotIn("VLLM_PLUGINS", server.env)
+            self.assertEqual(server.env["VLLM_HCU_USE_CUSTOM_OPS"], "0")
+            self.assertEqual(os.environ["HCU_ADAPTER_HOST"], "none")
+            self.assertEqual(os.environ["VLLM_PLUGINS"], "none")
+
     def test_auto_fit_uses_final_served_length(self):
         case = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_autofit_v036.json"))[0]
         cmd = suite.server_argv(case, "model", 8888, "q")

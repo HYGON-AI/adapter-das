@@ -163,15 +163,21 @@ def inspect_run(root, model, *, require_thinking=False, require_reasoning_conten
     return result
 
 
-def inspect_mooncake(paths, *, draft_width=None):
-    """Check one transfer per task on an isolated single-producer P/D pair."""
+def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1):
+    """Check aggregate transfers against the declared topology of an isolated run."""
     from tools import vllm_mooncake_probe as probe
 
+    if type(transfers_per_task) is not int or transfers_per_task < 1:
+        raise ValueError("transfers_per_task must be a positive integer")
     p0, p1, d0, d1 = (probe.metrics(path.read_text(encoding="utf-8")) for path in paths)
     delta = probe.transfer_deltas(dict(prefill=p0, decode=d0), dict(prefill=p1, decode=d1))
-    if (delta["prefill"][probe.TRANSFERS] != len(TASKS)
-            or delta["prefill"][probe.BYTES] <= 0):
-        raise ValueError("Expected exactly one producer transfer per HumanEval task")
+    expected = len(TASKS) * transfers_per_task
+    observed = delta["prefill"][probe.TRANSFERS]
+    if observed != expected:
+        raise ValueError(f"Expected {expected} producer transfers "
+                         f"({len(TASKS)} tasks × {transfers_per_task}), observed {observed}")
+    if delta["prefill"][probe.BYTES] <= 0:
+        raise ValueError("Expected positive producer transfer bytes")
     if draft_width is not None:
         delta["speculative"] = probe.speculative_deltas(d0, d1, draft_width)
     return delta
@@ -190,17 +196,26 @@ def main():
                         help="JSON subset to check against EvalScope task_config.yaml")
     parser.add_argument("--mooncake-metrics", nargs=4, type=Path,
                         metavar=("P_BEFORE", "P_AFTER", "D_BEFORE", "D_AFTER"),
-                        help="Isolated run with one producer transfer per task")
+                        help="Check prefill and decode counters for an isolated run")
+    parser.add_argument("--transfers-per-task", type=int,
+                        help="Expected successful producer transfers per task (default 1)")
     parser.add_argument("--draft-width", type=int,
                         help="Verify the observed decode draft width from metrics")
     args = parser.parse_args()
     if args.draft_width is not None and (not args.mooncake_metrics or args.draft_width < 1):
         parser.error("--draft-width requires positive width and --mooncake-metrics")
+    if args.transfers_per_task is not None and (
+        not args.mooncake_metrics or args.transfers_per_task < 1
+    ):
+        parser.error("--transfers-per-task requires a positive integer and --mooncake-metrics")
     result = inspect_run(args.run, args.model, require_thinking=args.require_thinking,
                          require_reasoning_content=args.require_reasoning_content,
                          expected_generation=args.expected_generation)
     if args.mooncake_metrics:
-        result["mooncake"] = inspect_mooncake(args.mooncake_metrics, draft_width=args.draft_width)
+        result["mooncake"] = inspect_mooncake(
+            args.mooncake_metrics, draft_width=args.draft_width,
+            transfers_per_task=1 if args.transfers_per_task is None else args.transfers_per_task,
+        )
     print(json.dumps(result, indent=2))
     if result["truncated"] or result["empty_answers"] or (
         args.minimum_passed is not None and result["passed"] < args.minimum_passed

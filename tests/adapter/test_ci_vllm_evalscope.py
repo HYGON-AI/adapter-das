@@ -259,10 +259,8 @@ def test_calculated_order_keeps_tool_schema_and_sampling(monkeypatch, capsys, op
     assert result['tool_ok'] and result['structured_ok'] and result['has_reasoning']
 
 
-@pytest.mark.parametrize('fault', [None, 'retry', 'miss', 'local', 'reset', 'failure', 'width'])
-def test_mooncake_window_excludes_probe_and_retries(tmp_path, fault):
+def _mooncake_window(tmp_path, transfers, fault=None):
     from tools import vllm_mooncake_probe as probe
-    from tools.vllm_evalscope import inspect_mooncake
 
     def snapshot(name, **counts):
         fields = (probe.TRANSFERS, probe.BYTES, probe.EXTERNAL,
@@ -276,19 +274,81 @@ def test_mooncake_window_excludes_probe_and_retries(tmp_path, fault):
     # One probe before the measurement. Ignore previous failures but flag new ones.
     p0 = snapshot('p0', **{probe.TRANSFERS: 1, probe.BYTES: 33})
     p1 = snapshot('p1', **{
-        probe.TRANSFERS: {'retry': 34, 'miss': 32}.get(fault, 33),
+        probe.TRANSFERS: transfers + 1,
         probe.BYTES: 0 if fault == 'reset' else 200})
     d0 = snapshot('d0', **{probe.ERRORS[0]: 1})
-    d1 = snapshot('d1', **{probe.EXTERNAL: 0 if fault == 'local' else 140,
+    d1 = snapshot('d1', **{probe.EXTERNAL: 0 if fault == 'local' else 4299,
                             probe.ERRORS[0]: 2 if fault == 'failure' else 1,
                             probe.DRAFTS: 100, probe.DRAFT_TOKENS: 300, probe.ACCEPTED: 42})
+    return [p0, p1, d0, d1]
+
+
+@pytest.mark.parametrize('fault', [None, 'retry', 'miss', 'local', 'reset', 'failure', 'width'])
+def test_mooncake_window_excludes_probe_and_retries(tmp_path, fault):
+    from tools import vllm_mooncake_probe as probe
+    from tools.vllm_evalscope import inspect_mooncake
+
+    paths = _mooncake_window(tmp_path, {'retry': 33, 'miss': 31}.get(fault, 32), fault)
     if fault is None:
-        delta = inspect_mooncake([p0, p1, d0, d1], draft_width=3)
+        delta = inspect_mooncake(paths, draft_width=3)
         assert delta['prefill'][probe.TRANSFERS] == 32
         assert delta['speculative'][probe.ACCEPTED] == 42
     else:
         with pytest.raises(ValueError):
-            inspect_mooncake([p0, p1, d0, d1], draft_width=5 if fault == 'width' else 3)
+            inspect_mooncake(paths, draft_width=5 if fault == 'width' else 3)
+
+
+def test_mooncake_explicit_two_transfers_preserves_accuracy_gate(tmp_path, monkeypatch, capsys):
+    from tools import vllm_mooncake_probe as probe
+    from tools.vllm_evalscope import inspect_mooncake, main
+
+    paths = _mooncake_window(tmp_path, 64)
+    with pytest.raises(ValueError, match="Expected 32 producer transfers"):
+        inspect_mooncake(paths)
+    make_run(tmp_path)
+    monkeypatch.setattr("sys.argv", [
+        "check", str(tmp_path), "--model", "/models/model", "--draft-width", "3",
+        "--mooncake-metrics", *map(str, paths), "--transfers-per-task", "2",
+    ])
+    # The window is valid, but the original generation still has a truncated answer.
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["truncated"] == ["HumanEval/0"]
+    assert result["mooncake"]["prefill"][probe.TRANSFERS] == 64
+    assert result["mooncake"]["decode"][probe.EXTERNAL] == 4299
+    assert result["mooncake"]["speculative"][probe.ACCEPTED] == 42
+
+
+@pytest.mark.parametrize("observed", [32, 63, 65, 96])
+def test_mooncake_rejects_wrong_transfer_total(tmp_path, observed):
+    from tools.vllm_evalscope import inspect_mooncake
+
+    with pytest.raises(ValueError, match="Expected 64 producer transfers"):
+        inspect_mooncake(_mooncake_window(tmp_path, observed), transfers_per_task=2)
+
+
+@pytest.mark.parametrize("value", [0, -1, 1.5, True, None])
+def test_mooncake_requires_positive_integer_transfers(value):
+    from tools.vllm_evalscope import inspect_mooncake
+
+    with pytest.raises(ValueError, match="positive integer"):
+        inspect_mooncake([], transfers_per_task=value)
+
+
+@pytest.mark.parametrize("value,metrics", [("0", True), ("-1", True), ("2.5", True), ("2", False)])
+def test_mooncake_invalid_transfer_cli(monkeypatch, capsys, value, metrics):
+    from tools.vllm_evalscope import main
+
+    options = ["--mooncake-metrics", "p0", "p1", "d0", "d1"] if metrics else []
+    monkeypatch.setattr("sys.argv", [
+        "check", ".", "--model", "model", *options, "--transfers-per-task", value,
+    ])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    assert "--transfers-per-task" in capsys.readouterr().err
 
 
 def test_isolated_grader_counts_one_boolean_per_matching_task():

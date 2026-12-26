@@ -60,7 +60,11 @@ tool_ok。可另加 `--compute-order`，要求先算出同一个订单号再调�
 双节点 EvalScope 在工具和独立对照请求完成后采集 P、D 各自的 /metrics，评测结束后
 再次采集。独占、每题一次 P 端传输时，在报告校验中传入
 `--mooncake-metrics P.before P.after D.before D.after --draft-width 3`。
-正式版 DFly5 用 5。命令核对 32 次传输、外部 KV、失败、过期与提议宽度。
+正式版 DFly5 用 5。未启用草稿时省略 --draft-width。命令核对传输次数、外部 KV、
+失败、过期与提议宽度。按拓扑和连接器协议预先确定每题提交数。例如已验证的
+TP2+EP 对称双机 MooncakeConnector 每个生产 rank 提交一次，使用
+`--transfers-per-task 2`，32 题必须有 64 次成功提交。默认仍要求总计 32 次。
+不要从最终观测倒推参数。不要把这个倍数套用到分层传输或缓存命中场景。
 仅凭聚合计数无法证明每个请求的对应关系，保留两端超时和客户端重试日志。
 其他拓扑不得套用单生产端计数。通过 expected-generation 检查 timeout、retries。
 

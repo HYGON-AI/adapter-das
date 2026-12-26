@@ -478,6 +478,20 @@ def test_hcu_platform_defaults_to_triton_and_routes_flash_to_plugin(
         selector,
         32,
     )
+    native = "vllm.v1.attention.backends.triton_attn.TritonAttentionBackend"
+    with monkeypatch.context() as local:
+        local.setattr(RocmPlatform, "get_attn_backend_cls", classmethod(lambda *args: native))
+        e5m2 = SimpleNamespace(kv_cache_dtype="fp8_e5m2")
+        for requested in (None, "TRITON_ATTN"):
+            assert platform.get_attn_backend_cls(requested, e5m2, 32) == (
+                "hcu_adapter.bridges.vllm_triton_e5m2.HcuTritonAttentionBackend"
+            )
+        for dtype in ("auto", "bfloat16", "fp8_e4m3"):
+            config = SimpleNamespace(kv_cache_dtype=dtype)
+            assert platform.get_attn_backend_cls(None, config, 32) == native
+        local.setattr(RocmPlatform, "get_attn_backend_cls", classmethod(lambda *args: "foreign"))
+        assert platform.get_attn_backend_cls(None, e5m2, 32) == "foreign"
+
     mla_selector = SimpleNamespace(
         use_mla=True,
         use_sparse=False,

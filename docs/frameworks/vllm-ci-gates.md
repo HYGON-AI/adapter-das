@@ -278,3 +278,15 @@ cat results/frontends/q3-17b-frontend/result.json
 ```
 
 每个前端都要通过启动、生成、算术和长文本四项检查。结果包含两个前端的实际启动记录、相同模型配置的摘要比对、每题的输入 token 数和回复一致性。自由生成的文字差异单独记录。保留两边的原始响应，模型精度还要另跑 HumanEval。
+
+### 权重量化与 KV 缓存
+
+验证分配以 checkpoint 为准。FP8 权重只在 gfx938 上跑，gfx936、gfx938 均可跑 BF16、整数 W4A8 和 INT8 权重。L2 在启动服务前读取量化配置和 safetensors 头。即使计算类型是 BF16，只要权重为 FP8，参与该用例的每张卡都必须是 gfx938。检测失败时查看 result.json 的 error。
+
+KV 缓存独立选择。gfx928、gfx936 使用 E5M2，gfx92a、gfx938、gfx946 使用 E4M3。只有兼容的 MLA 配置才用 fp8_ds_mla。下列第一条在 gfx936 运行，后两条在 gfx938 运行。0.28.1 cookbook 只供选型，参数按当前 0.36 CLI 验证。
+
+```bash
+python -m tools.vllm_model_suite q3-e5m2 --manifest tests/manifests/vllm_fp8_v036.json --model-root /model --out results/e5m2
+python -m tools.vllm_model_suite q3-e4m3 --manifest tests/manifests/vllm_fp8_v036.json --model-root /models --out results/e4m3
+python -m tools.vllm_model_suite glm53-sparse --manifest tests/manifests/vllm_fp8_v036.json --model-root /llm-models --devices 0,1,2,3 --out results/glm53
+```

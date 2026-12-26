@@ -377,6 +377,50 @@ def compare_graphs(eager, default):
             "same_model_config": same_config, "probe_parity": parity, "identical_choices": matched}
 
 
+def has_fp8_weights(path):
+    """Inspect checkpoint metadata, never infer weights from compute or KV dtype."""
+    config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+    for section in (config, config.get("text_config") or {}):
+        quant = section.get("quantization_config") or {}
+        if str(quant.get("quant_method")).lower() in {"fp8", "modelopt_fp8", "fbgemm_fp8"}:
+            return True
+        for group in (quant.get("config_groups") or {}).values():
+            weights = group.get("weights") or {}
+            if weights.get("type") == "float" and weights.get("num_bits") == 8:
+                return True
+
+    # Some exporters only record the compute dtype. Read shard headers without
+    # loading tensors or initializing a device in the CI parent process.
+    from safetensors import SafetensorError, safe_open
+    for shard in sorted(path.glob("*.safetensors")):
+        try:
+            with safe_open(shard, framework="np") as tensors:
+                for key in tensors.keys():
+                    if tensors.get_slice(key).get_dtype().startswith("F8"):
+                        return True
+        except SafetensorError as exc:
+            raise SuiteError(f"cannot inspect checkpoint shard {shard}: {exc}") from exc
+    return False
+
+
+def check_placement(path, env, workers):
+    if not has_fp8_weights(path):
+        return False
+    # Match the serving process's device remapping and check every rank.
+    probe = subprocess.run(
+        [sys.executable, "-c",
+         "import json, torch; print(json.dumps([torch.cuda.get_device_properties(i)"
+         ".gcnArchName.split(':')[0] for i in range(torch.cuda.device_count())]))"],
+        env={**os.environ, **env}, capture_output=True, text=True, timeout=120,
+    )
+    if probe.returncode or not probe.stdout.strip():
+        raise SuiteError(f"cannot verify FP8 weight placement: {probe.stderr[-500:]}")
+    arches = json.loads(probe.stdout.splitlines()[-1])
+    if arches != ["gfx938"] * workers:
+        raise SuiteError(f"FP8 weights require gfx938 on all {workers} ranks, found {arches}")
+    return True
+
+
 def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=None,
              _command_builder=server_argv, observe=False, baseline=None, gsm8k=None):
     output = Path(output).resolve()
@@ -404,6 +448,8 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
         visibility = ",".join(map(str, devices[:workers]))
         env = {"HIP_VISIBLE_DEVICES": visibility, "CUDA_VISIBLE_DEVICES": visibility,
                "VLLM_ENGINE_READY_TIMEOUT_S": str(startup_timeout), "HF_HUB_OFFLINE": "1"}
+        if list(command[:2]) == ["vllm", "serve"]:
+            result["fp8_weights"] = check_placement(path, env, workers)
         if "rust" in case:
             env["VLLM_USE_RUST_FRONTEND"] = "1" if case["rust"] else "0"
         result["rust_requested"] = case.get("rust", False)

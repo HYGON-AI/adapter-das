@@ -625,11 +625,18 @@ def _hcu_platform_class() -> type:
                 from hcu_adapter.bridges.vllm_sparse_flashmla import require_available
 
                 require_available()
-            return super().get_attn_backend_cls(
+            backend = super().get_attn_backend_cls(
                 selected_backend,
                 attn_selector_config,
                 num_heads,
             )
+            # Keep Core validation and respect any registered third-party provider.
+            if (
+                backend == "vllm.v1.attention.backends.triton_attn.TritonAttentionBackend"
+                and getattr(attn_selector_config, "kv_cache_dtype", None) == "fp8_e5m2"
+            ):
+                return "hcu_adapter.bridges.vllm_triton_e5m2.HcuTritonAttentionBackend"
+            return backend
 
     _HcuPlatform.__name__ = "HcuPlatform"
     _HcuPlatform.__qualname__ = "HcuPlatform"

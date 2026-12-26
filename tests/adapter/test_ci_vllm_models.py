@@ -271,6 +271,45 @@ class ModelSuiteTests(unittest.TestCase):
             with self.assertRaises(suite.SuiteError):
                 suite.mtp_evidence(case, log, bad)
 
+    def test_fp8_weights_require_gfx938_before_serve(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(suite, "OwnedServer") as server, \
+                patch.object(suite, "serve_entrypoint", return_value="vllm"), patch.object(suite.subprocess, "run") as probe:
+            root = Path(tmp)
+            (root / "config.json").write_text(json.dumps({
+                "dtype": "bfloat16", "text_config": {"quantization_config": {"quant_method": "fp8"}},
+            }))
+            probe.return_value = subprocess.CompletedProcess([], 0, '["gfx938","gfx936"]')
+            result = suite.run_case({"id": "mixed", "path": ".", "tp": 2},
+                                    root, root / "out", devices=[2, 3])
+            self.assertIn("FP8 weights require gfx938", result["error"])
+            self.assertEqual(probe.call_args.kwargs["env"]["HIP_VISIBLE_DEVICES"], "2,3")
+            server.assert_not_called()
+            probe.return_value = subprocess.CompletedProcess([], 0, '["gfx938","gfx938"]')
+            self.assertTrue(suite.check_placement(root, {}, 2))
+
+    def test_integer_weights_and_kv_do_not_restrict_gfx936(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(suite.subprocess, "run") as probe:
+            root = Path(tmp)
+            group = {"input_activations": {"type": "float", "num_bits": 8}}
+            for kind, bits, fp8 in (("int", 4, False), ("int", 8, False), ("float", 8, True)):
+                group["weights"] = {"type": kind, "num_bits": bits}
+                (root / "config.json").write_text(json.dumps({
+                    "quantization_config": {"config_groups": {"default": group}},
+                }))
+                self.assertEqual(suite.has_fp8_weights(root), fp8)
+            (root / "config.json").write_text('{"dtype":"bfloat16","kv_cache_dtype":"fp8_e5m2"}')
+            self.assertFalse(suite.check_placement(root, {}, 1))
+            probe.assert_not_called()
+
+    def test_fp8_weight_shard_overrides_bfloat16_compute_dtype(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config.json").write_text('{"dtype":"bfloat16"}')
+            header = b'{"layer.weight":{"dtype":"F8_E4M3","shape":[1],"data_offsets":[0,1]}}'
+            header += b" " * (-len(header) % 8)
+            (root / "model.safetensors").write_bytes(len(header).to_bytes(8, "little") + header + b"0")
+            self.assertTrue(suite.has_fp8_weights(root))
+
     def test_fp8_profiles_check_model_dtype_without_forcing_it(self):
         manifest = suite.DEFAULT_MANIFEST.with_name("vllm_fp8_v036.json")
         cases = suite.load_models(manifest)

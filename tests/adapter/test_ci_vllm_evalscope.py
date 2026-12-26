@@ -125,7 +125,11 @@ def test_parsed_tool_call_requires_one_typed_argument_and_reasoning():
     assert not check_call(reply, require_thinking=False)["tool_ok"]
 
 
-def test_calculated_order_keeps_tool_schema_and_sampling(monkeypatch, capsys):
+@pytest.mark.parametrize('options,expected', [
+    ([], {'top_p': 1.0}),
+    (['--top-p', '0.95', '--top-k', '0'], {'top_p': 0.95, 'top_k': 0}),
+])
+def test_calculated_order_keeps_tool_schema_and_sampling(monkeypatch, capsys, options, expected):
     import io
     import sys
     from tools import vllm_tool_probe as probe
@@ -137,6 +141,7 @@ def test_calculated_order_keeps_tool_schema_and_sampling(monkeypatch, capsys):
         assert payload['chat_template_kwargs'] == {'reasoning_effort': 'high'}
         assert payload['seed'] == 0 and payload['temperature'] == 0.9
         assert payload['tool_choice'] == 'auto'
+        assert {key: payload[key] for key in expected} == expected
         function = dict(name='lookup_order', arguments=json.dumps({'order_id': 67 * 71 - 26}))
         msg = dict(tool_calls=[dict(type='function', function=function)], reasoning='private')
         return io.BytesIO(json.dumps(dict(choices=[
@@ -144,7 +149,7 @@ def test_calculated_order_keeps_tool_schema_and_sampling(monkeypatch, capsys):
 
     monkeypatch.setattr(probe.urllib.request, 'urlopen', reply)
     monkeypatch.setattr(sys, 'argv', ['probe', '18943', 'model', '--compute-order',
-                                     '--effort', 'high', '--temperature', '0.9', '--seed', '0'])
+                                     '--effort', 'high', '--temperature', '0.9', '--seed', '0', *options])
     probe.main()
     output = capsys.readouterr().out
     assert 'private' not in output

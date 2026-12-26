@@ -36,6 +36,8 @@ def main():
     parser.add_argument("port", type=int)
     parser.add_argument("model")
     parser.add_argument("--temperature", type=float, default=0)
+    parser.add_argument("--top-p", type=float)
+    parser.add_argument("--top-k", type=int)
     parser.add_argument("--max-tokens", type=int, default=1536)
     parser.add_argument("--seed", type=int)
     parser.add_argument("--effort", choices=("high", "xhigh", "low"))
@@ -74,6 +76,10 @@ def main():
     }
     if args.seed is not None:
         payload.update(seed=args.seed, top_p=1.0)
+    if args.top_p is not None:
+        payload["top_p"] = args.top_p
+    if args.top_k is not None:
+        payload["top_k"] = args.top_k
     if args.effort:
         payload["chat_template_kwargs"] = {"reasoning_effort": args.effort}
     request = urllib.request.Request(

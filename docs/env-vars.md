@@ -358,3 +358,17 @@ When the preset XML GPU count matches the visible count, the guard also compares
 回退、缓存及测试边界见 [Hook 启动优化](sglang-startup-hook-aliases.md)。
 环境摘要延后自动探测复用上游现有 `resolve(..., evaluate_auto=False)`，
 本项不再新增另一套解析器。
+
+## MiniMax M3.1 Flash 的 PD 进程默认值
+
+配套的 `hcu_minimax_m31` 专用入口在 HCU 上使用
+[`minimax_m31_launch`](../hcu_adapter/infra/minimax_m31_launch.py) 识别本地
+`MiniMax-M3.1-Flash-*` 权重的配置、W4A8、TP8 EP8、Mooncake、DeepEP、FP8 KV
+与 DSpark block 7。只匹配 CP8 normal Prefill 或 DP8 auto Decode。
+在导入 torch 前建立通信、算子库和 CP 打包设置。plugin 在同一入口读取
+`active_role`，补齐模型专用选项。子进程继承启动环境。
+
+环境变量优先，其次是 adapter 已登记的显式配置。设置 `HCU_MODEL_ENV=0`
+可关闭本组推导。部署方仍负责选择插件、设备、地址、网卡和调优文件。
+通用 `hcu` 入口、未分离服务和其他模型沿用原路径。
+运行 `python -m pytest tests/adapter/test_minimax_m31_launch.py` 验证范围与覆盖顺序。

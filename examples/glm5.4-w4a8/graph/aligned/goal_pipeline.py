@@ -92,7 +92,8 @@ class GoalReplay(OptimizedReplay):
 
     def select(self, q, keys, w, pos):
         ids = super().select(q, keys, w, pos)
-        self.kv_frames.register(ids, self.nidx - 1)
+        if "kv_frames" in self.features:
+            self.kv_frames.register(ids, self.nidx - 1)
         return ids
 
     def index_transform(self, x, cs):

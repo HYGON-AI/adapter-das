@@ -361,6 +361,66 @@ def _head_seams(s, monkeypatch, arch='gfx936', mode='aiter', tilelang=True):
     return Head, ops
 
 
+def test_v036_gfx936_default_delayed_uses_core_native(seams, monkeypatch):
+    s = seams
+    _head_seams(s, monkeypatch, mode='torch')
+    _clean_mode_environment(monkeypatch)
+    monkeypatch.setattr(host, '_installed_vllm_version', lambda: '0.36.0+dtk2610')
+    cls = s.mhc.MHCPreDelayedOp
+    result = tuple(object() for _ in range(5))
+    record = Mock(return_value=result)
+
+    def forward_native(self, residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
+                       hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
+                       pre_mix=None, x=None, norm_weight=None, norm_eps=1e-6,
+                       sublayer_out=None, post_layer_mix=None, comb_res_mix=None,
+                       fn_packed=None):
+        return record(residual, fn, pre_mix, x, norm_weight, norm_eps, sublayer_out,
+                      post_layer_mix, comb_res_mix, fn_packed)
+
+    def forward_hip(self, *args, **kwargs):
+        pytest.fail('gfx936 delayed pre entered the incompatible TileLang kernel')
+
+    forward_hip.__signature__ = s.m.inspect.signature(forward_native)
+    monkeypatch.setattr(cls, 'forward_hip', forward_hip)
+    monkeypatch.setattr(cls, 'forward_native', forward_native, raising=False)
+    assert s.m.install()
+    op = cls()
+    args = ('residual', 'fn', 'scale', 'base', 1e-6, 1e-5, 1e-5, 2., 20)
+    assert op.forward_hip(*args, x='input') is result
+    record.assert_called_once_with('residual', 'fn', None, 'input', None, 1e-6,
+                                   None, None, None, None)
+    assert op.forward_hip(*args, pre_mix='carry', norm_weight='weight', norm_eps=1e-5,
+                          sublayer_out='out', post_layer_mix='post', comb_res_mix='comb',
+                          fn_packed='packed') is result
+    record.assert_called_with('residual', 'fn', 'carry', None, 'weight', 1e-5,
+                              'out', 'post', 'comb', 'packed')
+    s.m.require_healthy()
+
+
+def test_v036_gfx936_delayed_native_abi_checked_before_publication(seams, monkeypatch):
+    _head_seams(seams, monkeypatch, mode='torch')
+    monkeypatch.setattr(host, '_installed_vllm_version', lambda: '0.36.0')
+    monkeypatch.setattr(seams.mhc.MHCPreDelayedOp, 'forward_native',
+                        lambda self, residual: None, raising=False)
+    with pytest.raises(module.MhcCompatibilityError, match='ABI changed'):
+        seams.m.install()
+    assert not seams.calls and not seams.selection
+
+
+@pytest.mark.parametrize('arch,mode,tilelang,version', [
+    ('gfx938', 'torch', True, '0.36.0'),
+    ('gfx936', 'stock', True, '0.36.0'),
+    ('gfx936', 'torch', False, '0.36.0'),
+    ('gfx936', 'torch', True, '0.33.0'),
+])
+def test_delayed_native_is_scoped_to_affected_core(seams, monkeypatch, arch, mode, tilelang, version):
+    _head_seams(seams, monkeypatch, arch, mode, tilelang)
+    monkeypatch.setattr(host, '_installed_vllm_version', lambda: version)
+    assert seams.m.install() is (mode != 'stock')
+    assert seams.mhc.MHCPreDelayedOp not in seams.selection
+
+
 @pytest.mark.parametrize('mode', ['torch', 'aiter'])
 def test_gfx936_head_uses_core_triton_and_preserves_outer_shape(seams, monkeypatch, mode):
     s = seams

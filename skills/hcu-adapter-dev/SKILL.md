@@ -113,6 +113,13 @@ PD 分离和 KV 卸载的首选 CI 为 `vllm-mooncake`。用配套 wheel 及固�
 或比较已验证的逐分片 SHA-256 清单。不能用目录名、权重总量或 header 证明内容一致。
 共享盘迟挂载时，宿主机和容器可能看到不同目录。先核实容器内实际文件和卡的使用者，
 启动期间有其他任务抢先占卡时撤下自己冲突的一端，待可用再启动。
+
+gfx936 上复测 v0.36 的 mHC 时先不传 `HCU_VLLM_MHC_IMPL`。检查实际构造的
+`MHCPreDelayedOp` 的 HIP 分发，覆盖首层广播、后续层传递的 pre_mix、残差和
+归一化。即使已注册 Pre、Post 与 Head，延迟入口仍可能进入 TileLang 并在
+预热时触发 ThreadSync 错误。Torch 模式复用 Core 的 `forward_native`。
+显式选择 AITER 的结果与默认路径分开记录。验证源码时先核对模块的实际路径，
+避免 sitecustomize 提前加载旧 wheel。
 PD 必须核对答案、外部 KV 和传输字节。Store 通过独立写入、回读进程排除本地命中，
 检查 save_put、load_get、失败数和相同随机前缀的答案。CPU 内存和磁盘卸载分开报告。
 单机双卡通过后再验证双节点 RDMA、MTP 和 HumanEval。检查环境中只存在与网卡匹配的

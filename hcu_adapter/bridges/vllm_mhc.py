@@ -576,6 +576,15 @@ def _declare_mega(runtime, mega_provider=None):
     return seam, runtime.seam_meta
 
 
+def _torch_delayed(mhc):
+    # Core owns the optional preceding post, carried mix and final RMSNorm.
+    # Its HIP fallback otherwise enters TileLang even for the first broadcast.
+    class HcuTorchMHCPreDelayedOp(mhc.MHCPreDelayedOp):
+        forward_hip = mhc.MHCPreDelayedOp.forward_native
+
+    return HcuTorchMHCPreDelayedOp
+
+
 def _torch_post(mhc, kernels):
     # The final residual has no following pre operation to fuse with.
     class HcuTorchMHCPostOp(mhc.MHCPostOp):
@@ -680,8 +689,7 @@ def install() -> bool:
             dict(**defaults,tile_n=1))
         _require_parameters(kernels.mhc_pre_torch, pre_names[:10], dict(n_splits=1))
         _require_parameters(kernels.mhc_post_torch, ('x','residual','post_layer_mix','comb_res_mix'), {})
-        # Both tiers wrap these two entries: deepseek_v41 calls MHCPreDelayedOp
-        # and MHCPostOp, never MHCPreOp/MHCFusedPostPreOp.
+        # DeepSeek V4.1 uses the delayed pre and post entries.
         delayed_names = ('self',*pre_names[:9],'pre_mix','x','norm_weight','norm_eps',
                          'sublayer_out','post_layer_mix','comb_res_mix')
         delayed_defaults = dict(pre_mix=None,x=None,norm_weight=None,norm_eps=1e-6,
@@ -720,6 +728,13 @@ def install() -> bool:
                   if aiter_mode else (mhc.MHCPreOp, mhc.MHCFusedPostPreOp))
         triton_head = detected.architecture == "gfx936" and getattr(mhc, "HAS_TILELANG_MHC", False)
         torch_post = triton_head and not aiter_mode
+        torch_delayed = torch_post and parsed.release[:2] == (0, 36)
+        if torch_delayed:
+            native = getattr(mhc.MHCPreDelayedOp, 'forward_native', None)
+            if not callable(native):
+                raise MhcCompatibilityError('official mHC delayed forward_native unavailable')
+            _require_parameters(native, delayed_names, delayed_defaults)
+            owners += (mhc.MHCPreDelayedOp,)
         if torch_post:
             owners += (mhc.MHCPostOp,)
         if triton_head:
@@ -748,6 +763,8 @@ def install() -> bool:
             runtime = None
             names = ('hcu_adapter_mhc_pre','hcu_adapter_mhc_fused')
         files = (Path(__file__), Path(inspect.getfile(kernels)), Path(inspect.getfile(rms_ops)))
+        if torch_delayed:
+            files += (Path(inspect.getfile(native)),)
         if mega is not None:
             files += (Path(inspect.getfile(type(mega))),)
         if aiter_mode:
@@ -756,11 +773,14 @@ def install() -> bool:
                       source_dir / 'mhc_boundary_triton.py')
         # Boundary operations are registered functions, not OOT classes.
         replacements = tuple(item[2] for item in declarations[:4 if aiter_mode else 2])
+        if torch_delayed:
+            replacements += (_torch_delayed(mhc),)
         if torch_post:
             replacements += (_torch_post(mhc, kernels),)
         if triton_head:
             replacements += (_triton_head(mhc),)
-        content = dict(triton_head=triton_head, sources=[hashlib.sha256(p.read_bytes()).hexdigest() for p in files],
+        content = dict(triton_head=triton_head, torch_delayed=torch_delayed,
+                       sources=[hashlib.sha256(p.read_bytes()).hexdigest() for p in files],
                        torch=torch.__version__, hip=torch.version.hip,
                        mode=mode, split_k=split_k,
                        delayed_fusion_requested=delayed_fusion_requested,
@@ -821,6 +841,8 @@ def install() -> bool:
                       f'public IR RMS via public OOT')
             if triton_head:
                 detail += '; HC head via Core Triton'
+            if torch_delayed:
+                detail += '; delayed pre via Core forward_native'
             registry.register(op='vllm_mhc', impl=impl,
                 target='vllm.model_executor.layers.mhc.MHCPreOp',
                 mechanism=registry.MECH_SEAM, source=__name__, detail=detail)

@@ -266,3 +266,15 @@ python -m tools.vllm_upstream_gate --up-tree ../vllm-upstream-v036 --manifest te
 python -m tools.vllm_model_suite q3-extensible-numa --manifest tests/manifests/vllm_hcu_v036.json --model-root /models --out results/extensible
 python -m tools.vllm_model_suite q25-awq --manifest tests/manifests/vllm_hcu_v036.json --model-root /llm-models --out results/awq
 ```
+
+### 同一模型对照 Python 和 Rust 前端
+
+在 `models` 工作流调用时传入 `compare-frontends: true`，或在本地按顺序执行下列命令。需使用包含官方 Rust 前端的 HCU wheel。
+测试进程明确选择前端，两次服务依次运行，复用 CI 分配的同一组设备。
+
+```bash
+python -m tools.vllm_model_suite --manifest tests/manifests/vllm_frontends_v036.json --model-root /llm-models-2 --compare-frontends --out results/frontends
+cat results/frontends/q3-17b-frontend/result.json
+```
+
+每个前端都要通过启动、生成、算术和长文本四项检查。结果包含两个前端的实际启动记录、相同模型配置的摘要比对、每题的输入 token 数和回复一致性。自由生成的文字差异单独记录。保留两边的原始响应，模型精度还要另跑 HumanEval。

@@ -158,13 +158,20 @@ def wait_ready(server, base, model_name, timeout):
 def chat(base, name, prompt):
     return http_json(base, "/v1/chat/completions", {
         "model": name, "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0, "max_tokens": 128, "chat_template_kwargs": {"enable_thinking": False},
+        "temperature": 0, "seed": 0, "max_tokens": 128, "chat_template_kwargs": {"enable_thinking": False},
     })
 
 
 def runtime_evidence(case, log, model_config):
     """Require evidence from the engine, not just echoed CLI flags."""
     evidence = {}
+    if "rust" in case:
+        frontend = "rust" if case["rust"] else "python"
+        if not re.search(r"Frontend selection: frontend=" + frontend + r"\b", log):
+            raise SuiteError(f"missing {frontend} frontend selection")
+        if frontend == "rust" and "Launching Rust frontend" not in log:
+            raise SuiteError("Rust frontend launch missing")
+        evidence["frontend"] = frontend
     if case.get("extensible_kv"):
         match = re.search(r"Extended KV cache to ([0-9,]+) blocks", log)
         if not match or int(match[1].replace(",", "")) < 1:
@@ -210,15 +217,15 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
         visibility = ",".join(map(str, devices[:workers]))
         env = {"HIP_VISIBLE_DEVICES": visibility, "CUDA_VISIBLE_DEVICES": visibility, "HCU_ADAPTER_HOST": "vllm",
                "VLLM_ENGINE_READY_TIMEOUT_S": str(startup_timeout), "HF_HUB_OFFLINE": "1"}
-        if case.get("rust"):
-            env["VLLM_USE_RUST_FRONTEND"] = "1"
+        if "rust" in case:
+            env["VLLM_USE_RUST_FRONTEND"] = "1" if case["rust"] else "0"
         result["rust_requested"] = case.get("rust", False)
         result["workers"] = workers
         base = f"http://127.0.0.1:{port}"
         with OwnedServer(command, output/"server.log", env) as server:
             result["pid"] = server.process.pid
             wait_ready(server, base, name, startup_timeout)
-            if any(case.get(k) for k in ("numa_bind", "extensible_kv", "awq")):
+            if "rust" in case or any(case.get(k) for k in ("numa_bind", "extensible_kv", "awq")):
                 result["runtime"] = runtime_evidence(
                     case, (output/"server.log").read_text(errors="replace"),
                     json.loads((path/"config.json").read_text()),
@@ -330,9 +337,33 @@ def load_models(path):
     return data["models"]
 
 
+def compare_frontends(first, second):
+    """Both servers must pass. Report free-text differences separately."""
+    gates = {name: "PASS" if first["gates"][name] == second["gates"][name] == "PASS"
+             else "FAIL" for name in GATES}
+    same_config = (first.get("model_config_sha256") is not None and
+                   first["model_config_sha256"] == second.get("model_config_sha256"))
+    observed = [r.get("runtime", {}).get("frontend") for r in (first, second)]
+    if not same_config or observed != ["python", "rust"]:
+        gates["G1-launch"] = "FAIL"
+    comparisons = {}
+    for gate in GATES[1:]:
+        left, right = (r.get("responses", {}).get(gate, {}) for r in (first, second))
+        counts = [response.get("usage", {}).get("prompt_tokens") for response in (left, right)]
+        comparisons[gate] = {"prompt_tokens": counts,
+                             "identical_choices": bool(left) and left.get("choices") == right.get("choices")}
+        if not all(type(count) is int and count > 0 for count in counts) or counts[0] != counts[1]:
+            gates[gate] = "FAIL"
+    passed = first["verdict"] == second["verdict"] == "PASS" and all(v == "PASS" for v in gates.values())
+    return {"gates": gates, "verdict": "PASS" if passed else "FAIL",
+            "frontends": observed, "same_model_config": same_config, "comparison": comparisons}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("models", nargs="*")
+    parser.add_argument("--compare-frontends", action="store_true",
+                        help="run the same cases sequentially with Python and Rust")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
     parser.add_argument("--model-root", type=Path, default=Path("/public/opendas/DL_DATA/llm-models"))
     parser.add_argument("--out", type=Path, default=Path("results/vllm-l2"))
@@ -346,6 +377,8 @@ def main(argv=None):
         parser.error("--gsm8k requires --observe")
     if args.baseline and (not args.observe or args.baseline.resolve() == args.out.resolve()):
         parser.error("--baseline requires --observe and a separate previous output directory")
+    if args.compare_frontends and args.observe:
+        parser.error("compare frontends and baseline observation require separate output directories")
     cases = load_models(args.manifest)
     ids = args.models or [case["id"] for case in cases]
     if len(ids) != len(set(ids)) or set(ids) - {case["id"] for case in cases}:
@@ -359,8 +392,15 @@ def main(argv=None):
         summary["packages"] = {key: importlib.metadata.version(key) for key in ("vllm", "hcu-adapter", "torch")}
         for mid in ids:
             case = next(case for case in cases if case["id"] == mid)
-            result = run_case(case, args.model_root, args.out/mid, devices=devices, startup_timeout=args.startup_timeout,
-                              observe=args.observe, baseline=args.baseline, gsm8k=args.gsm8k)
+            if args.compare_frontends:
+                pair = [run_case(dict(case, rust=rust), args.model_root, args.out/mid/name,
+                                 devices=devices, startup_timeout=args.startup_timeout)
+                        for name, rust in (("python", False), ("rust", True))]
+                result = compare_frontends(*pair)
+                write_json(args.out/mid/"result.json", result)
+            else:
+                result = run_case(case, args.model_root, args.out/mid, devices=devices, startup_timeout=args.startup_timeout,
+                                  observe=args.observe, baseline=args.baseline, gsm8k=args.gsm8k)
             if args.observe:
                 recorded = "observation" in result and "observation_error" not in result
                 status = "RECORDED" if recorded else "FAIL"

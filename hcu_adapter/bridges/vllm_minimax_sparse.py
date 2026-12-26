@@ -12,7 +12,7 @@ from hcu_adapter.infra.kill_switch import op_disabled
 
 TARGET='vllm.models.minimax_m3.common.ops.sparse_attn'
 OP='vllm_minimax_m3_sparse_decode'
-EXPECTED_SOURCE='52fbd8e4b6fa893f2102d2657184f1501630da25e3abe62363405ee9b786a5c7'
+EXPECTED_SOURCE='0f029c7429101ce27d75dcefc43461b743672515ce3a86ff310a28dc9204ff22'
 
 
 def source_fingerprint(function):
@@ -106,11 +106,14 @@ def compile_factor():
 def install():
     from hcu_adapter.bridges.vllm import detect_hcu, _installed_vllm_version
     from packaging.version import Version
+    from hcu_adapter.infra.hcu_env import vllm_custom_ops_allowed
+    if not vllm_custom_ops_allowed() or op_disabled(OP):
+        return False
     hardware=detect_hcu()
     if not hardware.detected or hardware.architecture not in ('gfx936','gfx938'):
         return False
     version=Version(_installed_vllm_version())
-    if version.epoch or version.release[:2]!=(0,33):
+    if version.epoch or version.release[:2]!=(0,36):
         return False
     from vllm import envs
     factor='VLLM_HCU_MINIMAX_M3_SPARSE'

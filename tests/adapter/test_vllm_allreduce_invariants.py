@@ -12,6 +12,7 @@ import sys
 from threading import Event, Thread
 
 import pytest
+from hcu_adapter.bridges import vllm_ar_registration as registration
 
 # Reuse explicit CPU fixture definitions; never import production from tests.
 from test_vllm_allreduce import isolated, provider, enable, compat, adapter_registry, envs, ops_module, bridge, AiterCustomAllreduce
@@ -62,12 +63,12 @@ def test_actual_fork_during_install_refuses_without_deadlock(monkeypatch, provid
     enable(monkeypatch)
     entered, release=Event(), Event()
     errors=[]
-    original=ops_module.rocm_aiter_ops.register_custom_allreduce_ops
+    original=registration.register_custom_allreduce_ops
     def blocked():
         entered.set()
         assert release.wait(10)
         return original()
-    monkeypatch.setattr(ops_module.rocm_aiter_ops, 'register_custom_allreduce_ops', staticmethod(blocked))
+    monkeypatch.setattr(registration, 'register_custom_allreduce_ops', blocked)
     def worker():
         try: compat.install()
         except BaseException as error: errors.append(error)

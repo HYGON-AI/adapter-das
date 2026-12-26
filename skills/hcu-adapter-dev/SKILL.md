@@ -14,6 +14,17 @@ L2 保留原有四道门，另记实际执行后端、题集、并行配置和�
 并行回归使用 tests/manifests/vllm_hcu_v036.json。先单卡 TRITON_MLA，再以相同模型测 PCP2 或 TP2+DCP2 加 EP、MTP3，逐项核对实际 rank、草稿接受量和精度。
 扩容时不能设置固定 KV 字节数。NUMA 绑定核对实际进程。preload 开启后禁止磁盘回退，重启消费端复核张量映射。单卡和双卡的 L1.5 清单分开执行，分配的设备数须与清单一致。
 
+### 新版本的 CI 顺序
+
+L2 的 `--compare-frontends` 依次验证 Python 和 Rust，要求输出原始选择日志、Rust 启动证据和逐例输入长度。使用 `tests/manifests/vllm_frontends_v036.json` 复现。
+CI 中把仅安装 Adapter 的插件发现探针和已安装 Plugin 的集成测试放在两个独立环境。探针应保留对额外 entry point 的拒绝检查。
+
+1. 先保留基线清单和失败节点。对新 tag 重新收集 pytest node ID，核对改动后的断言和调用链，再更新源码哈希。禁止只换版本号或根据出错数量删除用例。
+2. 单卡用 `vllm_l15_v036.json`。离线的 `--model-root` 下放 `Qwen/Qwen3.5-0.8B`，含索引引用的权重分片。独立双卡用 `vllm_l15_preload_tp2_v036.json` 和 `facebook/opt-125m`，检查启动失败、运行中退出及兄弟进程无响应。参见 `docs/frameworks/vllm-ci-gates.md`。
+3. 可在不同设备和独立虚拟环境并行跑模型与单测。保留 wheel 哈希、源码提交、硬件、环境、每一层的结果和失败命令。单项修复后先重跑同一节点，再跑完整层。跳过、收集失败、未执行和成功分开汇报。
+4. 使用实际日志核对扩容块数、NUMA 绑定、AWQ 内核和 Rust 子进程。gfx938 的 Qwen3-8B E4M3 在利用率 0.85 下短请求成功后并发 OOM，0.55 单独通过。两档都要回归，不能用低占用结果覆盖高占用失败。
+5. 0.36 以 `hash_config` 和 `compile_factors` 测哈希。休眠通过 Core 的 `discardable_allocations` 判断整个分配可否丢弃，混合存活分配必须保留。保留 Adapter 与 Plugin 各自一条 MR，并持续更新命令。
+
 通过官方 preload 检查同一个 daemon 和两次独立服务进程，使用 ipc_cache，关闭 fallback，
 核对两次映射数量和输出。卡号重映射后只把物理序号传给 SMI 一次。Rust 前端和 Python
 前端要使用同一模型、同一题序与生成参数，分别记录通过率和逐题差异。模型生成的程序只在隔离环境判分。

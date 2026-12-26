@@ -163,15 +163,17 @@ def _install(*, require_available=False):
     register_fused = registration_error = None
     available = None
     if policy.selected or require_available:
-        register_fused = getattr(ops, "register_custom_allreduce_ops", None)
-        registration_error = getattr(module, "CustomAllreduceRegistrationError", None)
+        from hcu_adapter.bridges import vllm_ar_registration as registration
+
+        register_fused = getattr(registration, "register_custom_allreduce_ops", None)
+        registration_error = getattr(registration, "CustomAllreduceRegistrationError", None)
         try:
             _callable(register_fused)
             if not inspect.isclass(registration_error) or not issubclass(registration_error, RuntimeError):
                 raise TypeError("public registration error type missing")
             _callable(registration_error, "prepare", registration_started=False)
         except Exception as error:
-            raise AllReduceCompatibilityError("requires public Custom AR registration ABI from target27c") from error
+            raise AllReduceCompatibilityError("requires public Custom AR registration ABI") from error
         provider = import_module(PROVIDER)
         if getattr(provider, "custom_ar", None) is not True:
             raise AllReduceCompatibilityError("public provider reports custom AR unavailable")

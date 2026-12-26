@@ -91,6 +91,28 @@ class ModelSuiteTests(unittest.TestCase):
                 self.assertIn("--attention-backend", cmd)
         self.assertEqual(suite.worker_count({"tp": 4, "dcp": 2}), 4)
 
+    def test_rust_must_launch_and_match_its_request(self):
+        selection = "Frontend selection: frontend=rust mode=forced"
+        for text in ("--rust", selection, "Frontend selection: frontend=python"):
+            with self.assertRaises(suite.SuiteError):
+                suite.runtime_evidence({"rust": True}, text, {})
+        self.assertEqual(suite.runtime_evidence({"rust": True},
+                         selection + "\nLaunching Rust frontend", {}), {"frontend": "rust"})
+
+    def test_pair_rejects_missing_wrong_or_mismatched_frontend_evidence(self):
+        def result(frontend):
+            return dict(runtime={"frontend": frontend}, gates=dict.fromkeys(suite.GATES, "PASS"),
+                        model_config_sha256="same", verdict="PASS",
+                        responses={g: {"usage": {"prompt_tokens": 20}, "choices": [frontend]}
+                                   for g in suite.GATES[1:]})
+        first, second = result("python"), result("rust")
+        self.assertEqual(suite.compare_frontends(first, second)["verdict"], "PASS")
+        for bad in (dict(second, runtime={}), first, dict(second, responses={}),
+                    dict(second, model_config_sha256="other"), dict(second, verdict="FAIL")):
+            self.assertEqual(suite.compare_frontends(first, bad)["verdict"], "FAIL")
+        second["responses"]["G4-long"]["usage"]["prompt_tokens"] += 1
+        self.assertEqual(suite.compare_frontends(first, second)["gates"]["G4-long"], "FAIL")
+
     def test_runtime_requires_backend_evidence(self):
         case = {"tp": 1, "numa_bind": True, "extensible_kv": True, "awq": True,
                 "dtype": "half", "gpu_memory_utilization": 0.55}

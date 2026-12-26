@@ -119,6 +119,13 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             self.assertNotIn("--compilation-config", cmd)
             self.assertEqual("--enforce-eager" in cmd, bool(case.get("eager")))
             self.assertEqual("--enable-expert-parallel" in cmd, bool(case.get("enable_expert_parallel")))
+            if case["id"] in ("pcp2-ep-mtp3", "dcp2-ep-mtp3"):
+                self.assertNotIn("--enforce-eager", cmd)
+                self.assertNotIn("--no-async-scheduling", cmd)
+                repeated = suite.server_argv(dict(case, no_async_scheduling=True),
+                                             "local", 8000, "test")
+                repeated.remove("--no-async-scheduling")
+                self.assertEqual(repeated, cmd)
             if case["id"] == "pp2-mtp3":
                 self.assertEqual(cmd[cmd.index("--pipeline-parallel-size") + 1], "2")
                 self.assertNotIn("--tensor-parallel-size", cmd)
@@ -189,6 +196,7 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                          {"gpu_memory_utilization": True}, {"gpu_memory_utilization": 1.1},
                          {"pcp": True}, {"pp": 0}, {"dcp": 3}, {"mtp": -3},
                          {"pp": 4, "pcp": 2}, {"rust": "false"}, {"eager": 1},
+                         {"no_async_scheduling": "false"},
                          {"moe_backend": "--port"}, {"attention_backend": "FAKE"},
                          {"attention_backend": "FLASHMLA_SPARSE", "kv_cache_dtype": "fp8_e5m2"}):
                 case = {"id": "bad", "path": "local", "tp": 2, **opts}

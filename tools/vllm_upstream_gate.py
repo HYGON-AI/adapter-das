@@ -126,11 +126,19 @@ def runtime_inventory(version, env, out, devices=1):
     script = """
 import hashlib, importlib.metadata as m, importlib.util as u, json
 from pathlib import Path
+version = %r
+if version == "0.36.0":
+    # tests/conftest.py imports this even during collection. Probe in the
+    # same child environment as the installed Core before starting any cases.
+    try:
+        from tblib import pickling_support
+    except ImportError as exc:
+        raise SystemExit(f"vLLM conftest requires tblib.pickling_support ({exc})")
 dist = m.distribution('vllm')
 origin = Path(u.find_spec('vllm').origin).resolve()
 owned = Path(dist.locate_file('vllm/__init__.py')).resolve()
 assert origin == owned, (origin, owned)
-assert dist.version.split('+')[0] == %r, dist.version
+assert dist.version.split('+')[0] == version, dist.version
 rows = {}
 for name in ('vllm', 'hcu-adapter', 'sgl-kernel', 'hcu-vllm-das-plugin', 'torch', 'triton'):
     try: rows[name] = m.version(name)
@@ -145,6 +153,8 @@ print(json.dumps(dict(packages=rows, core_origin=str(origin),
                             cwd=out, capture_output=True, text=True, timeout=120)
     (out / "inventory.log").write_text(result.stdout + result.stderr, encoding="utf-8")
     if result.returncode:
+        if "vLLM conftest requires tblib.pickling_support" in result.stderr:
+            raise GateError("install tblib for vLLM L1.5 with python -m pip install --no-deps tblib")
         raise GateError("installed runtime inventory failed; see inventory.log")
     try:
         return json.loads(result.stdout.strip())

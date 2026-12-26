@@ -21,6 +21,20 @@ class UpstreamGateTests(unittest.TestCase):
                 "cases": [{"id": "norm", "nodeids": ["tests/kernels/test_x.py::test_x[a]"],
                            "timeout": 60, "mode": "observe"}]}
 
+    def test_missing_upstream_conftest_dependency_fails_before_device_probe(self):
+        # A stdlib-only interpreter reproduces a missing tblib on any CI host.
+        run = subprocess.run
+
+        def isolated(command, **kwargs):
+            return run([command[0], "-I", "-S", *command[1:]], **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+                gate.subprocess, "run", side_effect=isolated):
+            out = Path(tmp)
+            with self.assertRaisesRegex(gate.GateError, "tblib"):
+                gate.runtime_inventory("0.36.0", dict(os.environ), out)
+            self.assertIn("tblib", (out / "inventory.log").read_text())
+
     def test_family_manifest_and_isolated_fallbacks(self):
         data = gate.validate_manifest(json.loads(gate.DEFAULT_MANIFEST.read_text()))
         key = "VLLM_HCU_USE_CUSTOM_OPS"

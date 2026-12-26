@@ -331,6 +331,7 @@ python -m tools.vllm_model_suite pp2 --manifest tests/manifests/vllm_hcu_v036.js
 python -m tools.vllm_model_suite rust-triton --manifest tests/manifests/vllm_hcu_v036.json --model-root /model --out results/rust
 python -m tools.vllm_model_suite triton-mla --manifest tests/manifests/vllm_hcu_v036.json --model-root /llm-models --out results/mla
 python -m tools.vllm_model_suite pcp2-ep-mtp3 dcp2-ep-mtp3 --manifest tests/manifests/vllm_hcu_v036.json --model-root /llm-models --devices 0,1 --out results/parallel
+python -m tools.vllm_model_suite dcp2-ep-mtp3 --manifest tests/manifests/vllm_hcu_v036.json --model-root /llm-models --devices 0,1 --no-async-scheduling --out results/parallel-sync
 ```
 
 按 TP × PP × PCP 计算进程数，DCP 复用 TP 组并要求整除。保留上游关于 KV 头、注意力后端和模型的限制。

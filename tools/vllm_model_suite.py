@@ -116,6 +116,8 @@ def server_argv(case, path, port, model_name):
         command.append("--enable-extensible-kv-cache")
     if case.get("numa_bind"):
         command.append("--numa-bind")
+    if case.get("no_async_scheduling"):
+        command.append("--no-async-scheduling")
     if case.get("eager"):
         command.append("--enforce-eager")
     elif case.get("verify_graphs"):
@@ -674,7 +676,7 @@ def load_models(path):
             if requested != "auto" and expected != ("float16" if requested == "half" else requested):
                 raise SuiteError(f"conflicting model dtypes: {mid}")
         for flag in ("eager", "rust", "extensible_kv", "numa_bind", "awq", "trust_remote_code",
-                     "verify_sampling", "python_text_only"):
+                     "verify_sampling", "python_text_only", "no_async_scheduling"):
             if flag in model and type(model[flag]) is not bool:
                 raise SuiteError(f"invalid {flag} flag: {mid}")
         for key, choices in (
@@ -732,6 +734,8 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, default=Path("results/vllm-l2"))
     parser.add_argument("--devices", default="0")
     parser.add_argument("--startup-timeout", type=int, default=1500)
+    parser.add_argument("--no-async-scheduling", action="store_true",
+                        help="repeat the same case using Core's synchronous scheduler")
     parser.add_argument("--weight-loading", choices=WEIGHT_LOADING,
                         help="override checkpoint IO only; never changes CUDA graph mode")
     parser.add_argument("--observe", action="store_true", help="record accuracy and latency canaries")
@@ -757,6 +761,8 @@ def main(argv=None):
         summary["packages"] = {key: importlib.metadata.version(key) for key in ("vllm", "hcu-adapter", "torch")}
         for mid in ids:
             case = next(case for case in cases if case["id"] == mid)
+            if args.no_async_scheduling:
+                case = dict(case, no_async_scheduling=True)
             if args.weight_loading is not None:
                 case = dict(case, weight_loading=args.weight_loading)
             if args.compare_graphs:

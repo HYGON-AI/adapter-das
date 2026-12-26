@@ -14,6 +14,7 @@
   "tests/adapter/test_checkpoint_model.py",
   "tests/adapter/test_checkpoint_quantization_reference.py",
   "tests/adapter/test_ci_runtime_deps.py",
+  "tests/adapter/test_ci_vllm_evalscope.py",
   "tests/adapter/test_ci_vllm_extended.py",
   "tests/adapter/test_ci_vllm_lane.py",
   "tests/adapter/test_hcu_gemm_cli.py",

@@ -7,6 +7,15 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ## 海光 HCU 升级到 vLLM 0.36
 
+HumanEval 优先用 EvalScope，按模型官方配置开启思考、推理解析器和工具解析器。
+检查工具调用的函数名、参数和结束原因。按模型原始对话模板测评，保留思考 token
+及被截断的题号。单独的无思考探针不能替代正式精度。使用独立目录保存每次运行，
+容器隔离执行生成的代码，核对 0–31 题、pass@1 与完整输出。对 1.16.0 报告执行
+`python -m tools.vllm_evalscope "$RUN" --model "$MODEL" --require-thinking`。
+没有思考功能的模型省略最后一个选项。正确率门槛使用事先确定的基线，
+截断或未执行必须调查后复测。双节点使用 P 端 PCP8+EP8 HT 和 D 端 DP8+EP8 LL，
+区分 Hy4-preview 的 MTP3 与正式 Hy4 的 DFly5，记录真实服务端的 KV 与 RDMA 计数。
+
 Step-5 先核对模型仓库版本、分片索引和 SHA-256。W4A8/W8A8 混合权重须区分
 路由专家、主干线性层、输出头及保留 BF16 的层。不得根据模型名推断所有层的格式。
 单卡 L1.5 的 step5-csa 组固定 57 项上游测试。BF16 和 E4M3FN 的内核结果不代表

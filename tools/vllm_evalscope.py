@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Validate a single EvalScope 1.16 HumanEval run without executing responses."""
+
+import argparse
+import json
+import math
+from pathlib import Path
+
+TASKS = tuple(f"HumanEval/{i}" for i in range(32))
+
+
+def _one(root, pattern):
+    files = list(root.glob(pattern))
+    if len(files) != 1:
+        raise ValueError(f"Expected one {pattern}, found {len(files)}")
+    return files[0]
+
+
+def _rows(path):
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            yield json.loads(line)
+
+
+def _index(rows, field):
+    found = {}
+    for row in rows:
+        task = field(row)
+        if task in found or task not in TASKS:
+            raise ValueError(f"Duplicate or unexpected task {task}")
+        found[task] = row
+    if len(found) != len(TASKS):
+        raise ValueError("Incomplete HumanEval 0-31 run")
+    return found
+
+
+def inspect_run(root, model, *, require_thinking=False):
+    report = _one(root, "reports/*/humaneval.json")
+    summary = json.loads(report.read_text(encoding="utf-8"))
+    if (summary["dataset_name"] != "humaneval" or summary["num"] != 32
+            or summary["model_name"] != report.parent.name):
+        raise ValueError("Unexpected model or dataset summary")
+    folder = report.parent.name
+    basename = "humaneval_openai_humaneval.jsonl"
+    preds = _index(_rows(root / "predictions" / folder / basename),
+                   lambda row: row["metadata"]["task_id"])
+    reviews = _index(_rows(root / "reviews" / folder / basename),
+                     lambda row: row["sample_score"]["score"]["metadata"]["task_id"])
+    if {p["index"] for p in preds.values()} != set(range(32)):
+        raise ValueError("Unexpected or duplicated sample indices")
+    items = []
+    for task in TASKS:
+        pred, review = preds[task], reviews[task]
+        output = pred["model_output"]
+        score = review["sample_score"]["score"]
+        if (pred["index"] != review["index"] or pred["model"] != model
+                or output.get("error") or len(output["choices"]) != 1
+                or score["status"] != "success" or type(score["value"]["acc"]) is not bool):
+            raise ValueError(f"Invalid inference or scoring evidence for {task}")
+        usage = output["usage"]
+        reasoning = usage.get("reasoning_tokens") or 0
+        length = usage["output_tokens"]
+        reason = output["choices"][0]["stop_reason"]
+        if (type(length) is not int or length < 1 or type(reasoning) is not int
+                or not 0 <= reasoning <= length or reason not in ("stop", "max_tokens")
+                or (require_thinking and not reasoning)):
+            raise ValueError(f"Invalid generation or missing reasoning evidence for {task}")
+        items.append(dict(task_id=task, passed=score["value"]["acc"], stop=reason,
+                          output_tokens=length, reasoning_tokens=reasoning))
+    passed = sum(x["passed"] for x in items)
+    metrics = [m for m in summary["metrics"] if m["identity"] == {
+        "name": "accuracy", "aggregation": "pass_at_k", "dimensions": {"k": 1},
+    }]
+    if (len(metrics) != 1 or metrics[0]["num"] != 32
+            or not math.isclose(metrics[0]["score"], passed / 32, abs_tol=0.000051)):
+        raise ValueError("EvalScope pass@1 disagrees with individual reviews")
+    return dict(model=model, passed=passed, total=len(items),
+                truncated=[x["task_id"] for x in items if x["stop"] == "max_tokens"],
+                results=items)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run", type=Path)
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--require-thinking", action="store_true")
+    parser.add_argument("--minimum-passed", type=int, choices=range(33))
+    args = parser.parse_args()
+    result = inspect_run(args.run, args.model, require_thinking=args.require_thinking)
+    print(json.dumps(result, indent=2))
+    if result["truncated"] or (
+        args.minimum_passed is not None and result["passed"] < args.minimum_passed
+    ):
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

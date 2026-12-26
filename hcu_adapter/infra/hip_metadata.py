@@ -87,6 +87,20 @@ def current_device():
     return value.value
 
 
+def xdp_capacity():
+    """DTK's per-device XDP pool size in bytes, or None if unsupported."""
+    runtime = _runtime()
+    query = getattr(runtime, "duGetXdpSize", None)
+    if query is None:
+        return None
+    query.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_size_t),
+                      ctypes.c_int]
+    query.restype = ctypes.c_int
+    enabled, size = ctypes.c_int(), ctypes.c_size_t()
+    _check(query(ctypes.byref(enabled), ctypes.byref(size), current_device()), "duGetXdpSize")
+    return size.value if enabled.value else 0
+
+
 def _device_index(device):
     import torch
 

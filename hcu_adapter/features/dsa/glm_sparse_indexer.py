@@ -5,7 +5,7 @@ import logging
 
 from hcu_adapter.infra.native_namespace import bind_native
 
-from .glm_flashmla import ARCH, OP_NAME, add_indexer_split
+from .glm_flashmla import ARCH, OP_NAME, SUPPORTED_ARCHES, add_indexer_split
 
 logger = logging.getLogger("hcu.adapter")
 _registered = None
@@ -26,10 +26,10 @@ def _register(dispatch_key):
     from .glm_shuffle_mqa_logits import paged_logits
 
     if hasattr(torch.ops.vllm, OP_NAME):
-        raise RuntimeError("GLM-5.2 DSA Torch operator already has an owner")
+        raise RuntimeError("GLM DSA Torch operator already has an owner")
     for name in ("top_k_per_row_prefill", "top_k_per_row_decode"):
         if not hasattr(torch.ops._C, name):
-            raise RuntimeError(f"GLM-5.2 DSA requires vLLM native {name}")
+            raise RuntimeError(f"GLM DSA requires vLLM native {name}")
 
     def prefill_logits(q, kv, weights, starts, ends, *, provider_path=''):
         if provider_path:
@@ -49,10 +49,22 @@ def _register(dispatch_key):
             ))
         return scores
 
-    def decode_logits(q, cache, weights, lengths, tables, schedule, max_model_len, *, compress_ratio=1):
+    has_layout = "cache_layout" in inspect.signature(core.rocm_fp8_paged_mqa_logits_triton).parameters
+
+    def decode_logits(q, cache, weights, lengths, tables, schedule, max_model_len, *,
+                      compress_ratio=1, cache_layout=None, dcp_world_size=1):
+        if dcp_world_size != 1 or cache_layout not in (None, "SHUFFLE"):
+            raise RuntimeError("GLM DSA requires local SHUFFLE indexer cache")
         if compress_ratio != 1:
             raise RuntimeError("GLM DSA requires compress_ratio=1")
         if q.shape[1] != 1:
+            if not has_layout:
+                # In Core 0.36 the direct Triton entry assumes block-flat K.
+                # Its public dispatcher owns SHUFFLE and per-draft lengths.
+                return core.rocm_fp8_paged_mqa_logits(
+                    q, cache, weights, lengths, tables, schedule, max_model_len,
+                    compress_ratio=1, cache_layout=cache_layout, dcp_world_size=1,
+                )
             return core.rocm_fp8_paged_mqa_logits_triton(
                 q, cache, weights, lengths, tables, max_model_len,
                 cache_layout="SHUFFLE",
@@ -62,11 +74,11 @@ def _register(dispatch_key):
     source = inspect.unwrap(core.rocm_aiter_sparse_attn_indexer)
     from hcu_adapter.features.dsa.sparse_indexer_abi import require_indexer_abi, require_prefill_abi
 
-    require_indexer_abi(source)
+    require_indexer_abi(source, allow_parallel_defaults=True)
     require_prefill_abi(core.rocm_fp8_mqa_logits)
     scorer_names = {"rocm_fp8_mqa_logits", "rocm_fp8_paged_mqa_logits"}
     if not scorer_names.issubset(source.__code__.co_names):
-        raise RuntimeError("GLM-5.2 DSA ROCm indexer scoring calls changed")
+        raise RuntimeError("GLM DSA ROCm indexer scoring calls changed")
     # The private callable keeps official K insertion, gather, profiling and
     # top-k. Its scorer substitutions belong only to this Adapter op.
     native = bind_native(source, {
@@ -91,7 +103,7 @@ def _register(dispatch_key):
                 or cache.stride(0) < cache.shape[1] * 132 or cache.stride(0) % 4
                 or cache.storage_offset() % 4
             ):
-                raise RuntimeError("GLM-5.2 DSA indexer cache has incompatible packed strides")
+                raise RuntimeError("GLM DSA indexer cache has incompatible packed strides")
         native(
             hidden, prefix, cache, q, None if k is None else k.contiguous(), weights,
             128, "ue8m0", 2048, 128, max_len, max_total, output,
@@ -113,7 +125,7 @@ def _register(dispatch_key):
             or (k is not None and k.shape != (hidden_states.shape[0], 128))
             or weights.shape != q_quant.shape[:2] or weights.dtype != torch.float32
         ):
-            raise RuntimeError("GLM-5.2 DSA indexer received incompatible Q, K or weights")
+            raise RuntimeError("GLM DSA indexer received incompatible Q, K or weights")
         torch.ops.vllm.hcu_glm52_gfx936_dsa_indexer(
             hidden_states, _encode_layer_name(layer.k_cache.prefix),
             layer.k_cache.kv_cache, q_quant, k, weights, layer.topk_indices_buffer,
@@ -126,12 +138,28 @@ def _register(dispatch_key):
         fake_impl=fake, dispatch_key=dispatch_key,
     )
     _registered = forward
-    logger.info("GLM-5.2 DSA uses Core FP8 prefill and Adapter SHUFFLE Triton decode")
+    logger.info("GLM DSA uses Core FP8 prefill and Adapter SHUFFLE Triton decode")
     return _registered
 
 
 def matches(config):
-    return ARCH in (getattr(config.model_config.hf_config, "architectures", None) or ())
+    model = config.model_config
+    if ARCH in (getattr(model.hf_config, "architectures", None) or ()):
+        return True
+    text = getattr(model, "hf_text_config", None)
+    if getattr(text, "model_type", None) not in ("glm_loop_text", "glm_loop_mtp"):
+        return False
+    if (getattr(text, "index_n_heads", None), getattr(text, "index_head_dim", None),
+            getattr(text, "index_topk", None)) != (32, 128, 2048):
+        return False
+    from hcu_adapter.infra.hcu_env import vllm_custom_ops_allowed
+
+    if not vllm_custom_ops_allowed():
+        return False
+    from hcu_adapter.bridges.vllm import detect_hcu
+
+    detected = detect_hcu()
+    return detected.detected and detected.architecture in SUPPORTED_ARCHES
 
 
 def prepare(layer, config):

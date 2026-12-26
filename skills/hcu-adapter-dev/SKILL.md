@@ -7,6 +7,12 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ## 海光 HCU 升级到 vLLM 0.36
 
+GLM Loop 和 C4 的稀疏索引必须按实际 Core 接口检查默认参数、块布局和并行范围。
+v0.36 的直接 Triton 入口只读块平铺布局，SHUFFLE 多 token 解码走可识别布局的
+上游调度入口。禁止伪造架构或全局打开 AITER 代替硬件检查。用真实主模型、MTP
+和输入变化后的重放分别验证。大权重先核算打包和展开的显存差异，逐卡记录权重、
+通信、KV 和图模式。加载完成、成功服务、精度通过分别记录。
+
 PD 分离和 KV 卸载的首选 CI 为 `vllm-mooncake`。用配套 wheel 及固定版本的
 上游代理，在两卡上分别跑 MooncakeConnector 和 MooncakeStoreConnector。
 PD 必须核对答案、外部 KV 和传输字节。Store 通过独立写入、回读进程排除本地命中，

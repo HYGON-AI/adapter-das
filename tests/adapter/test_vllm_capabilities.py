@@ -31,3 +31,20 @@ def test_invalid_master(monkeypatch):
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "broken")
     with pytest.raises(ValueError, match="VLLM_HCU_USE_CUSTOM_OPS"):
         use_local_aiter_moe("gfx938", "aiter")
+
+
+def test_model_runner_compatibility(monkeypatch):
+    import sys
+    from types import SimpleNamespace as NS
+
+    from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
+    class CoreConfig:
+        pass
+
+    monkeypatch.setitem(sys.modules, "vllm.config", NS(VllmConfig=CoreConfig))
+    assert uses_gpu_model_runner(CoreConfig())
+    assert not uses_gpu_model_runner(NS())
+    assert not uses_gpu_model_runner(None)
+    assert not uses_gpu_model_runner(NS(use_v2_model_runner=False))
+    assert uses_gpu_model_runner(NS(use_v2_model_runner=True))

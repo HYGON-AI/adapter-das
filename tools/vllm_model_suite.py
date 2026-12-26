@@ -69,6 +69,29 @@ def worker_count(case):
     return case["tp"] * case.get("pp", 1) * case.get("pcp", 1)
 
 
+WEIGHT_LOADING = ("default", "lazy", "eager", "prefetch", "multithread")
+
+
+def startup_metrics(log, strategy, ready_seconds):
+    """Use the slowest logged rank. Missing observations are not zeroes."""
+    def slowest(pattern):
+        return max((float(v) for v in re.findall(pattern, log)), default=None)
+
+    markers = {
+        "multithread": "Multi-thread loading shards",
+        "prefetch": "Prefetching checkpoint files into page cache finished",
+        "eager": "Loading safetensors checkpoint shards (eager)",
+    }
+    return {
+        "requested": strategy,
+        "observed": [k for k, marker in markers.items() if marker in log],
+        "weights_s": slowest(r"Loading weights took (\d+(?:\.\d+)?) seconds"),
+        "model_s": slowest(r"Model loading took [^\n]*? and (\d+(?:\.\d+)?) seconds"),
+        "compile_s": slowest(r"torch\.compile took (\d+(?:\.\d+)?) s"),
+        "ready_s": ready_seconds,
+    }
+
+
 def server_argv(case, path, port, model_name):
     command = [
         "vllm", "serve", str(path), "--served-model-name", model_name,
@@ -98,7 +121,14 @@ def server_argv(case, path, port, model_name):
                        ("dcp", "--decode-context-parallel-size")):
         if case.get(axis, 1) > 1:
             command.extend([flag, str(case[axis])])
-    for key in ("attention_backend", "moe_backend", "kv_cache_dtype"):
+    loading = case.get("weight_loading", "default")
+    if loading not in WEIGHT_LOADING:
+        raise SuiteError(f"invalid weight loading strategy: {loading}")
+    if loading == "multithread":
+        command.extend(["--model-loader-extra-config", '{"enable_multithread_load":true}'])
+    elif loading != "default":
+        command.extend(["--safetensors-load-strategy", loading])
+    for key in ("attention_backend", "moe_backend", "kv_cache_dtype", "linear_backend"):
         if key in case:
             command.extend(["--" + key.replace("_", "-"), case[key]])
     if case.get("mtp"):
@@ -455,9 +485,18 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
         result["rust_requested"] = case.get("rust", False)
         result["workers"] = workers
         base = f"http://127.0.0.1:{port}"
+        started = time.monotonic()
         with OwnedServer(command, output/"server.log", env) as server:
             result["pid"] = server.process.pid
-            wait_ready(server, base, name, startup_timeout)
+            ready = None
+            try:
+                wait_ready(server, base, name, startup_timeout)
+                ready = round(time.monotonic() - started, 3)
+            finally:
+                result["startup"] = startup_metrics(
+                    (output/"server.log").read_text(errors="replace"),
+                    case.get("weight_loading", "default"), ready,
+                )
             if ("rust" in case or case.get("expected_dtype") or case.get("kv_cache_dtype", "auto") != "auto"
                     or any(case.get(k) for k in ("numa_bind", "extensible_kv", "awq"))):
                 result["runtime"] = runtime_evidence(
@@ -579,6 +618,8 @@ def load_models(path):
             ("attention_backend", ("FLASH_ATTN", "FLASHMLA", "FLASHMLA_SPARSE",
                                    "TRITON_ATTN", "TRITON_MLA")),
             ("moe_backend", ("auto", "aiter", "triton", "deep_gemm")),
+            ("linear_backend", ("auto", "boltops")),
+            ("weight_loading", WEIGHT_LOADING),
             ("kv_cache_dtype", ("auto", "fp8_e4m3", "fp8_e5m2", "fp8_ds_mla")),
         ):
             if key in model and model[key] not in choices:
@@ -628,6 +669,8 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, default=Path("results/vllm-l2"))
     parser.add_argument("--devices", default="0")
     parser.add_argument("--startup-timeout", type=int, default=1500)
+    parser.add_argument("--weight-loading", choices=WEIGHT_LOADING,
+                        help="override checkpoint IO only; never changes CUDA graph mode")
     parser.add_argument("--observe", action="store_true", help="record accuracy and latency canaries")
     parser.add_argument("--baseline", type=Path, help="previous observation output directory")
     parser.add_argument("--gsm8k", type=Path, help="local main/test JSONL for --observe")
@@ -651,6 +694,8 @@ def main(argv=None):
         summary["packages"] = {key: importlib.metadata.version(key) for key in ("vllm", "hcu-adapter", "torch")}
         for mid in ids:
             case = next(case for case in cases if case["id"] == mid)
+            if args.weight_loading is not None:
+                case = dict(case, weight_loading=args.weight_loading)
             if args.compare_graphs:
                 runs = [run_case(dict(case, eager=eager, verify_graphs=True), args.model_root,
                                  args.out/mid/name, devices=devices, startup_timeout=args.startup_timeout)

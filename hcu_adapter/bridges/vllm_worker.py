@@ -39,9 +39,12 @@ class Worker(OfficialWorker):
             from hcu_adapter.bridges.vllm_sleep import install
 
             install(self.vllm_config)
-        result = super().init_device()
-        from hcu_adapter.bridges.vllm_kv_cache import configure_extensible_allocator
+        from hcu_adapter.bridges.vllm_kv_cache import (
+            configure_extensible_allocator, configure_vmm_budget,
+        )
 
+        configure_vmm_budget(self.cache_config)
+        result = super().init_device()
         configure_extensible_allocator(self)
         return result
 

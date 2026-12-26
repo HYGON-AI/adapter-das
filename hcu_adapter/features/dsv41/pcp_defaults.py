@@ -4,6 +4,8 @@
 """Recognize the eager PCP/EP prefill deployments with native defaults."""
 
 
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 def supports_native_pcp_defaults(config):
     model = getattr(config, "model_config", None)
     parallel = getattr(config, "parallel_config", None)
@@ -13,7 +15,7 @@ def supports_native_pcp_defaults(config):
         and getattr(text, "num_hidden_layers", None) == 40
         and getattr(text, "hidden_size", None) == 5120
         and getattr(model, "enforce_eager", False)
-        and getattr(config, "use_v2_model_runner", False)
+        and uses_gpu_model_runner(config)
         and getattr(parallel, "prefill_context_parallel_size", 1) in (4, 8)
         and getattr(parallel, "enable_expert_parallel", False)
         and getattr(parallel, "tensor_parallel_size", None) == 1

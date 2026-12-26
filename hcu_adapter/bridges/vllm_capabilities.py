@@ -29,3 +29,15 @@ def use_local_aiter_moe(arch, backend, *, auto_enabled=False):
     from hcu_adapter.infra.hcu_env import vllm_custom_ops_allowed
 
     return vllm_custom_ops_allowed()
+
+
+def uses_gpu_model_runner(config):
+    """Core 0.36 removed the V1/V2 choice. Honor explicit legacy flags."""
+    explicit = getattr(config, "use_v2_model_runner", None)
+    if explicit is not None:
+        return bool(explicit)
+    # Only infer the sole runner for a real Core configuration. Absent or
+    # partial configs must not accidentally admit a vendor optimization.
+    from vllm.config import VllmConfig
+
+    return isinstance(config, VllmConfig)

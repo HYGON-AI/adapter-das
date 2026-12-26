@@ -106,3 +106,23 @@ def test_extensible_allocator_guard(monkeypatch, arch, version, explicit, live, 
     registry.configure_extensible_allocator(worker)
     assert os.environ[keys[-1]] == original + (",expandable_segments:False" if should_set else "")
     assert all(key not in os.environ for key in keys[:-1])
+
+
+@pytest.mark.parametrize("driver,arch,enabled,util,size,expected", [
+    ("6.4.3-V2.1.2", "gfx938", True, None, None, 0.95),
+    ("6.4.2-V2.1.0", "gfx938", True, None, None, None),
+    ("6.4.3-V2.1.2", "gfx936", True, None, None, None),
+    ("6.4.3-V2.1.2", "gfx938", False, None, None, None),
+    ("6.4.3-V2.1.2", "gfx938", True, 0.85, None, 0.85),
+    ("6.4.3-V2.1.2", "gfx938", True, None, 8192, None),
+])
+def test_driver_specific_headroom(monkeypatch, driver, arch, enabled, util, size, expected):
+    from pathlib import Path
+    from hcu_adapter.bridges import vllm as bridge
+
+    cache = SimpleNamespace(enable_extensible_kv_cache=enabled, gpu_memory_utilization=util,
+                            kv_cache_memory_bytes=size)
+    monkeypatch.setattr(bridge, "detect_hcu", lambda: SimpleNamespace(architecture=arch))
+    monkeypatch.setattr(Path, "read_text", lambda _: driver + "\n")
+    registry.configure_vmm_budget(cache)
+    assert cache.gpu_memory_utilization == expected

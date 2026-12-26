@@ -33,6 +33,9 @@ on:
       l0-commit:
         type: string
         default: ''
+      weight-loading:
+        type: string
+        default: ''
       compare-graphs:
         type: boolean
         default: true
@@ -186,6 +189,7 @@ jobs:
       - name: vLLM L2 real server suite
         if: inputs.suite == 'models'
         env:
+          WEIGHT_LOADING: ${{ inputs.weight-loading }}
           MODEL_IDS: ${{ inputs.models }}
           COMPARE_GRAPHS: ${{ inputs.compare-graphs }}
           COMPARE_FRONTENDS: ${{ inputs.compare-frontends }}
@@ -193,6 +197,9 @@ jobs:
           read -r -a models <<< "$MODEL_IDS"
           [ "${#models[@]}" -gt 0 ]
           options=()
+          if [ -n "$WEIGHT_LOADING" ]; then
+            options+=(--weight-loading "$WEIGHT_LOADING")
+          fi
           if [ "$COMPARE_FRONTENDS" = true ]; then
             options+=(--compare-frontends)
           elif [ "$COMPARE_GRAPHS" = true ]; then

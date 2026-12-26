@@ -326,3 +326,22 @@ vllm serve /llm-models/ZhipuAI/GLM-4.7-Flash --host 127.0.0.1 --port 18528 -dp 2
 ```
 
 先单发 1537 token，再并发 257、1025、2049 token 三个请求，各生成 24 token。检查两名 EP worker、DeepEPLLPrepareAndFinalize、请求结果和 /health。这个测试与 DecodeBenchConnector 模拟填充分别记录。
+
+## vLLM 0.36 权重加载和升级验证
+
+- 日常使用官方 `vllm serve /models/Qwen3-8B`。不要默认加加载参数、平台选择变量或可见卡掩码。CI 仅在隔离并发作业时指定分配的卡。按实际挂载点确认文件系统，不能根据目录名或卡型猜测。
+- 对同一个 checkpoint、精度、TP、图模式和 KV 预算轮换四组。默认不传参数，多线程只传 `--model-loader-extra-config '{"enable_multithread_load":true}'`，预取只传 `--safetensors-load-strategy prefetch`，顺序读只传 `--safetensors-load-strategy eager`。多线程默认 8 个线程，受分片数限制。禁止与 prefetch 或 eager 组合。加载 eager 不关闭图，不能换成 `--enforce-eager`。
+- 本地 NVMe 保留默认。两台机器 Qwen3-8B 的 8 线程比预取快 0.01–0.72 秒，35B MoE 换卡后排序会反转。ParaStor 上 8B 预取约 137–140 秒，多线程约 140–185 秒，主机内存足够时优先试顺序读（11–17 秒）。按并发 rank、同时启动实例和最大分片预留主机内存。更换文件系统、存储负载、分片或版本后重测。
+- 区分权重读取、模型初始化、编译、就绪和第一条有效回复。记录实际命中日志、缓存冷热和 HumanEval 32 逐题差异，不能相加重叠阶段或把预取线程耗时当权重耗时。单次最快不改变全局默认。新策略必须通过同一批功能和精度检查。
+- 同配置复用一个服务完成健康检查、短长请求、图回放和精度。不同配置同时占用独立空闲卡，避免共享盘被并发读取压满。多轮同权重且显存充足可复用官方 `vllm preload` 和 `--load-format ipc_cache`。校验命中、禁用静默回退、单列守护进程初始化时间，结束时只回收本作业的服务、守护进程和私有缓存。
+
+使用配套已安装包在 gfx938 复测。每条命令独立运行，gfx936 改用 `q3-e5m2` 和实际模型根目录。先确认卡空闲。
+
+```bash
+python -m tools.vllm_model_suite --manifest tests/manifests/vllm_fp8_v036.json --model-root /models --devices 0 --weight-loading default --out results/io-default q3-e4m3
+python -m tools.vllm_model_suite --manifest tests/manifests/vllm_fp8_v036.json --model-root /models --devices 0 --weight-loading multithread --out results/io-multithread q3-e4m3
+python -m tools.vllm_model_suite --manifest tests/manifests/vllm_fp8_v036.json --model-root /models --devices 0 --weight-loading prefetch --out results/io-prefetch q3-e4m3
+python -m tools.vllm_model_suite --manifest tests/manifests/vllm_fp8_v036.json --model-root /models --devices 0 --weight-loading eager --out results/io-eager q3-e4m3
+```
+
+可复用工作流的 models 任务接收 `weight-loading`。单条清单可填 `weight_loading` 和 `linear_backend`。命令行优先于清单。缺省保持 Core 的选择。检查 `result.json` 的 `startup` 对象。就绪计时从启动服务到健康与模型名验证通过，失败或没有日志的阶段保留 null。多 rank 取已记录的最慢值，`observed` 为空时需核对日志，不能据此确认命中。

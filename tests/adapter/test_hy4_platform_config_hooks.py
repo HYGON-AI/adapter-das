@@ -71,3 +71,23 @@ def test_both_upstream_and_hy4_kill_switches_remain_registered(monkeypatch):
     names=['hy4_prefill_workspace','vllm_paged_mqa_logits']
     monkeypatch.setenv('HCU_DISABLE_OPS',','.join(names))
     assert all(name in kill_switch.SWITCHES and kill_switch.op_disabled(name) for name in names)
+
+
+@pytest.mark.parametrize("dcp,method,backend,mode,expected", [
+    (2, "mtp", "TRITON_MLA", "mixed", "piecewise"),
+    (1, "mtp", "TRITON_MLA", "mixed", "mixed"),
+    (2, "mtp", "FLASHMLA", "mixed", "mixed"),
+    (2, "mtp", "TRITON_MLA", "none", "none"),
+    (2, "draft_model", "TRITON_MLA", "mixed", "mixed"),
+])
+def test_graph_default_for_sharded_mla_verification(monkeypatch, dcp, method, backend, mode, expected):
+    monkeypatch.setitem(sys.modules, "vllm.config",
+                        NS(CUDAGraphMode=NS(FULL_AND_PIECEWISE="mixed", PIECEWISE="piecewise")))
+    monkeypatch.setitem(sys.modules, "vllm.v1.attention.backends.registry",
+                        NS(AttentionBackendEnum=NS(TRITON_MLA="TRITON_MLA")))
+    config = NS(parallel_config=NS(decode_context_parallel_size=dcp),
+                speculative_config=NS(method=method, num_speculative_tokens=3),
+                model_config=NS(use_mla=True), attention_config=NS(backend=backend),
+                compilation_config=NS(cudagraph_mode=mode))
+    bridge._configure_036_defaults(config)
+    assert config.compilation_config.cudagraph_mode == expected

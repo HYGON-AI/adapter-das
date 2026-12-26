@@ -396,6 +396,27 @@ def _rocr_physical_ids(mask: str) -> list[int]:
     return indices
 
 
+def _configure_036_defaults(config):
+    """Apply only measured HCU limits, before Core resolves its worker."""
+    if getattr(config.parallel_config, "decode_context_parallel_size", 1) <= 1:
+        return
+    spec = getattr(config, "speculative_config", None)
+    if (getattr(spec, "method", None) != "mtp"
+            or not getattr(spec, "num_speculative_tokens", 0)
+            or not getattr(config.model_config, "use_mla", False)):
+        return
+    from vllm.config import CUDAGraphMode
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    cc = config.compilation_config
+    if (config.attention_config.backend == AttentionBackendEnum.TRITON_MLA
+            and cc.cudagraph_mode == CUDAGraphMode.FULL_AND_PIECEWISE):
+        # Sharded DCP metadata forces a one-token decode threshold. MTP
+        # verification uses multiple tokens and cannot enter a FULL graph.
+        cc.cudagraph_mode = CUDAGraphMode.PIECEWISE
+        LOG.warning("Using PIECEWISE graphs for TRITON_MLA with DCP and MTP")
+
+
 def _dense_triton_mla_fallback():
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
@@ -528,6 +549,8 @@ def _hcu_platform_class() -> type:
                 from hcu_adapter.features.dsa.glm_flashmla import configure as configure_glm_flashmla
 
                 configure_glm_flashmla(vllm_config, detect_hcu().architecture)
+            if version is not None and Version(version).release[:2] == (0, 36):
+                _configure_036_defaults(vllm_config)
             _configure_indexer_kv_dtype(vllm_config)
             # Core validates the effective config and chooses its default worker.
             from hcu_adapter.bridges.vllm_moe_aiter import configure_padding_policy
@@ -614,6 +637,8 @@ def _hcu_platform_class() -> type:
                     ("gfx936", "auto"),
                     ("gfx936", "bfloat16"),
                     ("gfx936", "fp8_e5m2"),
+                    ("gfx938", "auto"),
+                    ("gfx938", "bfloat16"),
                     ("gfx938", "fp8_e4m3"),
                 }
             ):

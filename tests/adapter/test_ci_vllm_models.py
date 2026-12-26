@@ -38,6 +38,39 @@ def _task_gone_or_zombie(stat):
 
 
 class ModelSuiteTests(unittest.TestCase):
+    def test_checkpoint_io_is_exclusive_and_does_not_disable_graphs(self):
+        for loading in suite.WEIGHT_LOADING:
+            with self.subTest(loading=loading):
+                cmd = suite.server_argv(dict(tp=1, weight_loading=loading,
+                                             linear_backend="boltops"), "/m", 1234, "m")
+                self.assertNotIn("--enforce-eager", cmd)
+                self.assertEqual(cmd[cmd.index("--linear-backend")+1], "boltops")
+                mt, strategy = "--model-loader-extra-config", "--safetensors-load-strategy"
+                self.assertEqual(mt in cmd, loading == "multithread")
+                self.assertEqual(strategy in cmd, loading in ("eager", "lazy", "prefetch"))
+                if mt in cmd:
+                    self.assertEqual(json.loads(cmd[cmd.index(mt)+1]), {"enable_multithread_load": True})
+                if strategy in cmd:
+                    self.assertEqual(cmd[cmd.index(strategy)+1], loading)
+        with self.assertRaises(suite.SuiteError):
+            suite.server_argv(dict(tp=1, weight_loading="multithread+prefetch"), "/", 1, "m")
+
+    def test_startup_metrics_distinguish_ranks_compile_and_incomplete_start(self):
+        log = """Loading weights took 2.25 seconds
+Loading weights took 1.2 seconds
+Model loading took 12 GiB memory and 2.71 seconds
+torch.compile took 1.7 s in total
+Prefetching checkpoint files into page cache finished in 0.7s"""
+        self.assertEqual(suite.startup_metrics(log, "prefetch", 8.1), {
+            "requested": "prefetch", "observed": ["prefetch"], "weights_s": 2.25,
+            "model_s": 2.71, "compile_s": 1.7, "ready_s": 8.1,
+        })
+        result = suite.startup_metrics("Multi-thread loading shards", "multithread", None)
+        self.assertEqual(result["observed"], ["multithread"])
+        self.assertIsNone(result["ready_s"])
+        self.assertIsNone(result["weights_s"])
+
+
     def response(self, text="4", finish="stop", tokens=32):
         return {"choices": [{"message": {"content": text}, "finish_reason": finish}],
                 "usage": {"prompt_tokens": tokens}}

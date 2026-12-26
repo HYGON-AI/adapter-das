@@ -78,3 +78,23 @@ def configure_extensible_allocator(worker):
     keys = alloc_conf.ALLOC_CONF_ENV_VARS
     target = next((key for key in keys if os.environ.get(key)), keys[0])
     os.environ[target] = alloc_conf.with_conf_flag(conf, flag, False)
+
+
+def configure_vmm_budget(cache):
+    """The Core platform hook precedes resolution of extensible KV support."""
+    if (getattr(cache, "enable_extensible_kv_cache", False)
+            and getattr(cache, "gpu_memory_utilization", None) is None
+            and getattr(cache, "kv_cache_memory_bytes", None) is None):
+        from pathlib import Path
+
+        from hcu_adapter.bridges.vllm import LOG, detect_hcu
+
+        try:
+            driver = Path("/sys/module/hycu/version").read_text().strip()
+        except OSError:
+            driver = ""
+        if driver == "6.4.3-V2.1.2" and detect_hcu().architecture == "gfx938":
+            # With both native and custom GEMM the driver can reject VMM
+            # allocations that fit in the post-warmup free-memory estimate.
+            cache.gpu_memory_utilization = 0.95
+            LOG.info("Reserving VMM headroom for gfx938 driver %s", driver)

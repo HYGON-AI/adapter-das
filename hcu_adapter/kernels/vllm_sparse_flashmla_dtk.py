@@ -23,7 +23,8 @@ def _glm5next_packed_nope(cfg, architecture):
 
     model = getattr(cfg, 'model_config', None)
     text = getattr(model, 'hf_text_config', None)
-    if architecture == 'gfx938' and getattr(text, 'model_type', None) == 'glm5_next_text':
+    if (architecture == 'gfx938' and getattr(text, 'model_type', None) == 'glm5_next_text'
+            and getattr(cfg, 'kv_transfer_config', None) is not None):
         pc = cfg.parallel_config
         kv = getattr(cfg, 'kv_transfer_config', None)
         role = getattr(kv, 'kv_role', None)
@@ -44,7 +45,11 @@ def _glm5next_packed_nope(cfg, architecture):
             and (text.kv_lora_rank, text.qk_rope_head_dim, text.index_kpool) == (512, 0, 4)
             and getattr(text, 'n_routed_experts', None) == 288
         )
-    if architecture != 'gfx936' or getattr(text, 'model_type', None) != 'glm5_next_text':
+    if architecture not in ('gfx936', 'gfx938') or getattr(text, 'model_type', None) != 'glm5_next_text':
+        return False
+    # Unsplit inference shares the same padded cache reader. Keep the
+    # GLM5Next PD profile above separate from ordinary tensor parallelism.
+    if architecture == 'gfx938' and getattr(model, 'quantization', None) != 'fp8':
         return False
     parallel = cfg.parallel_config
     attention = cfg.attention_config
@@ -54,7 +59,7 @@ def _glm5next_packed_nope(cfg, architecture):
         and cfg.cache_config.cache_dtype == 'fp8_ds_mla'
         and model.dtype == torch.bfloat16 and cfg.speculative_config is None
         and attention.hisparse_config is None
-        and parallel.tensor_parallel_size == 8
+        and parallel.tensor_parallel_size == (4 if architecture == 'gfx938' else 8)
         and parallel.pipeline_parallel_size == parallel.data_parallel_size == 1
         and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
         and (text.kv_lora_rank, text.qk_rope_head_dim, text.num_attention_heads) == (512, 0, 64)

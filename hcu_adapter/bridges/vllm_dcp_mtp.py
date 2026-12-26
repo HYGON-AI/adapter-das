@@ -12,6 +12,9 @@ from vllm.v1.attention.backends.mla.triton_mla import (
 )
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 
+from hcu_adapter.bridges.vllm import _use_dcp_mtp_rows
+from hcu_adapter.infra import hcu_env
+
 
 def _verification_rows(metadata, world_size, rank, interleave):
     """Expose each verification query as one row to both Triton and DCP."""
@@ -56,7 +59,6 @@ class HcuTritonMLAMetadataBuilder(TritonMLAMetadataBuilder):
         supports_spec_as_decode=False,
         supports_dcp_with_varlen=False,
     ):
-        spec = self.vllm_config.speculative_config
         self._dcp_mtp = (
             self.dcp_world_size > 1
             and self.kv_cache_spec.dcp_sharded
@@ -64,8 +66,7 @@ class HcuTritonMLAMetadataBuilder(TritonMLAMetadataBuilder):
             and not self.non_causal_multi_token_decode
             and not supports_dcp_with_varlen
             and supports_spec_as_decode
-            and getattr(spec, "method", None) == "mtp"
-            and bool(spec.num_speculative_tokens)
+            and _use_dcp_mtp_rows(self.vllm_config)
         )
         if self._dcp_mtp:
             self._dcp_rank = get_dcp_group().rank_in_group
@@ -89,4 +90,6 @@ class HcuTritonMLAMetadataBuilder(TritonMLAMetadataBuilder):
 class HcuTritonMLABackend(TritonMLABackend):
     @staticmethod
     def get_builder_cls():
+        if not hcu_env.vllm_custom_ops_allowed():
+            return TritonMLABackend.get_builder_cls()
         return HcuTritonMLAMetadataBuilder

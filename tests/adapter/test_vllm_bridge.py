@@ -492,6 +492,31 @@ def test_hcu_platform_defaults_to_triton_and_routes_flash_to_plugin(
         local.setattr(RocmPlatform, "get_attn_backend_cls", classmethod(lambda *args: "foreign"))
         assert platform.get_attn_backend_cls(None, e5m2, 32) == "foreign"
 
+    # Core caches this class by selector fields. No run config is installed
+    # here. Scheduling, graph mode and the master switch belong to the builder.
+    with monkeypatch.context() as local:
+        native_mla = "vllm.v1.attention.backends.mla.triton_mla.TritonMLABackend"
+        local.setattr(RocmPlatform, "get_attn_backend_cls", classmethod(lambda *args: native_mla))
+        local.setattr(bridge, "_installed_vllm_version", lambda: "0.36.0")
+        fields = dict(use_mla=True, use_dcp=True, use_pcp=False, use_sparse=False)
+
+        def select(**overrides):
+            cfg = SimpleNamespace(**(fields | overrides))
+            return platform.get_attn_backend_cls("TRITON_MLA", cfg, 16)
+
+        for enabled in ("0", "1"):
+            local.setenv("VLLM_HCU_USE_CUSTOM_OPS", enabled)
+            assert select() == "hcu_adapter.bridges.vllm_dcp_mtp.HcuTritonMLABackend"
+        assert select(use_dcp=False) == native_mla
+        assert select(use_pcp=True) == native_mla
+        assert select(use_mla=False) == native_mla
+        assert select(use_sparse=True) == native_mla
+        local.setattr(bridge, "_installed_vllm_version", lambda: "0.33.0")
+        assert select() == native_mla
+        local.setattr(bridge, "_installed_vllm_version", lambda: "0.36.0")
+        local.setattr(RocmPlatform, "get_attn_backend_cls", classmethod(lambda *args: "foreign"))
+        assert select() == "foreign"
+
     mla_selector = SimpleNamespace(
         use_mla=True,
         use_sparse=False,

@@ -732,14 +732,14 @@ def _hcu_platform_class() -> type:
                 attn_selector_config,
                 num_heads,
             )
-            # Keep Core validation and respect any registered third-party provider.
+            # Core caches this class by selector fields, across engine configs.
+            # Decide whether to split MTP rows when building each KV group.
             if (backend == "vllm.v1.attention.backends.mla.triton_mla.TritonMLABackend"
-                    and uses_mla and not uses_sparse and hcu_env.vllm_custom_ops_allowed()):
-                from vllm.config import get_current_vllm_config_or_none
-
+                    and uses_mla and not uses_sparse
+                    and getattr(attn_selector_config, "use_dcp", False)
+                    and not getattr(attn_selector_config, "use_pcp", False)):
                 version = _installed_vllm_version()
-                if (version and Version(version).release[:2] == (0, 36)
-                        and _use_dcp_mtp_rows(get_current_vllm_config_or_none())):
+                if version and Version(version).release[:2] == (0, 36):
                     return "hcu_adapter.bridges.vllm_dcp_mtp.HcuTritonMLABackend"
             if (
                 backend == "vllm.v1.attention.backends.triton_attn.TritonAttentionBackend"

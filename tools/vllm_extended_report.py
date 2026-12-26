@@ -31,6 +31,12 @@ def summarize(suite, root):
                       and set(errors) == {"bf16-8", "bf16-3", "fp8-8", "fp8-3"}
                       and all(type(v) in (int, float) and 0 <= v <= (0.10 if k.startswith("fp8") else 0)
                               for k, v in errors.items()))
+                if flag == "1":
+                    dcp = data.get("dcp_mtp_max_abs_error")
+                    ok = (ok and isinstance(dcp, dict)
+                          and set(dcp) == {f"{s}-{r}" for s in (0, 16) for r in range(4)}
+                          and all(type(v) in (int, float) and 0 <= v <= 0.02
+                                  for v in dcp.values()))
                 items[key] = "PASS" if ok else "FAIL"
     else:
         for family in FAMILIES:

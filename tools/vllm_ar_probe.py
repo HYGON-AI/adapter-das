@@ -87,10 +87,15 @@ def main():
     device = torch.device("cuda", rank)
     torch.cuda.set_device(device)
     if args.adapter:
+        # Mirror the EngineArgs/Worker lifecycle. Calling install() directly
+        # bypasses the other owners and can mask missing entry points.
+        from vllm.plugins import load_general_plugins
+
+        load_general_plugins()
         from hcu_adapter.bridges import vllm_allreduce
         from vllm.distributed.device_communicators.aiter_custom_all_reduce import AiterCustomAllreduce
 
-        state = vllm_allreduce.install()
+        state = vllm_allreduce.state()
         if not state.selected:
             raise RuntimeError("select AITER AR before using --adapter")
         limit = vllm_allreduce.requested_policy().dispatch_bytes

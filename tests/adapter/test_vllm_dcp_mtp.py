@@ -14,17 +14,26 @@ from vllm.v1.attention.ops.dcp import mask_dcp_empty_shards_
 from hcu_adapter.bridges import vllm_dcp_mtp as trial
 
 
+@pytest.fixture(autouse=True)
+def _enable_candidate(monkeypatch):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+
+
 def _builder(monkeypatch, rank=0, method="mtp", size=2, interleave=1, *,
-             pcp=False, sharded=True, noncausal=False, native=False):
+             pcp=False, sharded=True, noncausal=False, native=False,
+             asynchronous=True, full=False, native_varlen=False):
     monkeypatch.setattr(trial, "get_dcp_group", lambda: NS(rank_in_group=rank))
     monkeypatch.setattr(mla, "PIN_MEMORY", False)
-    cls = (trial.TritonMLAMetadataBuilder if native
-           else trial.HcuTritonMLAMetadataBuilder)
+    backend = trial.TritonMLABackend if native else trial.HcuTritonMLABackend
+    cls = backend.get_builder_cls()
     b = cls.__new__(cls)
     b.vllm_config = NS(
-        parallel_config=NS(decode_context_parallel_size=size),
+        parallel_config=NS(decode_context_parallel_size=size,
+                           prefill_context_parallel_size=2 if pcp else 1),
+        scheduler_config=NS(async_scheduling=asynchronous),
+        compilation_config=NS(cudagraph_mode=NS(has_full_cudagraphs=lambda: full)),
         speculative_config=NS(method=method, num_speculative_tokens=3,
-                              max_num_new_slots_for_drafting=0),
+                              max_num_new_slots_for_drafting=0) if method else None,
     )
     b.kv_cache_spec = NS(dcp_sharded=sharded)
     b.dcp_world_size = size if sharded else 1
@@ -40,7 +49,7 @@ def _builder(monkeypatch, rank=0, method="mtp", size=2, interleave=1, *,
     b.chunked_prefill_workspace = b.dcp_manager = None
     b.chunked_prefill_workspace_size = 4096
     b.page_size = 16
-    b._init_reorder_batch_threshold(1, True, False)
+    b._init_reorder_batch_threshold(1, True, native_varlen)
     return b
 
 
@@ -111,7 +120,7 @@ def test_mixed_batch_retains_real_prefill_and_empty_rank_mask(monkeypatch, inter
 
 @pytest.mark.parametrize("options", [
     dict(size=1), dict(method="eagle"), dict(noncausal=True),
-    dict(sharded=False), dict(pcp=True),
+    dict(sharded=False), dict(pcp=True), dict(method=None), dict(native_varlen=True),
 ])
 def test_other_owners_keep_native_threshold(monkeypatch, options):
     old = _builder(monkeypatch, native=True, **options)
@@ -120,6 +129,24 @@ def test_other_owners_keep_native_threshold(monkeypatch, options):
     assert new.reorder_batch_threshold == old.reorder_batch_threshold
     assert new.query_len_support == old.query_len_support
     assert trial.HcuTritonMLABackend.get_impl_cls() is trial.TritonMLABackend.get_impl_cls()
+
+
+def test_cached_backend_checks_each_builder_config(monkeypatch):
+    # All these runs share Core's selector key. Change only per-run inputs.
+    for asynchronous, full, active in (
+        (False, False, False),
+        (True, False, True),
+        (True, True, False),
+        (False, False, False),
+        (True, False, True),
+    ):
+        builder = _builder(monkeypatch, asynchronous=asynchronous, full=full)
+        assert builder._dcp_mtp is active
+        assert builder.reorder_batch_threshold == (4 if active else 1)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert trial.HcuTritonMLABackend.get_builder_cls() is trial.TritonMLAMetadataBuilder
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    assert _builder(monkeypatch)._dcp_mtp
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a device")

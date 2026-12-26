@@ -38,6 +38,9 @@ def startup(monkeypatch):
     from hcu_adapter.infra import kill_switch
     monkeypatch.setattr(kill_switch, "log_state", lambda: None)
     from hcu_adapter.bridges import vllm_minimax_abi
+    # Keep the M3 sparse op policy in its dedicated provider tests.
+    from hcu_adapter.bridges import vllm_minimax_sparse
+    monkeypatch.setattr(vllm_minimax_sparse, "install", lambda: False)
     monkeypatch.setattr(vllm_minimax_abi, "install", lambda: False)
     from hcu_adapter.bridges import vllm_tokenizer_aliases
     monkeypatch.setattr(vllm_tokenizer_aliases, "install", lambda: False)

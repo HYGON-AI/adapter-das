@@ -83,7 +83,8 @@ class ModelSuiteTests(unittest.TestCase):
         self.assertEqual([suite.worker_count(c) for c in cases], [1, 1, 2, 1, 2, 2, 1])
         for case in cases:
             cmd = suite.server_argv(case, "local", 8000, "test")
-            self.assertEqual("--compilation-config" in cmd, not case.get("eager"))
+            self.assertNotIn("--compilation-config", cmd)
+            self.assertEqual("--enforce-eager" in cmd, bool(case.get("eager")))
             self.assertEqual("--enable-expert-parallel" in cmd, bool(case.get("mtp")))
             if case.get("mtp"):
                 spec = json.loads(cmd[cmd.index("--speculative-config") + 1])
@@ -139,6 +140,7 @@ class ModelSuiteTests(unittest.TestCase):
             path = Path(tmp) / "manifest.json"
             for opts in ({"extensible_kv": True, "kv_cache_memory_bytes": 1024},
                          {"numa_bind": "1"}, {"awq": 1}, {"dtype": "invalid"},
+                         {"max_model_len": 0}, {"max_model_len": -2}, {"max_model_len": True},
                          {"gpu_memory_utilization": True}, {"gpu_memory_utilization": 1.1},
                          {"pcp": True}, {"pp": 0}, {"dcp": 3}, {"mtp": -3},
                          {"pp": 4, "pcp": 2}, {"rust": "false"}, {"eager": 1},
@@ -183,7 +185,65 @@ class ModelSuiteTests(unittest.TestCase):
         self.assertIn("--served-model-name", argv)
         self.assertIn("ci-owned", argv)
         self.assertNotIn("--enforce-eager", argv)
-        self.assertIn("FULL_AND_PIECEWISE", " ".join(argv))
+        self.assertNotIn("--compilation-config", argv)
+        for eager in (False, True):
+            cmd = suite.server_argv({"tp": 1, "verify_graphs": True, "eager": eager},
+                                    "/models/qwen", 49123, "ci-owned")
+            self.assertEqual("--enforce-eager" in cmd, eager)
+            self.assertEqual("--cudagraph-metrics" in cmd, not eager)
+            self.assertNotIn("--compilation-config", cmd)
+
+    def test_serve_respects_core_defaults_and_explicit_overrides(self):
+        basic = suite.server_argv({"tp": 1}, "model", 8888, "x")
+        for flag in ("--trust-remote-code", "--enable-prefix-caching", "--tensor-parallel-size",
+                     "--dtype", "--gpu-memory-utilization", "--max-num-batched-tokens",
+                     "--compilation-config", "--enforce-eager", "--cudagraph-metrics"):
+            self.assertNotIn(flag, basic)
+        cmd = suite.server_argv({"tp": 4, "trust_remote_code": True}, "model", 8888, "x")
+        self.assertIn("--trust-remote-code", cmd)
+        self.assertEqual(cmd[cmd.index("--tensor-parallel-size") + 1], "4")
+
+    def test_auto_fit_uses_final_served_length(self):
+        case = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_autofit_v036.json"))[0]
+        cmd = suite.server_argv(case, "model", 8888, "q")
+        self.assertEqual(cmd[cmd.index("--max-model-len") + 1], "-1")
+        dump = "Auto-fit max_model_len: reduced from 40960 to 32768 to fit in available KV cache memory"
+        dump += "\n--max-model-len auto reduced max_model_len from 40960 to 16384 (2 GiB)."
+        models = {"data": [{"id": "other", "max_model_len": 7}, {"id": "q", "max_model_len": 16384}]}
+        evidence = suite.auto_fit_evidence(models, "q", dump)
+        self.assertEqual(evidence["served"], 16384)
+        self.assertEqual(len(evidence["decisions"]), 2)
+        with self.assertRaises(suite.SuiteError):
+            suite.auto_fit_evidence(models, "q", "--max-model-len -1")
+        for value in (None, -1, 0, True, "16384"):
+            models["data"][1]["max_model_len"] = value
+            with self.assertRaises(suite.SuiteError):
+                suite.auto_fit_evidence(models, "q", dump)
+
+    def test_graph_evidence_requires_both_runtime_modes(self):
+        config = ("Graph capturing finished in 2 secs, took 0.2 GiB\n"
+                  "- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n")
+        full = "| 1 | 1 | 0 | FULL | 7 |\n"
+        pw = "| 5 | 8 | 3 | CUDAGraphMode.PIECEWISE | 2 |\n"
+        for log in (config, config + full, config + pw, full + pw,
+                    config + full + pw.replace("| 2 |", "| 0 |"),
+                    config + full + pw.replace("| 3 |", "| 4 |"),
+                    config.replace("FULL_AND_PIECEWISE", "FULL") + full + pw):
+            self.assertEqual(suite.graph_evidence(log)["verdict"], "FAIL")
+        report = suite.graph_evidence(config + full + pw + full)
+        self.assertEqual(report["verdict"], "PASS")
+        self.assertEqual(report["dispatches"], {"FULL": 14, "PIECEWISE": 2, "NONE": 0})
+
+    def test_graph_pair_rejects_changed_inputs_outputs_and_missing_evidence(self):
+        r = {"verdict": "PASS", "model_config_sha256": "a", "graph_probes": [" 3", " 9"],
+             "gates": dict.fromkeys(suite.GATES, "PASS"),
+             "responses": {k: {"usage": {"prompt_tokens": 7}, "choices": ["a"]}
+                           for k in suite.GATES[1:]}}
+        default = dict(r, graphs={"verdict": "PASS"})
+        self.assertEqual(suite.compare_graphs(r, default)["verdict"], "PASS")
+        for changed in (r, dict(default, model_config_sha256="b"), dict(default, responses={}),
+                        dict(default, graph_probes=[" 4", " 9"]), dict(default, verdict="FAIL")):
+            self.assertEqual(suite.compare_graphs(r, changed)["verdict"], "FAIL")
 
     def test_missing_weights_emits_four_failed_gates(self):
         with tempfile.TemporaryDirectory() as temp:

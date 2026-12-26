@@ -68,20 +68,27 @@ def worker_count(case):
 def server_argv(case, path, port, model_name):
     command = [
         "vllm", "serve", str(path), "--served-model-name", model_name,
-        "--host", "127.0.0.1", "--port", str(port), "--trust-remote-code",
-        "--tensor-parallel-size", str(case["tp"]), "--dtype", case.get("dtype", "bfloat16"),
-        "--gpu-memory-utilization", str(case.get("gpu_memory_utilization", "0.80")), "--max-model-len", "8192",
-        "--max-num-batched-tokens", "8192", "--max-num-seqs", "4",
-        "--enable-prefix-caching",
+        "--host", "127.0.0.1", "--port", str(port),
+        # Bound context and concurrency for this shared L2 fixture only.
+        "--max-model-len", str(case.get("max_model_len", 8192)), "--max-num-seqs", "4",
     ]
+    if case["tp"] > 1:
+        command.extend(["--tensor-parallel-size", str(case["tp"])])
+    if case.get("dtype", "auto") != "auto":
+        command.extend(["--dtype", case["dtype"]])
+    if "gpu_memory_utilization" in case:
+        command.extend(["--gpu-memory-utilization", str(case["gpu_memory_utilization"])])
+    if case.get("trust_remote_code"):
+        command.append("--trust-remote-code")
     if case.get("extensible_kv"):
         command.append("--enable-extensible-kv-cache")
     if case.get("numa_bind"):
         command.append("--numa-bind")
     if case.get("eager"):
         command.append("--enforce-eager")
-    else:
-        command.extend(["--compilation-config", '{"cudagraph_mode":"FULL_AND_PIECEWISE"}'])
+    elif case.get("verify_graphs"):
+        # Let Core resolve the model's default mode, including downgrades.
+        command.append("--cudagraph-metrics")
     for axis, flag in (("pp", "--pipeline-parallel-size"),
                        ("pcp", "--prefill-context-parallel-size"),
                        ("dcp", "--decode-context-parallel-size")):
@@ -193,6 +200,85 @@ def runtime_evidence(case, log, model_config):
     return evidence
 
 
+def auto_fit_evidence(models, name, log):
+    """Use the served value after warmup, including any extensible KV re-fit."""
+    lengths = [row.get("max_model_len") for row in models.get("data", [])
+               if isinstance(row, dict) and row.get("id") == name]
+    if len(lengths) != 1 or type(lengths[0]) is not int or lengths[0] <= 0:
+        raise SuiteError("missing or ambiguous served max_model_len")
+    decisions = [line.strip() for line in log.splitlines()
+                 if "Auto-fit max_model_len:" in line or "reduced max_model_len from" in line]
+    if not decisions:
+        raise SuiteError("missing engine auto-fit decision")
+    return {"requested": -1, "served": lengths[0], "decisions": decisions}
+
+
+def graph_evidence(log):
+    """Parse Core's runtime table. Startup flags and capture alone are insufficient."""
+    log = re.sub(r"\x1b\[[0-9;]*m", "", log)
+    modes = re.findall(r"- Mode: (?:CUDAGraphMode\.)?([A-Z_]+)", log)
+    counts = dict.fromkeys(("FULL", "PIECEWISE", "NONE"), 0)
+    rows = re.findall(
+        r"\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(-?\d+)\s*\|\s*"
+        r"(?:CUDAGraphMode\.)?(FULL|PIECEWISE|NONE)\s*\|\s*(\d+)\s*\|",
+        log.partition("**CUDAGraph Stats:**")[2],
+    )
+    for actual, padded, padding, mode, count in rows:
+        if int(actual) > 0 and int(padded) == int(actual) + int(padding) and int(padding) >= 0:
+            counts[mode] += int(count)
+    captured = "Graph capturing finished in " in log
+    ready = (captured and set(modes) == {"FULL_AND_PIECEWISE"}
+             and counts["FULL"] > 0 and counts["PIECEWISE"] > 0)
+    return {"captured": captured, "modes": sorted(set(modes)), "dispatches": counts,
+            "verdict": "PASS" if ready else "FAIL"}
+
+
+def exercise_graphs(base, name):
+    """Use short prefills below the capture limit, with changing inputs."""
+    outputs = []
+    for prompt in ("1 + 2 =", "4 + 5 ="):
+        response = http_json(base, "/v1/completions", {
+            "model": name, "prompt": prompt, "temperature": 0, "max_tokens": 4,
+        })
+        choices = response.get("choices")
+        if not choices or not isinstance(choices[0].get("text"), str) or not choices[0]["text"]:
+            raise SuiteError("missing completion on graph probe")
+        outputs.append(choices[0]["text"])
+    return outputs
+
+
+def wait_graph_metrics(log_file, process, timeout=30):
+    deadline = time.monotonic() + timeout
+    while True:
+        evidence = graph_evidence(log_file.read_text(errors="replace"))
+        if (evidence["verdict"] == "PASS" or time.monotonic() >= deadline
+                or process.poll() is not None):
+            return evidence
+        time.sleep(1)
+
+
+def compare_graphs(eager, default):
+    """Check graph coverage and deterministic probe parity for the same model."""
+    gates = {g: "PASS" if eager["gates"][g] == default["gates"][g] == "PASS" else "FAIL"
+             for g in GATES}
+    same_config = bool(eager.get("model_config_sha256")) and (
+        eager["model_config_sha256"] == default.get("model_config_sha256"))
+    probes = eager.get("graph_probes")
+    parity = bool(probes) and len(probes) == 2 and probes == default.get("graph_probes")
+    evidence = default.get("graphs", {})
+    matched = {}
+    for gate in GATES[1:]:
+        pair = [r.get("responses", {}).get(gate, {}) for r in (eager, default)]
+        tokens = [r.get("usage", {}).get("prompt_tokens") for r in pair]
+        if not (type(tokens[0]) is int and tokens[0] > 0 and tokens[0] == tokens[1]):
+            gates[gate] = "FAIL"
+        matched[gate] = bool(pair[0].get("choices")) and pair[0]["choices"] == pair[1].get("choices")
+    gates["G5-graph"] = "PASS" if (same_config and parity and evidence.get("verdict") == "PASS") else "FAIL"
+    ok = eager["verdict"] == default["verdict"] == "PASS" and set(gates.values()) == {"PASS"}
+    return {"gates": gates, "verdict": "PASS" if ok else "FAIL", "graphs": evidence,
+            "same_model_config": same_config, "probe_parity": parity, "identical_choices": matched}
+
+
 def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=None,
              _command_builder=server_argv, observe=False, baseline=None, gsm8k=None):
     output = Path(output).resolve()
@@ -230,6 +316,9 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                     case, (output/"server.log").read_text(errors="replace"),
                     json.loads((path/"config.json").read_text()),
                 )
+            if case.get("max_model_len") == -1:
+                result["context_length"] = auto_fit_evidence(
+                    http_json(base, "/v1/models"), name, (output/"server.log").read_text(errors="replace"))
             result["gates"]["G1-launch"] = "PASS"
             # Warmup is not counted as validation.
             completion_text(chat(base, name, "Say hello in one short sentence."))
@@ -249,6 +338,11 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                     result["gates"][gate] = "PASS" if judge(response) else "FAIL"
                 except (OSError, ValueError, TypeError) as exc:
                     result.setdefault("errors", {})[gate] = str(exc)
+            if case.get("verify_graphs"):
+                result["graph_probes"] = exercise_graphs(base, name)
+                if not case.get("eager"):
+                    result["graphs"] = wait_graph_metrics(output/"server.log", server.process)
+                    result["gates"]["G5-graph"] = result["graphs"]["verdict"]
             if observe:
                 from tools import vllm_observation
 
@@ -299,6 +393,9 @@ def load_models(path):
         parts = Path(path)
         if not path or parts.is_absolute() or ".." in parts.parts or "\\" in path or type(tp) is not int or not 1 <= tp <= 8:
             raise SuiteError(f"invalid local checkpoint or TP: {mid}")
+        length = model.get("max_model_len", 8192)
+        if type(length) is not int or (length < 1 and length != -1):
+            raise SuiteError(f"invalid context length: {mid}")
         if "kv_cache_memory_bytes" in model:
             budget = model["kv_cache_memory_bytes"]
             if type(budget) is not int or budget <= 0:
@@ -314,9 +411,9 @@ def load_models(path):
         utilization = model.get("gpu_memory_utilization", 0.80)
         if type(utilization) not in (int, float) or not 0 < utilization <= 1:
             raise SuiteError(f"invalid GPU memory utilization: {mid}")
-        if model.get("dtype", "bfloat16") not in ("bfloat16", "half", "auto"):
+        if model.get("dtype", "auto") not in ("bfloat16", "half", "auto"):
             raise SuiteError(f"invalid dtype: {mid}")
-        for flag in ("eager", "rust", "extensible_kv", "numa_bind", "awq"):
+        for flag in ("eager", "rust", "extensible_kv", "numa_bind", "awq", "trust_remote_code"):
             if flag in model and type(model[flag]) is not bool:
                 raise SuiteError(f"invalid {flag} flag: {mid}")
         for key, choices in (
@@ -362,7 +459,10 @@ def compare_frontends(first, second):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("models", nargs="*")
-    parser.add_argument("--compare-frontends", action="store_true",
+    pair = parser.add_mutually_exclusive_group()
+    pair.add_argument("--compare-graphs", action="store_true",
+                      help="compare eager with Core defaults and require FULL and PIECEWISE runtime dispatches")
+    pair.add_argument("--compare-frontends", action="store_true",
                         help="run the same cases sequentially with Python and Rust")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
     parser.add_argument("--model-root", type=Path, default=Path("/public/opendas/DL_DATA/llm-models"))
@@ -377,8 +477,8 @@ def main(argv=None):
         parser.error("--gsm8k requires --observe")
     if args.baseline and (not args.observe or args.baseline.resolve() == args.out.resolve()):
         parser.error("--baseline requires --observe and a separate previous output directory")
-    if args.compare_frontends and args.observe:
-        parser.error("compare frontends and baseline observation require separate output directories")
+    if (args.compare_frontends or args.compare_graphs) and args.observe:
+        parser.error("paired runs and baseline observation require separate output directories")
     cases = load_models(args.manifest)
     ids = args.models or [case["id"] for case in cases]
     if len(ids) != len(set(ids)) or set(ids) - {case["id"] for case in cases}:
@@ -392,7 +492,13 @@ def main(argv=None):
         summary["packages"] = {key: importlib.metadata.version(key) for key in ("vllm", "hcu-adapter", "torch")}
         for mid in ids:
             case = next(case for case in cases if case["id"] == mid)
-            if args.compare_frontends:
+            if args.compare_graphs:
+                runs = [run_case(dict(case, eager=eager, verify_graphs=True), args.model_root,
+                                 args.out/mid/name, devices=devices, startup_timeout=args.startup_timeout)
+                        for name, eager in (("eager", True), ("default", False))]
+                result = compare_graphs(*runs)
+                write_json(args.out/mid/"result.json", result)
+            elif args.compare_frontends:
                 pair = [run_case(dict(case, rust=rust), args.model_root, args.out/mid/name,
                                  devices=devices, startup_timeout=args.startup_timeout)
                         for name, rust in (("python", False), ("rust", True))]

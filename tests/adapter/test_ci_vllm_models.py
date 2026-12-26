@@ -80,12 +80,18 @@ class ModelSuiteTests(unittest.TestCase):
     def test_v036_matrix_rank_count_and_cli(self):
         manifest = suite.DEFAULT_MANIFEST.with_name("vllm_hcu_v036.json")
         cases = suite.load_models(manifest)
-        self.assertEqual([suite.worker_count(c) for c in cases], [1, 1, 2, 1, 2, 2, 1])
+        self.assertEqual([suite.worker_count(c) for c in cases], [1, 1, 2, 1, 2, 2, 2, 1])
         for case in cases:
             cmd = suite.server_argv(case, "local", 8000, "test")
             self.assertNotIn("--compilation-config", cmd)
             self.assertEqual("--enforce-eager" in cmd, bool(case.get("eager")))
-            self.assertEqual("--enable-expert-parallel" in cmd, bool(case.get("mtp")))
+            self.assertEqual("--enable-expert-parallel" in cmd, bool(case.get("enable_expert_parallel")))
+            if case["id"] == "pp2-mtp3":
+                self.assertEqual(cmd[cmd.index("--pipeline-parallel-size") + 1], "2")
+                self.assertNotIn("--tensor-parallel-size", cmd)
+                self.assertNotIn("--enable-expert-parallel", cmd)
+                self.assertNotIn("--enforce-eager", cmd)
+                self.assertEqual(case["mtp"], 3)
             if case.get("mtp"):
                 spec = json.loads(cmd[cmd.index("--speculative-config") + 1])
                 self.assertEqual(spec, {"method": "mtp", "num_speculative_tokens": 3})
@@ -140,6 +146,7 @@ class ModelSuiteTests(unittest.TestCase):
             path = Path(tmp) / "manifest.json"
             for opts in ({"extensible_kv": True, "kv_cache_memory_bytes": 1024},
                          {"numa_bind": "1"}, {"awq": 1}, {"dtype": "invalid"},
+                         {"expected_dtype": "auto"}, {"expected_dtype": "bfloat16", "dtype": "half"},
                          {"max_model_len": 0}, {"max_model_len": -2}, {"max_model_len": True},
                          {"gpu_memory_utilization": True}, {"gpu_memory_utilization": 1.1},
                          {"pcp": True}, {"pp": 0}, {"dcp": 3}, {"mtp": -3},
@@ -240,6 +247,56 @@ class ModelSuiteTests(unittest.TestCase):
             self.assertEqual(server.env["VLLM_HCU_USE_CUSTOM_OPS"], "0")
             self.assertEqual(os.environ["HCU_ADAPTER_HOST"], "none")
             self.assertEqual(os.environ["VLLM_PLUGINS"], "none")
+
+    def test_pp_mtp_requires_live_ranks_and_verified_drafts(self):
+        case = {"tp": 1, "pp": 2, "mtp": 3}
+        log = ("Initializing a V1 LLM engine (v0.36.0) with config: "
+               "speculative_config=SpeculativeConfig(method='mtp', model='GLM', num_spec_tokens=3), "
+               "pipeline_parallel_size=2, dtype=torch.bfloat16\n(Worker_PP0 pid=1) INFO\n(Worker_PP1 pid=2) INFO")
+        prefix = "vllm:spec_decode_num_"
+        rows = [prefix + key + '_total{engine="0"} ' + str(n)
+                for key, n in (("drafts", 4), ("draft_tokens", 11), ("accepted_tokens", 6))]
+        rows += [prefix + 'accepted_tokens_per_pos_total{engine="0",position="%d"} %d' % (i, 3 - i)
+                 for i in range(3)]
+        metrics = "\n".join(rows)
+        receipt = suite.mtp_evidence(case, log, metrics)
+        self.assertEqual(receipt["accepted_by_position"], [3, 2, 1])
+        self.assertEqual(receipt["pp_ranks"], [0, 1])
+        for bad in (log.replace("PP1", "PP0"), log.replace("tokens=3", "tokens=1"),
+                    log.replace("size=2", "size=1"), log.replace("'mtp'", "'draft_model'")):
+            with self.assertRaises(suite.SuiteError):
+                suite.mtp_evidence(case, bad, metrics)
+        for bad in ("", "\n".join(rows[:-1]), metrics.replace("} 11", "} 0"),
+                    metrics.replace("} 6", "} 8"), metrics.replace("} 6", "} NaN")):
+            with self.assertRaises(suite.SuiteError):
+                suite.mtp_evidence(case, log, bad)
+
+    def test_fp8_profiles_check_model_dtype_without_forcing_it(self):
+        manifest = suite.DEFAULT_MANIFEST.with_name("vllm_fp8_v036.json")
+        cases = suite.load_models(manifest)
+        self.assertEqual({c["kv_cache_dtype"] for c in cases}, {"fp8_e4m3", "fp8_e5m2", "fp8_ds_mla"})
+        for case in cases:
+            cmd = suite.server_argv(case, "/model", 8000, "test")
+            self.assertEqual(case["expected_dtype"], "bfloat16")
+            self.assertNotIn("--dtype", cmd)
+            self.assertNotIn("--enforce-eager", cmd)
+            self.assertEqual(cmd[cmd.index("--kv-cache-dtype") + 1], case["kv_cache_dtype"])
+
+    def test_model_precision_requires_engine_config_and_exact_kv_dtype(self):
+        for kv in ("fp8_e4m3", "fp8_e5m2", "fp8_ds_mla"):
+            case = {"tp": 1, "expected_dtype": "bfloat16", "kv_cache_dtype": kv}
+            cmd = suite.server_argv(case, "/model", 8000, "test")
+            self.assertNotIn("--dtype", cmd)
+            self.assertEqual(cmd[cmd.index("--kv-cache-dtype") + 1], kv)
+            line = ("Initializing a V1 LLM engine (v0.36.0) with config: "
+                    f"dtype=torch.bfloat16, max_seq_len=4096, kv_cache_dtype={kv}, seed=0")
+            self.assertEqual(suite.runtime_evidence(case, line, {}),
+                             {"dtype": "bfloat16", "kv_cache_dtype": kv})
+            for bad in (" ".join(cmd), line.replace(kv, "auto"), line.replace(kv, kv + "_extra"),
+                        line.replace("bfloat16", "float16"), line.replace(" dtype=", " other_dtype="),
+                        line + "\n" + line.replace(kv, "auto")):
+                with self.subTest(log=bad), self.assertRaises(suite.SuiteError):
+                    suite.runtime_evidence(case, bad, {})
 
     def test_auto_fit_uses_final_served_length(self):
         case = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_autofit_v036.json"))[0]

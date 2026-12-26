@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "models": [
+    {"id": "q3-e4m3", "path": "Qwen3-8B", "tp": 1, "expected_dtype": "bfloat16", "kv_cache_dtype": "fp8_e4m3", "attention_backend": "FLASH_ATTN", "max_model_len": -1, "kv_cache_memory_bytes": 2147483648},
+    {"id": "q3-e5m2", "path": "Qwen3-8B", "tp": 1, "expected_dtype": "bfloat16", "kv_cache_dtype": "fp8_e5m2", "attention_backend": "FLASH_ATTN", "max_model_len": -1, "kv_cache_memory_bytes": 2147483648},
+    {"id": "glm53-sparse", "path": "GLM-5.3-Flash", "tp": 8, "expected_dtype": "bfloat16", "kv_cache_dtype": "fp8_ds_mla", "attention_backend": "FLASHMLA_SPARSE", "max_model_len": 4096, "kv_cache_memory_bytes": 4294967296, "rust": true}
+  ]
+}

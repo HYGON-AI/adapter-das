@@ -202,6 +202,20 @@ def chat(base, name, prompt):
 def runtime_evidence(case, log, model_config):
     """Require evidence from the engine, not just echoed CLI flags."""
     evidence = {}
+    expected = case.get("expected_dtype")
+    kv = case.get("kv_cache_dtype", "auto")
+    if expected or kv != "auto":
+        configs = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
+        if not configs:
+            raise SuiteError("missing engine precision evidence")
+        for field, target in (("dtype", expected), ("kv_cache_dtype", kv)):
+            if not target or target == "auto":
+                continue
+            prefix = r"torch\." if field == "dtype" else ""
+            pattern = re.compile(r"\b" + field + "=" + prefix + re.escape(target) + r"(?=,|\s|$)")
+            if not all(pattern.search(line) for line in configs):
+                raise SuiteError(f"engine config did not confirm {field}={target}")
+            evidence[field] = target
     if "rust" in case:
         frontend = "rust" if case["rust"] else "python"
         if not re.search(r"Frontend selection: frontend=" + frontend + r"\b", log):
@@ -228,6 +242,60 @@ def runtime_evidence(case, log, model_config):
             raise SuiteError("no Triton AWQ linear layers recorded")
         evidence["triton_w4a16_layers"] = int(match[1])
     return evidence
+
+
+def mtp_evidence(case, log, metrics):
+    """Check the engine configuration and counters of this suite's private server."""
+    pp, width = case.get("pp", 1), case["mtp"]
+    lines = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
+    config = rf"speculative_config=SpeculativeConfig\(method='mtp',[^)]*\bnum_spec_tokens={width}\b"
+    if not lines or not all(re.search(config, line) and re.search(
+            rf"\bpipeline_parallel_size={pp}\b", line) for line in lines):
+        raise SuiteError("engine did not select the requested PP and MTP configuration")
+    ranks = sorted({int(rank) for rank in re.findall(r"(?:Worker_PP|PP rank )(\d+)\b", log)})
+    if pp > 1 and ranks != list(range(pp)):
+        raise SuiteError("missing pipeline ranks")
+    counts = {}
+    positions = {}
+    pattern = re.compile(
+        r"vllm:spec_decode_num_(drafts|draft_tokens|accepted_tokens|accepted_tokens_per_pos)"
+        r"_total(?:\{(.*)\})?\s+(\S+)"
+    )
+    for line in metrics.splitlines():
+        match = pattern.fullmatch(line)
+        if not match:
+            continue
+        key, labels, value = match.groups()
+        count = float(value)
+        if not count.is_integer() or count < 0:
+            raise SuiteError("invalid speculation counter")
+        if key == "accepted_tokens_per_pos":
+            pos = re.search(r'(?:^|,)\s*position="(\d+)"(?:,|$)', labels or "")
+            if not pos:
+                raise SuiteError("missing speculation position")
+            index = int(pos[1])
+            positions[index] = positions.get(index, 0) + int(count)
+        else:
+            counts[key] = counts.get(key, 0) + int(count)
+    if (not 0 < counts.get("accepted_tokens", 0) <= counts.get("draft_tokens", 0)
+            <= width * counts.get("drafts", 0)
+            or set(positions) != set(range(width))
+            or sum(positions.values()) != counts["accepted_tokens"]):
+        raise SuiteError("missing or inconsistent MTP counters")
+    return {**counts, "accepted_by_position": [positions[i] for i in range(width)], "pp_ranks": ranks}
+
+
+def check_mtp(case, server, output, base):
+    deadline = time.monotonic() + 35
+    while True:
+        try:
+            with urllib.request.urlopen(base + "/metrics", timeout=5) as response:
+                metrics = response.read().decode()
+            return mtp_evidence(case, (output / "server.log").read_text(errors="replace"), metrics)
+        except (ValueError, OSError):
+            if server.process.poll() is not None or time.monotonic() >= deadline:
+                raise
+        time.sleep(1)
 
 
 def auto_fit_evidence(models, name, log):
@@ -344,7 +412,8 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
         with OwnedServer(command, output/"server.log", env) as server:
             result["pid"] = server.process.pid
             wait_ready(server, base, name, startup_timeout)
-            if "rust" in case or any(case.get(k) for k in ("numa_bind", "extensible_kv", "awq")):
+            if ("rust" in case or case.get("expected_dtype") or case.get("kv_cache_dtype", "auto") != "auto"
+                    or any(case.get(k) for k in ("numa_bind", "extensible_kv", "awq"))):
                 result["runtime"] = runtime_evidence(
                     case, (output/"server.log").read_text(errors="replace"),
                     json.loads((path/"config.json").read_text()),
@@ -371,6 +440,10 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                     result["gates"][gate] = "PASS" if judge(response) else "FAIL"
                 except (OSError, ValueError, TypeError) as exc:
                     result.setdefault("errors", {})[gate] = str(exc)
+            if case.get("mtp"):
+                result["gates"]["MTP"] = "FAIL"
+                result["speculation"] = check_mtp(case, server, output, base)
+                result["gates"]["MTP"] = "PASS"
             if case.get("verify_graphs"):
                 result["graph_probes"] = exercise_graphs(base, name)
                 if not case.get("eager"):
@@ -446,6 +519,13 @@ def load_models(path):
             raise SuiteError(f"invalid GPU memory utilization: {mid}")
         if model.get("dtype", "auto") not in ("bfloat16", "half", "auto"):
             raise SuiteError(f"invalid dtype: {mid}")
+        if "expected_dtype" in model:
+            expected = model["expected_dtype"]
+            if expected not in ("bfloat16", "float16", "float32"):
+                raise SuiteError(f"invalid expected model dtype: {mid}")
+            requested = model.get("dtype", "auto")
+            if requested != "auto" and expected != ("float16" if requested == "half" else requested):
+                raise SuiteError(f"conflicting model dtypes: {mid}")
         for flag in ("eager", "rust", "extensible_kv", "numa_bind", "awq", "trust_remote_code"):
             if flag in model and type(model[flag]) is not bool:
                 raise SuiteError(f"invalid {flag} flag: {mid}")

@@ -43,8 +43,8 @@ class Worker(OfficialWorker):
             configure_extensible_allocator, configure_vmm_budget,
         )
 
-        configure_vmm_budget(self.cache_config)
         result = super().init_device()
+        configure_vmm_budget(self)
         configure_extensible_allocator(self)
         return result
 

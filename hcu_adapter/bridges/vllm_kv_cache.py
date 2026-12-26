@@ -80,8 +80,9 @@ def configure_extensible_allocator(worker):
     os.environ[target] = alloc_conf.with_conf_flag(conf, flag, False)
 
 
-def configure_vmm_budget(cache):
-    """The Core platform hook precedes resolution of extensible KV support."""
+def configure_vmm_budget(worker):
+    """Reserve VMM headroom after Core measures memory occupied by communicators."""
+    cache = worker.cache_config
     if (getattr(cache, "enable_extensible_kv_cache", False)
             and getattr(cache, "gpu_memory_utilization", None) is None
             and getattr(cache, "kv_cache_memory_bytes", None) is None):
@@ -94,7 +95,13 @@ def configure_vmm_budget(cache):
         except OSError:
             driver = ""
         if driver == "6.4.3-V2.1.2" and detect_hcu().architecture == "gfx938":
-            # With both native and custom GEMM the driver can reject VMM
-            # allocations that fit in the post-warmup free-memory estimate.
-            cache.gpu_memory_utilization = 0.95
-            LOG.info("Reserving VMM headroom for gfx938 driver %s", driver)
+            # A cap derived only from total memory can already exceed free
+            # memory after TP/EP initialization. Use the same per-rank snapshot
+            # as Core. It deducts IPC weights separately, so count them once.
+            total = worker.init_snapshot.total_memory
+            free = worker.init_free_memory
+            external = worker._external_weight_charges.current_bytes
+            cache.gpu_memory_utilization = min(0.95, (free * 0.95 + external) / total)
+            worker.requested_memory = worker._resolve_requested_memory()
+            LOG.info("Reserved VMM headroom on gfx938 driver %s, utilization %.4f",
+                     driver, cache.gpu_memory_utilization)

@@ -114,6 +114,7 @@ def test_extensible_allocator_guard(monkeypatch, arch, version, explicit, live, 
     ("6.4.3-V2.1.2", "gfx936", True, None, None, None),
     ("6.4.3-V2.1.2", "gfx938", False, None, None, None),
     ("6.4.3-V2.1.2", "gfx938", True, 0.85, None, 0.85),
+    ("6.4.3-V2.1.2", "gfx938", True, 0.95, None, 0.95),
     ("6.4.3-V2.1.2", "gfx938", True, None, 8192, None),
 ])
 def test_driver_specific_headroom(monkeypatch, driver, arch, enabled, util, size, expected):
@@ -124,5 +125,33 @@ def test_driver_specific_headroom(monkeypatch, driver, arch, enabled, util, size
                             kv_cache_memory_bytes=size)
     monkeypatch.setattr(bridge, "detect_hcu", lambda: SimpleNamespace(architecture=arch))
     monkeypatch.setattr(Path, "read_text", lambda _: driver + "\n")
-    registry.configure_vmm_budget(cache)
+    worker = SimpleNamespace(
+        cache_config=cache, init_snapshot=SimpleNamespace(total_memory=100),
+        init_free_memory=100, _external_weight_charges=SimpleNamespace(current_bytes=0),
+        _resolve_requested_memory=lambda: 95, requested_memory=100,
+    )
+    registry.configure_vmm_budget(worker)
     assert cache.gpu_memory_utilization == expected
+    assert worker.requested_memory == (95 if util is None and expected == 0.95 else 100)
+
+
+@pytest.mark.parametrize("free,external", [(89, 0), (69, 20), (40, 43)])
+def test_vmm_reserves_physical_memory_after_communication(monkeypatch, free, external):
+    import math
+    from pathlib import Path
+    from hcu_adapter.bridges import vllm as bridge
+
+    gib = 1 << 30
+    monkeypatch.setattr(Path, "read_text", lambda _: "6.4.3-V2.1.2")
+    monkeypatch.setattr(bridge, "detect_hcu", lambda: SimpleNamespace(architecture="gfx938"))
+    cache = SimpleNamespace(enable_extensible_kv_cache=True, gpu_memory_utilization=None,
+                            kv_cache_memory_bytes=None)
+    worker = SimpleNamespace(
+        cache_config=cache, init_snapshot=SimpleNamespace(total_memory=96 * gib),
+        init_free_memory=free * gib, _external_weight_charges=SimpleNamespace(current_bytes=external * gib),
+        _resolve_requested_memory=lambda: math.ceil(96 * gib * cache.gpu_memory_utilization) - external * gib,
+        requested_memory=(96 - external) * gib,
+    )
+    registry.configure_vmm_budget(worker)
+    assert abs(worker.requested_memory - free * gib * 0.95) <= 1
+    assert cache.gpu_memory_utilization <= 0.95

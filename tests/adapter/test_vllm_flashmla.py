@@ -424,7 +424,10 @@ def test_dense_flashmla_full_graph_copies_core_block_table(
         ),
         kv_cache_group_id=0,
     )
-    group.create_metadata_builders(config, torch.device('cpu'), kernel_block_size=64)
+    group.create_metadata_builders(
+        config, torch.device('cpu'), kernel_block_size=64,
+        kv_cache_group=SimpleNamespace(max_num_blocks_per_req=lambda _: manager_width),
+    )
     builder = group.get_metadata_builder()
     manager_table = torch.arange(manager_width, dtype=torch.int32).unsqueeze(0)
     block_table = group.map_to_kernel_block_table(manager_table)

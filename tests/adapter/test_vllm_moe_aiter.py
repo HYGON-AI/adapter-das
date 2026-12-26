@@ -18,7 +18,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 
 from hcu_adapter.bridges.vllm_moe_aiter import HcuUnquantizedAiterCompatibility
 from hcu_adapter.bridges import vllm_moe_aiter as bridge
-from hcu_adapter.bridges.vllm import SUPPORTED_HCU_ARCHES
+from hcu_adapter.bridges.vllm_capabilities import AITER_MOE_ARCHES
 
 
 @pytest.fixture(autouse=True)
@@ -51,9 +51,9 @@ def config(**kwargs):
     return FusedMoEConfig(**values)
 
 
-@pytest.mark.parametrize("architecture", sorted(SUPPORTED_HCU_ARCHES))
+@pytest.mark.parametrize("architecture", sorted(AITER_MOE_ARCHES))
 def test_exact_hardware_and_requested_policy(architecture):
-    for arch in ("", "gfx942", "gfx946", architecture + ":unknown"):
+    for arch in ("", "gfx942", "gfx928", architecture + ":unknown"):
         assert not HcuUnquantizedAiterCompatibility(arch).supports_config(config())[0]
     provider = HcuUnquantizedAiterCompatibility(architecture)
     assert provider.supports_config(config()) == (True, None)
@@ -79,16 +79,21 @@ def test_exact_hardware_and_requested_policy(architecture):
         {"apply_router_weight_on_input": True},
     ],
 )
-@pytest.mark.parametrize("architecture", sorted(SUPPORTED_HCU_ARCHES))
+@pytest.mark.parametrize("architecture", sorted(AITER_MOE_ARCHES))
 def test_unsupported_semantics_refused_before_weights(change, architecture):
-    supported, reason = HcuUnquantizedAiterCompatibility(architecture).supports_config(
-        config(**change)
-    )
+    # 0.36 stores this option on the layer. Keep testing admission of
+    # callers which expose the legacy attribute on their config object.
+    if "apply_router_weight_on_input" in change:
+        moe = config()
+        moe.apply_router_weight_on_input = True
+    else:
+        moe = config(**change)
+    supported, reason = HcuUnquantizedAiterCompatibility(architecture).supports_config(moe)
     assert not supported
     assert isinstance(reason, str) and reason
 
 
-@pytest.mark.parametrize("architecture", sorted(SUPPORTED_HCU_ARCHES))
+@pytest.mark.parametrize("architecture", sorted(AITER_MOE_ARCHES))
 def test_ep_rejected_with_real_parallel_config(architecture):
     parallel = replace(
         FusedMoEParallelConfig.make_no_parallel(), use_ep=True, ep_size=2, dp_size=2
@@ -98,7 +103,7 @@ def test_ep_rejected_with_real_parallel_config(architecture):
     )[0]
 
 
-@pytest.mark.parametrize("architecture", sorted(SUPPORTED_HCU_ARCHES))
+@pytest.mark.parametrize("architecture", sorted(AITER_MOE_ARCHES))
 def test_raw_layout_contract_is_lossless_and_repeatable(architecture):
     provider = HcuUnquantizedAiterCompatibility(architecture)
     w1 = torch.arange(8 * 256 * 256).reshape(8, 256, 256).to(torch.bfloat16)
@@ -122,7 +127,7 @@ def test_no_publication_on_import_or_config_query():
         torch.ops.hcu_adapter.vllm_aiter_unquantized_moe.default
 
 
-@pytest.mark.parametrize("architecture", sorted(SUPPORTED_HCU_ARCHES))
+@pytest.mark.parametrize("architecture", sorted(AITER_MOE_ARCHES))
 def test_padding_default_materialized_before_cache(monkeypatch, architecture):
     from vllm import envs
 
@@ -137,7 +142,7 @@ def test_padding_default_materialized_before_cache(monkeypatch, architecture):
     assert not envs.VLLM_MOE_SKIP_PADDING
 
 
-@pytest.mark.parametrize("architecture", sorted(SUPPORTED_HCU_ARCHES))
+@pytest.mark.parametrize("architecture", sorted(AITER_MOE_ARCHES))
 def test_vendor_refusal_precedes_conversion(monkeypatch, architecture):
     monkeypatch.setattr(bridge, "_raw_layout_support", lambda *args: (False, "no raw route"))
     provider = HcuUnquantizedAiterCompatibility(architecture)
@@ -190,7 +195,7 @@ def test_core_keeps_explicit_refusal_and_auto_fallback(monkeypatch, backend, exp
         )
 
 
-@pytest.mark.parametrize("architecture", sorted(SUPPORTED_HCU_ARCHES))
+@pytest.mark.parametrize("architecture", sorted(AITER_MOE_ARCHES))
 @pytest.mark.parametrize("backend,enabled,normalize", (
     ("aiter", False, True), ("auto", True, True),
     ("auto", False, False), ("triton", True, False),
@@ -214,7 +219,7 @@ def test_padding_policy_does_not_import_vendor(
     assert envs.VLLM_MOE_SKIP_PADDING is not normalize
 
 
-@pytest.mark.parametrize("architecture", ("", "gfx942", "gfx946", "gfx938:unknown"))
+@pytest.mark.parametrize("architecture", ("", "gfx942", "gfx928", "gfx938:unknown"))
 def test_padding_policy_preserves_non_hcu_platform(monkeypatch, architecture):
     from hcu_adapter.infra import hcu_env
     from vllm import envs
@@ -370,24 +375,28 @@ def test_oot_preprocessed_admission_is_config_specific(monkeypatch, ep4_method):
         lambda: provider,
     )
     method = core.UnquantizedFusedMoEMethod
-    assert method(target).supports_pre_processed_weights
-    assert not method(config()).supports_pre_processed_weights
+    monkeypatch.setattr(bridge, "get_compatibility", lambda: provider)
+    monkeypatch.setattr(bridge, "_raw_layout_support", lambda *a: (True, None))
+    selected = method(target)
+    assert selected._hcu_raw is provider
+    assert selected._hcu_ep_mask and selected.supports_pre_processed_weights
+    dense = method(config())
+    assert dense._hcu_raw is provider and not dense._hcu_ep_mask
+    assert dense.supports_pre_processed_weights
 
 
-def test_core_accepts_legacy_preprocessed_capability(monkeypatch):
-    from types import SimpleNamespace
+def test_core_owns_other_preprocessed_capability(monkeypatch, ep4_method):
     from vllm.model_executor.layers.fused_moe import unquantized_fused_moe_method as core
 
     monkeypatch.setattr(core.CustomOp, "dispatch_forward", lambda self, **kwargs: None)
-    monkeypatch.setattr(
-        core, "select_unquantized_moe_backend",
-        lambda **kwargs: (core.UnquantizedMoeBackend.AITER, object),
-    )
-    monkeypatch.setattr(
-        core.current_platform, "get_unquantized_aiter_moe_compatibility",
-        lambda: SimpleNamespace(supports_pre_processed_weights=False),
-    )
-    assert not core.UnquantizedFusedMoEMethod(config()).supports_pre_processed_weights
+    for backend in (core.UnquantizedMoeBackend.MOONEP, core.UnquantizedMoeBackend.TRITON):
+        monkeypatch.setattr(core, "select_unquantized_moe_backend",
+                            lambda **kwargs: (backend, object))
+        method = core.UnquantizedFusedMoEMethod(config(moe_backend="triton"))
+        assert method._hcu_raw is None
+        assert method.supports_pre_processed_weights == (
+            backend != core.UnquantizedMoeBackend.MOONEP
+        )
 
 
 @pytest.mark.parametrize("experts", [128, 256])
@@ -411,7 +420,7 @@ def test_ep_mask_matches_core_placement(experts):
 def test_preload_refuses_wrapped_foreign_owner(monkeypatch):
     from functools import wraps
     from hcu_adapter.bridges import vllm_preload as preload
-    from vllm.model_executor.model_loader.weight_cache import daemon
+    from vllm.preload import daemon
 
     original = daemon._run_daemon
 
@@ -420,8 +429,8 @@ def test_preload_refuses_wrapped_foreign_owner(monkeypatch):
         return original(*args, **kwargs)
 
     monkeypatch.setattr(daemon, "_run_daemon", wrapper)
-    with pytest.raises(RuntimeError, match="Foreign"):
-        preload.register_provider(daemon.WeightCacheDaemon)
+    with pytest.raises(RuntimeError, match="Unexpected vLLM native preload spawn ABI"):
+        preload.install_native_preload()
     assert daemon._run_daemon is wrapper
 
 

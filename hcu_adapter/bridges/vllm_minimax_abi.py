@@ -15,6 +15,8 @@ _NAMES = ("qkv", "q_norm_weight", "k_norm_weight", "cos_sin_cache", "positions",
           "kv_cache_dtype", "skip_index_branch", "q_fp8_out", "q_fp8_scale",
           "kv_k_scale", "kv_v_scale", "write_qkv")
 _SOURCE_SHA256 = "e6acdd8d074c080de2589224f5e83c133d3d086ecf5e47c9183945528ded39a6"
+# Official v0.36.0 forwards all 26 arguments, including write_qkv.
+_V036_SOURCE_SHA256 = "fde6691f0d01576e4038be294f29ce4ed17d8e900e8bf50e017d43309253275b"
 # Release wheel g7364da ships the original 25-argument Python wrapper together
 # with the original 25-argument native op. It needs no compatibility bridge.
 _OLD_NAMES = _NAMES[:-1]
@@ -50,7 +52,7 @@ def install():
         # wrapper.  A schema match alone does not establish call semantics.
         if (tuple(inspect.signature(fn).parameters) != _NAMES
                 or fn.__closure__ is not None
-                or hashlib.sha256(inspect.getsource(fn).encode()).hexdigest() != _SOURCE_SHA256
+                or hashlib.sha256(inspect.getsource(fn).encode()).hexdigest() not in (_SOURCE_SHA256, _V036_SOURCE_SHA256)
                 or _MARKER in fn.__globals__
                 or getattr(fn, "_hcu_minimax_abi_installed", False)):
             raise RuntimeError("MiniMax fused Python wrapper drift; refusing new native ABI")

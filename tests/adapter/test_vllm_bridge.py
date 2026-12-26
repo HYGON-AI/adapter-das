@@ -75,6 +75,9 @@ def _stub_runtime_owners(monkeypatch, calls=None, *, preserve=()):
         "0.33.0+dtk2610",
         "0.33.1",
         "0.33.99+vendor.7",
+        "0.36.0",
+        "0.36.0+dtk2610.torch2130",
+        "0.36.1rc1",
     ),
 )
 def test_vllm_release_gate_accepts_supported_patch_lines(version):
@@ -88,6 +91,9 @@ def test_vllm_release_gate_accepts_supported_patch_lines(version):
         "not-a-version",
         "1!0.32.0",
         "1!0.33.0",
+        "1!0.36.0",
+        "0.35.0",
+        "0.37.0",
         "0.3.0",
         "0.31.99",
         "0.34.0rc1",
@@ -122,7 +128,7 @@ def _fake_torch(*, hip="6.2", available=True, architecture="gfx938"):
     ), accelerator
 
 
-@pytest.mark.parametrize("architecture", ("gfx928", "gfx92a", "gfx936", "gfx938"))
+@pytest.mark.parametrize("architecture", ("gfx928", "gfx92a", "gfx936", "gfx938", "gfx946"))
 @pytest.mark.parametrize("suffix", ("", ":sramecc+:xnack-"))
 def test_hcu_detection_accepts_supported_architectures(architecture, suffix):
     torch_module, _ = _fake_torch(architecture=architecture + suffix)

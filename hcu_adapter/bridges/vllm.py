@@ -14,6 +14,7 @@ from pathlib import Path
 
 from packaging.version import InvalidVersion, Version
 
+from hcu_adapter.bridges.vllm_capabilities import SUPPORTED_HCU_ARCHES
 from hcu_adapter.infra.extensions import (
     ExtensionContext,
     ExtensionReport,
@@ -27,8 +28,7 @@ from hcu_adapter.infra.runtime_lifecycle import ProcessLocalLifecycle
 LOG = logging.getLogger("hcu.adapter")
 
 
-SUPPORTED_VLLM_RELEASE_PREFIXES = frozenset({(0, 32), (0, 33)})
-SUPPORTED_HCU_ARCHES = frozenset({"gfx928", "gfx92a", "gfx936", "gfx938"})
+SUPPORTED_VLLM_RELEASE_PREFIXES = frozenset({(0, 32), (0, 33), (0, 36)})
 HYGON_PCI_VENDOR_ID = "0x1d94"
 _PCI_DEVICES_ROOT = Path("/sys/bus/pci/devices")
 _PLATFORM_CLASS = "hcu_adapter.bridges.vllm.HcuPlatform"
@@ -436,7 +436,16 @@ def _hcu_platform_class() -> type:
                 if not 0 <= physical < len(devices):
                     raise ValueError("visible device is outside the ROCR device mapping")
                 physical = devices[physical]
-            return super().get_device_uuid(physical)
+            # 0.36 maps a logical rank inside RocmPlatform.get_device_uuid.
+            # IPC passes a visible ordinal, already resolved above. Scope the
+            # identity conversion to this SMI call, including on legacy Core
+            # versions that take the physical id directly.
+            class PhysicalOrdinal(RocmPlatform):
+                @staticmethod
+                def device_id_to_physical_device_id(device_id):
+                    return device_id
+
+            return PhysicalOrdinal.get_device_uuid(physical)
 
         @classmethod
         def get_unquantized_aiter_moe_compatibility(cls):
@@ -701,6 +710,13 @@ def hcu_runtime_plugin() -> None:
         _ensure_hcu_platform_selected()
         configure_vllm_hip_runtime_path()
         _require_vllm_hip_runtime_abi()
+        if Version(vllm_version).release[:2] == (0, 36):
+            import sys
+
+            if sys.argv[1:2] == ["preload"]:
+                from .vllm_preload import install_native_preload
+
+                install_native_preload()
         if vllm_version.split(".")[:2] == ["0", "33"]:
             from hcu_adapter.bridges.vllm_audio import install as install_audio_wav_fallback
 
@@ -728,6 +744,7 @@ def hcu_runtime_plugin() -> None:
             from hcu_adapter.bridges.vllm_cutedsl_router import install as install_cutedsl_router
 
             install_cutedsl_router()
+        if Version(vllm_version).release[:2] in ((0, 33), (0, 36)):
             from hcu_adapter.bridges.vllm_input_quant_lightop import (
                 install as install_input_quant_lightop,
             )

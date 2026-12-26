@@ -1,0 +1,137 @@
+{
+  "schema_version": 1,
+  "version": "0.36.0",
+  "commit": "770a0d5eab903ce8c34f7fd24334cb190dabae94",
+  "files": {
+    "pyproject.toml": "d348f8f58dd916676e5f263c62a1e270238ce36489b7d82210de3c3ed221802f",
+    "tests/conftest.py": "28cf3b56e2cd21523a4f37f6b38e94161bcab4c3e3e904af0399fbc93e5fa0f4",
+    "tests/kernels/attention/conftest.py": "d4a82c6446f9dcdcc80a10ff52c38a2a9ee02c53ab5b3721c42f9ec57486c35f",
+    "tests/kernels/attention/test_cache.py": "b3521781936fc3ff80c8be9e707a08cb91d30ea5e8c651f3e0993ae9f5717d98",
+    "tests/kernels/conftest.py": "a6ba16fb9272f4c2996476ec71aa914c427bd8b6d167ac18e643ed0398ae6673",
+    "tests/kernels/core/test_activation.py": "c1028b168f5ecab5fb49e6d82cfe9377836c55e15a4b6b15adade5ad4c85dec1",
+    "tests/kernels/core/test_layernorm.py": "13e87255cc2ee2ce693f3f3befcba0f3ef4890686bb1da03fa09e2459b293eec",
+    "tests/kernels/core/test_rotary_embedding.py": "8aa49c72d3232586f7f5329c99279e4d1d6ea9d2b20de6b3632bea97d7e0e995",
+    "tests/kernels/mamba/test_causal_conv1d.py": "4ff47229495c1a8eb68ab8bc59f3f0077131a6a7627930367e552d79570d6189",
+    "tests/kernels/moe/conftest.py": "2e0a2dc5a4aeca78c48be7c9a379aee3eacaf0fe74d92fd867159484b1c18935",
+    "tests/kernels/moe/test_moe_align_block_size.py": "5206f812107216cc64b821710108414232625155741f9a411ddb5b363949399f",
+    "tests/kernels/quantization/test_fp8_quant_group.py": "c5b6903c2b074f6417f3773a8e73b4a9aa28fde54244b492e5115167d17def1f"
+  },
+  "cases": [
+    {
+      "id": "activation",
+      "nodeids": [
+        "tests/kernels/core/test_activation.py::test_act_and_mul[cuda:0-0-dtype0-512-7-silu_and_mul]",
+        "tests/kernels/core/test_activation.py::test_act_and_mul[cuda:0-0-dtype0-512-83-silu_and_mul]",
+        "tests/kernels/core/test_activation.py::test_act_and_mul[cuda:0-0-dtype1-512-7-silu_and_mul]",
+        "tests/kernels/core/test_activation.py::test_act_and_mul[cuda:0-0-dtype1-512-83-silu_and_mul]"
+      ],
+      "timeout": 600,
+      "mode": "observe"
+    },
+    {
+      "id": "rmsnorm",
+      "nodeids": [
+        "tests/kernels/core/test_layernorm.py::test_rms_norm[False-cuda:0-0-dtype0-False-768-7]",
+        "tests/kernels/core/test_layernorm.py::test_rms_norm[True-cuda:0-0-dtype0-False-768-7]",
+        "tests/kernels/core/test_layernorm.py::test_rms_norm[False-cuda:0-0-dtype0-True-768-7]",
+        "tests/kernels/core/test_layernorm.py::test_rms_norm[True-cuda:0-0-dtype0-True-768-7]",
+        "tests/kernels/core/test_layernorm.py::test_rms_norm[False-cuda:0-0-dtype1-False-768-7]",
+        "tests/kernels/core/test_layernorm.py::test_rms_norm[True-cuda:0-0-dtype1-False-768-7]",
+        "tests/kernels/core/test_layernorm.py::test_rms_norm[False-cuda:0-0-dtype1-True-768-7]",
+        "tests/kernels/core/test_layernorm.py::test_rms_norm[True-cuda:0-0-dtype1-True-768-7]"
+      ],
+      "timeout": 600,
+      "mode": "observe"
+    },
+    {
+      "id": "rope",
+      "nodeids": [
+        "tests/kernels/core/test_rotary_embedding.py::test_rotary_embedding_opcheck[dtype0-True-True-11-32-32-False-11-cuda]",
+        "tests/kernels/core/test_rotary_embedding.py::test_rotary_embedding_opcheck[dtype0-True-True-11-32-32-True-11-cuda]",
+        "tests/kernels/core/test_rotary_embedding.py::test_rotary_embedding_opcheck[dtype1-True-True-11-32-32-False-11-cuda]",
+        "tests/kernels/core/test_rotary_embedding.py::test_rotary_embedding_opcheck[dtype1-True-True-11-32-32-True-11-cuda]"
+      ],
+      "timeout": 600,
+      "mode": "observe"
+    },
+    {
+      "id": "kv-cache",
+      "nodeids": [
+        "tests/kernels/attention/test_cache.py::test_reshape_and_cache[auto-cuda:0-0-dtype0-1024-8-64-8-42]",
+        "tests/kernels/attention/test_cache.py::test_reshape_and_cache[fp8-cuda:0-0-dtype0-1024-8-64-8-42]",
+        "tests/kernels/attention/test_cache.py::test_reshape_and_cache_flash[cuda-tensor-NHD-auto-cuda:0-0-dtype0-1024-8-64-8-42]",
+        "tests/kernels/attention/test_cache.py::test_reshape_and_cache_flash[cuda-tensor-NHD-fp8-cuda:0-0-dtype0-1024-8-64-8-42]"
+      ],
+      "timeout": 600,
+      "mode": "observe"
+    },
+    {
+      "id": "dense-hnd",
+      "nodeids": [
+        "tests/kernels/attention/test_cache.py::test_reshape_and_cache_flash[cuda-tensor-HND-auto-cuda:0-0-dtype0-1024-8-64-8-42]",
+        "tests/kernels/attention/test_cache.py::test_reshape_and_cache_flash[cuda-tensor-HND-fp8-cuda:0-0-dtype0-1024-8-64-8-42]",
+        "tests/kernels/attention/test_cache.py::test_reshape_and_cache_flash[cuda-tensor-HND-auto-cuda:0-0-dtype0-1024-16-80-8-42]",
+        "tests/kernels/attention/test_cache.py::test_reshape_and_cache_flash[cuda-tensor-HND-fp8-cuda:0-0-dtype0-1024-16-80-8-42]"
+      ],
+      "timeout": 600,
+      "mode": "observe",
+      "check_fallback": true
+    },
+    {
+      "id": "mla-gather",
+      "nodeids": [
+        "tests/kernels/attention/test_cache.py::test_gather_and_maybe_dequant_cache_mla_large_uneven_sequences[cuda:0-False-auto]",
+        "tests/kernels/attention/test_cache.py::test_gather_and_maybe_dequant_cache_mla_large_uneven_sequences[cuda:0-False-fp8]",
+        "tests/kernels/attention/test_cache.py::test_gather_and_maybe_dequant_cache_mla_large_uneven_sequences[cuda:0-True-auto]",
+        "tests/kernels/attention/test_cache.py::test_gather_and_maybe_dequant_cache_mla_large_uneven_sequences[cuda:0-True-fp8]",
+        "tests/kernels/attention/test_cache.py::test_cp_gather_cache_mla_with_seq_starts[cuda:0-True-auto]",
+        "tests/kernels/attention/test_cache.py::test_cp_gather_cache_mla_with_seq_starts[cuda:0-True-fp8]"
+      ],
+      "timeout": 600,
+      "mode": "observe",
+      "check_fallback": true
+    },
+    {
+      "id": "moe-routing",
+      "nodeids": [
+        "tests/kernels/moe/test_moe_align_block_size.py::test_moe_align_scatter_masks_invalid_routes[False-32-8]",
+        "tests/kernels/moe/test_moe_align_block_size.py::test_moe_align_scatter_masks_invalid_routes[False-256-1024]",
+        "tests/kernels/moe/test_moe_align_block_size.py::test_moe_align_scatter_masks_invalid_routes[True-32-8]",
+        "tests/kernels/moe/test_moe_align_block_size.py::test_moe_align_scatter_masks_invalid_routes[True-256-1024]",
+        "tests/kernels/moe/test_moe_align_block_size.py::test_moe_align_block_size_with_expert_map[True-64-8-2-16]",
+        "tests/kernels/moe/test_moe_align_block_size.py::test_moe_align_block_size_with_expert_map[False-64-8-2-16]"
+      ],
+      "timeout": 600,
+      "mode": "observe",
+      "check_fallback": true
+    },
+    {
+      "id": "quantization-fp8",
+      "nodeids": [
+        "tests/kernels/quantization/test_fp8_quant_group.py::test_quantfp8_group_functionality[True-42-128-2048-128]",
+        "tests/kernels/quantization/test_fp8_quant_group.py::test_quantfp8_group_functionality[True-42-8-513-64]",
+        "tests/kernels/quantization/test_fp8_quant_group.py::test_quantfp8_group_functionality[False-42-128-2048-128]",
+        "tests/kernels/quantization/test_fp8_quant_group.py::test_quantfp8_group_functionality[False-42-8-513-64]",
+        "tests/kernels/quantization/test_fp8_quant_group.py::test_quantfp8_group_multidimensional[True-42]",
+        "tests/kernels/quantization/test_fp8_quant_group.py::test_quantfp8_group_multidimensional[False-42]"
+      ],
+      "timeout": 600,
+      "mode": "observe",
+      "check_fallback": true
+    },
+    {
+      "id": "mamba-state",
+      "nodeids": [
+        "tests/kernels/mamba/test_causal_conv1d.py::test_causal_conv1d_update_with_batch_gather[3-True-2064-4-1-True-True-itype1]",
+        "tests/kernels/mamba/test_causal_conv1d.py::test_causal_conv1d_update_with_batch_gather[3-True-2064-4-3-True-True-itype1]",
+        "tests/kernels/mamba/test_causal_conv1d.py::test_causal_conv1d_update_with_batch_gather[3-False-2064-4-1-True-True-itype1]",
+        "tests/kernels/mamba/test_causal_conv1d.py::test_causal_conv1d_update_with_batch_gather[3-False-2064-4-3-True-True-itype1]",
+        "tests/kernels/mamba/test_causal_conv1d.py::test_causal_conv1d_varlen[4-True-64-249-4-True-True-itype0]",
+        "tests/kernels/mamba/test_causal_conv1d.py::test_causal_conv1d_varlen[4-False-64-249-4-True-True-itype0]"
+      ],
+      "timeout": 600,
+      "mode": "observe",
+      "check_fallback": true
+    }
+  ]
+}

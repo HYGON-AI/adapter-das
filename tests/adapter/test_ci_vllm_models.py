@@ -42,6 +42,23 @@ class ModelSuiteTests(unittest.TestCase):
         return {"choices": [{"message": {"content": text}, "finish_reason": finish}],
                 "usage": {"prompt_tokens": tokens}}
 
+    def test_kv_budget_is_explicit_and_positive(self):
+        case = {"id": "small", "path": "small", "tp": 1}
+        flag = "--kv-cache-memory-bytes"
+        self.assertNotIn(flag, suite.server_argv(case, Path("small"), 8000, "probe"))
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "manifest.json"
+            for budget in (0, -1, True, "1024", 1.5, 8 << 30):
+                case["kv_cache_memory_bytes"] = budget
+                path.write_text(json.dumps({"schema_version": 1, "models": [case]}))
+                if budget != 8 << 30:
+                    with self.assertRaises(suite.SuiteError):
+                        suite.load_models(path)
+                else:
+                    model, = suite.load_models(path)
+                    cmd = suite.server_argv(model, Path("small"), 8000, "probe")
+                    self.assertEqual(cmd[cmd.index(flag) + 1], str(budget))
+
     def test_parallel_manifest_admission_and_command(self):
         manifest = suite.DEFAULT_MANIFEST.with_name("vllm_parallel_models.json")
         cases = suite.load_models(manifest)

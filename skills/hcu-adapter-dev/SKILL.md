@@ -5,6 +5,24 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 # hcu-sglang-adapter 开发规约
 
+## 海光 HCU 升级到 vLLM 0.36
+
+先核对官方提交 `770a0d5eab903ce8c34f7fd24334cb190dabae94`、已装 wheel 及两个扩展的来源。
+L1 用独立进程执行 `ci/vllm_host_lane.sh`。L1.5 绑定官方源码、测试文件摘要和完整 node ID，
+先收集再执行，逐项查看 `summary.json`，observe 进程退出成功不能替代数值验收。
+L2 保留原有四道门，另记实际执行后端、题集、并行配置和显卡。
+
+通过官方 preload 检查同一个 daemon 和两次独立服务进程，使用 ipc_cache，关闭 fallback，
+核对两次映射数量和输出。卡号重映射后只把物理序号传给 SMI 一次。Rust 前端和 Python
+前端要使用同一模型、同一题序与生成参数，分别记录通过率和逐题差异。模型生成的程序只在隔离环境判分。
+L1 新增 cases/vllm_local_mla_device.py 与 cases/vllm_grouped_fp8_device.py。后者需要启用
+HCU_DEEPGEMM_BRIDGE、HCU_TRITON_MASKED_FP8、HCU_TRITON_CONTIG。gfx936 的 DTK
+pair32 虽可导入，却拒绝 channel FP8，验证时应区别 Triton 数值回退与原生吞吐。
+
+0.36 把 linear.scaled_mm 拆到 linear.fp8 和 linear.int8。优先使用官方导出的 kernel，
+在原生实现不可用时才追加官方 Triton FP8。可选 LightOp 同时核对两个调用方的函数身份。
+MiniMax 的 26 参数 Python 包装与 native schema 匹配时保留官方调用，不能复用 25 参数垫片。
+
 ## vLLM 0.33 K100_AI 回退
 
 复用 `export VLLM_HCU_USE_CUSTOM_OPS=0`，具体范围见 `docs/env-vars.md`。

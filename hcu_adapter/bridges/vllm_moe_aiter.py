@@ -22,12 +22,15 @@ _OP_STATE = "empty"
 LOG = logging.getLogger("hcu.adapter.vllm.moe")
 
 
-def _is_hcu_architecture(architecture):
-    # Share platform identity; individual operators must not invent a narrower
-    # device list when their vendor already owns capability selection.
-    from hcu_adapter.bridges.vllm import SUPPORTED_HCU_ARCHES
+def _requested(architecture, backend):
+    from vllm import envs
+    from hcu_adapter.bridges.vllm_capabilities import use_local_aiter_moe
 
-    return architecture in SUPPORTED_HCU_ARCHES
+    return use_local_aiter_moe(
+        architecture, backend,
+        auto_enabled=(backend == "auto" and envs.VLLM_ROCM_USE_AITER
+                      and envs.VLLM_ROCM_USE_AITER_MOE),
+    )
 
 
 def _vendor_mask_size(architecture, core_mask_size):
@@ -91,12 +94,7 @@ def configure_padding_policy(moe_backend):
 
     from hcu_adapter.infra import hcu_env
 
-    requested = moe_backend == "aiter" or (
-        moe_backend == "auto"
-        and envs.VLLM_ROCM_USE_AITER
-        and envs.VLLM_ROCM_USE_AITER_MOE
-    )
-    if not requested or not _is_hcu_architecture(hcu_env.arch_name()):
+    if not _requested(hcu_env.arch_name(), moe_backend):
         return
     value, _source = hcu_env.resolve("VLLM_MOE_SKIP_PADDING", host="vllm")
     os.environ["VLLM_MOE_SKIP_PADDING"] = "0"
@@ -219,12 +217,8 @@ class HcuUnquantizedAiterCompatibility:
         from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
         m = moe_config
-        if not _is_hcu_architecture(self.architecture):
-            return False, "unquantized HCU AITER requires a supported HCU platform"
-        if m.moe_backend != "aiter" and not (
-            envs.VLLM_ROCM_USE_AITER and envs.VLLM_ROCM_USE_AITER_MOE
-        ):
-            return False, "HCU AITER MoE requires explicit official opt-in"
+        if not _requested(self.architecture, m.moe_backend):
+            return False, "HCU AITER MoE requires an enabled backend and supported HCU"
         if envs.VLLM_MOE_SKIP_PADDING:
             return False, "HCU AITER requires startup normalization of padded routes"
         if m.in_dtype not in (torch.bfloat16, torch.float16):
@@ -246,7 +240,11 @@ class HcuUnquantizedAiterCompatibility:
 
             if not rocm_aiter_ops.is_fused_moe_enabled() and not _has_ep4_method():
                 return False, "HCU AITER EP requires expert_mask from Core or das_hcu_aiter_ep4"
-        if m.aiter_fmoe_shared_expert_enabled:
+        # 0.36 renamed the shared-expert request. Unknown layouts fail closed.
+        shared = getattr(m, "is_fused_shared_expert_requested", None)
+        if shared is None:
+            shared = m.aiter_fmoe_shared_expert_enabled
+        if shared:
             return False, "HCU AITER shared expert fusion is not validated"
         if (
             m.hidden_dim_unpadded != m.hidden_dim
@@ -428,11 +426,48 @@ def _install_expert_mask(layer, moe):
     layer.expert_mask = mask
 
 
-def _ipc_method(core):
+def _raw_experts(provider):
+    """Retain Core's kernel, reduction and per-layer expert-mask protocol."""
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        AiterUnquantizedExperts,
+    )
+
+    class HcuRawExperts(AiterUnquantizedExperts):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            provider.prepare()
+
+        def apply(self, *args, **kwargs):
+            return provider.apply(self.moe_config, self.quant_config, *args, **kwargs)
+
+    return HcuRawExperts
+
+
+def _ipc_method(core, *, use_raw_experts=False):
     class HcuUnquantizedFusedMoEMethod(core.UnquantizedFusedMoEMethod):
         def __init__(self, moe):
-            super().__init__(moe)
             self._hcu_ep_mask = False
+            self._hcu_raw = None
+            # Stock 0.36 selects AMD shuffled experts and no longer asks the
+            # platform for an unquantized provider. Use the public OOT owner
+            # only after admission by config and the installed layout router.
+            if use_raw_experts and moe.moe_backend in ("auto", "aiter"):
+                provider = get_compatibility()
+                if _requested(provider.architecture, moe.moe_backend):
+                    supported, reason = provider.supports_config(moe)
+                    if supported:
+                        core.FusedMoEMethodBase.__init__(self, moe)
+                        self._hcu_raw = provider
+                        self._hcu_ep_mask = moe.moe_parallel_config.use_ep
+                        self.unquantized_backend = core.UnquantizedMoeBackend.AITER
+                        self.experts_cls = _raw_experts(provider)
+                        self.supports_pre_processed_weights = True
+                        return
+                    if moe.moe_backend == "aiter":
+                        raise ValueError(reason)
+            super().__init__(moe)
+            if use_raw_experts:
+                return
             if self.unquantized_backend != core.UnquantizedMoeBackend.AITER:
                 return
             provider = core.current_platform.get_unquantized_aiter_moe_compatibility()
@@ -444,6 +479,18 @@ def _ipc_method(core):
                     raise ValueError(reason)
                 self.supports_pre_processed_weights = True
                 self._hcu_ep_mask = True
+
+        def _maybe_pad_weight(self, weight):
+            if self._hcu_raw is not None:
+                return weight
+            return super()._maybe_pad_weight(weight)
+
+        def _setup_kernel(self, layer, w13, w2):
+            if self._hcu_raw is None:
+                return super()._setup_kernel(layer, w13, w2)
+            self._hcu_raw.convert_weights(self.moe, w13, w2)
+            if self.moe_kernel is None:
+                self._init_moe_kernel(layer)
 
         def create_weights(self, layer, *args, **kwargs):
             super().create_weights(layer, *args, **kwargs)
@@ -491,7 +538,11 @@ def install_ipc_method():
     if _IPC_METHOD is not None:
         return
     original = core.UnquantizedFusedMoEMethod
-    replacement = _ipc_method(core)
+    from packaging.version import Version
+    from hcu_adapter.bridges.vllm import _installed_vllm_version
+
+    release = Version(_installed_vllm_version() or "0").release[:2]
+    replacement = _ipc_method(core, use_raw_experts=release == (0, 36))
     original.register_oot(replacement)
     # The OOT registry indexes by class name, but CustomOp.enabled() and
     # compilation statistics use the public operator name.

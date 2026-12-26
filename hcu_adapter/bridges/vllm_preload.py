@@ -69,3 +69,47 @@ def register_provider(factory):
                      namespace="hcu_preload", expected=original)
     _FACTORY = factory
     check_provider(factory)
+
+
+def run_native_daemon(global_rank, local_rank, vllm_config, distributed_init_method,
+                      socket_dir, ready_queue, *, is_draft=False, seed_config=None,
+                      device_index=None, warmup_cache_stores=(),
+                      weight_cache_backend="torch_ipc"):
+    """Bootstrap the fresh HCU process, retaining Core's complete IPC lifecycle."""
+    from vllm.plugins import load_general_plugins
+    from vllm.preload import daemon
+
+    # Resolve the stock target before plugin discovery in the spawn child.
+    original = daemon._run_daemon
+    if original is run_native_daemon:
+        raise RuntimeError("HCU preload requires a fresh spawn child")
+    load_general_plugins()
+    return original(
+        global_rank, local_rank, vllm_config, distributed_init_method, socket_dir,
+        ready_queue, is_draft=is_draft, seed_config=seed_config,
+        device_index=device_index, warmup_cache_stores=warmup_cache_stores,
+        weight_cache_backend=weight_cache_backend,
+    )
+
+
+def install_native_preload():
+    """The official 0.36 preload CLI resolves its spawn target inside cmd()."""
+    from vllm.preload import daemon
+
+    original = daemon._run_daemon
+    if original is run_native_daemon:
+        return
+
+    def parameters(fn):
+        return [(p.name, p.kind, p.default) for p in inspect.signature(fn).parameters.values()]
+
+    if (not inspect.isfunction(original)
+            or original.__globals__ is not vars(daemon)
+            or original.__name__ != "_run_daemon"
+            or hasattr(original, "__wrapped__")
+            or parameters(original) != parameters(run_native_daemon)):
+        raise RuntimeError("Unexpected vLLM native preload spawn ABI")
+    if "load_general_plugins" in original.__code__.co_names:
+        return
+    registry.replace(daemon, "_run_daemon", run_native_daemon,
+                     namespace="hcu_preload", expected=original)

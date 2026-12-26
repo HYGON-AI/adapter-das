@@ -146,7 +146,7 @@ jobs:
         if: inputs.suite == 'upstream'
         env:
           UPSTREAM_URL: https://github.com/vllm-project/vllm.git
-          UPSTREAM_SHA: 4ba787ec9959e566d3b587a796dff07673324da5
+          UPSTREAM_SHA: 770a0d5eab903ce8c34f7fd24334cb190dabae94
           GIT_TERMINAL_PROMPT: '0'
         run: |
           # A partial clone can also lose its connection during lazy blob checkout.

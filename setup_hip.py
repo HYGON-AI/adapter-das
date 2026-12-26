@@ -135,7 +135,10 @@ hipcc_flags = [
     # (sgl_hip:: kernels) is selected by USE_ROCM, inert for the other TUs
     "-DUSE_ROCM=1",
     "-O3",
-    "-Xcompiler",
+    # hipcc consumes -Xcompiler. DTK AI LLVM invokes Clang's HIP driver
+    # directly for targets such as gfx946, where -fPIC is a driver flag.
+    *([] if Path(os.environ.get("PYTORCH_NVCC", "").split(" ", 1)[0]).name
+      == "clang++" else ["-Xcompiler"]),
     "-fPIC",
     "-std=c++17",
     "-DENABLE_BF16",

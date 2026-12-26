@@ -14,7 +14,7 @@ xpass、过滤、超时或缺少执行统计均记 FAIL。传统宿主套件可�
 
 ## L1.5
 
-`tests/manifests/vllm_l15_v033.json` 绑定官方 v0.33.0 commit `4ba787ec9959e566d3b587a796dff07673324da5`。首批 20 个精确节点覆盖激活 4、RMSNorm 8、RoPE 4、KV cache 4，包含 FP16/BF16、残差、非连续输入及 FP8 cache。
+`tests/manifests/vllm_l15_v036.json` 绑定官方 v0.36.0 commit `770a0d5eab903ce8c34f7fd24334cb190dabae94`。首批 20 个精确节点覆盖激活 4、RMSNorm 8、RoPE 4、KV cache 4，包含 FP16/BF16、残差、非连续输入及 FP8 cache。
 
 另有 28 个 observe 节点构成五类组件矩阵。Dense 增加 HND 缓存和 head size 80，
 MLA 覆盖非等长序列及带偏移的非对齐 CP gather，MoE 覆盖无效路由与非本地专家映射，
@@ -38,15 +38,15 @@ CI 只检出固定提交的 `tests/` 和根目录文件。拉取和检出各限�
 组件用例直接构造 `VllmConfig`，不会进入服务/Worker 的初始化入口。门禁在 pytest 配置阶段先调用官方 `vllm.plugins.load_general_plugins()`，确保公开插件生命周期早于上游 fixture；初始化错误直接使该组失败，不关闭 Adapter 的健康检查。
 
 ```bash
-git clone --depth 1 --branch v0.33.0 https://github.com/vllm-project/vllm.git /tmp/vllm-upstream-v033
+git clone --depth 1 --branch v0.36.0 https://github.com/vllm-project/vllm.git /tmp/vllm-upstream-v036
 python -m pip install --no-deps tblib
 HIP_VISIBLE_DEVICES=0 python -m tools.vllm_upstream_gate \
-  --up-tree /tmp/vllm-upstream-v033 --collect-only --out results/vllm-l15-collect
+  --up-tree /tmp/vllm-upstream-v036 --collect-only --out results/vllm-l15-collect
 
 # 设备必须已保留给本任务并且空闲。
 python -m tools.hcu_ci_preflight --devices 0
 HIP_VISIBLE_DEVICES=0 python -m tools.vllm_upstream_gate \
-  --up-tree /tmp/vllm-upstream-v033 --out results/vllm-l15
+  --up-tree /tmp/vllm-upstream-v036 --out results/vllm-l15
 ```
 
 空选择、节点漂移、收集错误、超时、缺失报告、skip/xfail/xpass 均不能是 PASS。collect-only 成功只记 `COLLECTED`。首批组是 observe 候选，只有完成相应硬件验证才能改为 blocking；observe 只改变退出码，不改变 artifact 的失败状态，通知仍展示红色结果。当前没有 skip 白名单。

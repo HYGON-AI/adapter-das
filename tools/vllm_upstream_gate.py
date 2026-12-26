@@ -15,7 +15,7 @@ import tempfile
 from tools.vllm_gate_process import install_sigterm_handler, terminate_owned_group
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_MANIFEST = ROOT / "tests/manifests/vllm_l15_v033.json"
+DEFAULT_MANIFEST = ROOT / "tests/manifests/vllm_l15_v036.json"
 
 
 class GateError(ValueError):

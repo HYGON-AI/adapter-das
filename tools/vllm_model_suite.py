@@ -70,6 +70,8 @@ def server_argv(case, path, port, model_name):
         "--enable-prefix-caching", "--compilation-config",
         '{"cudagraph_mode":"FULL_AND_PIECEWISE"}',
     ]
+    if "kv_cache_memory_bytes" in case:
+        command.extend(["--kv-cache-memory-bytes", str(case["kv_cache_memory_bytes"])])
     if case.get("enable_expert_parallel"):
         command.append("--enable-expert-parallel")
     return command
@@ -233,6 +235,10 @@ def load_models(path):
         parts = Path(path)
         if not path or parts.is_absolute() or ".." in parts.parts or "\\" in path or type(tp) is not int or not 1 <= tp <= 8:
             raise SuiteError(f"invalid local checkpoint or TP: {mid}")
+        if "kv_cache_memory_bytes" in model:
+            budget = model["kv_cache_memory_bytes"]
+            if type(budget) is not int or budget <= 0:
+                raise SuiteError(f"invalid KV cache byte budget: {mid}")
         ep = model.get("enable_expert_parallel", False)
         if type(ep) is not bool or (ep and tp < 2):
             raise SuiteError(f"invalid expert parallel settings: {mid}")

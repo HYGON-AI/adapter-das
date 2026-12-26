@@ -217,10 +217,21 @@ def build_backend(vendor):
         # DTK reports the key-only LSE with sinks. Do not advertise the native
         # CUDA DCP merge until its single-sink normalization is restored.
         supports_dcp = False
-        _bf16_flash_mla_kernel = bind_native(NativeImpl._bf16_flash_mla_kernel,
-            {'flash_mla_sparse_fwd': sparse_entry(vendor.flash_mla_sparse_fwd)})
-        _fp8_flash_mla_kernel = bind_native(NativeImpl._fp8_flash_mla_kernel,
-            {'flash_mla_with_kvcache': vendor.flash_mla_with_kvcache})
+        # In 0.36 Core splits BF16 prefill from its optional CUDA-only
+        # FlashInfer decode fast path. Retain that dispatcher and its guards.
+        if hasattr(NativeImpl, '_bf16_prefill_kernel'):
+            _bf16_prefill_kernel = bind_native(NativeImpl._bf16_prefill_kernel,
+                {'flash_mla_sparse_fwd': sparse_entry(vendor.flash_mla_sparse_fwd)})
+            # With topk_length Core requests a new schedule inside the kernel.
+            _fp8_flash_mla_kernel = bind_native(NativeImpl._fp8_flash_mla_kernel, {
+                'flash_mla_with_kvcache': vendor.flash_mla_with_kvcache,
+                'get_mla_metadata': vendor.get_mla_metadata,
+            })
+        else:
+            _bf16_flash_mla_kernel = bind_native(NativeImpl._bf16_flash_mla_kernel,
+                {'flash_mla_sparse_fwd': sparse_entry(vendor.flash_mla_sparse_fwd)})
+            _fp8_flash_mla_kernel = bind_native(NativeImpl._fp8_flash_mla_kernel,
+                {'flash_mla_with_kvcache': vendor.flash_mla_with_kvcache})
 
     class HcuSparseFlashMLAMetadataBuilder(NativeBuilder):
         def __init__(self, kv_cache_spec, layer_names, vllm_config, device):

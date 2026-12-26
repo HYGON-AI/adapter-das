@@ -1,0 +1,31 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Process-independent hardware contracts shared with vLLM extensions.
+
+These filters never load Torch or a vendor library. Passing a filter does not
+establish that the installed wheel supports this shape, layout or topology.
+"""
+
+from types import MappingProxyType
+
+FP8_KV_DTYPE = MappingProxyType({
+    "gfx928": "fp8_e5m2",
+    "gfx92a": "fp8_e4m3",
+    "gfx936": "fp8_e5m2",
+    "gfx938": "fp8_e4m3",
+    "gfx946": "fp8_e4m3",
+})
+SUPPORTED_HCU_ARCHES = frozenset(FP8_KV_DTYPE)
+AITER_MOE_ARCHES = frozenset({"gfx92a", "gfx936", "gfx938", "gfx946"})
+
+
+def use_local_aiter_moe(arch, backend, *, auto_enabled=False):
+    """An explicit Core backend wins over the legacy auto-mode flags."""
+    if arch not in AITER_MOE_ARCHES:
+        return False
+    if backend != "aiter" and not (backend == "auto" and auto_enabled):
+        return False
+    from hcu_adapter.infra.hcu_env import vllm_custom_ops_allowed
+
+    return vllm_custom_ops_allowed()

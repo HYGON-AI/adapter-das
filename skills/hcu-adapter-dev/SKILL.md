@@ -129,6 +129,11 @@ V4.1 的 FP8 参考索引器需要将主机元数据操作留在图外。优先�
 gfx936 上只在使用 FP8 参考实现、PCP 与 DCP 均为 1 且上游默认混合图时选择
 PIECEWISE。显式图模式、MXFP4、其他架构和关闭总控的请求保留原配置。
 用 `python -m pytest -q tests/adapter/test_hy4_platform_config_hooks.py` 复核边界。
+实际评测启用 `--cudagraph-metrics`。预热完成后复制服务日志，在独立请求窗口结束、
+统计表刷新后复制同一份日志。给 `python -m tools.vllm_evalscope` 追加
+`--graph-logs decode.before decode.after --expected-graph-mode PIECEWISE`，
+仅计算新增统计。按预先声明的模式验收，不依照实际降级临时改变预期。
+普通 L2 的混合图检查仍要求 FULL 和 PIECEWISE 都有调度。草稿接受率独立计量。
 
 PD 必须核对答案、外部 KV 和传输字节。Store 通过独立写入、回读进程排除本地命中，
 检查 save_put、load_get、失败数和相同随机前缀的答案。CPU 内存和磁盘卸载分开报告。

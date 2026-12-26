@@ -6,6 +6,56 @@ import pytest
 from tools.vllm_evalscope import inspect_run
 
 
+@pytest.mark.parametrize("fault", [
+    None, "old_only", "rotated", "recapture", "wrong_mode", "full", "padding", "no_capture",
+])
+def test_eval_graph_window(tmp_path, monkeypatch, capsys, fault):
+    from tools.vllm_evalscope import main
+
+    make_run(tmp_path)
+    before = tmp_path / "before.log"
+    after = tmp_path / "after.log"
+    capture = "Graph capturing finished in 4 secs, took 0.5 GiB\n"
+    table = "- Mode: PIECEWISE\n**CUDAGraph Stats:**\n| 5 | 8 | 3 | PIECEWISE | 13 |\n"
+    prefix = ("no capture\n" if fault == "no_capture" else capture) + table
+    before.write_text(prefix)
+    window = {
+        "old_only": "Health check\n",
+        "recapture": capture + table,
+        "wrong_mode": table.replace("Mode: PIECEWISE", "Mode: FULL_AND_PIECEWISE"),
+        "full": table + "| 1 | 1 | 0 | FULL | 1 |\n",
+        "padding": table.replace("| 3 |", "| 0 |"),
+    }.get(fault, table)
+    after.write_text(("rotated\n" if fault == "rotated" else prefix) + window)
+    monkeypatch.setattr("sys.argv", [
+        "check", str(tmp_path), "--model", "/models/model",
+        "--graph-logs", str(before), str(after), "--expected-graph-mode", "PIECEWISE",
+    ])
+    if fault:
+        with pytest.raises(ValueError, match="graph"):
+            main()
+        return
+    # Keep the original truncation failure even with valid graph evidence.
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["graphs"]["dispatches"] == {"PIECEWISE": 13, "FULL": 0, "NONE": 0}
+    assert result["graphs"]["verdict"] == "PASS"
+
+
+@pytest.mark.parametrize("options", [
+    ["--expected-graph-mode", "PIECEWISE"], ["--graph-logs", "a", "b"],
+])
+def test_eval_graph_window_requires_explicit_mode(monkeypatch, options):
+    from tools.vllm_evalscope import main
+
+    monkeypatch.setattr("sys.argv", ["check", "run", "--model", "model", *options])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+
+
 def make_run(root, fault=None):
     for name in ("reports", "predictions", "reviews"):
         (root / name / "model").mkdir(parents=True)

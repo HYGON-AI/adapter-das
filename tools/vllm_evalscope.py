@@ -201,7 +201,13 @@ def main():
                         help="Expected successful producer transfers per task (default 1)")
     parser.add_argument("--draft-width", type=int,
                         help="Verify the observed decode draft width from metrics")
+    parser.add_argument("--graph-logs", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
+                        help="Snapshots of one server log around the isolated requests")
+    parser.add_argument("--expected-graph-mode",
+                        choices=("FULL_AND_PIECEWISE", "PIECEWISE", "FULL"))
     args = parser.parse_args()
+    if bool(args.graph_logs) != bool(args.expected_graph_mode):
+        parser.error("--graph-logs and --expected-graph-mode must be supplied together")
     if args.draft_width is not None and (not args.mooncake_metrics or args.draft_width < 1):
         parser.error("--draft-width requires positive width and --mooncake-metrics")
     if args.transfers_per_task is not None and (
@@ -216,6 +222,15 @@ def main():
             args.mooncake_metrics, draft_width=args.draft_width,
             transfers_per_task=1 if args.transfers_per_task is None else args.transfers_per_task,
         )
+    if args.graph_logs:
+        from tools.vllm_model_suite import graph_evidence
+
+        before, after = (path.read_text(encoding="utf-8", errors="replace")
+                         for path in args.graph_logs)
+        result["graphs"] = graph_evidence(after, previous_log=before,
+                                          expected_mode=args.expected_graph_mode)
+        if result["graphs"]["verdict"] != "PASS":
+            raise ValueError(f"Unexpected graph dispatches: {result['graphs']}")
     print(json.dumps(result, indent=2))
     if result["truncated"] or result["empty_answers"] or (
         args.minimum_passed is not None and result["passed"] < args.minimum_passed

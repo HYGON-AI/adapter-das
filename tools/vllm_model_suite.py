@@ -372,8 +372,16 @@ def auto_fit_evidence(models, name, log):
     return {"requested": -1, "served": lengths[0], "decisions": decisions}
 
 
-def graph_evidence(log):
+def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None):
     """Parse Core's runtime table. Startup flags and capture alone are insufficient."""
+    capture = "Graph capturing finished in "
+    captured = capture in log
+    if previous_log is not None:
+        if not previous_log or not log.startswith(previous_log):
+            raise SuiteError("graph logs do not belong to the same append-only run")
+        log = log[len(previous_log):]
+        if capture not in previous_log or capture in log:
+            raise SuiteError("graph window requires a stable, already captured service")
     log = re.sub(r"\x1b\[[0-9;]*m", "", log)
     modes = re.findall(r"- Mode: (?:CUDAGraphMode\.)?([A-Z_]+)", log)
     counts = dict.fromkeys(("FULL", "PIECEWISE", "NONE"), 0)
@@ -385,9 +393,12 @@ def graph_evidence(log):
     for actual, padded, padding, mode, count in rows:
         if int(actual) > 0 and int(padded) == int(actual) + int(padding) and int(padding) >= 0:
             counts[mode] += int(count)
-    captured = "Graph capturing finished in " in log
-    ready = (captured and set(modes) == {"FULL_AND_PIECEWISE"}
-             and counts["FULL"] > 0 and counts["PIECEWISE"] > 0)
+    expected = {"FULL_AND_PIECEWISE": {"FULL", "PIECEWISE"},
+                "PIECEWISE": {"PIECEWISE"}, "FULL": {"FULL"}}
+    if expected_mode not in expected:
+        raise SuiteError("unsupported graph mode")
+    used = {key for key in ("FULL", "PIECEWISE") if counts[key] > 0}
+    ready = captured and set(modes) == {expected_mode} and used == expected[expected_mode]
     return {"captured": captured, "modes": sorted(set(modes)), "dispatches": counts,
             "verdict": "PASS" if ready else "FAIL"}
 

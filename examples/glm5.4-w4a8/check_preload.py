@@ -21,6 +21,10 @@ LAYOUT_BYTES = {"tp8": 51_327_240_332, "08": 52_795_041_932}
 
 MAP_08 = "03d51718b8bd989f237efda4809db3b4ad1ae6b51cd5e5a05850b2fe71472495"
 
+# Workers may write the next record before the preceding newline. Match
+# only known starts without consuming them or accepting arbitrary suffixes.
+_RECORD_END = r"(?=\b|rank=\d+ GLM54\b|GLM54_C4 EP policy rank=\d+\b)"
+
 
 def verify_08(log, required):
     # Legacy Decode logs only contain sizes and rank identities. They show
@@ -29,11 +33,11 @@ def verify_08(log, required):
         raise ValueError("service rejected the 08 placement")
     ranks = list(range(8))
     if "GLM54 IPC map_hash=" in log:
-        rows = re.findall(r"rank=(\d+) GLM54 IPC map_hash=([a-f0-9]{64})\b", log)
+        rows = re.findall(r"rank=(\d+) GLM54 IPC map_hash=([a-f0-9]{64})" + _RECORD_END, log)
         if sorted(int(r) for r, _ in rows) != ranks or any(h != MAP_08 for _, h in rows):
             raise ValueError("incomplete or mismatched 08 placement digest")
         return "map_hash"
-    hits = re.findall(r"GLM54_C4 EP policy rank=(\d+) active=1 reason=auto_08\b", log)
+    hits = re.findall(r"GLM54_C4 EP policy rank=(\d+) active=1 reason=auto_08" + _RECORD_END, log)
     if sorted(map(int, hits)) == ranks:
         return "auto_08"
     if required:

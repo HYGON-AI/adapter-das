@@ -13,6 +13,8 @@ Imports stay framework-free at module load; every vLLM symbol is resolved inside
 """
 from __future__ import annotations
 
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 import os
 import threading
 from contextvars import ContextVar
@@ -337,7 +339,7 @@ def validate_config(cfg) -> bool:
         errors.append("LoRA/EPLB are not supported by this PCP model adapter")
     if p.enable_dbo:
         errors.append("DBO would change per-step metadata/collective ordering")
-    if not cfg.use_v2_model_runner:
+    if not uses_gpu_model_runner(cfg):
         errors.append("model runner V2 PCP metadata required")
     if cfg.kernel_config.monokernel:
         errors.append("monokernel bypasses common PCP preparation")

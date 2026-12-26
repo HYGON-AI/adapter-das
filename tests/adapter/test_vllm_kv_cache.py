@@ -69,3 +69,93 @@ assert r.localize_kv_cache_config(None, cache) is cache
     env = dict(os.environ, HCU_ADAPTER_HOST='none', VLLM_PLUGINS='__disabled__')
     subprocess.run([sys.executable, '-c', code], env=env, check=True,
                    capture_output=True, text=True, timeout=30)
+
+
+@pytest.mark.parametrize("arch,version,explicit,live,enabled,should_set", [
+    ("gfx938", "26.10", "", False, True, True),
+    ("gfx938", "26.10", "expandable_segments:True", False, True, False),
+    ("gfx938", "26.10", "expandable_segments:False", False, True, False),
+    ("gfx936", "26.10", "", False, True, True),
+    ("gfx936", "26.10", "expandable_segments:True", False, True, False),
+    ("gfx936", "26.10", "", False, False, False),
+    ("gfx936", "26.11", "", False, True, False),
+    ("gfx928", "26.10", "", False, True, False),
+    ("gfx938", "26.11", "", False, True, False),
+    ("gfx938", "26.10", "", True, True, False),
+    ("gfx938", "26.10", "", None, True, False),
+    ("gfx938", "26.10", "", False, False, False),
+])
+def test_extensible_allocator_guard(monkeypatch, arch, version, explicit, live, enabled, should_set):
+    from pathlib import Path
+
+    keys = ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF")
+    for key in keys:
+        monkeypatch.delenv(key, raising=False)
+    original = explicit or "max_split_size_mb:256"
+    monkeypatch.setenv(keys[-1], original)
+    allocator = SimpleNamespace(
+        ALLOC_CONF_ENV_VARS=keys, EXPANDABLE_SEGMENTS="expandable_segments",
+        alloc_conf_from_env=lambda: os.environ[keys[-1]],
+        expandable_segments_enabled=lambda: live,
+        with_conf_flag=lambda cfg, key, enabled: f"{cfg},{key}:{enabled}",
+    )
+    monkeypatch.setitem(sys.modules, "vllm.device_allocator", SimpleNamespace(alloc_conf=allocator))
+    props = SimpleNamespace(gcnArchName=arch + ":sramecc+")
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
+        cuda=SimpleNamespace(get_device_properties=lambda device: props)))
+    monkeypatch.setattr(Path, "read_text", lambda self: version)
+    worker = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_extensible_kv_cache=enabled), device=0)
+    registry.configure_extensible_allocator(worker)
+    registry.configure_extensible_allocator(worker)
+    assert os.environ[keys[-1]] == original + (",expandable_segments:False" if should_set else "")
+    assert all(key not in os.environ for key in keys[:-1])
+
+
+@pytest.mark.parametrize("driver,arch,enabled,util,size,expected", [
+    ("6.4.3-V2.1.2", "gfx938", True, None, None, 0.95),
+    ("6.4.2-V2.1.0", "gfx938", True, None, None, None),
+    ("6.4.3-V2.1.2", "gfx936", True, None, None, None),
+    ("6.4.3-V2.1.2", "gfx938", False, None, None, None),
+    ("6.4.3-V2.1.2", "gfx938", True, 0.85, None, 0.85),
+    ("6.4.3-V2.1.2", "gfx938", True, 0.95, None, 0.95),
+    ("6.4.3-V2.1.2", "gfx938", True, None, 8192, None),
+])
+def test_driver_specific_headroom(monkeypatch, driver, arch, enabled, util, size, expected):
+    from pathlib import Path
+    from hcu_adapter.bridges import vllm as bridge
+
+    cache = SimpleNamespace(enable_extensible_kv_cache=enabled, gpu_memory_utilization=util,
+                            kv_cache_memory_bytes=size)
+    monkeypatch.setattr(bridge, "detect_hcu", lambda: SimpleNamespace(architecture=arch))
+    monkeypatch.setattr(Path, "read_text", lambda _: driver + "\n")
+    worker = SimpleNamespace(
+        cache_config=cache, init_snapshot=SimpleNamespace(total_memory=100),
+        init_free_memory=100, _external_weight_charges=SimpleNamespace(current_bytes=0),
+        _resolve_requested_memory=lambda: 95, requested_memory=100,
+    )
+    registry.configure_vmm_budget(worker)
+    assert cache.gpu_memory_utilization == expected
+    assert worker.requested_memory == (95 if util is None and expected == 0.95 else 100)
+
+
+@pytest.mark.parametrize("free,external", [(89, 0), (69, 20), (40, 43)])
+def test_vmm_reserves_physical_memory_after_communication(monkeypatch, free, external):
+    import math
+    from pathlib import Path
+    from hcu_adapter.bridges import vllm as bridge
+
+    gib = 1 << 30
+    monkeypatch.setattr(Path, "read_text", lambda _: "6.4.3-V2.1.2")
+    monkeypatch.setattr(bridge, "detect_hcu", lambda: SimpleNamespace(architecture="gfx938"))
+    cache = SimpleNamespace(enable_extensible_kv_cache=True, gpu_memory_utilization=None,
+                            kv_cache_memory_bytes=None)
+    worker = SimpleNamespace(
+        cache_config=cache, init_snapshot=SimpleNamespace(total_memory=96 * gib),
+        init_free_memory=free * gib, _external_weight_charges=SimpleNamespace(current_bytes=external * gib),
+        _resolve_requested_memory=lambda: math.ceil(96 * gib * cache.gpu_memory_utilization) - external * gib,
+        requested_memory=(96 - external) * gib,
+    )
+    registry.configure_vmm_budget(worker)
+    assert abs(worker.requested_memory - free * gib * 0.95) <= 1
+    assert cache.gpu_memory_utilization <= 0.95

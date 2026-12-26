@@ -15,6 +15,7 @@ import subprocess
 import sys
 from types import ModuleType, SimpleNamespace
 import pytest
+from hcu_adapter.bridges import vllm_ar_registration as registration
 import torch
 from hcu_adapter.infra import registry as adapter_registry
 from hcu_adapter.features.aiter import allreduce_aiter
@@ -37,9 +38,9 @@ def test_dispatch_off_is_not_fatal_even_when_availability_required(monkeypatch, 
     monkeypatch.setenv("HCU_AITER_AR", optin)
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_CUSTOM_AR", child)
     monkeypatch.setenv("AITER_AR_MAX_SIZE_MB", "not-parsed-while-off")
-    original = ops_module.rocm_aiter_ops.register_custom_allreduce_ops
-    monkeypatch.setattr(ops_module.rocm_aiter_ops, "register_custom_allreduce_ops",
-                        staticmethod(lambda: pytest.fail("OFF registered fused ops")))
+    original = registration.register_custom_allreduce_ops
+    monkeypatch.setattr(registration, "register_custom_allreduce_ops",
+                        lambda: pytest.fail("OFF registered fused ops"))
     status = compat.install(require_available=required)
     assert status.installed and not status.selected and not status.fused_ops_registered
     assert status.available is (True if required else None)
@@ -50,7 +51,7 @@ def test_dispatch_off_is_not_fatal_even_when_availability_required(monkeypatch, 
         AiterCustomAllreduce(None, "cuda:0")
     assert calls == [] and compat._commit_failure is None
     # Restore only the test double, never a runtime registration rollback.
-    monkeypatch.setattr(ops_module.rocm_aiter_ops, "register_custom_allreduce_ops", staticmethod(original))
+    monkeypatch.setattr(registration, "register_custom_allreduce_ops", original)
 
 
 def test_default_runtime_is_neutral_and_does_not_import_optional_provider(monkeypatch):
@@ -92,11 +93,11 @@ def test_clean_prepare_failure_precedes_all_owned_mutations(monkeypatch, provide
 @pytest.mark.parametrize("missing", ["method", "error-type", "async"])
 def test_public_target_abi_preflight_before_provider_and_mutation(monkeypatch, provider, required, missing):
     if not required: enable(monkeypatch)
-    if missing == "method": monkeypatch.delattr(ops_module.rocm_aiter_ops, "register_custom_allreduce_ops")
-    elif missing == "error-type": monkeypatch.delattr(ops_module, "CustomAllreduceRegistrationError")
+    if missing == "method": monkeypatch.delattr(registration, "register_custom_allreduce_ops")
+    elif missing == "error-type": monkeypatch.delattr(registration, "CustomAllreduceRegistrationError")
     else:
         async def bad(): pass
-        monkeypatch.setattr(ops_module.rocm_aiter_ops, "register_custom_allreduce_ops", staticmethod(bad))
+        monkeypatch.setattr(registration, "register_custom_allreduce_ops", bad)
     previous = compat.import_module
     def load(name):
         assert name != compat.PROVIDER, "missing ABI imported provider"
@@ -113,11 +114,11 @@ def test_public_registration_clean_vs_commit_fatal(monkeypatch, provider, failur
     init = AiterCustomAllreduce.__init__
     def register():
         if failure in ("clean", "partial"):
-            raise ops_module.CustomAllreduceRegistrationError("CPU seam failure double", registration_started=failure == "partial")
+            raise registration.CustomAllreduceRegistrationError("CPU seam failure double", registration_started=failure == "partial")
         if failure == "opaque": raise RuntimeError("opaque failure double")
         return None
-    monkeypatch.setattr(ops_module.rocm_aiter_ops, "register_custom_allreduce_ops", staticmethod(register))
-    error = ops_module.CustomAllreduceRegistrationError if failure == "clean" else ExtensionCommitError
+    monkeypatch.setattr(registration, "register_custom_allreduce_ops", register)
+    error = registration.CustomAllreduceRegistrationError if failure == "clean" else ExtensionCommitError
     with pytest.raises(error): compat.install()
     assert (compat._commit_failure is None) == (failure == "clean")
     assert AiterCustomAllreduce.__init__ is init and compat._installed is None
@@ -179,9 +180,9 @@ def test_pr23_runtime_latches_ar_failure_before_extensions(monkeypatch, provider
     monkeypatch.setattr(bridge, "configure_vllm_hip_runtime_path", lambda: None)
     monkeypatch.setattr(bridge, "_installed_adapter_version", lambda: "0.1.0+cpu-metadata-double")
     def fail():
-        raise ops_module.CustomAllreduceRegistrationError(
+        raise registration.CustomAllreduceRegistrationError(
             "CPU registration failure", registration_started=started)
-    monkeypatch.setattr(ops_module.rocm_aiter_ops, "register_custom_allreduce_ops", staticmethod(fail))
+    monkeypatch.setattr(registration, "register_custom_allreduce_ops", fail)
     monkeypatch.setattr(bridge, "activate_extensions", lambda context, **kwargs: pytest.fail("activation after AR failure"))
     with pytest.raises(bridge.LatchedVllmRuntimeError) as caught:
         bridge.hcu_runtime_plugin()
@@ -202,13 +203,13 @@ def test_bad_registration_error_rendering_cannot_heal_runtime(monkeypatch, provi
     monkeypatch.setattr(bridge, "configure_vllm_hip_runtime_path", lambda: None)
     monkeypatch.setattr(bridge, "_installed_adapter_version", lambda: "0.1.0+cpu-metadata-double")
     calls = []
-    class BadError(ops_module.CustomAllreduceRegistrationError):
+    class BadError(registration.CustomAllreduceRegistrationError):
         def __str__(self):
             raise RuntimeError("CPU broken error rendering")
     def fail():
         calls.append("register")
         raise BadError("CPU registration failure", registration_started=started)
-    monkeypatch.setattr(ops_module.rocm_aiter_ops, "register_custom_allreduce_ops", staticmethod(fail))
+    monkeypatch.setattr(registration, "register_custom_allreduce_ops", fail)
     monkeypatch.setattr(bridge, "activate_extensions", lambda context, **kwargs: pytest.fail("activation after AR failure"))
     observed = []
     for query in (bridge.hcu_runtime_plugin, bridge.require_runtime_healthy, bridge.hcu_runtime_plugin):
@@ -522,7 +523,7 @@ def test_platform_extension_requires_healthy_explicit_installed_abi(monkeypatch,
         return
     enable(monkeypatch)
     if case == "missing-abi":
-        monkeypatch.delattr(ops_module.rocm_aiter_ops, "register_custom_allreduce_ops")
+        monkeypatch.delattr(registration, "register_custom_allreduce_ops")
         with pytest.raises(compat.AllReduceCompatibilityError, match="public Custom AR"):
             compat.install()
         assert not platform.use_custom_allreduce()
@@ -876,3 +877,34 @@ def test_actual_fork_declarations_safe_but_native_construction_inheritance_refus
     finally:
         os.close(reader)
         os.waitpid(pid, 0)
+
+
+@pytest.mark.parametrize("setting,limit", [(None, 8), ("16", 16), ("64", 64)])
+def test_ordinary_threshold_preserves_vendor_veto_and_fused_cap(monkeypatch, provider, setting, limit):
+    import torch
+    from hcu_adapter.features.aiter import allreduce
+    enable(monkeypatch)
+    monkeypatch.delenv("AITER_AR_MAX_SIZE_MB", raising=False)
+    if setting:
+        monkeypatch.setenv("AITER_AR_MAX_SIZE_MB", setting)
+    before = AiterCustomAllreduce.should_custom_ar
+    compat.install()
+    ar = AiterCustomAllreduce("cpu-group-double", "cuda:0")
+    assert allreduce.requested_policy().dispatch_bytes == limit * MIB
+    assert os.environ.get("AITER_AR_MAX_SIZE_MB") == setting
+    assert ar.effective_max_size() == 64 * MIB
+    assert AiterCustomAllreduce.should_custom_ar is before
+    x = torch.empty(4 * MIB, dtype=torch.bfloat16, device="meta")
+    assert ar.should_custom_ar(x)
+    edge = torch.empty(4 * MIB + 8, dtype=torch.bfloat16, device="meta")
+    assert ar.should_custom_ar(edge) == (limit > 8)
+    provider[1]["decline"] = True
+    assert not ar.should_custom_ar(x)
+
+
+def test_master_veto_precedes_aiter_ar_inputs(monkeypatch, provider):
+    enable(monkeypatch)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    monkeypatch.setenv("AITER_AR_MAX_SIZE_MB", "ignored")
+    assert not compat.install().selected
+    assert provider[0] == []

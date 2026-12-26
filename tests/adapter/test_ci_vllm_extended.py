@@ -41,11 +41,21 @@ def test_no_missing_rank_or_precision_can_pass(tmp_path):
             path = directory / f"rank-{rank}.json"
             result = dict(master=master, rank=rank, verdict="PASS", collectives="PASS",
                           max_abs_error=dict.fromkeys(("bf16-8", "bf16-3", "fp8-8", "fp8-3"), 0.))
+            if master == "1":
+                result["dcp_mtp_max_abs_error"] = {
+                    f"{s}-{r}": 0.002 for s in (0, 16) for r in range(4)
+                }
             path.write_text(json.dumps(result))
     assert summarize("vllm-comm", tmp_path)["verdict"] == "PASS"
     for bad in ("", "[]", json.dumps({**result, "max_abs_error": {}}),
                 json.dumps({**result, "rank": 0}), json.dumps({**result, "master": "0"})):
         path.write_text(bad)
+        assert summarize("vllm-comm", tmp_path)["verdict"] == "FAIL"
+    dcp = result.pop("dcp_mtp_max_abs_error")
+    path.write_text(json.dumps(result))
+    assert summarize("vllm-comm", tmp_path)["verdict"] == "FAIL"
+    for bad in ({}, {**dcp, "16-1": 0.1}, {**dcp, "0-3": False}):
+        path.write_text(json.dumps({**result, "dcp_mtp_max_abs_error": bad}))
         assert summarize("vllm-comm", tmp_path)["verdict"] == "FAIL"
 
 

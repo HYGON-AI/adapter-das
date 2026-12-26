@@ -41,6 +41,7 @@ SERVICE_STATE = {
     "bridges/sglang_native_ops_gate.py install HCU adapter: native sgl_kernel ops prese",
     "bridges/sglang_native_ops_gate.py install HCU adapter: native-ops serve gate armed",
     "bridges/sglang_spec_kv.py install HCU adapter: absent idle verify KV metad",
+    "bridges/vllm.py _configure_036_defaults Using PIECEWISE graphs for TRITON_MLA wi",
     "features/aiter/aiter_jit_cache.py report HCU aiter jit cache: + %s",
     "features/aiter/aiter_jit_cache.py report HCU aiter jit cache: wheel=%s prebuilt_s",
     "features/aiter/ar_norm_aiter.py _install_dispatch [HCU ar+norm] HCU_AR_NORM_IMPL=stock -- ",

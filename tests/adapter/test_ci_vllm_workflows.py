@@ -186,6 +186,7 @@ class WorkflowTests(unittest.TestCase):
         upload = next(s for s in steps if s.get("uses") == "actions/upload-artifact@v4")
         self.assertIn("always()", prepare["if"])
         self.assertIn('${UPSTREAM_ROOT:?}/vllm-l15', gate["run"])
+        self.assertIn("--model-root /public/opendas/DL_DATA/llm-models", gate["run"])
         self.assertIn("env.UPSTREAM_ROOT", upload["with"]["path"])
         with tempfile.TemporaryDirectory() as temp:
             env = {**os.environ, "RUNNER_TEMP": ".", "GITHUB_ENV": "env"}
@@ -202,7 +203,7 @@ class WorkflowTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("bash"), "requires Bash")
     def test_pinned_checkout_retries_fetch_and_lazy_checkout_in_fresh_trees(self):
         step = next(s for s in self.validation_steps() if s.get("id") == "upstream_checkout")
-        manifest = json.loads((ROOT / "tests/manifests/vllm_l15_v033.json").read_text())
+        manifest = json.loads((ROOT / "tests/manifests/vllm_l15_v036.json").read_text())
         self.assertEqual(step["env"]["UPSTREAM_SHA"], manifest["commit"])
         # Never contact GitHub. Fail fetch first, then fail a lazy blob transfer.
         stub = '''
@@ -462,7 +463,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_reusable_workflow_pins_upstream_and_runs_real_controllers(self):
         text = (ROOT/".github/workflows/vllm-validation.yml").read_text(encoding="utf-8")
-        for value in ("workflow_call:", "vllm-project/vllm", "4ba787ec9959e566d3b587a796dff07673324da5",
+        for value in ("workflow_call:", "vllm-project/vllm", "770a0d5eab903ce8c34f7fd24334cb190dabae94",
                       "tools.vllm_upstream_gate", "tools.vllm_model_suite", "if: always()"):
             self.assertIn(value, text)
         self.assertNotIn("continue-on-error: true", text)

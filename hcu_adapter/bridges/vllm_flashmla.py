@@ -11,7 +11,6 @@ import inspect
 import logging
 import os
 
-from packaging.version import Version
 
 from hcu_adapter.infra import hcu_env
 from hcu_adapter.infra import registry
@@ -59,11 +58,12 @@ def selected_mode():
         # An implicit default must stay inert on hosts outside this candidate's
         # scope. Explicit environment/config selections retain strict admission.
         from hcu_adapter.bridges.vllm import detect_hcu, _installed_vllm_version
+        from packaging.version import Version
         detection = detect_hcu()
         if not detection.detected or detection.architecture not in SUPPORTED_ARCHES:
             return 'stock'
         version = Version(_installed_vllm_version() or '0')
-        if version.epoch or version.release[:2] != (0, 33):
+        if version.epoch or version.release[:2] not in ((0, 33), (0, 36)):
             return 'stock'
         try:
             _native_provider()
@@ -159,12 +159,13 @@ def install():
     def initialize():
         global _publication
         from hcu_adapter.bridges.vllm import detect_hcu, _installed_vllm_version
+        from packaging.version import Version
         detection = detect_hcu()
         if not detection.detected or detection.architecture not in SUPPORTED_ARCHES:
             raise FlashMLACompatibilityError('FlashMLA prefill requires real gfx936/gfx938')
         version = Version(_installed_vllm_version())
-        if version.epoch or version.release[:2] != (0, 33):
-            raise FlashMLACompatibilityError('FlashMLA prefill requires vLLM 0.33')
+        if version.epoch or version.release[:2] not in ((0, 33), (0, 36)):
+            raise FlashMLACompatibilityError('FlashMLA prefill requires vLLM 0.33 or 0.36')
         if _publication is not None:
             _check_publication(_publication)
             _publication = replace(_publication, pid=os.getpid())

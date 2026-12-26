@@ -16,7 +16,7 @@
 #     --build-arg BASE_IMAGE=192.0.2.152:5000/hcu/base/dtk:26.10-ubuntu22.04-py3.12 \
 #     --build-arg PYPI_URL=http://<pypi-host>/pypi \
 #     --build-arg RESOURCE_SERVER_URL=http://<resource-server> \
-#     -t adapter:vllm0.33.0-dtk2610-py312 .
+#     -t adapter:vllm0.36.0-dtk2610-py312 .
 
 # 基础镜像来自镜像总表 ${HARBOR_SITE}/hcu/base/dtk:<DTK版本>-<OS>-py<Python版本>；
 # 基础镜像自带 ENV DTK_VERSION（token 格式 dtk2604/dtk2610），pip 归档路径用它拼接。
@@ -62,16 +62,16 @@ RUN pip install --no-cache-dir amdsmi==1.0.0+630c16a6.dirty && \
     echo "export LD_LIBRARY_PATH=$(python3 -c 'import os, amdsmi; print(os.path.dirname(amdsmi.__file__))'):\$LD_LIBRARY_PATH" >> ~/.bashrc
 
 # ---- adapter 栈：按 extra 分 RUN，控制单层体积 ----
-# ADAPTER_VERSION 留空 = 取 main 主线（0.0.1）最新；要复现某次构建就传完整
-# 版本号（0.0.1+dtk<DTK>.torch<TORCH>.<时间>.g<commit>）。
+# ADAPTER_VERSION 留空 = 取 vLLM 0.36 发布线（0.4.0）最新；要复现某次构建就传完整
+# 版本号（0.4.0+dtk<DTK>.torch<TORCH>.<时间>.g<commit>）。
 ARG ADAPTER_VERSION=
 
 # 1) 先装最小的 aux 组（torchvision/torchaudio）：torch/triton 大件与同戳
 #    sgl-kernel 随 adapter 基础依赖一起落在这一层。首个 adapter 安装按线路
-#    版本钉死（PEP 440 的 ==0.0.1 会匹配 0.0.1+dtk... 构建并取最新）；后续层
+#    版本钉死（PEP 440 的 ==0.4.0 会匹配 0.4.0+dtk... 构建并取最新）；后续层
 #    不带版本号，pip 不会升级已安装的 adapter，只会补齐 extra 依赖。
 RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
-        "hcu-adapter[hcu-runtime-aux]==${ADAPTER_VERSION:-0.0.1}"
+        "hcu-adapter[hcu-runtime-aux]==${ADAPTER_VERSION:-0.4.0}"
 
 # 2) 内核组（aiter/flash_attn/deepgemm 等）
 RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
@@ -89,7 +89,7 @@ RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
 RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
     "hcu-adapter[hcu-runtime]"
 
-RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir hcu_vllm_das_plugin==0.33.0
+RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir hcu_vllm_das_plugin==0.36.0
 
 # tvm-ffi dlpack 附加库一次性预热；必须带 none，否则 builder 自繁殖（docs/image-dtk2610.md §3）
 RUN HCU_ADAPTER_HOST=none python3 -c "import tvm_ffi"

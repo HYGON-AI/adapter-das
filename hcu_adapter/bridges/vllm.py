@@ -14,6 +14,7 @@ from pathlib import Path
 
 from packaging.version import InvalidVersion, Version
 
+from hcu_adapter.bridges.vllm_capabilities import SUPPORTED_HCU_ARCHES
 from hcu_adapter.infra.extensions import (
     ExtensionContext,
     ExtensionReport,
@@ -27,8 +28,7 @@ from hcu_adapter.infra.runtime_lifecycle import ProcessLocalLifecycle
 LOG = logging.getLogger("hcu.adapter")
 
 
-SUPPORTED_VLLM_RELEASE_PREFIXES = frozenset({(0, 32), (0, 33)})
-SUPPORTED_HCU_ARCHES = frozenset({"gfx928", "gfx92a", "gfx936", "gfx938"})
+SUPPORTED_VLLM_RELEASE_PREFIXES = frozenset({(0, 32), (0, 33), (0, 36)})
 HYGON_PCI_VENDOR_ID = "0x1d94"
 _PCI_DEVICES_ROOT = Path("/sys/bus/pci/devices")
 _PLATFORM_CLASS = "hcu_adapter.bridges.vllm.HcuPlatform"
@@ -396,6 +396,72 @@ def _rocr_physical_ids(mask: str) -> list[int]:
     return indices
 
 
+def _configure_v41_graph_default(config):
+    """Resolve only the implicit graph choice after the FP4 reader decision."""
+    if not getattr(config, "_hcu_v41_graph_default", False):
+        return
+    del config._hcu_v41_graph_default
+    from vllm.config import CUDAGraphMode
+    from hcu_adapter.features.dsv41.v41_fp8_indexer import reference_enabled
+    from hcu_adapter.infra import hcu_env
+
+    cc = config.compilation_config
+    if (cc.cudagraph_mode != CUDAGraphMode.FULL_AND_PIECEWISE
+            or config.attention_config.resolve_indexer_kv_dtype("fp8") != "fp8"
+            or not hcu_env.vllm_custom_ops_allowed()):
+        return
+    capability = "hcu-v41-fp8-indexer-graph-break"
+    if not any(report.status is ExtensionStatus.ACTIVE and capability in report.capabilities
+               for report in extension_reports()):
+        return
+    require_extension_healthy(capability)
+    if reference_enabled():
+        # The reference reads host metadata. Only the breakable wrapper
+        # can run that operation outside capture on the ROCm V4.1 path.
+        cc.cudagraph_mode = CUDAGraphMode.PIECEWISE
+        LOG.info("Using PIECEWISE graphs for the gfx936 V4.1 FP8 reference indexer")
+
+
+def _configure_036_defaults(config):
+    """Apply only measured HCU limits, before Core resolves its worker."""
+    if getattr(config.parallel_config, "decode_context_parallel_size", 1) <= 1:
+        return
+    spec = getattr(config, "speculative_config", None)
+    if (getattr(spec, "method", None) != "mtp"
+            or not getattr(spec, "num_speculative_tokens", 0)
+            or not getattr(config.model_config, "use_mla", False)):
+        return
+    from vllm.config import CUDAGraphMode
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    cc = config.compilation_config
+    if (config.attention_config.backend == AttentionBackendEnum.TRITON_MLA
+            and cc.cudagraph_mode == CUDAGraphMode.FULL_AND_PIECEWISE):
+        # Sharded DCP metadata forces a one-token decode threshold. MTP
+        # verification uses multiple tokens and cannot enter a FULL graph.
+        cc.cudagraph_mode = CUDAGraphMode.PIECEWISE
+        LOG.warning(
+            "Using PIECEWISE graphs for TRITON_MLA with DCP and MTP",
+            extra={"once_per_service": True},
+        )
+
+
+def _use_dcp_mtp_rows(config) -> bool:
+    """Specialize causal verification only where the prefill bound is unsafe."""
+    if config is None:
+        return False
+    spec = config.speculative_config
+    parallel = config.parallel_config
+    return (
+        parallel.decode_context_parallel_size > 1
+        and parallel.prefill_context_parallel_size == 1
+        and getattr(spec, "method", None) == "mtp"
+        and bool(spec.num_speculative_tokens)
+        and config.scheduler_config.async_scheduling
+        and not config.compilation_config.cudagraph_mode.has_full_cudagraphs()
+    )
+
+
 def _dense_triton_mla_fallback():
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
@@ -436,7 +502,16 @@ def _hcu_platform_class() -> type:
                 if not 0 <= physical < len(devices):
                     raise ValueError("visible device is outside the ROCR device mapping")
                 physical = devices[physical]
-            return super().get_device_uuid(physical)
+            # 0.36 maps a logical rank inside RocmPlatform.get_device_uuid.
+            # IPC passes a visible ordinal, already resolved above. Scope the
+            # identity conversion to this SMI call, including on legacy Core
+            # versions that take the physical id directly.
+            class PhysicalOrdinal(RocmPlatform):
+                @staticmethod
+                def device_id_to_physical_device_id(device_id):
+                    return device_id
+
+            return PhysicalOrdinal.get_device_uuid(physical)
 
         @classmethod
         def get_unquantized_aiter_moe_compatibility(cls):
@@ -507,6 +582,33 @@ def _hcu_platform_class() -> type:
             cls._worker_selector = staticmethod(selector)
 
         @classmethod
+        def apply_config_platform_defaults(cls, vllm_config) -> None:
+            super().apply_config_platform_defaults(vllm_config)
+            model = vllm_config.model_config
+            text = getattr(model, "hf_text_config", None)
+            if (getattr(text, "model_type", None) not in ("deepseek_v41", "deepseek_v41_text")
+                    or model.enforce_eager):
+                return
+            version = _installed_vllm_version()
+            if version is None or Version(version).release[:2] != (0, 36):
+                return
+            from vllm.config.utils import is_runtime_default
+
+            cc = vllm_config.compilation_config
+            parallel = vllm_config.parallel_config
+            if (not is_runtime_default(cc.cudagraph_mode)
+                    or not cc.use_breakable_cudagraph
+                    or parallel.prefill_context_parallel_size != 1
+                    or parallel.decode_context_parallel_size != 1
+                    or vllm_config.kernel_config.monokernel):
+                return
+            detected = detect_hcu()
+            if detected.detected and detected.architecture == "gfx936":
+                # Core fills the optimization-level defaults before calling
+                # check_and_update_config. Preserve intent on this config only.
+                vllm_config._hcu_v41_graph_default = True
+
+        @classmethod
         def check_and_update_config(cls, vllm_config) -> None:
             require_runtime_healthy()
             from .vllm_cli import validate_config_switches
@@ -519,7 +621,10 @@ def _hcu_platform_class() -> type:
                 from hcu_adapter.features.dsa.glm_flashmla import configure as configure_glm_flashmla
 
                 configure_glm_flashmla(vllm_config, detect_hcu().architecture)
+            if version is not None and Version(version).release[:2] == (0, 36):
+                _configure_036_defaults(vllm_config)
             _configure_indexer_kv_dtype(vllm_config)
+            _configure_v41_graph_default(vllm_config)
             # Core validates the effective config and chooses its default worker.
             from hcu_adapter.bridges.vllm_moe_aiter import configure_padding_policy
 
@@ -541,6 +646,10 @@ def _hcu_platform_class() -> type:
                     and parallel.worker_cls in ("auto", OFFICIAL_MODEL_LOAD_WORKER,
                                                 POST_MODEL_LOAD_WORKER)):
                 parallel.worker_cls = cls._worker_selector(parallel.worker_cls, vllm_config)
+
+            from .vllm_gemm import validate as validate_gemm
+
+            validate_gemm(vllm_config)
 
         @classmethod
         def support_deep_gemm(cls) -> bool:
@@ -601,6 +710,8 @@ def _hcu_platform_class() -> type:
                     ("gfx936", "auto"),
                     ("gfx936", "bfloat16"),
                     ("gfx936", "fp8_e5m2"),
+                    ("gfx938", "auto"),
+                    ("gfx938", "bfloat16"),
                     ("gfx938", "fp8_e4m3"),
                 }
             ):
@@ -616,11 +727,26 @@ def _hcu_platform_class() -> type:
                 from hcu_adapter.bridges.vllm_sparse_flashmla import require_available
 
                 require_available()
-            return super().get_attn_backend_cls(
+            backend = super().get_attn_backend_cls(
                 selected_backend,
                 attn_selector_config,
                 num_heads,
             )
+            # Core caches this class by selector fields, across engine configs.
+            # Decide whether to split MTP rows when building each KV group.
+            if (backend == "vllm.v1.attention.backends.mla.triton_mla.TritonMLABackend"
+                    and uses_mla and not uses_sparse
+                    and getattr(attn_selector_config, "use_dcp", False)
+                    and not getattr(attn_selector_config, "use_pcp", False)):
+                version = _installed_vllm_version()
+                if version and Version(version).release[:2] == (0, 36):
+                    return "hcu_adapter.bridges.vllm_dcp_mtp.HcuTritonMLABackend"
+            if (
+                backend == "vllm.v1.attention.backends.triton_attn.TritonAttentionBackend"
+                and getattr(attn_selector_config, "kv_cache_dtype", None) == "fp8_e5m2"
+            ):
+                return "hcu_adapter.bridges.vllm_triton_e5m2.HcuTritonAttentionBackend"
+            return backend
 
     _HcuPlatform.__name__ = "HcuPlatform"
     _HcuPlatform.__qualname__ = "HcuPlatform"
@@ -701,6 +827,15 @@ def hcu_runtime_plugin() -> None:
         _ensure_hcu_platform_selected()
         configure_vllm_hip_runtime_path()
         _require_vllm_hip_runtime_abi()
+        if Version(vllm_version).release[:2] == (0, 36):
+            import sys
+            from . import vllm_gemm
+
+            vllm_gemm.register()
+            if sys.argv[1:2] == ["preload"]:
+                from .vllm_preload import install_native_preload
+
+                install_native_preload()
         if vllm_version.split(".")[:2] == ["0", "33"]:
             from hcu_adapter.bridges.vllm_audio import install as install_audio_wav_fallback
 
@@ -728,6 +863,7 @@ def hcu_runtime_plugin() -> None:
             from hcu_adapter.bridges.vllm_cutedsl_router import install as install_cutedsl_router
 
             install_cutedsl_router()
+        if Version(vllm_version).release[:2] in ((0, 33), (0, 36)):
             from hcu_adapter.bridges.vllm_input_quant_lightop import (
                 install as install_input_quant_lightop,
             )

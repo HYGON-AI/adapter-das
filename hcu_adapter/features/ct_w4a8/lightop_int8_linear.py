@@ -14,7 +14,7 @@ import weakref
 
 import torch
 from vllm import _custom_ops as ops
-from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonInt8ScaledMMLinearKernel
+from vllm.model_executor.kernels.linear.int8.triton import TritonInt8LinearKernel
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation, expose_input_quant_key, get_input_quant_key,
 )
@@ -59,7 +59,7 @@ class _QuantOps:
         return getattr(ops, name)
 
 
-_APPLY = bind_native(TritonInt8ScaledMMLinearKernel.apply_weights, {'ops': _QuantOps()})
+_APPLY = bind_native(TritonInt8LinearKernel.apply_weights, {'ops': _QuantOps()})
 
 
 @register_weight_loader_v2_supported_method
@@ -95,18 +95,18 @@ class HcuLightopInt8LinearMethod(HcuDSV41Int8LinearMethod):
                 layer.__dict__.pop('_hcu_int8_empty_state', None)
                 layer.__dict__.pop('_hcu_int8_empty_witness', None)
                 layer.scheme.kernel.apply_weights = MethodType(
-                    TritonInt8ScaledMMLinearKernel.apply_weights, layer.scheme.kernel)
+                    TritonInt8LinearKernel.apply_weights, layer.scheme.kernel)
         super().process_weights_after_loading(layer)
         kernel = layer.scheme.kernel
         config = kernel.config
-        if (type(kernel) is not TritonInt8ScaledMMLinearKernel
+        if (type(kernel) is not TritonInt8LinearKernel
                 or config.is_static_input_scheme or not config.input_symmetric
                 or not config.is_channelwise or not _device_supported(layer.weight.device)
                 or layer.weight.dtype != torch.int8):
             return
         # Detect API drift before changing the owned instance. No class/global
         # rebinding: other models and methods keep the official quantizer.
-        if kernel.apply_weights.__func__ is not TritonInt8ScaledMMLinearKernel.apply_weights:
+        if kernel.apply_weights.__func__ is not TritonInt8LinearKernel.apply_weights:
             raise RuntimeError('CT INT8 native apply ownership changed')
         binding = MethodType(_APPLY, kernel)
         kernel.apply_weights = binding

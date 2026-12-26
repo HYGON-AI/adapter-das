@@ -163,15 +163,17 @@ def _install(*, require_available=False):
     register_fused = registration_error = None
     available = None
     if policy.selected or require_available:
-        register_fused = getattr(ops, "register_custom_allreduce_ops", None)
-        registration_error = getattr(module, "CustomAllreduceRegistrationError", None)
+        from hcu_adapter.bridges import vllm_ar_registration as registration
+
+        register_fused = getattr(registration, "register_custom_allreduce_ops", None)
+        registration_error = getattr(registration, "CustomAllreduceRegistrationError", None)
         try:
             _callable(register_fused)
             if not inspect.isclass(registration_error) or not issubclass(registration_error, RuntimeError):
                 raise TypeError("public registration error type missing")
             _callable(registration_error, "prepare", registration_started=False)
         except Exception as error:
-            raise AllReduceCompatibilityError("requires public Custom AR registration ABI from target27c") from error
+            raise AllReduceCompatibilityError("requires public Custom AR registration ABI") from error
         provider = import_module(PROVIDER)
         if getattr(provider, "custom_ar", None) is not True:
             raise AllReduceCompatibilityError("public provider reports custom AR unavailable")
@@ -198,9 +200,22 @@ def _install(*, require_available=False):
                 raise AllReduceCompatibilityError("AITER AR dispatch is OFF; use the official fallback chain")
             _attempted = True
             try:
-                return original(self, group, device,
-                                policy.staging_bytes if max_size is None else max_size,
-                                register_graph_buffers=register_graph_buffers and policy.register_graph_buffers)
+                original(self, group, device,
+                         policy.staging_bytes if max_size is None else max_size,
+                         register_graph_buffers=register_graph_buffers and policy.register_graph_buffers)
+                if policy.dispatch_bytes < policy.admission_bytes:
+                    # Core calls this predicate before ordinary AR. Preserve
+                    # the provider's actual dtype, topology and layout vetoes.
+                    # Do not overwrite process env or resize fused IPC buffers.
+                    from weakref import proxy
+                    owner = proxy(self)
+                    native = cls.should_custom_ar
+                    limit = policy.dispatch_bytes
+
+                    def eligible(inp):
+                        return inp.numel() * inp.element_size() <= limit and native(owner, inp)
+
+                    self.should_custom_ar = eligible
             except BaseException as error:
                 _commit_failure = "HCU AR construction failed; native state may exist; restart process"
                 raise ExtensionCommitError(_commit_failure) from error

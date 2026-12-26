@@ -15,6 +15,7 @@ from tools import cpu_contracts, vllm_lane
 def test_device_inventory():
     doc = cpu_contracts.load()
     files = vllm_lane.device_files(doc)
+    assert "tests/kernels/test_vllm_boltops_gemm.py" in files
     assert "tests/kernels/test_vllm_paged_mqa_mask.py" in files
     assert "tests/kernels/test_vllm_prefill_mqa_lightop.py" in files
     assert not set(files).intersection(doc["cpu"])

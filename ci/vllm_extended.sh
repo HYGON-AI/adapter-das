@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${HCU_GPU_IDS:?explicit reservation required}" "${OUTPUT_DIR:?fresh run directory required}"
 case "$1" in
-  parallel|vllm-comm) [[ "$HCU_GPU_IDS" =~ ^[0-9]+,[0-9]+$ ]] ;;
+  parallel|vllm-mooncake|vllm-comm) [[ "$HCU_GPU_IDS" =~ ^[0-9]+,[0-9]+$ ]] ;;
   vllm-readiness|vllm-observe|vllm-numerics) [[ "$HCU_GPU_IDS" != *,* ]] ;;
   *) exit 2 ;;
 esac
@@ -33,6 +33,13 @@ export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" HF_HUB_OFFLINE=1
 export HCU_ADAPTER_HOST=vllm VLLM_PLUGINS=hcu_adapter
 rc=0
 case "$1" in
+  vllm-mooncake)
+    unset HCU_ADAPTER_HOST VLLM_PLUGINS
+    python3 -m tools.vllm_mooncake_ci --out "$OUTPUT_DIR" --devices "$HCU_GPU_IDS" \
+      --upstream "${UPSTREAM_TREE:?pinned upstream checkout is required}" \
+      --model "${HCU_MOONCAKE_MODEL:-/models/Qwen3-8B}" --device "${HCU_MOONCAKE_DEVICE:-}"
+    exit 0
+    ;;
   vllm-comm)
     export VLLM_PLUGINS=none HCU_DEEPEP_BRIDGE=1
     for flag in 0 1; do

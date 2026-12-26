@@ -145,6 +145,10 @@ def main():
         group = dist.new_group(backend="nccl", timeout=timeout)
         collectives(group, rank)
         result["collectives"] = "PASS"
+        if result["master"] == "1":
+            from tools.vllm_dcp_probe import causal_mtp
+
+            result["dcp_mtp_max_abs_error"] = causal_mtp(group, rank)
         result["max_abs_error"] = deep_ep_roundtrip(rank)
         result["verdict"] = "PASS"
     finally:

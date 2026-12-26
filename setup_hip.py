@@ -135,7 +135,10 @@ hipcc_flags = [
     # (sgl_hip:: kernels) is selected by USE_ROCM, inert for the other TUs
     "-DUSE_ROCM=1",
     "-O3",
-    "-Xcompiler",
+    # hipcc consumes -Xcompiler. DTK AI LLVM invokes Clang's HIP driver
+    # directly for targets such as gfx946, where -fPIC is a driver flag.
+    *([] if Path(os.environ.get("PYTORCH_NVCC", "").split(" ", 1)[0]).name
+      == "clang++" else ["-Xcompiler"]),
     "-fPIC",
     "-std=c++17",
     "-DENABLE_BF16",
@@ -181,11 +184,13 @@ def _hisparse_build_module():
 
 hisparse_ext = _hisparse_build_module().extension(
     root, libraries=libraries, extra_link_args=extra_link_args)
+hisparse_private = _hisparse_build_module().extension(
+    root, libraries=libraries, extra_link_args=extra_link_args, private=True)
 if "--hisparse-only" in sys.argv:
     sys.argv.remove("--hisparse-only")
-    ext_modules = [hisparse_ext]
+    ext_modules = [hisparse_ext, hisparse_private]
 else:
-    ext_modules.append(hisparse_ext)
+    ext_modules.extend((hisparse_ext, hisparse_private))
     # Separate dispatcher library so the optional provider can coexist with
     # upstream sgl_kernel, and only this extension links hipBLASLt.
     ext_modules.append(CUDAExtension(

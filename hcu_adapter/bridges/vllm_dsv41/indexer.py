@@ -22,7 +22,17 @@ def _cache_flat(cache, head_dim):
         raise ValueError('FP8 indexer cache has incompatible packed inner strides') from error
 
 
-def decode_logits(q, cache, weights, context_lens, block_tables, schedule_metadata, max_model_len, *, compress_ratio=1):
+def decode_logits(q, cache, weights, context_lens, block_tables, schedule_metadata,
+                  max_model_len, *, compress_ratio=1, cache_layout=None, dcp_world_size=1):
+    # Only SHUFFLE single-step, single-rank scoring belongs to this kernel.
+    # Core owns DCP length localization and the block-flat paths.
+    if (cache_layout not in (None, "SHUFFLE") or compress_ratio not in (1, 2)
+            or dcp_world_size != 1 or (q.ndim == 4 and q.shape[1] > 1)):
+        return native.rocm_fp8_paged_mqa_logits(
+            q, cache, weights, context_lens, block_tables, schedule_metadata,
+            max_model_len, compress_ratio=compress_ratio, cache_layout=cache_layout,
+            dcp_world_size=dcp_world_size,
+        )
     if q.ndim != 4 or q.shape[1] != 1 or q.dtype != FP8_DTYPE:
         raise ValueError('V41 reference Q must be FP8 [requests,next_n,heads,128]')
     batch, _, heads, dim = q.shape

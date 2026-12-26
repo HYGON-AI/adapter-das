@@ -70,9 +70,14 @@ def _grouped(block_gemm, native, pack_weight):
             if (
                 not k or not n or x.shape[-1] != k or scale.numel() != e * n
                 or x_scale.numel() != x.numel() // k
-                or not callable(pack_weight) or not callable(native)
             ):
                 raise NotImplementedError("Unsupported DTK channel recipe or packer")
+            # DTK 26.10 exposes pair32 symbols on gfx936 but rejects both
+            # channel layouts at launch. Do not submit or prepack there.
+            if _env.arch_name() == "gfx936":
+                return block_gemm(a, b, d, *args, channel_scales=True, **kwargs)
+            if not callable(pack_weight) or not callable(native):
+                raise NotImplementedError("Missing DTK channel recipe or packer")
             # .data writes bypass _version, and inference tensors have no
             # version counter. Only the owner can safely reuse packed weights.
             b = (pack_weight(weight.contiguous()), scale)

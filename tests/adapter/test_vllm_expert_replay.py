@@ -18,8 +18,8 @@ def test_core_expert_replay():
         pytest.skip("requires HCU")
     if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx938":
         pytest.skip("only gfx938 has been qualified")
-    if importlib.metadata.version("vllm").split("+")[0] != "0.33.0":
-        pytest.skip("the expert ABI is pinned to vLLM 0.33.0")
+    if importlib.metadata.version("vllm").split("+")[0] != "0.36.0":
+        pytest.skip("the expert ABI is pinned to vLLM 0.36.0")
     env = dict(
         os.environ,
         HCU_ADAPTER_HOST="vllm",
@@ -47,11 +47,11 @@ def _check_experts():
     import vllm
     from hcu_adapter.bridges import vllm_deep_gemm as bridge
 
-    assert vllm.__version__.split("+")[0] == "0.33.0"
+    assert vllm.__version__.split("+")[0] == "0.36.0"
 
     assert bridge.install()
     from vllm.platforms import current_platform
-    from vllm.utils.deep_gemm import DeepGemmQuantScaleFMT, is_deep_gemm_supported
+    from vllm.utils.deep_gemm import DeepGemmQuantScaleFMT
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation as Act
     from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig as Q
     from vllm.model_executor.layers.fused_moe.modular_kernel import ExpertTokensMetadata
@@ -63,7 +63,9 @@ def _check_experts():
         BatchedDeepGemmExperts,
     )
 
-    assert is_deep_gemm_supported() and current_platform.is_device_capability_family(90)
+    # Core 0.36 checks NVIDIA JIT tooling in is_deep_gemm_supported().
+    # Exercise both real grouped experts through the DTK provider on ROCm.
+    assert current_platform.is_rocm() and bridge.support_deep_gemm()
     assert DeepGemmQuantScaleFMT.from_oracle() == DeepGemmQuantScaleFMT.FLOAT32
     torch.set_num_threads(1)
     E, H, I = 3, 2048, 768

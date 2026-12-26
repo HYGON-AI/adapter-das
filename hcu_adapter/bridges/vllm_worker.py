@@ -3,13 +3,17 @@
 
 """Thin official Worker subclass; runner/loader bodies remain upstream-owned."""
 
+from functools import wraps
+
 from vllm.config import set_current_vllm_config
 from vllm.v1.worker.gpu_worker import Worker as OfficialWorker
 
 from hcu_adapter.bridges.vllm_mhc import (
     check_graph_providers, finish_weight_mutation, prepare_weight_mutation,
 )
-from hcu_adapter.bridges.vllm_model_load import dispatch_model_mutation, dispatch_post_model_load
+from hcu_adapter.bridges.vllm_model_load import (
+    dispatch_model_mutation, dispatch_post_model_load, validate_model_weight_update,
+)
 
 from hcu_adapter.features.dsv41.v41_fp8_indexer import check_graph_fp4_provider
 
@@ -35,7 +39,14 @@ class Worker(OfficialWorker):
             from hcu_adapter.bridges.vllm_sleep import install
 
             install(self.vllm_config)
-        return super().init_device()
+        from hcu_adapter.bridges.vllm_kv_cache import (
+            configure_extensible_allocator, configure_vmm_budget,
+        )
+
+        result = super().init_device()
+        configure_vmm_budget(self)
+        configure_extensible_allocator(self)
+        return result
 
     def _make_model_runner(self):
         from hcu_adapter.bridges.vllm_model_runner import create_model_runner
@@ -84,13 +95,18 @@ class Worker(OfficialWorker):
         self._check_graph_dispatch()
         super().execute_dummy_batch()
 
-    def reload_weights(self, *args, **kwargs) -> None:
+    @wraps(OfficialWorker.reload_weights, assigned=("__doc__", "__annotations__"))
+    def reload_weights(self, weights_iterator=None, weights_path=None, is_checkpoint_format=True) -> None:
         with set_current_vllm_config(self.vllm_config):
             _check_optimized_owners()
             dispatch_model_mutation(self, operation="reload_weights", role="target")
+            validate_model_weight_update(
+                self.model_runner.get_model(),
+                operation="checkpoint_reload" if is_checkpoint_format else "kernel_reload",
+            )
             prepare_weight_mutation(self.vllm_config)
             try:
-                return super().reload_weights(*args, **kwargs)
+                return super().reload_weights(weights_iterator, weights_path, is_checkpoint_format)
             finally:
                 finish_weight_mutation(self.vllm_config)
 
@@ -101,6 +117,9 @@ class Worker(OfficialWorker):
                 self, operation="start_weight_update",
                 role="draft" if is_draft else "target",
             )
+            target = self.get_draft_model() if is_draft else self.model_runner.get_model()
+            if target is not None:
+                validate_model_weight_update(target, operation="weight_transfer")
             prepare_weight_mutation(self.vllm_config)
             super()._start_weight_update(is_draft=is_draft)
             # Core has selected the target (possibly draft) and set up reload.

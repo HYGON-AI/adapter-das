@@ -33,6 +33,15 @@ on:
       l0-commit:
         type: string
         default: ''
+      weight-loading:
+        type: string
+        default: ''
+      compare-graphs:
+        type: boolean
+        default: true
+      compare-frontends:
+        type: boolean
+        default: false
       models:
         type: string
         default: 'q25-05b q3-32b q3-30b-a3b'
@@ -54,7 +63,7 @@ permissions:
 jobs:
   validate:
     name: vLLM ${{ inputs.suite == 'models' && 'L2 e2e models' || inputs.suite == 'upstream' && 'L1.5 upstream gate' || inputs.suite }}
-    runs-on: ${{ (inputs.suite == 'models' || inputs.suite == 'vllm-comm' || inputs.suite == 'parallel') && 'hygon-bw1100-4card' || 'hygon-bw1100-1card' }}
+    runs-on: ${{ (inputs.suite == 'vllm-mooncake' || inputs.suite == 'models' || inputs.suite == 'vllm-comm' || inputs.suite == 'parallel') && 'hygon-bw1100-4card' || 'hygon-bw1100-1card' }}
     timeout-minutes: 240
     container:
       image: ${{ inputs.image }}
@@ -63,8 +72,8 @@ jobs:
         shell: bash
     env:
       HCU_ADAPTER_HOST: none
-      HIP_VISIBLE_DEVICES: ${{ (inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
-      CUDA_VISIBLE_DEVICES: ${{ (inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
+      HIP_VISIBLE_DEVICES: ${{ (inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
+      CUDA_VISIBLE_DEVICES: ${{ (inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
       PIP_INDEX_URL: ${{ inputs.pip-index-url || vars.PIP_INDEX_URL }}
       PIP_TRUSTED_HOST: ${{ inputs.pip-trusted-host || vars.PIP_TRUSTED_HOST }}
     outputs:
@@ -83,7 +92,7 @@ jobs:
           SUITE: ${{ inputs.suite }}
         run: |
           case "$SUITE" in
-            upstream|models|parallel|vllm-comm|vllm-readiness|vllm-observe|vllm-numerics) ;;
+            upstream|models|parallel|vllm-mooncake|vllm-comm|vllm-readiness|vllm-observe|vllm-numerics) ;;
             *) exit 2 ;;
           esac
           python3 -m tools.hcu_ci_preflight --devices "$HIP_VISIBLE_DEVICES"
@@ -124,29 +133,12 @@ jobs:
           dir="$SUITE"
           if [[ "$SUITE" == parallel ]]; then dir=vllm-parallel; fi
           HCU_GPU_IDS="$HIP_VISIBLE_DEVICES" OUTPUT_DIR="$PWD/results/$dir" bash ci/vllm_extended.sh "$SUITE" --prepare
-      - name: Run optional vLLM validation on the installed build
-        id: extended
-        if: startsWith(inputs.suite, 'vllm-')
-        continue-on-error: ${{ inputs.nightly }}
-        env:
-          SUITE: ${{ inputs.suite }}
-          HCU_VLLM_MODEL_ID: ${{ vars.HCU_VLLM_MODEL_ID }}
-          HCU_VLLM_BASELINE: ${{ vars.HCU_VLLM_BASELINE }}
-          HCU_VLLM_GSM8K_JSONL: ${{ vars.HCU_VLLM_GSM8K_JSONL }}
-        run: |
-          HCU_GPU_IDS="$HIP_VISIBLE_DEVICES" OUTPUT_DIR="$PWD/results/$SUITE" bash ci/vllm_extended.sh "$SUITE" --run-prepared
-      - name: Isolate upstream evidence for this attempt
-        id: upstream_results
-        if: always() && inputs.suite == 'upstream'
-        run: |
-          root=$(mktemp -d "$RUNNER_TEMP/vllm-evidence.XXXXXXXX")
-          echo "UPSTREAM_ROOT=$root" >> "$GITHUB_ENV"
       - name: Checkout pinned upstream tests
         id: upstream_checkout
-        if: inputs.suite == 'upstream'
+        if: inputs.suite == 'upstream' || inputs.suite == 'vllm-mooncake'
         env:
           UPSTREAM_URL: https://github.com/vllm-project/vllm.git
-          UPSTREAM_SHA: 4ba787ec9959e566d3b587a796dff07673324da5
+          UPSTREAM_SHA: 770a0d5eab903ce8c34f7fd24334cb190dabae94
           GIT_TERMINAL_PROMPT: '0'
         run: |
           # A partial clone can also lose its connection during lazy blob checkout.
@@ -156,7 +148,7 @@ jobs:
             git -C "$tree" remote add origin "$UPSTREAM_URL"
             git -C "$tree" config http.version HTTP/1.1
             git -C "$tree" sparse-checkout init --cone
-            git -C "$tree" sparse-checkout set tests
+            git -C "$tree" sparse-checkout set tests examples/disaggregated/mooncake_connector
             if timeout 300 git -C "$tree" fetch --no-tags --depth=1 --filter=blob:none origin "$UPSTREAM_SHA" &&
                timeout 300 git -C "$tree" checkout --detach "$UPSTREAM_SHA"; then
               echo "tree=$tree" >> "$GITHUB_OUTPUT"
@@ -167,6 +159,26 @@ jobs:
           done
           echo "::error::Cannot check out vLLM $UPSTREAM_SHA"
           exit 1
+      - name: Run optional vLLM validation on the installed build
+        id: extended
+        if: startsWith(inputs.suite, 'vllm-')
+        continue-on-error: ${{ inputs.nightly }}
+        env:
+          SUITE: ${{ inputs.suite }}
+          HCU_VLLM_MODEL_ID: ${{ vars.HCU_VLLM_MODEL_ID }}
+          HCU_MOONCAKE_MODEL: ${{ vars.HCU_MOONCAKE_MODEL }}
+          HCU_MOONCAKE_DEVICE: ${{ vars.HCU_MOONCAKE_DEVICE }}
+          UPSTREAM_TREE: ${{ steps.upstream_checkout.outputs.tree }}
+          HCU_VLLM_BASELINE: ${{ vars.HCU_VLLM_BASELINE }}
+          HCU_VLLM_GSM8K_JSONL: ${{ vars.HCU_VLLM_GSM8K_JSONL }}
+        run: |
+          HCU_GPU_IDS="$HIP_VISIBLE_DEVICES" OUTPUT_DIR="$PWD/results/$SUITE" bash ci/vllm_extended.sh "$SUITE" --run-prepared
+      - name: Isolate upstream evidence for this attempt
+        id: upstream_results
+        if: always() && inputs.suite == 'upstream'
+        run: |
+          root=$(mktemp -d "$RUNNER_TEMP/vllm-evidence.XXXXXXXX")
+          echo "UPSTREAM_ROOT=$root" >> "$GITHUB_ENV"
       - name: Install upstream test-only dependencies
         id: upstream_deps
         if: inputs.suite == 'upstream'
@@ -176,21 +188,31 @@ jobs:
         if: inputs.suite == 'upstream'
         env:
           UPSTREAM_TREE: ${{ steps.upstream_checkout.outputs.tree }}
-        run: python3 -m tools.vllm_upstream_gate --up-tree "$UPSTREAM_TREE" --out "${UPSTREAM_ROOT:?}/vllm-l15"
+        run: python3 -m tools.vllm_upstream_gate --up-tree "$UPSTREAM_TREE" --model-root /public/opendas/DL_DATA/llm-models --out "${UPSTREAM_ROOT:?}/vllm-l15"
       - name: vLLM L2 real server suite
         if: inputs.suite == 'models'
         env:
+          WEIGHT_LOADING: ${{ inputs.weight-loading }}
           MODEL_IDS: ${{ inputs.models }}
+          COMPARE_GRAPHS: ${{ inputs.compare-graphs }}
+          COMPARE_FRONTENDS: ${{ inputs.compare-frontends }}
         run: |
           read -r -a models <<< "$MODEL_IDS"
           [ "${#models[@]}" -gt 0 ]
-          python3 -m tools.vllm_model_suite --devices 0 --out results/vllm-l2 "${models[@]}"
+          options=()
+          if [ -n "$WEIGHT_LOADING" ]; then
+            options+=(--weight-loading "$WEIGHT_LOADING")
+          fi
+          if [ "$COMPARE_FRONTENDS" = true ]; then
+            options+=(--compare-frontends)
+          elif [ "$COMPARE_GRAPHS" = true ]; then
+            options+=(--compare-graphs)
+          fi
+          python3 -m tools.vllm_model_suite --devices 0 --out results/vllm-l2 "${options[@]}" "${models[@]}"
       - name: vLLM two-device model suite
         id: parallel
         if: inputs.suite == 'parallel'
         continue-on-error: ${{ inputs.nightly }}
-        env:
-          VLLM_PLUGINS: hcu_adapter
         run: |
           python3 -m tools.vllm_model_suite --devices "$HIP_VISIBLE_DEVICES" \
             --manifest tests/manifests/vllm_parallel_models.json --out results/vllm-parallel
@@ -229,6 +251,9 @@ jobs:
           if suite == 'parallel':
               from ci.vllm_parallel_report import validate
               value = validate(value)
+          if suite == 'vllm-mooncake' and value.get('items') != {'pd': 'PASS', 'store': 'PASS'}:
+              value['verdict'] = 'FAIL'
+              value.setdefault('items', {})['incomplete-mooncake'] = 'FAIL'
           if suite == 'vllm-numerics':
               from ci.vllm_numerics_report import complete
               if not complete(value):

@@ -153,3 +153,21 @@ def test_default_glm_checkpoint_read_preserves_explicit_strategy(monkeypatch, re
     glm_flashmla.configure(cfg, "gfx936")
     assert cfg.load_config.safetensors_load_strategy == expected
 
+
+
+@pytest.mark.parametrize("kind", ["glm_loop_text", "glm_loop_mtp"])
+@pytest.mark.parametrize("arch", ["gfx936", "gfx938"])
+def test_loop_indexer_requires_matching_shape_and_master(monkeypatch, kind, arch):
+    from hcu_adapter.bridges import vllm
+    from hcu_adapter.features.dsa import glm_sparse_indexer
+
+    monkeypatch.setattr(vllm, "detect_hcu", lambda: NS(detected=True, architecture=arch))
+    cfg = config(model_type=kind)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    assert glm_sparse_indexer.matches(cfg)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert not glm_sparse_indexer.matches(cfg)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    cfg.model_config.hf_text_config.index_n_heads = 64
+    assert not glm_sparse_indexer.matches(cfg)
+    assert not glm_sparse_indexer.matches(config(model_type="unrelated"))

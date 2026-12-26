@@ -12,6 +12,7 @@ import os
 from packaging.version import Version
 
 from hcu_adapter.infra import registry
+from hcu_adapter.infra import hcu_env
 from hcu_adapter.infra.kill_switch import op_disabled
 from hcu_adapter.infra.runtime_lifecycle import ProcessLocalLifecycle
 
@@ -165,13 +166,13 @@ def install():
     global _publication
     _lifecycle.require_runtime_healthy()
     if _publication is None:
-        if op_disabled(OP):
+        if not hcu_env.vllm_custom_ops_allowed() or op_disabled(OP):
             return False
         from hcu_adapter.bridges.vllm import detect_hcu, _installed_vllm_version
         detected = detect_hcu()
         version = Version(_installed_vllm_version() or '0')
         if (not detected.detected or detected.architecture not in ('gfx936', 'gfx938')
-                or version.epoch or version.release[:2] != (0, 33)):
+                or version.epoch or version.release[:2] not in ((0, 33), (0, 36))):
             return False
         try:
             vendor = _native_provider()

@@ -33,7 +33,7 @@ def test_mtp_decode_calls_real_adapter_closure_with_shuffle():
     fn = next(n for n in ast.walk(ast.parse(source))
               if isinstance(n, ast.FunctionDef) and n.name == "decode_logits")
     calls = []
-    namespace = {"core": NS(rocm_fp8_paged_mqa_logits_triton=
+    namespace = {"has_layout": True, "core": NS(rocm_fp8_paged_mqa_logits_triton=
         lambda *args, **kwargs: calls.append((args, kwargs)) or "mtp"),
         "paged_logits": lambda *args: calls.append(args) or "single"}
     exec(compile(ast.Module(body=[fn], type_ignores=[]), "<production-decode>", "exec"), namespace)
@@ -43,6 +43,13 @@ def test_mtp_decode_calls_real_adapter_closure_with_shuffle():
     assert decode(q, "cache", "weights", lengths, "tables", None, 32768) == "mtp"
     assert calls[0][0] == (q, "cache", "weights", lengths, "tables", 32768)
     assert calls[0][1] == {"cache_layout": "SHUFFLE"}
+    namespace["has_layout"] = False
+    namespace["core"].rocm_fp8_paged_mqa_logits = (
+        lambda *args, **kwargs: calls.append((args, kwargs)) or "native")
+    assert decode(q, "cache", "weights", lengths, "tables", None, 32768) == "native"
+    assert calls[-1][1] == dict(compress_ratio=1, cache_layout=None, dcp_world_size=1)
+    with pytest.raises(RuntimeError, match="SHUFFLE"):
+        decode(q, None, None, None, None, None, 32768, cache_layout="NORMAL")
     with pytest.raises(RuntimeError, match="compress_ratio"):
         decode(q, None, None, None, None, None, 32768, compress_ratio=2)
 

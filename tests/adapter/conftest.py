@@ -36,8 +36,10 @@ _EXTRA_VLLM_FILES = {"test_model_mutation.py"}
 # vllm package nor a CUDA device and run in the CPU contracts job.
 _OFFLINE_VLLM_CPU_FILES = {
     "test_vllm_audio.py",
+    "test_vllm_capabilities.py",
     "test_vllm_deep_ep.py",
     "test_vllm_deep_gemm.py",
+    "test_vllm_kv_cache.py",
     "test_vllm_mhc_bridge.py",
     "test_vllm_scaled_mm_bridge.py",
     "test_vllm_scaled_mm_failed_shapes.py",

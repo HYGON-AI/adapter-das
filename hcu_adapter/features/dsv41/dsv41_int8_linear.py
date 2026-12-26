@@ -14,11 +14,11 @@ from math import prod
 from hcu_adapter.rms_int8_scope import lookup
 
 import torch
-from vllm.model_executor.kernels.linear.scaled_mm.aiter import (
-    AiterInt8ScaledMMLinearKernel,
+from vllm.model_executor.kernels.linear.int8.aiter import (
+    AiterInt8LinearKernel,
 )
-from vllm.model_executor.kernels.linear.scaled_mm.triton import (
-    TritonInt8ScaledMMLinearKernel,
+from vllm.model_executor.kernels.linear.int8.triton import (
+    TritonInt8LinearKernel,
 )
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import (
@@ -75,8 +75,8 @@ class HcuDSV41Int8LinearMethod(CompressedTensorsLinearMethod):
         scheme = layer.scheme
         kernel = scheme.kernel
         if type(scheme) is CompressedTensorsW8A8Int8 and type(kernel) in (
-            TritonInt8ScaledMMLinearKernel,
-            AiterInt8ScaledMMLinearKernel,
+            TritonInt8LinearKernel,
+            AiterInt8LinearKernel,
         ):
             weight = layer.weight
             layer._hcu_int8_empty_witness = _FinalizedINT8(
@@ -96,7 +96,7 @@ class HcuDSV41Int8LinearMethod(CompressedTensorsLinearMethod):
         return (
             witness.scheme is scheme
             and witness.kernel is scheme.kernel
-            and type(scheme.kernel) is TritonInt8ScaledMMLinearKernel
+            and type(scheme.kernel) is TritonInt8LinearKernel
             and scheme.strategy == "channel"
             and not scheme.is_static_input_scheme
             and scheme.input_symmetric
@@ -214,7 +214,7 @@ class HcuDSV41Int8LinearMethod(CompressedTensorsLinearMethod):
                 _metadata_tensor(input_zp, weight, ((), (1,), (1, 1)), torch.int32, "input zero point")
             elif input_zp is not None:
                 raise ValueError("empty CT INT8 dynamic input zero point must be None")
-        if type(kernel) is AiterInt8ScaledMMLinearKernel and (
+        if type(kernel) is AiterInt8LinearKernel and (
             not config.input_symmetric
             or config.is_static_input_scheme
             or not per_channel
@@ -242,7 +242,7 @@ class HcuDSV41Int8LinearMethod(CompressedTensorsLinearMethod):
         # Only the audited dynamic symmetric native Triton provider has the
         # exact input contract used by the producer. AITER/static/AZP stay native.
         if (type(scheme) is not CompressedTensorsW8A8Int8
-                or type(kernel) is not TritonInt8ScaledMMLinearKernel
+                or type(kernel) is not TritonInt8LinearKernel
                 or scheme.is_static_input_scheme or not scheme.input_symmetric
                 or kernel.config.is_static_input_scheme
                 or not kernel.config.input_symmetric

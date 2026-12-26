@@ -3,7 +3,7 @@
 
 """C4 indexer ABI glue over public vLLM metadata and official numerical helpers.
 
-Opt-in compatibility for real gfx936/v0.33. Imports stay framework-free until
+Opt-in compatibility for real gfx936/v0.33 and v0.36. Imports stay framework-free until
 runtime activation; no framework file, architecture flag or helper is rebound.
 """
 from __future__ import annotations
@@ -244,8 +244,8 @@ def install() -> bool:
         if not detected.detected or detected.architecture != 'gfx936':
             raise SparseIndexerCompatibilityError('C4 indexer is only tested on real gfx936')
         version = Version(_installed_vllm_version())
-        if version.epoch or version.release[:2] != (0, 33):
-            raise SparseIndexerCompatibilityError('C4 indexer requires the vLLM 0.33 release line')
+        if version.epoch or version.release[:2] not in ((0, 33), (0, 36)):
+            raise SparseIndexerCompatibilityError('C4 indexer requires the vLLM 0.33 or 0.36 release line')
         if _publication is not None:
             _check_publication(_publication)
             _publication = replace(_publication, pid=os.getpid())
@@ -261,12 +261,15 @@ def install() -> bool:
         register = import_module('vllm.utils.torch_utils').direct_register_custom_op
         original = layer.SparseAttnIndexer
         _require_parameters(original.forward_hip, ('self', 'hidden_states', 'q_quant', 'k', 'weights'))
+        v036 = version.release[:2] == (0, 36)
+        extra = ('cache_layout', 'skip_topk_buffer_clear') if v036 else ()
+        defaults = dict(cache_layout=None, skip_topk_buffer_clear=False) if v036 else {}
         _require_parameters(original.__init__, ('self', 'k_cache', 'quant_block_size', 'scale_fmt',
             'topk_tokens', 'head_dim', 'max_model_len', 'max_total_seq_len', 'topk_indices_buffer',
             'skip_k_cache_insert', 'use_fp4_cache', 'compress_ratio', 'candidate_blocks',
-            'candidate_block_size', 'candidate_write'), dict(skip_k_cache_insert=False,
+            'candidate_block_size', 'candidate_write') + extra, dict(skip_k_cache_insert=False,
             use_fp4_cache=False, compress_ratio=1, candidate_blocks=None,
-            candidate_block_size=0, candidate_write=False))
+            candidate_block_size=0, candidate_write=False, **defaults))
         _require_parameters(official.cp_gather_indexer_k_quant_cache_triton,
             ('k_cache', 'k_fp8', 'k_fp8_scale', 'block_table', 'cu_seqlen', 'token_to_seq',
              'block_tile_size', 'head_tile_size', 'cache_layout'),
@@ -276,7 +279,7 @@ def install() -> bool:
         )
 
         try:
-            require_indexer_abi(official.rocm_aiter_sparse_attn_indexer)
+            require_indexer_abi(official.rocm_aiter_sparse_attn_indexer, allow_parallel_defaults=v036)
             require_prefill_abi(official.rocm_fp8_mqa_logits)
             require_paged_abi(official.rocm_fp8_paged_mqa_logits_triton)
         except RuntimeError as error:
@@ -309,7 +312,7 @@ def install() -> bool:
             registry.register(op='vllm_sparse_indexer', impl='native',
                 target='vllm.model_executor.layers.sparse_attn_indexer.SparseAttnIndexer',
                 mechanism=registry.MECH_SEAM, source=__name__,
-                detail='candidate gfx936/v0.33 C4 public metadata + official logits/top-k; original compressor')
+                detail='candidate gfx936/v0.33 and v0.36 C4 public metadata + official logits/top-k; original compressor')
         except BaseException as error:
             _refuse('sparse indexer publication failed; start a fresh process', error)
 

@@ -1,25 +1,9 @@
 {
-  "line": "main",
-  "kind": "development",
-  "targets": {
-    "sglang": {
-      "version": "1.0.0",
-      "upstream_ref": "v1.0.0",
-      "upstream_sha": "168f85b3a1d85935da845cef2dd7fdd777329db1"
-    },
-    "vllm": {
-      "version": "0.32.0"
-    }
-  },
-  "base_image": "10.16.1.152:5000/hcu/base_env/sglang:0.5.22-ubuntu22.04-dtk2610-py3.12-20261207-2218",
-  "environment": "main tracks latest sglang release tag (v1.0.0) and current vLLM baseline (v0.32.0)",
-  "validation": {
-    "L0": "pass",
-    "L1": "pass",
-    "L1.5": "pass",
-    "L1.6": "not-run",
-    "coverage": "not-run",
-    "L2": "not-run"
-  },
-  "validated_at": "2026-12-09"
+  "line": "release/vllm_v0.36.0",
+  "kind": "release",
+  "host": "vllm",
+  "host_version": "0.36.0",
+  "upstream_ref": "v0.36.0",
+  "upstream_sha": "770a0d5eab903ce8c34f7fd24334cb190dabae94",
+  "plugin_line": "vllm-plugin-das:v0.36.0@dde1c307183863e5650004e4562861e362d77d43"
 }

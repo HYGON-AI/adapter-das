@@ -264,16 +264,17 @@ def test_real_platform_passes_effective_dtype_to_core(monkeypatch):
 
 
 def test_real_attention_config_hash_and_serialization_use_effective_dtype():
+    from vllm.config.utils import hash_config
     core = pytest.importorskip("vllm.config")
     from pydantic import TypeAdapter
 
     cfg = config()
     cfg.attention_config = core.AttentionConfig()
-    original_hash = cfg.attention_config.compute_hash()
+    original_hash = hash_config(cfg.attention_config)
     bridge._configure_indexer_kv_dtype(cfg)
-    assert cfg.attention_config.compute_hash() != original_hash
-    assert cfg.attention_config.compute_hash() == core.AttentionConfig(
-        indexer_kv_dtype="mxfp4").compute_hash()
+    assert hash_config(cfg.attention_config) != original_hash
+    assert hash_config(cfg.attention_config) == hash_config(core.AttentionConfig(
+        indexer_kv_dtype="mxfp4"))
     serializer = TypeAdapter(core.AttentionConfig)
     restored = serializer.validate_json(serializer.dump_json(cfg.attention_config))
     assert restored.indexer_kv_dtype == "mxfp4"

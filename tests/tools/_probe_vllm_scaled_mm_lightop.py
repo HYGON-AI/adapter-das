@@ -25,7 +25,8 @@ def main():
     from hcu_adapter.bridges.vllm_scaled_mm import install
     from hcu_adapter.kernels.scaled_mm_lightop import supported
     from vllm.model_executor.kernels import linear
-    from vllm.model_executor.kernels.linear.scaled_mm import triton as native
+    from vllm.model_executor.kernels.linear.fp8 import triton as native
+    from vllm.model_executor.kernels.linear.int8 import triton as int8_native
     from vllm.model_executor.layers.quantization.utils.quant_utils import (
         kFp8DynamicTokenSym, kFp8StaticChannelSym,
     )
@@ -44,11 +45,27 @@ def main():
     protocol = dict(torch=torch.__version__, vllm=vllm.__version__, hip=torch.version.hip,
                     architecture=arch, first_install=first, source_files={})
     for file in [Path(__file__), Path(inspect.getfile(install)),
-                 Path(inspect.getfile(supported)), Path(native.__file__)]:
+                 Path(inspect.getfile(supported)), Path(native.__file__), Path(int8_native.__file__)]:
         protocol['source_files'][str(file)] = hashlib.sha256(file.read_bytes()).hexdigest()
     (args.output / 'protocol.json').write_text(json.dumps(protocol, indent=2))
     (args.output / Path(__file__).name).write_text(Path(__file__).read_text())
     records = []
+
+    def check_int8_dispatch(a, b, sa, sb, dtype):
+        # Observe the registered op below the upstream Python implementation.
+        # A numerically correct fallback alone cannot demonstrate this route.
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        seen = []
+        class Observe(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                seen.append(str(func))
+                return func(*args, **(kwargs or {}))
+
+        with Observe():
+            int8_native._int8_scaled_mm_func(a, b, sa, sb, dtype)
+        assert "hcu_adapter.vllm_lightop_scaled_mm.default" in seen, seen
+        return True
 
     def metrics(out, ref):
         assert out.shape == ref.shape and out.device == ref.device
@@ -88,12 +105,14 @@ def main():
                 if kind == 'int8':
                     call = lambda: torch.ops.vllm.int8_scaled_mm_func(A,B,As,Bs,od,bias)
                 else:
-                    p = object.__new__(native.TritonFP8ScaledMMLinearKernel)
+                    p = object.__new__(native.TritonFp8LinearKernel)
                     call = lambda: p.apply_scaled_mm(A=A,B=B,As=As,Bs=Bs,out_dtype=od,bias=bias,output_shape=[m,n])
                 def reference():
                     r = (A.float() @ B.float()) * As * Bs.t()
                     return r if bias is None else r + bias.float()
                 out = call()
+                if kind == 'int8' and seed == 0:
+                    row['hcu_dispatch'] = check_int8_dispatch(A, B, As, Bs, od)
                 assert out.dtype == od
                 row['eager'] = metrics(out, reference())
                 if seed < 12:
@@ -178,17 +197,19 @@ def main():
                 B = B.contiguous()
             As = torch.full((m,1),.3,device='cuda')
             Bs = torch.full((1,n) if mode=='rowscale' else (n,1),.7,device='cuda')
-            assert not supported(A,B,As,Bs,torch.bfloat16,None,arch)
+            expected = mode == 'unaligned' and arch == 'gfx938'
+            assert supported(A,B,As,Bs,torch.bfloat16,None,arch) == expected
+            row.update(vendor=expected)
             if mode in ('empty', 'rowscale'):
                 try:
-                    native.triton_scaled_mm(A,B,As,Bs,torch.bfloat16)
+                    int8_native.triton_scaled_mm(A,B,As,Bs,torch.bfloat16)
                 except AssertionError:
                     row.update(passed=True, expected_refusal='upstream shape contract')
                 else:
                     raise RuntimeError('Expected upstream shape refusal')
                 save(row)
                 continue
-            y = native.triton_scaled_mm(A,B,As,Bs,torch.bfloat16)
+            y = int8_native.triton_scaled_mm(A,B,As,Bs,torch.bfloat16)
             ref = (A.float() @ B.float()) * As * Bs.reshape(1,n)
             row.update(metrics=metrics(y,ref),passed=True)
         except Exception:

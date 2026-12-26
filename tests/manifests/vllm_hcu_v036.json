@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "models": [
+    {"id":"q3-extensible-numa", "path":"Qwen3-8B", "tp":1, "expected_dtype":"bfloat16", "eager":true, "numa_bind":true, "extensible_kv":true, "gpu_memory_utilization":0.55, "attention_backend":"FLASH_ATTN", "kv_cache_dtype":"fp8_e4m3"},
+    {"id":"q25-awq", "path":"Qwen/Qwen2.5-VL-72B-Instruct-AWQ", "tp":1, "expected_dtype":"bfloat16", "eager":true, "awq":true, "attention_backend":"FLASH_ATTN", "kv_cache_memory_bytes":4294967296},
+    {"id":"pp2", "path":"qwen3/Qwen3-0.6B", "tp":1, "expected_dtype":"bfloat16", "pp":2, "attention_backend":"FLASH_ATTN", "eager":true},
+    {"id":"triton-mla", "path":"ZhipuAI/GLM-4.7-Flash", "tp":1, "expected_dtype":"bfloat16", "attention_backend":"TRITON_MLA", "eager":true},
+    {"id":"pcp2-ep-mtp3", "path":"ZhipuAI/GLM-4.7-Flash", "tp":1, "expected_dtype":"bfloat16", "pcp":2, "enable_expert_parallel":true, "mtp":3, "attention_backend":"TRITON_MLA"},
+    {"id":"dcp2-ep-mtp3", "path":"ZhipuAI/GLM-4.7-Flash", "tp":2, "expected_dtype":"bfloat16", "dcp":2, "enable_expert_parallel":true, "mtp":3, "attention_backend":"TRITON_MLA"},
+    {"id":"pp2-mtp3", "path":"ZhipuAI/GLM-4.7-Flash", "tp":1, "expected_dtype":"bfloat16", "pp":2, "mtp":3, "attention_backend":"TRITON_MLA", "kv_cache_dtype":"fp8_e4m3", "kv_cache_memory_bytes":4294967296, "max_model_len":4096},
+    {"id":"rust-triton", "path":"qwen3/Qwen3-0.6B", "tp":1, "expected_dtype":"bfloat16", "rust":true, "attention_backend":"TRITON_ATTN", "eager":true}
+  ]
+}

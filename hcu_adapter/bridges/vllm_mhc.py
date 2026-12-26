@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Opt-in vLLM 0.33 mHC compatibility via public OOT and official Torch math.
+"""vLLM 0.33 and 0.36 mHC compatibility via public OOT and official Torch math.
 
 This host bridge owns registration and ABI checks. On gfx936 it selects Core's
 Triton head and, in Torch mode, the native residual post operation.
@@ -68,7 +68,9 @@ def selected_mode() -> str:
     value, source = hcu_env.resolve(MODE_VARIABLE, host='vllm')
     if value not in ('stock', 'torch', 'aiter'):
         raise ValueError(f'{MODE_VARIABLE} must be stock, torch or aiter')
-    if source == 'default' and _publication is None:
+    if source == 'default':
+        if _publication is not None:
+            return _publication.mode
         # General plugins run before model construction on every HCU host.
         # A feature default must not impose V4.1-only admission on that host.
         # Environment/config requests still go through the strict install checks.
@@ -77,6 +79,11 @@ def selected_mode() -> str:
         if not detected.detected or detected.architecture not in VALIDATED_ARCHES:
             return 'stock'
         version = Version(_installed_vllm_version() or '0')
+        # v0.36 uses TileLang for mHC pre/fused when AITER cannot handle
+        # the signature. Its packed BF16 conversion cannot compile on gfx936.
+        # Keep the native choice on architectures that support that opcode.
+        if not version.epoch and version.release[:2] == (0, 36):
+            return 'torch' if detected.architecture == 'gfx936' else 'stock'
         if version.epoch or version.release[:2] != (0, 33):
             return 'stock'
     return value
@@ -569,6 +576,15 @@ def _declare_mega(runtime, mega_provider=None):
     return seam, runtime.seam_meta
 
 
+def _torch_delayed(mhc):
+    # Core owns the optional preceding post, carried mix and final RMSNorm.
+    # Its HIP fallback otherwise enters TileLang even for the first broadcast.
+    class HcuTorchMHCPreDelayedOp(mhc.MHCPreDelayedOp):
+        forward_hip = mhc.MHCPreDelayedOp.forward_native
+
+    return HcuTorchMHCPreDelayedOp
+
+
 def _torch_post(mhc, kernels):
     # The final residual has no following pre operation to fuse with.
     class HcuTorchMHCPostOp(mhc.MHCPostOp):
@@ -649,8 +665,8 @@ def install() -> bool:
                 f'official Torch mHC requires real HCU arch in {sorted(VALIDATED_ARCHES)}; '
                 f'got detected={detected.detected}, arch={detected.architecture!r}')
         parsed = Version(_installed_vllm_version())
-        if parsed.epoch or parsed.release[:2] != (0,33):
-            raise MhcCompatibilityError('official Torch mHC requires the vLLM 0.33 release line')
+        if parsed.epoch or parsed.release[:2] not in ((0, 33), (0, 36)):
+            raise MhcCompatibilityError('official Torch mHC requires the vLLM 0.33 or 0.36 release line')
         if _publication is not None:
             _check_publication(_publication)
             _publication = replace(_publication, pid=os.getpid())
@@ -673,8 +689,7 @@ def install() -> bool:
             dict(**defaults,tile_n=1))
         _require_parameters(kernels.mhc_pre_torch, pre_names[:10], dict(n_splits=1))
         _require_parameters(kernels.mhc_post_torch, ('x','residual','post_layer_mix','comb_res_mix'), {})
-        # Both tiers wrap these two entries: deepseek_v41 calls MHCPreDelayedOp
-        # and MHCPostOp, never MHCPreOp/MHCFusedPostPreOp.
+        # DeepSeek V4.1 uses the delayed pre and post entries.
         delayed_names = ('self',*pre_names[:9],'pre_mix','x','norm_weight','norm_eps',
                          'sublayer_out','post_layer_mix','comb_res_mix')
         delayed_defaults = dict(pre_mix=None,x=None,norm_weight=None,norm_eps=1e-6,
@@ -713,6 +728,13 @@ def install() -> bool:
                   if aiter_mode else (mhc.MHCPreOp, mhc.MHCFusedPostPreOp))
         triton_head = detected.architecture == "gfx936" and getattr(mhc, "HAS_TILELANG_MHC", False)
         torch_post = triton_head and not aiter_mode
+        torch_delayed = torch_post and parsed.release[:2] == (0, 36)
+        if torch_delayed:
+            native = getattr(mhc.MHCPreDelayedOp, 'forward_native', None)
+            if not callable(native):
+                raise MhcCompatibilityError('official mHC delayed forward_native unavailable')
+            _require_parameters(native, delayed_names, delayed_defaults)
+            owners += (mhc.MHCPreDelayedOp,)
         if torch_post:
             owners += (mhc.MHCPostOp,)
         if triton_head:
@@ -741,6 +763,8 @@ def install() -> bool:
             runtime = None
             names = ('hcu_adapter_mhc_pre','hcu_adapter_mhc_fused')
         files = (Path(__file__), Path(inspect.getfile(kernels)), Path(inspect.getfile(rms_ops)))
+        if torch_delayed:
+            files += (Path(inspect.getfile(native)),)
         if mega is not None:
             files += (Path(inspect.getfile(type(mega))),)
         if aiter_mode:
@@ -749,11 +773,14 @@ def install() -> bool:
                       source_dir / 'mhc_boundary_triton.py')
         # Boundary operations are registered functions, not OOT classes.
         replacements = tuple(item[2] for item in declarations[:4 if aiter_mode else 2])
+        if torch_delayed:
+            replacements += (_torch_delayed(mhc),)
         if torch_post:
             replacements += (_torch_post(mhc, kernels),)
         if triton_head:
             replacements += (_triton_head(mhc),)
-        content = dict(triton_head=triton_head, sources=[hashlib.sha256(p.read_bytes()).hexdigest() for p in files],
+        content = dict(triton_head=triton_head, torch_delayed=torch_delayed,
+                       sources=[hashlib.sha256(p.read_bytes()).hexdigest() for p in files],
                        torch=torch.__version__, hip=torch.version.hip,
                        mode=mode, split_k=split_k,
                        delayed_fusion_requested=delayed_fusion_requested,
@@ -803,17 +830,19 @@ def install() -> bool:
                 mode, split_k, delayed_fusion_requested, provider, mega_provider, mega,
                 mega_requires_pcp)
             _check_publication(_publication)
-            detail = (f'candidate {detected.architecture}/v0.33 AITER HIP mHC '
+            detail = (f'candidate {detected.architecture}/v{parsed.major}.{parsed.minor} AITER HIP mHC '
                       f'pre/delayed/fused/post via public OOT; split-K={split_k}; '
                       f'TileLang-stage2={provider.tilelang_enabled}; provider={impl}; '
                       f'delayed-fusion={runtime.pre_mix_collapse is not None}; '
                       f'mega-shifted-seam={mega is not None}; '
                       f'gfx938 W4A8 eager validated; Graph and other models pending'
                       if aiter_mode else
-                      f'candidate {detected.architecture}/v0.33 official Torch pre/post and '
+                      f'candidate {detected.architecture}/v{parsed.major}.{parsed.minor} official Torch pre/post and '
                       f'public IR RMS via public OOT')
             if triton_head:
                 detail += '; HC head via Core Triton'
+            if torch_delayed:
+                detail += '; delayed pre via Core forward_native'
             registry.register(op='vllm_mhc', impl=impl,
                 target='vllm.model_executor.layers.mhc.MHCPreOp',
                 mechanism=registry.MECH_SEAM, source=__name__, detail=detail)

@@ -52,6 +52,20 @@ def _markov_uses_lt(rows, device):
         return current_lt_route(rows, 129280, 256, device, capture_group=group)
 
 
+def requires_native_scaled_mm(corrections, args, kwargs):
+    """Keep asymmetric, unknown and invalid argument lists on the Core path."""
+    if not args and not kwargs:
+        return False
+    return not (
+        corrections[-2:] == ("azp_adj", "azp")
+        # Triton tuning parameters may precede the two zero points.
+        and (not args or len(corrections) == 2)
+        and len(args) <= 2 and all(value is None for value in args)
+        and all(name in corrections[-2:][len(args):] and value is None
+                for name, value in kwargs.items())
+    )
+
+
 def install() -> bool:
     from hcu_adapter.infra import registry
     from hcu_adapter.infra import hcu_config, hcu_env
@@ -63,8 +77,20 @@ def install() -> bool:
         return False
     choice = hcu_config.load()['ops'].get('vllm_scaled_mm', 'auto')
     disabled = not hcu_env.vllm_custom_ops_allowed() or op_disabled('vllm_scaled_mm')
-    module = import_module('vllm.model_executor.kernels.linear.scaled_mm.triton')
+    # vLLM 0.36 binds the same Triton callable in two different modules.
+    # Audit both owners before publishing either binding.
+    try:
+        module = int8_module = import_module('vllm.model_executor.kernels.linear.scaled_mm.triton')
+    except ModuleNotFoundError as error:
+        if error.name != 'vllm.model_executor.kernels.linear.scaled_mm':
+            raise
+        module = import_module('vllm.model_executor.kernels.linear.fp8.triton')
+        int8_module = import_module('vllm.model_executor.kernels.linear.int8.triton')
     installed = getattr(module, _MARKER, None)
+    if int8_module.triton_scaled_mm is not module.triton_scaled_mm:
+        if installed is None and choice == 'auto':
+            return False
+        raise VllmCompatibilityError('Official FP8 and INT8 Triton bindings differ')
     if installed is not None:
         binding, policy = installed
         if module.triton_scaled_mm is not binding or policy != (choice, disabled):
@@ -89,17 +115,18 @@ def install() -> bool:
     if (tuple(p.name for p in parameters[:6]) != ('input','weight','scale_a','scale_b','out_dtype','bias')
             or any(p.default is inspect.Parameter.empty for p in parameters[6:])):
         raise VllmCompatibilityError('Official Triton scaled-MM ABI changed')
-    fp8 = getattr(getattr(module, 'TritonFP8ScaledMMLinearKernel', None),
+    fp8_name = 'TritonFp8LinearKernel' if module is not int8_module else 'TritonFP8ScaledMMLinearKernel'
+    fp8 = getattr(getattr(module, fp8_name, None),
                   'apply_scaled_mm', None)
     # v0.32 calls the shared global directly; v0.33 delegates via a custom-op
     # implementation. Preserve each host's methods and reject unknown ownership.
-    int8 = getattr(module, '_int8_scaled_mm_func', None)
+    int8 = getattr(int8_module, '_int8_scaled_mm_func', None)
     if int8 is None:
         int8 = getattr(getattr(module, 'TritonInt8ScaledMMLinearKernel', None),
                        'apply_weights', None)
-    if any(getattr(fn, '__globals__', None) is not vars(module)
+    if any(getattr(fn, '__globals__', None) is not vars(owner)
            or 'triton_scaled_mm' not in getattr(getattr(fn, '__code__', None), 'co_names', ())
-           for fn in (fp8, int8)):
+           for fn, owner in ((fp8, module), (int8, int8_module))):
         if choice == 'auto':
             _LOG.info('HCU scaled-MM: unsupported host call site; retain official Triton')
             return False
@@ -195,8 +222,12 @@ def install() -> bool:
     )
     op.register_fake(fake)
 
+    # Core 0.36 passes both optional corrections, even for symmetric INT8.
+    # Unknown parameters and malformed calls must preserve upstream behavior.
+    corrections = tuple(p.name for p in parameters[6:])
+
     def routed(input, weight, scale_a, scale_b, out_dtype, bias=None, *args, **kwargs):
-        if args or kwargs:
+        if requires_native_scaled_mm(corrections, args, kwargs):
             return original(input, weight, scale_a, scale_b, out_dtype, bias, *args, **kwargs)
         return op(input, weight, scale_a, scale_b, out_dtype, bias)
 
@@ -209,7 +240,7 @@ def install() -> bool:
     )
     if architecture == 'gfx938':
         routed._hcu_markov_uses_lt = _markov_uses_lt
-    module.triton_scaled_mm = routed
+    module.triton_scaled_mm = int8_module.triton_scaled_mm = routed
     setattr(module, _MARKER, (routed, (choice, disabled)))
     _LOG.info('HCU scaled-MM: LightOp enabled on %s; unsupported contracts use official Triton', architecture)
     return True

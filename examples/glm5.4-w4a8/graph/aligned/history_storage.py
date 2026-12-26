@@ -4,11 +4,10 @@
 from types import SimpleNamespace
 
 import torch
-import torch.distributed as dist
 from hcu_adapter.features.glm54.phase import ops
 from hcu_vllm_das.parallel.minimax31_hisparse import MappedHostStorage
 
-from numa_host import local_first_touch, record_history
+from numa_host import coordinated_history
 
 
 def allocate(runner, peak, prefix, steps):
@@ -22,27 +21,18 @@ def allocate(runner, peak, prefix, steps):
     runner.steps = steps
     runner.keys, runner.main, runner.tail, runner.swa = {}, {}, {}, {}
     runner.host = None
-    status = torch.ones(1, device=runner.device, dtype=torch.int32)
-    failure = None
-    with local_first_touch(runner.device.index) as (pci, node):
-        try:
-            if actual:
-                runner.host = MappedHostStorage(
-                    (78, actual, prefix, 576), layer_bytes=actual * prefix * 576, zero=True, zero_threads=2
-                )
-            else:
-                # No host region is registered on empty ranks. A never-read
-                # device pointer keeps the launch signature valid.
-                empty = torch.empty((78, 0, prefix, 576), device=runner.device, dtype=torch.uint8)
-                runner.host = SimpleNamespace(storage=empty, registered_bytes=0)
-            assert runner.host.registered_bytes == bucket.live_bytes(peak, runner.rank, prefix)
-        except Exception as error:  # noqa: BLE001 - signal allocation failure on every rank
-            failure = error
-            status.zero_()
-    dist.all_reduce(status, op=dist.ReduceOp.MIN, group=runner.dp)
-    if not status.item():
-        raise RuntimeError("private host allocation failed") from failure
-    record_history(runner, pci, node)
+    with coordinated_history(runner):
+        if actual:
+            runner.host = MappedHostStorage(
+                (78, actual, prefix, 576), layer_bytes=actual * prefix * 576, zero=True, zero_threads=2
+            )
+        else:
+            # No host region is registered on empty ranks. A never-read
+            # device pointer keeps the launch signature valid.
+            empty = torch.empty((78, 0, prefix, 576), device=runner.device, dtype=torch.uint8)
+            runner.host = SimpleNamespace(storage=empty, registered_bytes=0)
+        if runner.host.registered_bytes != bucket.live_bytes(peak, runner.rank, prefix):
+            raise RuntimeError("incorrect USERPTR registration size")
     print(f"rank={runner.rank} live={actual}/{m} USERPTR {runner.host.registered_bytes} bytes", flush=True)
     dummy = torch.zeros(1, 1, 576, device=runner.device, dtype=torch.uint8) if not actual else None
     for slot in range(106):

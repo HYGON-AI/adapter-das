@@ -6,9 +6,11 @@ import json
 import os
 import re
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
+import torch
+import torch.distributed as dist
 from hcu_vllm_das.parallel.minimax31_hisparse import loaded_hip_runtime
 
 
@@ -71,3 +73,35 @@ def record_history(runner, pci=None, node=None):
         "registered_bytes": runner.host.registered_bytes,
     }
     Path(f"host_numa.rank{runner.rank}.json").write_text(json.dumps(report, indent=2) + "\n")
+
+
+@contextmanager
+def coordinated_history(runner, *, pin=True):
+    """Vote before allocation and again after affinity restoration and diagnostics."""
+    device = runner.text.emb.device
+    status = torch.ones(1, device=device, dtype=torch.int32)
+    failure = None
+    with ExitStack() as stack:
+        try:
+            if pin:
+                pci, node = stack.enter_context(local_first_touch(device.index))
+            else:
+                pci, node = gpu_numa_node(device.index)
+        except Exception as exc:
+            failure = exc
+            status.zero_()
+        dist.all_reduce(status, op=dist.ReduceOp.MIN, group=runner.dp)
+        if not status.item():
+            # Every peer exits here, including those that must unbind.
+            raise RuntimeError("NUMA preflight failed on at least one rank") from failure
+
+        try:
+            with stack.pop_all():
+                yield
+            record_history(runner, pci, node)
+        except Exception as exc:
+            failure = exc
+            status.zero_()
+    dist.all_reduce(status, op=dist.ReduceOp.MIN, group=runner.dp)
+    if not status.item():
+        raise RuntimeError("host history setup failed on at least one rank") from failure

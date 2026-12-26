@@ -14,6 +14,8 @@ export MODEL=/path/to/GLM-5.4-Channel-INT4-w4a8
 python3 -B graph/aligned/dispatch.py ./check-results sweep check
 ```
 
+Replay requires physical devices 0–7 in preload order. An explicit HIP, ROCR or CUDA visibility list must match `0,1,2,3,4,5,6,7`. Hidden, partial and reordered lists fail before worker startup. All workers check NUMA affinity before registration and confirm restoration and diagnostic output before proceeding. Run `python3 -B graph/aligned/test_numa.py` in the Linux image to check both paths with CPU Gloo.
+
 Use a new output directory for each invocation. The launcher validates the entire list before creating it. The physical global batch must be a multiple of eight in [8, 128]. `sweep check` covers all 15 non-frozen sizes. **Explicitly requesting 64 always runs the fixed 1,024-step profile**, including in a mixed list. The fixed worker uses pinned projection plans and features and checks all eight output digests against the archived reference. It does not run a search.
 
 | Mode for other sizes | Independent zero history per request | Reference comparison |

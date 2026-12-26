@@ -4,6 +4,7 @@
 set -euo pipefail
 umask 077
 base=$(cd "$(dirname "$0")" && pwd)
+source "$base/../devices.sh"
 export PYTHONPATH="$base${PYTHONPATH:+:$PYTHONPATH}"
 export BATCH_LIST="${1:?batch list}" TRIAL="${2:?trial}"
 [[ "$PWD" == "${BATCH_ROOT:?use dispatch.py}" ]]
@@ -21,8 +22,8 @@ export GLM54_DECODE_LIB="${GLM54_DECODE_LIB:-$base/../../lib/glm54_decode_fp8.so
 for file in "$GLM54_C4_LIB" "$GLM54_DECODE_LIB" "$GLM54_STATIC_MAP"; do
     [[ "$file" = /* && -s "$file" ]]
 done
-unset CUDA_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES GLM54_DFLASH2 GLM54_PCP GLM54_HOST_KV GLM54_TRACE_DIR
-export HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 HSA_USERPTR_FOR_PAGED_MEM=1
+unset GLM54_DFLASH2 GLM54_PCP GLM54_HOST_KV GLM54_TRACE_DIR
+export HSA_USERPTR_FOR_PAGED_MEM=1
 export OMP_NUM_THREADS=2 HF_HUB_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 export VLLM_WORKER_MULTIPROC_METHOD=spawn NCCL_IB_DISABLE=1 GPU_MAX_HW_QUEUES=8
 export ROCSHMEM_BACKEND=ipc ROCSHMEM_GDR_DISABLE_HDP=1 HIP_GRAPH_ACCUMULATE_DISPATCH=0
@@ -39,7 +40,7 @@ check() {
     test "$(wc -l < "$1.ipc")" = 8
 }
 check before
-sha256sum "$base"/*.py "$base"/*.sh "$base"/*.json "$base/ep_ipc.hip" \
+sha256sum "$base/../devices.sh" "$base"/*.py "$base"/*.sh "$base"/*.json "$base/ep_ipc.hip" \
     "$GLM54_DECODE_LIB" "$GLM54_C4_LIB" "$GLM54_STATIC_MAP" > source.sha256
 for m in $widths; do
     aicc -DGLM54_EP_ROWS="$m" -std=c++17 -O3 -fno-fast-math -ffp-contract=off \

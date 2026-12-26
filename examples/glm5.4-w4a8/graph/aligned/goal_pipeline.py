@@ -21,16 +21,10 @@ class GoalReplay(OptimizedReplay):
         self.local_live = None  # Frozen BS64 specializes out all row masks.
 
     def allocate(self, batch, prefix, steps):
-        from numa_host import gpu_numa_node, local_first_touch, record_history
+        from numa_host import coordinated_history
 
-        device_index = self.text.emb.device.index
-        if os.environ.get("BS64_PIN_HOST_NUMA") == "1":
-            with local_first_touch(device_index) as (pci, node):
-                super().allocate(batch, prefix, steps)
-        else:
-            pci, node = gpu_numa_node(device_index)
+        with coordinated_history(self, pin=os.environ.get("BS64_PIN_HOST_NUMA") == "1"):
             super().allocate(batch, prefix, steps)
-        record_history(self, pci, node)
 
     def prepare(self, features):
         super().prepare(features)

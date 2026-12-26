@@ -2,6 +2,17 @@
 
 入口全部归 Adapter，不修改 Core、Plugin 或上游测试。L1 宿主契约、L1.5 组件数值、L2 真实模型分别留证。
 
+GLM-5.3-Flash 的模板即使收到 `enable_thinking=false` 也会产生思考段。
+清单中的 `reasoning_parser` 会传给官方 `--reasoning-parser` 参数并开启思考。
+检查响应中思考和最终答案确实分开，G3 仍要求最终答案精确匹配。保留
+引擎 dtype、前端和请求计数，落盘前移除独立的思考文本。
+该模型的多模态预处理依赖 Rust。对照测试中的 Python 进程按上游要求将
+图片和视频上限设为零。两端对比相同的文本请求，Rust 保留其默认多模态能力。
+
+```bash
+python -m tools.vllm_model_suite glm53-sparse --manifest tests/manifests/vllm_fp8_v036.json --devices 0,1,2,3 --model-root /llm-models --compare-frontends --out results/glm53
+```
+
 ## L1 设备用例
 
 单卡 BW1100 车道从 `cpu_contracts.json` 的 `gpu` 分类自动选取

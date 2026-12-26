@@ -373,6 +373,29 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             self.assertNotIn("--enforce-eager", cmd)
             self.assertEqual(cmd[cmd.index("--kv-cache-dtype") + 1], case["kv_cache_dtype"])
 
+    def test_sparse_reasoning_must_be_separate_from_final_answer(self):
+        manifest = suite.DEFAULT_MANIFEST.with_name("vllm_fp8_v036.json")
+        case = next(c for c in suite.load_models(manifest) if c["id"] == "glm53-sparse")
+        cmd = suite.server_argv(case, "/model", 8000, "test")
+        self.assertEqual(cmd[cmd.index("--reasoning-parser") + 1], "glm47")
+        self.assertNotIn("--limit-mm-per-prompt", cmd)
+        pycmd = suite.server_argv(dict(case, rust=False), "/model", 8000, "test")
+        self.assertEqual(json.loads(pycmd[pycmd.index("--limit-mm-per-prompt") + 1]),
+                         {"image": 0, "video": 0})
+        self.assertNotIn("--reasoning-parser", suite.server_argv({"tp": 1}, "/m", 8000, "test"))
+        message = {"content": "4", "reasoning": "calculation"}
+        reply = {"choices": [{"finish_reason": "stop", "message": message}]}
+        with patch.object(suite, "http_json", return_value=reply) as http:
+            got = suite.chat("base", "test", "sum", thinking=True)
+            self.assertTrue(http.call_args.args[2]["chat_template_kwargs"]["enable_thinking"])
+            self.assertEqual(suite.completion_text(got), "4")
+            self.assertEqual(got["choices"][0]["message"], {"content": "4"})
+            for bad in ({"content": "4"}, {"content": "text</think>4", "reasoning": "x"},
+                        {"content": "4", "reasoning": "  "}):
+                reply["choices"][0]["message"] = bad
+                with self.subTest(bad=bad), self.assertRaises(suite.SuiteError):
+                    suite.chat("base", "test", "sum", thinking=True)
+
     def test_model_precision_requires_engine_config_and_exact_kv_dtype(self):
         for kv in ("fp8_e4m3", "fp8_e5m2", "fp8_ds_mla"):
             case = {"tp": 1, "expected_dtype": "bfloat16", "kv_cache_dtype": kv}

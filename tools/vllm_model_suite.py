@@ -110,6 +110,8 @@ def server_argv(case, path, port, model_name):
         command.extend(["--gpu-memory-utilization", str(case["gpu_memory_utilization"])])
     if case.get("trust_remote_code"):
         command.append("--trust-remote-code")
+    if case.get("python_text_only") and case.get("rust") is False:
+        command.extend(["--limit-mm-per-prompt", '{"image":0,"video":0}'])
     if case.get("extensible_kv"):
         command.append("--enable-extensible-kv-cache")
     if case.get("numa_bind"):
@@ -131,7 +133,8 @@ def server_argv(case, path, port, model_name):
         command.extend(["--model-loader-extra-config", '{"enable_multithread_load":true}'])
     elif loading != "default":
         command.extend(["--safetensors-load-strategy", loading])
-    for key in ("attention_backend", "moe_backend", "kv_cache_dtype", "linear_backend"):
+    for key in ("attention_backend", "moe_backend", "kv_cache_dtype", "linear_backend",
+                "reasoning_parser"):
         if key in case:
             command.extend(["--" + key.replace("_", "-"), case[key]])
     if case.get("mtp"):
@@ -236,11 +239,23 @@ def wait_ready(server, base, model_name, timeout):
     raise SuiteError("server readiness timeout")
 
 
-def chat(base, name, prompt):
-    return http_json(base, "/v1/chat/completions", {
+def chat(base, name, prompt, *, thinking=False):
+    response = http_json(base, "/v1/chat/completions", {
         "model": name, "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0, "seed": 0, "max_tokens": 128, "chat_template_kwargs": {"enable_thinking": False},
+        "temperature": 0, "seed": 0, "max_tokens": 128,
+        "chat_template_kwargs": {"enable_thinking": thinking},
     })
+    if thinking:
+        final = completion_text(response)
+        message = response["choices"][0]["message"]
+        reasoning = message.get("reasoning") or message.get("reasoning_content")
+        if (not isinstance(reasoning, str) or not reasoning.strip()
+                or "<think>" in final or "</think>" in final):
+            raise SuiteError("reasoning was missing or mixed into the final answer")
+        # Persist the final answer for comparison, not the reasoning transcript.
+        message.pop("reasoning", None)
+        message.pop("reasoning_content", None)
+    return response
 
 
 def runtime_evidence(case, log, model_config):
@@ -550,7 +565,8 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                     http_json(base, "/v1/models"), name, (output/"server.log").read_text(errors="replace"))
             result["gates"]["G1-launch"] = "PASS"
             # Warmup is not counted as validation.
-            completion_text(chat(base, name, "Say hello in one short sentence."))
+            thinking = bool(case.get("reasoning_parser"))
+            completion_text(chat(base, name, "Say hello in one short sentence.", thinking=thinking))
             requests = [
                 ("G2-generation", "Write one short sentence about the ocean.", lambda r: len(completion_text(r)) >= 4),
                 ("G3-precision", "What is 2 + 2? Answer with the number only.",
@@ -562,7 +578,7 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
             result["responses"] = {}
             for gate, prompt, judge in requests:
                 try:
-                    response = chat(base, name, prompt)
+                    response = chat(base, name, prompt, thinking=thinking)
                     result["responses"][gate] = response
                     result["gates"][gate] = "PASS" if judge(response) else "FAIL"
                 except (OSError, ValueError, TypeError) as exc:
@@ -586,7 +602,7 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                 result["custom_ops"] = os.environ.get("VLLM_HCU_USE_CUSTOM_OPS")
 
                 def ask(prompt):
-                    response = chat(base, name, prompt)
+                    response = chat(base, name, prompt, thinking=thinking)
                     return completion_text(response), response["usage"]
 
                 try:
@@ -658,7 +674,7 @@ def load_models(path):
             if requested != "auto" and expected != ("float16" if requested == "half" else requested):
                 raise SuiteError(f"conflicting model dtypes: {mid}")
         for flag in ("eager", "rust", "extensible_kv", "numa_bind", "awq", "trust_remote_code",
-                     "verify_sampling"):
+                     "verify_sampling", "python_text_only"):
             if flag in model and type(model[flag]) is not bool:
                 raise SuiteError(f"invalid {flag} flag: {mid}")
         for key, choices in (
@@ -666,6 +682,7 @@ def load_models(path):
                                    "TRITON_ATTN", "TRITON_MLA")),
             ("moe_backend", ("auto", "aiter", "triton", "deep_gemm")),
             ("linear_backend", ("auto", "boltops")),
+            ("reasoning_parser", ("glm45", "glm47", "qwen3", "deepseek_r1")),
             ("weight_loading", WEIGHT_LOADING),
             ("kv_cache_dtype", ("auto", "fp8_e4m3", "fp8_e5m2", "fp8_ds_mla")),
         ):

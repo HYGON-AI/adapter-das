@@ -70,6 +70,12 @@ def resolver_owner() -> str | None:
     return _owner
 
 
+def reference_enabled() -> bool:
+    """Only an active reference provider may affect platform defaults."""
+    enabled = _resolvers.get("enabled")
+    return enabled is not None and enabled() is True
+
+
 def fp4_reader_ready() -> bool | None:
     """Check the optional reader bound by the active plugin before choosing FP4."""
     probe = _resolvers.get("fp4_reader_ready")
@@ -142,7 +148,12 @@ def graph_capture_allowed(config) -> bool:
         and cudagraph_mode.has_full_cudagraphs()
     ):
         return False
-    if is_breakable_cudagraph_enabled():
+    # Core 0.36 auto-resolves this flag per VllmConfig. Its no-argument
+    # helper only reads the environment and misses both resolved overrides.
+    breakable = getattr(compilation, "use_breakable_cudagraph", None)
+    if breakable is None:
+        breakable = is_breakable_cudagraph_enabled()
+    if breakable:
         return True
     if compilation is None:
         return False

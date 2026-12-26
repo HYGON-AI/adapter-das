@@ -120,6 +120,16 @@ gfx936 上复测 v0.36 的 mHC 时先不传 `HCU_VLLM_MHC_IMPL`。检查实际�
 预热时触发 ThreadSync 错误。Torch 模式复用 Core 的 `forward_native`。
 显式选择 AITER 的结果与默认路径分开记录。验证源码时先核对模块的实际路径，
 避免 sitecustomize 提前加载旧 wheel。
+
+V4.1 的 FP8 参考索引器需要将主机元数据操作留在图外。优先读 Core 已解析的
+`compilation_config.use_breakable_cudagraph`，仅未解析时回退到旧版接口。
+不通过环境变量强制开启。用 `python -m pytest -q tests/adapter/test_dsv41_indexer_graph.py`
+覆盖显式关闭、自动开启和拒绝 FULL 的边界。实际启动检查捕获模式及重放计数，
+区分权重量化、索引器精度与 KV dtype。
+gfx936 上只在使用 FP8 参考实现、PCP 与 DCP 均为 1 且上游默认混合图时选择
+PIECEWISE。显式图模式、MXFP4、其他架构和关闭总控的请求保留原配置。
+用 `python -m pytest -q tests/adapter/test_hy4_platform_config_hooks.py` 复核边界。
+
 PD 必须核对答案、外部 KV 和传输字节。Store 通过独立写入、回读进程排除本地命中，
 检查 save_put、load_get、失败数和相同随机前缀的答案。CPU 内存和磁盘卸载分开报告。
 单机双卡通过后再验证双节点 RDMA、MTP 和 HumanEval。检查环境中只存在与网卡匹配的

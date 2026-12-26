@@ -396,6 +396,32 @@ def _rocr_physical_ids(mask: str) -> list[int]:
     return indices
 
 
+def _configure_v41_graph_default(config):
+    """Resolve only the implicit graph choice after the FP4 reader decision."""
+    if not getattr(config, "_hcu_v41_graph_default", False):
+        return
+    del config._hcu_v41_graph_default
+    from vllm.config import CUDAGraphMode
+    from hcu_adapter.features.dsv41.v41_fp8_indexer import reference_enabled
+    from hcu_adapter.infra import hcu_env
+
+    cc = config.compilation_config
+    if (cc.cudagraph_mode != CUDAGraphMode.FULL_AND_PIECEWISE
+            or config.attention_config.resolve_indexer_kv_dtype("fp8") != "fp8"
+            or not hcu_env.vllm_custom_ops_allowed()):
+        return
+    capability = "hcu-v41-fp8-indexer-graph-break"
+    if not any(report.status is ExtensionStatus.ACTIVE and capability in report.capabilities
+               for report in extension_reports()):
+        return
+    require_extension_healthy(capability)
+    if reference_enabled():
+        # The reference reads host metadata. Only the breakable wrapper
+        # can run that operation outside capture on the ROCm V4.1 path.
+        cc.cudagraph_mode = CUDAGraphMode.PIECEWISE
+        LOG.info("Using PIECEWISE graphs for the gfx936 V4.1 FP8 reference indexer")
+
+
 def _configure_036_defaults(config):
     """Apply only measured HCU limits, before Core resolves its worker."""
     if getattr(config.parallel_config, "decode_context_parallel_size", 1) <= 1:
@@ -556,6 +582,33 @@ def _hcu_platform_class() -> type:
             cls._worker_selector = staticmethod(selector)
 
         @classmethod
+        def apply_config_platform_defaults(cls, vllm_config) -> None:
+            super().apply_config_platform_defaults(vllm_config)
+            model = vllm_config.model_config
+            text = getattr(model, "hf_text_config", None)
+            if (getattr(text, "model_type", None) not in ("deepseek_v41", "deepseek_v41_text")
+                    or model.enforce_eager):
+                return
+            version = _installed_vllm_version()
+            if version is None or Version(version).release[:2] != (0, 36):
+                return
+            from vllm.config.utils import is_runtime_default
+
+            cc = vllm_config.compilation_config
+            parallel = vllm_config.parallel_config
+            if (not is_runtime_default(cc.cudagraph_mode)
+                    or not cc.use_breakable_cudagraph
+                    or parallel.prefill_context_parallel_size != 1
+                    or parallel.decode_context_parallel_size != 1
+                    or vllm_config.kernel_config.monokernel):
+                return
+            detected = detect_hcu()
+            if detected.detected and detected.architecture == "gfx936":
+                # Core fills the optimization-level defaults before calling
+                # check_and_update_config. Preserve intent on this config only.
+                vllm_config._hcu_v41_graph_default = True
+
+        @classmethod
         def check_and_update_config(cls, vllm_config) -> None:
             require_runtime_healthy()
             from .vllm_cli import validate_config_switches
@@ -571,6 +624,7 @@ def _hcu_platform_class() -> type:
             if version is not None and Version(version).release[:2] == (0, 36):
                 _configure_036_defaults(vllm_config)
             _configure_indexer_kv_dtype(vllm_config)
+            _configure_v41_graph_default(vllm_config)
             # Core validates the effective config and chooses its default worker.
             from hcu_adapter.bridges.vllm_moe_aiter import configure_padding_policy
 

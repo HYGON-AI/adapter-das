@@ -46,6 +46,7 @@
   "tests/adapter/test_dsa_ordered_kpool.py",
   "tests/adapter/test_dsa_sparse_mla_triton.py",
   "tests/adapter/test_dsv41_compression_runner.py",
+  "tests/adapter/test_dsv41_indexer_graph.py",
   "tests/adapter/test_dsv41_int8_hip.py",
   "tests/adapter/test_dsv41_registration_ordering.py",
   "tests/adapter/test_dsv41_request_indices.py",

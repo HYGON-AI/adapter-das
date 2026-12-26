@@ -16,6 +16,10 @@ def platform(monkeypatch):
     seen=[]
     class RocmPlatform:
         @classmethod
+        def apply_config_platform_defaults(cls,cfg):
+            seen.append('defaults')
+
+        @classmethod
         def check_and_update_config(cls,cfg):
             seen.append('core')
             assert cfg.cache_config.cache_dtype=='fp8_ds_mla'
@@ -91,6 +95,67 @@ def test_graph_default_for_sharded_mla_verification(monkeypatch, dcp, method, ba
                 compilation_config=NS(cudagraph_mode=mode))
     bridge._configure_036_defaults(config)
     assert config.compilation_config.cudagraph_mode == expected
+
+
+@pytest.mark.parametrize("case", [
+    "auto_fp8", "explicit_fp8", "explicit_mixed", "explicit_full", "explicit_none",
+    "auto_mxfp4", "explicit_mxfp4", "no_graph", "gfx938", "not_detected", "other_model",
+    "eager", "pcp", "dcp", "monokernel", "breakable_off", "master_off", "reference_off",
+    "no_plugin", "legacy",
+])
+def test_v41_graph_default_follows_resolved_indexer(platform, monkeypatch, case):
+    from hcu_adapter.features.dsv41 import v41_fp8_indexer
+
+    cls, cfg, seen = platform
+    default = object()
+    graph = NS(FULL_AND_PIECEWISE="mixed", PIECEWISE="piecewise")
+    monkeypatch.setitem(sys.modules, "vllm.config", NS(CUDAGraphMode=graph))
+    monkeypatch.setitem(sys.modules, "vllm.config.utils",
+                        NS(is_runtime_default=lambda value: value is default))
+    version = "0.33.0" if case == "legacy" else "0.36.0+dtk2610"
+    monkeypatch.setattr(bridge, "_installed_vllm_version", lambda: version)
+    arch = "gfx938" if case == "gfx938" else "gfx936"
+    monkeypatch.setattr(bridge, "detect_hcu",
+                        lambda: bridge.HcuDetection(case != "not_detected", arch, "test"))
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if case == "master_off" else "1")
+    capability = "hcu-v41-fp8-indexer-graph-break"
+    report = NS(status=bridge.ExtensionStatus.ACTIVE, capabilities={capability})
+    monkeypatch.setattr(bridge, "extension_reports", lambda: () if case == "no_plugin" else (report,))
+    monkeypatch.setattr(bridge, "require_extension_healthy", lambda name: seen.append(name))
+    monkeypatch.setattr(v41_fp8_indexer, "reference_enabled", lambda: case != "reference_off")
+
+    model_type = "deepseek_v4" if case == "other_model" else "deepseek_v41_text"
+    cfg.model_config = NS(hf_text_config=NS(model_type=model_type), enforce_eager=case == "eager")
+    cfg.parallel_config.prefill_context_parallel_size = 8 if case == "pcp" else 1
+    cfg.parallel_config.decode_context_parallel_size = 2 if case == "dcp" else 1
+    cfg.kernel_config.monokernel = case == "monokernel"
+    cfg.attention_config.indexer_kv_dtype = {
+        "explicit_mxfp4": "mxfp4", "explicit_fp8": "fp8",
+    }.get(case, "auto")
+
+    def resolve(fallback):
+        dtype = cfg.attention_config.indexer_kv_dtype
+        return fallback if dtype == "auto" else dtype
+
+    def resolve_cache(config):
+        if case == "auto_mxfp4":
+            config.attention_config.indexer_kv_dtype = "mxfp4"
+
+    cfg.attention_config.resolve_indexer_kv_dtype = resolve
+    monkeypatch.setattr(bridge, "_configure_indexer_kv_dtype", resolve_cache)
+    mode = {"explicit_mixed": "mixed", "explicit_full": "full", "explicit_none": "none"}
+    cc = cfg.compilation_config = NS(cudagraph_mode=mode.get(case, default),
+                                     use_breakable_cudagraph=case != "breakable_off")
+    cls.apply_config_platform_defaults(cfg)
+    assert seen == ["defaults"]
+    # Mirror Core's O2/O0 default resolution between the two platform hooks.
+    if cc.cudagraph_mode is default:
+        cc.cudagraph_mode = "none" if case == "no_graph" else "mixed"
+    expected = "piecewise" if case in ("auto_fp8", "explicit_fp8") else cc.cudagraph_mode
+    cls.check_and_update_config(cfg)
+    assert cc.cudagraph_mode == expected
+    assert seen[-1] == "core"
+    assert not hasattr(cfg, "_hcu_v41_graph_default")
 
 
 @pytest.mark.parametrize("dcp,pcp,method,asynchronous,full,chosen", [

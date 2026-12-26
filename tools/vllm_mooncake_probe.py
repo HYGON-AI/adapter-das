@@ -123,6 +123,9 @@ def main():
     reference.add_argument("--reference", type=int)
     reference.add_argument("--direct-decode-reference", action="store_true",
                            help="compare against D without KV transfer and with a fresh cache salt")
+    parser.add_argument("--chat-template-kwargs", type=json.loads,
+                        default={"enable_thinking": False},
+                        help="JSON object accepted by the checkpoint chat template")
     parser.add_argument("--draft-width", type=int, help="require this many proposed tokens per draft")
     for name in ("prefill", "decode", "proxy", "reference"):
         if name != "reference":
@@ -132,6 +135,8 @@ def main():
     parser.add_argument("--rdma-port", type=int, default=1)
     parser.add_argument("--rdma-side", choices=["prefill", "decode"], default="decode")
     args = parser.parse_args()
+    if not isinstance(args.chat_template_kwargs, dict):
+        parser.error("--chat-template-kwargs must be a JSON object")
     try:
         urls = endpoints(args)
     except ValueError as exc:
@@ -147,7 +152,7 @@ def main():
 
     def chat(side):
         data = {"model": args.model, "temperature": 0, "max_tokens": 32,
-                "chat_template_kwargs": {"enable_thinking": False},
+                "chat_template_kwargs": args.chat_template_kwargs,
                 "messages": [{"role": "user", "content": prompt}]}
         if side == "reference" and args.direct_decode_reference:
             data["cache_salt"] = secrets.token_hex(16)

@@ -1,0 +1,260 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Online Decode on eight DP ranks using scheduler-owned KV slots."""
+import copy
+
+import torch
+import torch.distributed as dist
+import triton
+import triton.language as tl
+from hcu_vllm_das.parallel.glm54_parallel import Phase
+
+from .model import TOP_K
+from .online_kv import StepKV, prepare_query
+from .online_ops import Projection, expert_partial, tie_order
+
+
+@triton.jit
+def _ordered_sum(Received, Shared, Output, N: tl.constexpr):
+    # Reproduce the single-request rank-0 FP32 addition order measured on
+    # the gfx938 eight-card reference. Keep it fixed across DP migrations.
+    i = tl.program_id(0) * 256 + tl.arange(0, 256)
+    acc = tl.load(Received + N + i)
+    for source in tl.static_range(7):
+        rank = (3, 2, 4, 6, 5, 7, 0)[source]
+        acc += tl.load(Received + rank * N + i)
+    tl.store(Output + i, acc + tl.load(Shared + i).to(tl.float32))
+
+
+def bucket_width(size):
+    """Bound the number of shape-specific graph pools on a serving worker."""
+    if not 1 <= size <= 128:
+        raise ValueError("expected 1..128 single-token requests")
+    return next(w for w in (1, 2, 4, 8, 12, 16) if size <= 8 * w)
+
+
+class OnlineDecodeGraph:
+    """Single replay for all live Decode tokens, including mixed CP/DP steps."""
+
+    def __init__(self, runner):
+        if runner.flashmla is None or runner.expert is None or runner.expert.ll is not None:
+            raise ValueError("online graph requires FP8 FlashMLA and RCCL static EP")
+        self.runner = runner
+        self.graphs = {}
+
+    def __call__(self, x, positions, table, write, rows):
+        size = len(rows)
+        if len(x) != size or len(write) != size:
+            raise ValueError("expected 1..128 single-token requests")
+        width = bucket_width(size)
+        if width not in self.graphs:
+            self.graphs[width] = DecodeBucket(self.runner, width, x, positions)
+        return self.graphs[width](x, positions, table, write, rows)
+
+
+class DecodeBucket:
+    def __init__(self, runner, width, x, positions):
+        # Do not let a subsequent CP step change captured state.
+        r = self.runner = copy.copy(runner)
+        self.width = width
+        # DTK uses one Q scale per call. Independent streams preserve the
+        # request-local scales, the batch order and the exact MLA algorithm.
+        lanes = {1: 1, 2: 1, 4: 1, 8: 4, 12: 4, 16: 4}[width]
+        self.streams = [torch.cuda.Stream() for _ in range(lanes - 1)]
+        r.phase = Phase(r.dp, False, 8 * width, r.rank)
+        r.phase.decode = True
+        r.fast_step = r.paged = True
+        r.use_hot = r.capture_draft = False
+        r.graph_mla = self
+        r.project = Projection(r.rank)
+        self.permutations = tie_order(x.device)
+        self.transport = None
+        if width >= 4:
+            from pathlib import Path
+            from .ep_ipc_bench import IpcTransport
+            self.transport = IpcTransport(Path(__file__).with_name(f'ep{width}.so'), r.expert.group, width)
+        self.local_live = positions.new_zeros(1, dtype=torch.int32)
+        self.kv = StepKV(r.pages, width, x.device)
+        self.capacity = r.capacity
+        device = x.device
+        self.hidden = x.new_empty(width, x.shape[1])
+        self.position = positions.new_empty(width)
+        self.rows = torch.empty((width, TOP_K), device=device, dtype=torch.long)
+        self.write = torch.arange(self.capacity, self.capacity + 8 * width, device=device)
+        self.padding = self.write.clone()
+        self.blocks = torch.arange((TOP_K + 128) // 64, device=device, dtype=torch.int32)[None]
+        self.counter = torch.zeros(1, device=device, dtype=torch.long)
+        self.graph = None
+        self.calls = 0
+        self.seen = set()
+
+    def _step(self):
+        r = self.runner
+        length = self.position.to(torch.int32) + 1
+        self.meta = []
+        for n in (length, length + length.clamp_max(128)):
+            schedules = []
+            for row in n.split(1):
+                tile, splits = r.flashmla.flash_mla.get_mla_decoding_metadata_dense_fp8(row, 64, 1)
+                schedules.append((row, tile, splits))
+            self.meta.append(schedules)
+        r.mla_calls = r.mla_windows = 0
+        r.write = self.write
+        r.read = self.rows
+        # The profile's max length is TOP_K, so every visible position is selected.
+        h = r.text(self.hidden, self.position, None, None, phase=r)
+        if (r.mla_calls, r.mla_windows) != (106, 28):
+            raise RuntimeError("incomplete online graph capture")
+        self.kv.commit(r.dp, self.write)
+        out = r.phase.collect(h)
+        self.counter.add_(1)
+        return out
+
+    def mlp(self, h, layer):
+        """One FP32 reduction order for every destination rank, as in wire_ep."""
+        r = self.runner
+        expert = r.expert
+        if "packed" not in layer:
+            return r.project(r.project(h, layer["gate_up"]), layer["down"], swiglu=True)
+        partial, shared = expert_partial(
+            expert, h, layer, r.project, self.local_live, self.transport, self.permutations
+        )
+        if shared is None:
+            return partial
+        received = torch.empty_like(partial)
+        dist.all_to_all_single(received, partial, group=expert.group)
+        out = torch.empty_like(shared)
+        _ordered_sum[(out.numel() // 256,)](received, shared, out, out.numel())
+        return out
+
+    def attention(self, q, packed, main, window, slot, cs):
+        mla = self.runner.flashmla
+        wk, wv = packed
+        query, scales = prepare_query(q, wk, cs)
+        kv = self.kv.read(main, window, self.rows, self.position, slot)
+        second = window is not None
+        def attend(i):
+            n, tile, splits = self.meta[int(second)][i]
+            q8, sq = query[i:i+1], scales[i:i+1]
+            k8 = kv[i].view(torch.float8_e4m3fn).view(-1, 64, 1, 576)
+            args = (q8, k8, self.blocks[:, :len(k8)], n, 512, tile, splits)
+            return mla.attend(args, sq, main.descale)
+
+        if self.streams:
+            root = torch.cuda.current_stream()
+            values = [None] * self.width
+            for stream in self.streams:
+                stream.wait_stream(root)
+            for lane, stream in enumerate([root, *self.streams]):
+                with torch.cuda.stream(stream):
+                    for i in range(lane, self.width, len(self.streams) + 1):
+                        values[i] = attend(i)
+            # Join all consumers of q/kv before reusing graph pool memory.
+            for stream in self.streams:
+                root.wait_stream(stream)
+        else:
+            values = [attend(i) for i in range(self.width)]
+        out = values[0] if self.width == 1 else torch.cat(values)
+        y = q.new_empty((self.width, 64, 256))
+        if self.width == 16:
+            for src, dst in zip(out.chunk(2), y.chunk(2)):
+                torch.bmm(src.transpose(0, 1), wv, out=dst.transpose(0, 1))
+        else:
+            torch.bmm(out.transpose(0, 1), wv, out=y.transpose(0, 1))
+        return y.flatten(1)
+
+    def stage(self, x, positions, table, write, rows):
+        size = len(rows)
+        begin = self.runner.phase.begin
+        local = [min(begin + i, size - 1) for i in range(self.width)]
+        index = positions.new_tensor(local, dtype=torch.long)
+        self.hidden.copy_(x.index_select(0, index))
+        self.position.copy_(positions.index_select(0, index))
+        self.local_live.fill_(max(0, min(self.width, size - begin)))
+        self.write.copy_(self.padding)
+        self.write[:size].copy_(write)
+        torch._assert_async(((write >= 0) & (write < self.capacity)).all(),
+                            "invalid online Decode write slot")
+        torch._assert_async(((self.position >= 0) & (self.position < TOP_K)).all(),
+                            "invalid online Decode position")
+        logical = torch.arange(TOP_K, device=x.device).clamp_max(self.position[:, None])
+        block = self.runner.block
+        owners = index.new_tensor([rows[i] for i in local])
+        physical = table[owners[:, None], logical // block].long() * block + logical % block
+        torch._assert_async(((physical >= 0) & (physical < self.capacity)).all(),
+                            "invalid online Decode block table")
+        torch._assert_async((physical[:, -1] == self.write.index_select(0, index)).all(),
+                            "online Decode slot and block table disagree")
+        self.rows.copy_(physical)
+
+    def __call__(self, x, positions, table, write, rows):
+        r = self.runner
+        size = len(rows)
+        self.stage(x, positions, table, write, rows)
+        if self.graph is None:
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                for _ in range(2):
+                    self._step()
+                self.counter.zero_()
+            torch.cuda.current_stream().wait_stream(stream)
+            torch.cuda.synchronize()
+            dist.barrier(group=r.dp)
+            torch.cuda.empty_cache()
+            self.graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self.graph, stream=stream):
+                self.output = self._step()
+        self.graph.replay()
+        self.calls += 1
+        if size not in self.seen or self.calls % 64 == 0:
+            self.seen.add(size)
+            actual = self.counter.item()
+            if actual != self.calls:
+                raise RuntimeError("online graph replay counter mismatch")
+            print(f"rank={r.rank} GLM54 online CUDAGraph replay={actual} live={size} "
+                  f"width={self.width} FlashMLA=106 swa=28", flush=True)
+        return self.output[:size]
+
+
+class PromptGraph:
+    """Capture a single recurring whole-prompt shape. Other lengths stay eager."""
+
+    def __init__(self, runner, x, local_pos):
+        r = self.runner = copy.copy(runner)
+        self.n = len(x)
+        self.x = torch.empty_like(x)
+        self.pos = torch.empty_like(local_pos)
+        r.write = torch.empty_like(runner.write)
+        r.read = torch.empty_like(runner.read)
+        r.window = r.read[r.window_start:r.end]
+        self.graph = None
+        self.calls = 0
+
+    def _step(self):
+        r = self.runner
+        h = r.text(r.phase.shard(self.x), self.pos, None, None, phase=r)
+        return r.phase.collect(h)
+
+    def __call__(self, runner, x, pos):
+        r = self.runner
+        self.x.copy_(x)
+        self.pos.copy_(pos)
+        r.write.copy_(runner.write)
+        r.read.copy_(runner.read)
+        if self.graph is None:
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                self._step()
+            torch.cuda.current_stream().wait_stream(stream)
+            torch.cuda.synchronize()
+            dist.barrier(group=r.cp)
+            torch.cuda.empty_cache()
+            self.graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self.graph, stream=stream):
+                self.output = self._step()
+        self.graph.replay()
+        self.calls += 1
+        if self.calls == 1 or self.calls % 32 == 0:
+            print(f"rank={r.rank} GLM54 prompt graph length={self.n} replay={self.calls}", flush=True)
+        return self.output

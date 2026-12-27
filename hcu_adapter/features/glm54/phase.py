@@ -30,7 +30,7 @@ class PhaseRunner:
             return out
         return ops.project(x, pair, swiglu=swiglu)
 
-    def __init__(self, text, pages, block, *, decode_profile=False):
+    def __init__(self, text, pages, block, *, decode_profile=False, online_graph=False):
         props = torch.cuda.get_device_properties(text.emb.device)
         if props.gcnArchName.split(":")[0] != "gfx938":
             raise ValueError("GLM54 phase operators require gfx938")
@@ -60,6 +60,16 @@ class PhaseRunner:
             if not self.flashmla:
                 print(f"rank={self.rank} GLM54 FP8 E4M3FN group=64 compressed=612 expanded={fp8.ROW} index=BF16", flush=True)
         for p in pages:
+            if online_graph:
+                # Only dense KV lives in this profile. Leave private slots for
+                # padding without changing the capacity advertised to vLLM.
+                n = len(p)
+                if n * 640 < (n + 128) * 576:
+                    raise ValueError("insufficient online KV reserve")
+                raw = p.flatten()[:(n + 128) * 576].view(-1, 576)
+                self.pages.append(self.flashmla.DensePage(raw, self.kv_scale))
+                self.capacity = n
+                continue
             if self.fp8:
                 page, index, hot = self.fp8.split(p)
                 if self.flashmla:
@@ -85,7 +95,8 @@ class PhaseRunner:
         if placement:
             from hcu_vllm_das.parallel.glm54_decode.moe import StaticEP
             self.expert = StaticEP(self.layers, placement, text.emb.device, text.ep, self.rank,
-                                   self.fast and os.getenv("GLM54_DECODE_LL", "1" if decode_profile else "0") == "1")
+                                   self.fast and not online_graph and
+                                   os.getenv("GLM54_DECODE_LL", "1" if decode_profile else "0") == "1")
         if self.fast:
             from hcu_vllm_das.parallel.glm54_decode import dense, direct, layout
             self.dense, self.direct, self.layout = dense, direct, layout
@@ -97,6 +108,14 @@ class PhaseRunner:
                     layer["absorbed_kb"] = self.flashmla.absorb(layer["kb"])
                 else:
                     layer["prepacked_kb"] = layout.pack(layer["kb"][0], 1)
+        self.graph_mla = None
+        self.online_graph = None
+        self.prompt_graph = None
+        self.prompt_lengths = set()
+        self.prompt_widths = set()
+        if online_graph:
+            from .online_graph import OnlineDecodeGraph
+            self.online_graph = OnlineDecodeGraph(self)
         self.previous = None
         self.logged = set()
         self.trace_dir = os.getenv("GLM54_TRACE_DIR")
@@ -117,6 +136,16 @@ class PhaseRunner:
 
     def attention(self, qr, kv, cs, pos, layer, slot, selected):
         latent = F.rms_norm(kv[:, :512], (512,), layer["knorm"], 1.e-5)
+        if self.graph_mla is not None:
+            self.graph_mla.kv.stage(slot, kv, latent, cs)
+            q = self.project(qr, layer["qb"]).view(-1, 64, 256)
+            second = 54 <= slot < 82
+            main = self.kv_page(slot - 28 if second else slot)
+            window = self.kv_page(slot) if second else None
+            y = self.graph_mla.attention(q, layer["absorbed_kb"], main, window, slot, cs)
+            self.mla_calls += 1
+            self.mla_windows += int(second)
+            return self.project(y, layer["out"])
         rot = rotary(kv[:, None, 512:], *cs).squeeze(1)
         local = torch.cat((latent, rot), -1)
         if self.fast_step:
@@ -227,7 +256,13 @@ class PhaseRunner:
         return out
 
     def mlp(self, h, layer):
+        if getattr(self, "graph_mla", None) is not None:
+            return self.graph_mla.mlp(h, layer)
         if getattr(self, "expert", None) is not None:
+            if (getattr(self, "online_graph", None) is not None and not self.fast_step
+                    and self.phase.size > 512 and "packed" in layer):
+                from .online_ops import prompt_mlp
+                return prompt_mlp(self.expert, h, layer, self.phase.size, self.project)
             return self.expert(h, layer, self.phase.size, self.project, self.fast_step)
         return ops.mlp(h, layer, self.text.ep, self.rank, self.phase.size)
 
@@ -239,6 +274,12 @@ class PhaseRunner:
             phase.width = 8
             phase.begin = 8*min(self.rank,len(rows)-1)
             phase.decode = True
+        if not decode and getattr(self, "online_graph", None) is not None:
+            # New CP widths can allocate hipBLASLt plans outside the PyTorch
+            # pool. Return unused warm-up blocks before the first such call.
+            if phase.width not in self.prompt_widths:
+                torch.cuda.empty_cache()
+                self.prompt_widths.add(phase.width)
         self.capture_draft = hasattr(self.text,"dflash")
         self.draft_taps = []
         self.write = write.long()
@@ -274,8 +315,20 @@ class PhaseRunner:
             print(f"rank={self.rank} GLM54 {kind}+EP8 rows={len(x)} width={phase.width} "
                   f"begin={phase.begin} context={total} hot_hit={self.hit} paged={self.paged}", flush=True)
 
+        if (not decode and getattr(self, "online_graph", None) is not None
+                and len(x) == total and 512 <= total <= TOP_K and not self.trace_dir):
+            if self.prompt_graph is None and total in self.prompt_lengths:
+                from .online_graph import PromptGraph
+                self.prompt_graph = PromptGraph(self, x, local_pos)
+            self.prompt_lengths.add(total)
+            if self.prompt_graph is not None and self.prompt_graph.n == total:
+                return self.prompt_graph(self, x, local_pos)
+
         def step():
-            out = self.text(phase.shard(x), local_pos, None, self.index_cache, phase=self)
+            # This profile never reads DSA keys. It admits at most TOP_K
+            # positions and cannot switch to long Decode within a request.
+            index_cache = None if getattr(self, "online_graph", None) is not None else self.index_cache
+            out = self.text(phase.shard(x), local_pos, None, index_cache, phase=self)
             if self.capture_draft:
                 self.text.dflash.store(self, self.draft_taps, positions)
                 self.draft_taps.clear()
@@ -330,8 +383,13 @@ class PhaseRunner:
             elif end > begin:
                 result[begin:end] = self.run(x[begin:end], positions[begin:end], table,
                                              mapping[begin:end], [row], False)
-        # One ordinary query per DP rank. Keep row identities from the
-        # scheduler even when CP rows or padding separate the requests.
+        # Keep scheduler row identities even when CP rows separate queries.
+        # A graph packs the full batch. Eager keeps one query per DP rank.
+        if decode and getattr(self, "online_graph", None) is not None:
+            idx = torch.tensor(indices, device=x.device)
+            out = self.online_graph(x[idx], positions[idx], table, mapping[idx], decode)
+            result.index_copy_(0, idx, out)
+            return result
         for offset in range(0, len(decode), 8):
             self.wave = offset // 8
             group = decode[offset:offset + 8]

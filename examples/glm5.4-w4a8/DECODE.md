@@ -39,7 +39,7 @@ Set the same MODEL in the preload shell. Run `bash preload.sh --static` only whe
 
 ## Online FlashMLA
 
-Run `bash serve_fp8.sh` in this example directory. The vLLM entry uses `--additional-config '{"glm54_decode":{"profile":"fp8_flashmla"}}'`. The profile loads the plugin's packaged library and enforces IPC-only weights, including when launched directly. No extra kernel build or library path is needed for online Decode.
+Run `bash serve_fp8.sh` in this example directory. The vLLM entry uses `--additional-config '{"glm54_decode":{"profile":"fp8_flashmla"}}'`. The profile loads the plugin's packaged library and enforces IPC-only weights, including when launched directly. This default profile requires no extra build.
 
 The equivalent single-node invocation below uses the native IPC directory.
 Check the preload health first. Keep the communication settings until verified
@@ -62,6 +62,48 @@ vllm serve "$MODEL" --served-model-name glm54 --host 127.0.0.1 --port 8054 \
 The profile enables native FP8 KV with unit scale, FlashMLA and DeepEP LL on eligible decode groups. The scheduler supports 16 live sequences in two DP8 waves, a 256-token step budget, 2,048 positions per sequence and 8 GiB of KV memory per device. Speculation is disabled in this profile.
 
 Run `python3 bench_decode.py` in a different terminal after 8054 is healthy. The client submits 32 requests at concurrency 16, each with 1,024 input IDs and 128 generated tokens. It verifies token counts and reports end-to-end output token/s. `--smoke` uses 16 requests and 8 output tokens. Check logs for eight successful IPC bindings and FlashMLA coverage of both waves with 106 attention calls and 28 sliding windows per rank. The benchmark uses seeded synthetic token IDs. Its score depends on the machine and input.
+
+### Online Decode with CUDAGraph
+
+For this profile, use an editable Adapter installation and run
+`bash build_online_ep.sh` once from this example directory after applying the
+patch. This builds the four gfx938 HIP IPC return kernels with DTK aicc.
+Keep this installation and the shared objects identical on all workers.
+Use `bash serve_fp8.sh --cudagraph`. In the direct command above, keep
+`--enforce-eager` for the outer vLLM runner and replace the corresponding
+options with the following values.
+
+```bash
+--max-num-seqs 128 --max-num-batched-tokens 2048 --no-enable-chunked-prefill \
+--kv-cache-memory-bytes 11274289152 \
+--additional-config '{"glm54_decode":{"profile":"fp8_flashmla","cudagraph":true}}'
+```
+
+The adapter captures the 106-slot Decode forward in a HIP Graph. It chooses
+the smallest of 8, 16, 32, 64, 96 and 128 slots that fits the scheduled rows.
+Each graph warms up on first use. Every replay refreshes positions, inputs,
+the active rows per rank and physical KV addresses. Check the eight workers
+for advancing `GLM54 online CUDAGraph replay=` counters. At full concurrency
+expect `live=128 width=16`. Leave DeepEP LL off for this profile.
+
+The graph keeps FP8 Q scales separate for each request and stages new KV
+locally until one AllGather at the end of the step. For widths 8, 12 and 16,
+four streams issue the independent MLA calls and rejoin before the output
+projection. For four or more rows per rank the graph uses a tiled BF16
+Q projection and HIP IPC for expert dispatch and returns. The 16-row bucket splits V
+projection and router scores into two eight-row blocks to preserve the
+small-batch results. Every rank receives the
+writes before the scheduler can migrate requests. The compact 640-byte
+allocation reserves private padding outside the scheduler's KV slots. This
+profile needs the 2,048-token context cap and the static 08 IPC layout. At
+10.5 GiB per card, total KV capacity can limit concurrency before the 128
+sequence cap for longer inputs. Check the startup message for actual capacity.
+
+The first repeated whole-prompt length from 512 to 2,048 gets its own CP8
+graph. Other prompt lengths use the normal CP8 path. Scheduling, embedding,
+logits and sampling stay in vLLM. The default launcher without
+`--cudagraph` retains its existing settings. Run `python3 test_online_graph.py`
+for CPU checks.
 
 ## Offline HIP Graph
 

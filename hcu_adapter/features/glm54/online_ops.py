@@ -275,7 +275,7 @@ def _top8(Scores, Bias, Ids, Permutations):
 
 
 def route_top8(scores, bias, permutations):
-    if scores.shape[1] != 256 or bias.numel() != 256 or not bias.is_contiguous():
+    if permutations is None or scores.shape[1] != 256 or bias.numel() != 256 or not bias.is_contiguous():
         return (scores + bias).topk(8, dim=-1).indices
     ids = scores.new_empty((len(scores), 8), dtype=torch.int32)
     _top8[(len(scores),)](scores, bias, ids, permutations, num_warps=1, enable_fp_fusion=False)

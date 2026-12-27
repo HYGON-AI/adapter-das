@@ -2,6 +2,7 @@
 """CPU checks for the online GLM-5.4 graph inside the vLLM image."""
 import os
 import unittest
+from itertools import pairwise
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -101,6 +102,76 @@ class TestOnlineGraph(unittest.TestCase):
         expected = x + 1
         expected[1:4] += 1
         self.assertTrue(torch.equal(out, expected))
+
+    def test_prompt_wave_boundaries(self):
+        from hcu_adapter.features.glm54.phase import prompt_count
+
+        starts = [0, 1, *[1 + 1024 * i for i in range(1, 11)], 10242, 11266]
+        self.assertEqual(prompt_count(starts, 1), 8)
+        self.assertEqual(prompt_count(starts, 9), 2)
+        self.assertEqual(prompt_count(starts, 11), 0)
+        self.assertEqual(prompt_count(starts, 12), 1)
+
+    def test_prompt_wave_mixed_rows(self):
+        runner = PhaseRunner.__new__(PhaseRunner)
+        runner.text = object()
+        runner.trace_dir = None
+        calls = []
+
+        def wave(x, positions, mapping):
+            self.assertEqual(len(x), 3 * 1024)
+            self.assertTrue(torch.equal(mapping, x + 10))
+            calls.append("wave")
+            return x + 3
+
+        def graph(x, positions, table, mapping, rows):
+            self.assertEqual(rows, [0, 4])
+            calls.append("decode")
+            return x + 1
+
+        runner.prompt_wave = wave
+        runner.online_graph = graph
+        runner.run = lambda x, pos, table, write, rows, decode: x + 2
+        starts = [0, 1, 1025, 2049, 3073, 3074, 4098]
+        x = torch.arange(starts[-1])
+        pos = torch.cat([torch.arange(b - a) for a, b in pairwise(starts)])
+        out = runner(x, pos, starts, None, x + 10)
+        expected = x + 2
+        expected[1:3073] += 1
+        expected[[0, 3073]] -= 1
+        self.assertEqual(calls, ["wave", "decode"])
+        self.assertTrue(torch.equal(out, expected))
+        calls.clear()
+        pos[1025] = 7
+        out = runner(x, pos, starts, None, x + 10)
+        self.assertEqual(calls, ["decode"])
+        self.assertTrue(torch.equal(out[1:3073], x[1:3073] + 2))
+
+    def test_wave_replaces_cp_graph(self):
+        runner = PhaseRunner.__new__(PhaseRunner)
+        runner.text = object()
+        runner.trace_dir = None
+        runner.online_graph = object()
+        runner.prompt_wave = None
+        runner.prompt_graph = object()
+        starts = [0, 1024, 2048, 3072]
+        pos = torch.arange(1024).repeat(3)
+        slots = torch.arange(3072)
+        x = slots[:, None]
+
+        def make_wave(r, inputs, positions):
+            self.assertIsNone(r.prompt_graph)
+            return lambda data, p, writes: data + 1
+
+        with (
+            patch("torch.cuda.synchronize") as sync,
+            patch("torch.cuda.empty_cache"),
+            patch("hcu_adapter.features.glm54.online_prompt.PromptWave", side_effect=make_wave) as wave,
+        ):
+            for _ in range(2):
+                self.assertTrue(torch.equal(runner(x, pos, starts, None, slots), x + 1))
+        sync.assert_called_once()
+        wave.assert_called_once()
 
     def test_update_and_reuse(self):
         for rank in range(8):

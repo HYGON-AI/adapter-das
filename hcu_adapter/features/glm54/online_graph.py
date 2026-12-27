@@ -55,6 +55,8 @@ class DecodeBucket:
     def __init__(self, runner, width, x, positions):
         # Do not let a subsequent CP step change captured state.
         r = self.runner = copy.copy(runner)
+        # A Decode bucket must not pin a superseded prompt graph pool.
+        r.prompt_graph = r.prompt_wave = None
         self.width = width
         # DTK uses one Q scale per call. Independent streams preserve the
         # request-local scales, the batch order and the exact MLA algorithm.

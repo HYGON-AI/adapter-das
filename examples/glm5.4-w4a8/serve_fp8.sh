@@ -8,9 +8,8 @@ if [[ $# == 0 ]]; then
     config='{"glm54_decode":{"profile":"fp8_flashmla"}}'
 elif [[ $# == 1 && $1 == --cudagraph ]]; then
     config='{"glm54_decode":{"profile":"fp8_flashmla","cudagraph":true}}'
-    # Admit whole prompts so their CP boundaries do not depend on the
-    # number of live single-token requests in this scheduling step.
-    batch_budget=2048
+    # One wave of eight 1024-token prompts plus room for active Decode.
+    batch_budget=8320
     seqs=128
 else
     echo "Usage: $0 [--cudagraph]" >&2
@@ -20,7 +19,7 @@ launch_dir=$PWD
 base=$(cd "$(dirname "$0")" && pwd)
 export GLM54_SEQS=$seqs GLM54_BATCH_TOKENS=$batch_budget GLM54_MAX_LEN=2048
 source "$base/runtime.sh"
-if [[ $batch_budget == 2048 ]]; then
+if [[ $seqs == 128 ]]; then
     COMMON=("${COMMON[@]/--enable-chunked-prefill/--no-enable-chunked-prefill}")
     COMMON=("${COMMON[@]/8589934592/11274289152}")
 fi

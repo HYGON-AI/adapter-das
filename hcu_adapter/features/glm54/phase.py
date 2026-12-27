@@ -17,6 +17,15 @@ def expand(latent, layer):
     return torch.stack((k, v), 1)
 
 
+def prompt_count(starts, row):
+    """Count adjacent requests eligible for one 8-rank whole-prompt replay."""
+    stop = min(len(starts) - 1, row + 8)
+    for i in range(row, stop):
+        if starts[i + 1] - starts[i] != 1024:
+            return i - row
+    return stop - row
+
+
 class PhaseRunner:
     def project(self, x, pair, *, swiglu=False):
         if getattr(self, "fast_step", False):
@@ -110,6 +119,7 @@ class PhaseRunner:
                     layer["prepacked_kb"] = layout.pack(layer["kb"][0], 1)
         self.graph_mla = None
         self.online_graph = None
+        self.prompt_wave = None
         self.prompt_graph = None
         self.prompt_lengths = set()
         self.prompt_widths = set()
@@ -316,7 +326,8 @@ class PhaseRunner:
                   f"begin={phase.begin} context={total} hot_hit={self.hit} paged={self.paged}", flush=True)
 
         if (not decode and getattr(self, "online_graph", None) is not None
-                and len(x) == total and 512 <= total <= TOP_K and not self.trace_dir):
+                and self.prompt_wave is None and len(x) == total and 512 <= total <= TOP_K
+                and not self.trace_dir):
             if self.prompt_graph is None and total in self.prompt_lengths:
                 from .online_graph import PromptGraph
                 self.prompt_graph = PromptGraph(self, x, local_pos)
@@ -376,8 +387,29 @@ class PhaseRunner:
             return result
         decode, indices = [], []
         result = torch.empty_like(x)
+        skip = 0
         for row, (begin, end) in enumerate(zip(starts, starts[1:])):
-            if end - begin == 1:
+            if row < skip:
+                continue
+            wave = 0
+            if (getattr(self, "online_graph", None) is not None and end - begin == 1024
+                    and not self.trace_dir):
+                wave = prompt_count(starts, row)
+            # Below three prompts, CP8 costs less than padding an entire wave.
+            if wave >= 3 and not positions[begin:starts[row + wave]:1024].any():
+                if self.prompt_wave is None:
+                    from .online_prompt import PromptWave
+                    # Only one prompt pool may coexist with the Decode buckets.
+                    # Drain any previous CP replay before releasing its storage.
+                    if self.prompt_graph is not None:
+                        torch.cuda.synchronize()
+                        self.prompt_graph = None
+                    torch.cuda.empty_cache()
+                    self.prompt_wave = PromptWave(self, x[begin:end], positions[begin:end])
+                sl = slice(begin, starts[row + wave])
+                result[sl] = self.prompt_wave(x[sl], positions[sl], mapping[sl])
+                skip = row + wave
+            elif end - begin == 1:
                 decode.append(row)
                 indices.append(begin)
             elif end > begin:

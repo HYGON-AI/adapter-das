@@ -74,7 +74,7 @@ Use `bash serve_fp8.sh --cudagraph`. In the direct command above, keep
 options with the following values.
 
 ```bash
---max-num-seqs 128 --max-num-batched-tokens 2048 --no-enable-chunked-prefill \
+--max-num-seqs 128 --max-num-batched-tokens 8320 --no-enable-chunked-prefill \
 --kv-cache-memory-bytes 11274289152 \
 --additional-config '{"glm54_decode":{"profile":"fp8_flashmla","cudagraph":true}}'
 ```
@@ -99,8 +99,18 @@ profile needs the 2,048-token context cap and the static 08 IPC layout. At
 10.5 GiB per card, total KV capacity can limit concurrency before the 128
 sequence cap for longer inputs. Check the startup message for actual capacity.
 
-The first repeated whole-prompt length from 512 to 2,048 gets its own CP8
-graph. Other prompt lengths use the normal CP8 path. Scheduling, embedding,
+The 8,320-token scheduler budget fits eight 1,024-token inputs plus active
+Decode rows. A separate HIP Graph handles groups of three to eight adjacent,
+complete 1,024-token prompts. Each rank attends to one request. Inactive ranks
+repeat the last input but skip all KV writes. The graph exchanges FP8 KV,
+packs Top-8 expert routes into aligned HIPC segments and preserves the
+original CP8 reduction order. Look for `GLM54 prompt wave live=` in the logs.
+The first use includes graph warm-up and capture.
+
+Other prompt sizes, partial inputs and smaller groups continue through CP8.
+Before the first prompt wave, CP8 can capture one recurring whole-prompt
+shape from 512 to 2,048. The first wave retires that graph to bound memory.
+Subsequent CP8 inputs run eagerly. Scheduling, embedding,
 logits and sampling stay in vLLM. The default launcher without
 `--cudagraph` retains its existing settings. Run `python3 test_online_graph.py`
 for CPU checks.

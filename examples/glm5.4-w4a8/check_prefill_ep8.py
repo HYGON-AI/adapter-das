@@ -11,11 +11,13 @@ from unittest.mock import patch
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-
-from hcu_adapter.features.glm54.pcp_forward import PCPForward
-from hcu_adapter.features.glm54.model import select_history
-from hcu_vllm_das.parallel import glm54_hipc as hipc, glm54_c4 as c4, glm54_lt as lt
+from hcu_vllm_das.parallel import glm54_c4 as c4
+from hcu_vllm_das.parallel import glm54_hipc as hipc
+from hcu_vllm_das.parallel import glm54_lt as lt
 from hcu_vllm_das.parallel.glm54_placement import load, physical
+
+from hcu_adapter.features.glm54.model import select_history
+from hcu_adapter.features.glm54.pcp_forward import PCPForward
 
 AG = getattr(dist, "all_gather_single", dist.all_gather_into_tensor)
 
@@ -112,7 +114,12 @@ def setup(m):
 
 
 def check_attention(sizes):
-    for m in sizes:
+    from hcu_vllm_das.parallel import glm54_c4_bmm as bmm
+
+    enabled = bmm.prepare_value_bmm(torch.device("cuda", dist.get_rank()))
+    assert enabled, "the EP8 check requires the gfx938 value kernel"
+
+    def check_size(m):
         s = setup(m)
         ctx = PCPForward.__new__(PCPForward)
         ctx.c4 = c4
@@ -120,7 +127,7 @@ def check_attention(sizes):
         ctx.suffix = s["plan"]
         ctx.text = SimpleNamespace(tp=dist.group.WORLD)
         ctx.fp8 = True
-        ctx.tiers = SimpleNamespace(layers={26: s["store"]})
+        ctx.tiers = SimpleNamespace(layers={26: s["store"]}, value_bmm=False)
         ctx.index_pages = {26: s["page"]}
         ctx.write = s["rows"]
         ctx.restore = s["restore"]
@@ -156,7 +163,13 @@ def check_attention(sizes):
 
         def check():
             ref, _ = pick(False)
-            base = attend(ref, None)
+            # Compare the two projections on exactly the same selected positions.
+            # Forward real launches and reject a silent fallback on the fast path.
+            native = bmm._value_bmm
+            with patch.object(bmm, "_value_bmm") as kernel:
+                kernel.__getitem__.side_effect = native.__getitem__
+                base = attend(ref, None)
+                kernel.__getitem__.assert_not_called()
             assert torch.isfinite(base).all()
             key = s["page"].clone()
             expected = s["store"].page.clone()
@@ -168,7 +181,11 @@ def check_attention(sizes):
                 torch.equal(i.sort(1).values, got[k].sort(1).values)
                 for k, i in ref.items()
             )
-            y = attend(ref, staged)
+            ctx.tiers.value_bmm = enabled
+            with patch.object(bmm, "_value_bmm") as kernel:
+                kernel.__getitem__.side_effect = native.__getitem__
+                y = attend(ref, staged)
+                kernel.__getitem__.assert_called_once()
             stats = ranks(
                 [
                     same,
@@ -177,7 +194,7 @@ def check_attention(sizes):
                     torch.equal(y, base),
                 ]
             )
-            log(m=m, checks=stats)
+            log(m=m, value_bmm=["torch", "triton"], checks=stats)
             assert stats == [[1] * 4] * 8
             actual = attend(*pick(True))
             err = (actual.float() - base.float()).norm() / base.float().norm()
@@ -193,14 +210,31 @@ def check_attention(sizes):
             assert all(e <= v + 0.001 for e, v in rel)
 
         check()
+
+    for m in sizes:
+        check_size(m)
     barrier()
 
 
 def check_ep(cases):
     rank = dist.get_rank()
     layout = load(os.environ["GLM54_STATIC_MAP"])
-    ep = hipc.NormalEP(dist.group.WORLD, layout, torch.device("cuda"), c4.dense, c4=True)
-    assert ep.c4_schedule and ep.rank == rank
+    import deep_ep
+
+    # DeepEP Config does not expose its constructor arguments in Python.
+    config = deep_ep.Config
+    configs = {}
+
+    def record_config(*args):
+        obj = config(*args)
+        configs[id(obj)] = args
+        return obj
+
+    with patch.object(deep_ep, "Config", record_config):
+        ep = hipc.NormalEP(
+            dist.group.WORLD, layout, torch.device("cuda"), c4.dense, c4=True
+        )
+    assert ep.c4_schedule and ep.tuned_08 and ep.rank == rank
     scratch, replies = c4.buffers(torch.device("cuda"))
     suffix = SimpleNamespace(scratch=scratch, replies=replies, mark=lambda _: None)
 
@@ -237,6 +271,35 @@ def check_ep(cases):
         l, r = (mask >> (a // 33)) & 1, (mask >> (b // 33)) & 1
         return torch.where(l == r, orig, torch.where(l.bool(), a, b))
 
+    def run_plan(tuned, m, h, pos):
+        sizes = (1024, 1024) if m == 2048 else (2048,) * (m // 2048)
+        if tuned and m == 6144:
+            sizes = (1536, 2560, 2048)
+        sms = 16 if m == 2048 or (tuned and m == 6144) else 12
+        combine_chunk = 2 if tuned and m == 2048 else 4
+        calls, returns = [], []
+        dispatch, combine = ep.buf.dispatch, ep.buf.combine
+
+        def send(pair, **kwargs):
+            calls.append((len(pair[0]), configs[id(kwargs["config"])]))
+            return dispatch(pair, **kwargs)
+
+        def receive(*args, **kwargs):
+            returns.append(configs[id(kwargs["config"])])
+            return combine(*args, **kwargs)
+
+        with (
+            patch.object(ep, "c4_schedule", tuned),
+            patch.object(ep, "tuned_08", tuned),
+            patch.object(ep.buf, "dispatch", send),
+            patch.object(ep.buf, "combine", receive),
+        ):
+            result = ep(h, layer, pos, m, aligned=True, suffix=suffix)
+        assert calls == [(n, (sms, 6, 256, 6, 128)) for n in sizes], calls
+        assert returns == [(sms, combine_chunk, 256, 6, 128)] * len(sizes), returns
+        log(m=m, layer=layer["layer_id"], tuned=tuned, dispatch=calls, combine=returns)
+        return result
+
     for m, i in cases:
         layer["layer_id"] = i
         pos = torch.cat(
@@ -256,11 +319,9 @@ def check_ep(cases):
             reference(ids, pos, i, ep.maps[i]),
             c4.select_route(ids, pos, ep.maps[i], i, rank),
         )
-        ep.c4_schedule = False
         with patch.object(hipc, "physical", reference):
-            ref = ep(h, layer, pos, m, aligned=True, suffix=suffix)
-        ep.c4_schedule = True
-        y = ep(h, layer, pos, m, aligned=True, suffix=suffix)
+            ref = run_plan(False, m, h, pos)
+        y = run_plan(True, m, h, pos)
         ok = ranks([torch.equal(ref, y), torch.isfinite(y).all().item()])
         log(m=m, layer=i, checks=ok)
         assert ok == [[1, 1]] * 8

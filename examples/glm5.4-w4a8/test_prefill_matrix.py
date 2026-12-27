@@ -1,7 +1,11 @@
 """CPU-only schedule and per-rank receipt tests."""
 import json
 import unittest
-from bench_prefill import check_dispatch, select_cases, MATRIX, SUFFIX
+from contextlib import redirect_stderr
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from bench_prefill import check_dispatch, record_prewarm, select_cases, MATRIX, SUFFIX
 
 class MatrixTest(unittest.TestCase):
     def test_all_cases(self):
@@ -18,6 +22,24 @@ class MatrixTest(unittest.TestCase):
                 check_dispatch(steps,hits,case["bs"])
                 with self.assertRaises(ValueError):
                     check_dispatch(steps,hits[:-1],case["bs"])
+
+    def test_cold_prefix_transition(self):
+        with TemporaryDirectory() as tmp, redirect_stderr(StringIO()) as log:
+            run = Path(tmp)
+            (run / "human").mkdir()
+            digest = run / "human" / "candidate.sha256"
+            digest.write_text("server1")
+            cases = [record_prewarm(run, "same_case", str(i), elapsed)
+                     for i, elapsed in enumerate((125, 124, 126, 125, 209, 208, 125))]
+            self.assertEqual([i for i, c in enumerate(cases) if c["slow"]], [4, 5])
+            self.assertEqual(log.getvalue().count("WARNING"), 2)
+            self.assertEqual(cases[5]["reference_s"], 125)
+            history = run / "prewarm_history.json"
+            self.assertEqual(json.loads(history.read_text())["samples"], cases)
+            digest.write_text("server2")
+            fresh = record_prewarm(run, "other", "new", 209)
+            self.assertIsNone(fresh["reference_s"])
+            self.assertEqual(json.loads(history.read_text())["samples"], [fresh])
 
     def test_subset(self):
         matrix = json.loads(MATRIX.read_text())

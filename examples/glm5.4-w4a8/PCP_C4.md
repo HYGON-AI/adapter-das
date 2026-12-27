@@ -14,7 +14,7 @@ For custom 256-slot maps, use the companion Plugin with bounded EP8 dispatch. Th
 
 Only full 16384-token suffixes at position 131072 with a shared physical prefix use the remapped attention path. Other requests use regular PCP attention.
 
-The matching 08 layout, local gfx938 EP8 group and HIP route symbol enable the optimized DeepEP schedule by default. The worker reports `GLM54_C4 EP policy ... reason=auto_08`. Complete suffixes use 16 SM and two 1024-row waves at 2048 rows, or 12 SM and 2048-row waves at 4096 and 6144 rows. The latter two use replica affinity and delay the shared MLP to overlap it with Combine. Indexed AllGather starts early and Radix Top-2048 is selected by default when its symbol is available.
+The matching 08 layout, local gfx938 EP8 group and HIP route symbol enable the optimized DeepEP schedule by default. The worker reports `GLM54_C4 EP policy ... reason=auto_08`. See the matrix section for the companion Plugin wave sizes. Indexed AllGather starts early and Radix Top-2048 is selected by default when its symbol is available.
 
 For a comparison, use `GLM54_C4_EP_SCHEDULE=0`, `GLM54_C4_EARLY_AG=0`, or `GLM54_C4_RADIX=0` as appropriate before starting a new worker. Use `GLM54_C4_TIMING=1` for device intervals. These overrides are optional.
 
@@ -66,11 +66,22 @@ Use the same 08 owner, placement and HIP library for the entire matrix. Set
 qualification. This mode requires C4 and enables the test-only prefix reset endpoint. The worker selects the DeepEP schedule
 from its validated layout and HIP library. For serving without the test endpoint,
 leave `GLM54_PREFILL_53` unset. Run `test_prefill_matrix.py`
-and `check_c4_layout.py` in the image first. Run `check_prefill_ep8.sh` on eight available gfx938 devices with the built `GLM54_C4_LIB` for the synthetic LT, restore, attention and DeepEP checks. The three supported suffix
+and `check_c4_layout.py` in the image first. Run `check_prefill_ep8.sh` on eight available gfx938 devices with the built `GLM54_C4_LIB` for the synthetic LT, restore, attention and DeepEP checks. Use the matching Plugin with the tuned 08 schedule and value BMM for this check.
+It compares the torch and Triton projections using the same sparse indices
+and checks the actual dispatch lengths and Combine configurations for both
+the original and tuned schedules. The three supported suffix
 steps are 16384, 32768 and 49152 uncached tokens. With PCP8 each rank gets
-2048, 4096 or 6144 rows. The latter two use 2048-row DeepEP waves, 12 SM,
-replica affinity and a delayed shared expert. The 2048-row step retains
-the 16-SM two-wave schedule.
+2048, 4096 or 6144 rows. With the tuned 08 Plugin, the 2048-row step
+uses two 1024-row waves on 16 SM. The 4096-row step uses two 2048-row
+waves on 12 SM. The 6144-row step uses 1536, 2560 and 2048 rows on 16 SM.
+The two larger steps use replica affinity and a delayed shared expert.
+
+With the matching Plugin, sparse attention consumes the selected positions
+in ascending logical order. This removes reduction-order variation from
+atomic appends while preserving LightOp's boundary tie selection. Rebuild
+the C4 library with build_kernels.sh for the gfx938 ordering kernel. If the
+symbol is unavailable the Plugin uses torch.sort on the device. Different
+batches or kernels can still produce different floating-point results.
 
 For the six-case subset use the following host-side variables in place of
 the single C4R4 selector above. Keep RUN, PLACEMENT, MODEL and FIXTURE set.
@@ -88,3 +99,11 @@ GLM54_CASE to run all 53 cases with the original warmups. Qualification
 checks a fresh High HumanEval 0–7 pass. The client matches each worker's
 ordered completion receipts to the scheduler decisions, including repeated
 steps at the same size, before recording a result.
+
+Each validated two-step prefix POST records elapsed_s in prewarm.json.
+It stays outside the suffix throughput window. prewarm_history.json in RUN
+tracks the same live candidate across clients. Starting with sample four,
+a duration at least 1.30 times the first three samples' median flags a
+possible slowdown. This heuristic keeps all results. Inspect device activity
+and step times before combining measurements. A slowdown present at startup
+requires a comparison with a separate healthy run.

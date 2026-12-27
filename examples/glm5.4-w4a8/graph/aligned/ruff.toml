@@ -1,0 +1,3 @@
+# These standalone entry points import sibling modules via their own script directory.
+src = ["."]
+line-length = 110

@@ -173,6 +173,20 @@ class TestOnlineGraph(unittest.TestCase):
         sync.assert_called_once()
         wave.assert_called_once()
 
+    def test_cp_projection_plans(self):
+        runner = PhaseRunner.__new__(PhaseRunner)
+        runner.online_graph = object()
+        weight = torch.empty(6144, 1)
+        with patch("hcu_adapter.features.glm54.phase.ops.project", side_effect=lambda x, *a, **kw: x) as fn:
+            for n, width in ((1, 16), (16, 16), (17, 128), (128, 128), (129, 256), (130, 256), (256, 256)):
+                x = torch.arange(n * 2).reshape(n, 2)
+                self.assertTrue(torch.equal(runner.project(x, (weight, None), swiglu=True), x))
+                self.assertEqual(fn.call_args.args[0].shape, (width, 2))
+                self.assertTrue(fn.call_args.kwargs["swiglu"])
+            runner.online_graph = None
+            runner.project(x[:3], (weight, None))
+            self.assertEqual(fn.call_args.args[0].shape, (3, 2))
+
     def test_update_and_reuse(self):
         for rank in range(8):
             runner = SimpleNamespace(rank=rank, block=4, dp=None, capacity=2048, pages=[],

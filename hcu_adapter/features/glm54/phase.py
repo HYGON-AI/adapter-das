@@ -37,6 +37,14 @@ class PhaseRunner:
                 self.verified.add((len(x), pair[0].shape))
                 print(f"rank={self.rank} GLM54 projection verified {tuple(pair[0].shape)}", flush=True)
             return out
+        if getattr(self, "online_graph", None) is not None and pair[0].size(0) == 6144:
+            # Each hipBLASLt plan retains device memory outside the graph
+            # pool. Bound the row counts across all CP request lengths.
+            rows = len(x)
+            width = 16 if rows <= 16 else 128 if rows <= 128 else 256
+            if rows < width:
+                padded = F.pad(x, (0, 0, 0, width - rows))
+                return ops.project(padded, pair, swiglu=swiglu)[:rows]
         return ops.project(x, pair, swiglu=swiglu)
 
     def __init__(self, text, pages, block, *, decode_profile=False, online_graph=False):

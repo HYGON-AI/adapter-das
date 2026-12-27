@@ -110,7 +110,9 @@ The first use includes graph warm-up and capture.
 Other prompt sizes, partial inputs and smaller groups continue through CP8.
 Before the first prompt wave, CP8 can capture one recurring whole-prompt
 shape from 512 to 2,048. The first wave retires that graph to bound memory.
-Subsequent CP8 inputs run eagerly. Scheduling, embedding,
+Subsequent CP8 inputs run eagerly. CP projections with 6,144 output columns
+pad to 16, 128 or 256 rows to bound the number of resident hipBLASLt plans.
+Padding is removed before returning to the layer. Scheduling, embedding,
 logits and sampling stay in vLLM. The default launcher without
 `--cudagraph` retains its existing settings. Run `python3 test_online_graph.py`
 for CPU checks.

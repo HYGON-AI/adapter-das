@@ -1,18 +1,15 @@
 {
-  "line": "main",
-  "kind": "development",
-  "targets": {
-    "sglang": {
-      "version": "1.0.1",
-      "upstream_ref": "v1.0.1",
-      "upstream_sha": "48602b700b00aab999a28a1925c8012bec4c604a"
-    },
-    "vllm": {
-      "version": "0.32.0"
-    }
-  },
-  "base_image": "10.16.1.152:5000/hcu/base_env/sglang:0.5.22-ubuntu22.04-dtk2610-py3.12-20261207-2218",
-  "environment": "main tracks latest sglang release tag (v1.0.1) and current vLLM baseline (v0.32.0)",
+  "line": "release/sglang_v1.0.1",
+  "kind": "release",
+  "host": "sglang",
+  "host_version": "1.0.1",
+  "upstream_ref": "v1.0.1",
+  "upstream_sha": "48602b700b00aab999a28a1925c8012bec4c604a",
+  "base_image": "10.16.1.152:5000/hcu/base_env/sglang:1.0.0.dev0-ubuntu22.04-dtk2610-py3.12-20261223-2203",
+  "environment": "daily 1.0.0.dev0 image packages replaced by adapter-das main@cc34fd1e + upstream sglang v1.0.1@48602b70 + sglang-plugin-das main@8bc5fdd6 (three trees), validated in container debug_lzg_v101_1225 on nmz20; only L0 was re-run on this release branch (2026-12-27). L1 GREEN and L1.5 58/58 were measured on the pre-merge acc02dc0, so they are not recorded as pass for this commit until 5b15d4db (replay/cache exact-tie tolerance) and the plugin merge 4c36186d are re-verified in the container",
+  "cut_from_main": "cc34fd1ede9ca90b5f71019af50105d0a0f17126",
+  "cut_at": "2026-12-27",
+  "plugin_line": "sglang-plugin-das:release/sglang_v1.0.1@8bc5fdd6cdd9023e1f261a5ee29b50410f8c7d74",
   "validation": {
     "L0": "pass",
     "L1": "not-run",
@@ -21,5 +18,5 @@
     "coverage": "not-run",
     "L2": "not-run"
   },
-  "validated_at": "2026-12-25"
+  "validated_at": "2026-12-27"
 }

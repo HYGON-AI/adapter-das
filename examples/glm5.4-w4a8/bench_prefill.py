@@ -4,6 +4,7 @@ import asyncio
 import fcntl
 import json
 import os
+from statistics import median
 from pathlib import Path
 import re
 import subprocess
@@ -48,6 +49,28 @@ def save(path,obj):
     t.replace(path)
 
 
+def record_prewarm(run, case_id, salt, elapsed):
+    """Compare only validated two-step cold prefixes on the same gated server."""
+    path = run / "prewarm_history.json"
+    candidate = sha(run / "human" / "candidate.sha256")
+    history = json.loads(path.read_text()) if path.exists() else {}
+    if history.get("candidate") != candidate:
+        history = dict(candidate=candidate, samples=[])
+    samples = history["samples"]
+    reference = median(x["elapsed_s"] for x in samples[:3]) if len(samples) >= 3 else None
+    ratio = elapsed / reference if reference else None
+    slow = ratio is not None and ratio >= 1.30
+    sample = dict(case=case_id, cache_salt=salt, elapsed_s=elapsed,
+                  reference_s=reference, ratio=ratio, slow=slow)
+    samples.append(sample)
+    save(path, history)
+    if slow:
+        print(f"WARNING {case_id} prefix prewarm took {elapsed:.2f}s "
+              f"({ratio:.2f}x the initial median). Check device activity before "
+              "comparing throughput. Keeping this result.", file=sys.stderr, flush=True)
+    return sample
+
+
 def gate(run):
     path = run/"human"
     report = json.loads((path/"passed.json").read_text())
@@ -82,18 +105,21 @@ async def case(session,run,folder,case,prefix,suffix):
                    ignore_eos=True,cache_salt=salt)
     log = run/"serve.log"
     start = log.stat().st_size
+    prewarm_start = time.perf_counter()
     async with session.post(URL+"/v1/completions",json=dict(request,prompt=prefix,stream=False)) as r:
         r.raise_for_status()
         usage = (await r.json())["usage"]
+    prewarm_s = time.perf_counter() - prewarm_start
     assert usage["prompt_tokens"]==PREFIX and usage["completion_tokens"]==1
     assert usage["prompt_tokens_details"]["cached_tokens"]==0
-    save(folder/"prewarm.json",dict(usage=usage,cache_salt=salt,timed=False))
     with log.open("rb") as f:
         f.seek(start)
         lines=f.read().decode(errors="replace")
     receipts=re.findall(r"GLM54_PCP_BUDGET (\d+) scheduled=(\d+)",lines)
     if receipts!=[("65536","65536")]*2:
         raise ValueError(f"unexpected prefix schedule {receipts}")
+    sample = record_prewarm(run, case["id"], salt, prewarm_s)
+    save(folder/"prewarm.json", dict(usage=usage, timed=False, **sample))
     start=log.stat().st_size
     batch=case["bs"]
     payloads = [json.dumps(dict(request,prompt=prefix+suffix[i],stream=True,

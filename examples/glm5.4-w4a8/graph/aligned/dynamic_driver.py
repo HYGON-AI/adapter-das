@@ -68,9 +68,10 @@ def features(bucket):
         "native_fp8_mla",
         "wire_ep",
         "fp32_exchange",
-        "greedy_reduce",
     }
+    # Reference replay must gather all vocabulary shards and use argmax.
     fast = reference | {
+        "greedy_reduce",
         "kv_packed",
         "kv_direct_match",
         "c4_index",
@@ -104,6 +105,30 @@ def packet_test(runner, torch):
         scores = data.view(torch.float32)[:, 1545:1553]
         assert torch.equal(actual[:live], ids[:live]) and torch.equal(scores[:live], weights[:live])
         assert (actual[live:] == -1).all() and (scores[live:] == 0).all()
+
+
+def write_tokens(path, tokens, device, group):
+    """Finish the same vote on every rank before validation or graph teardown."""
+    import torch
+    import torch.distributed as dist
+
+    ok = torch.ones(1, dtype=torch.int32, device=device)
+    error = None
+    try:
+        path.write_text(json.dumps(tokens.tolist()))
+    except Exception as exc:  # noqa: BLE001 - even serialization errors must join the vote
+        error = exc
+        ok.zero_()
+    dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
+    if not ok.item():
+        raise RuntimeError("token output failed on at least one rank") from error
+
+
+def capture_step(torch, stream, tick):
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        tick()
+    return graph
 
 
 def execute(r, batches, mode, torch, dist):
@@ -216,12 +241,13 @@ def execute(r, batches, mode, torch, dist):
                 ms=elapsed * 1000 / len(counts),
             )
             path = ROOT / f"m{bucket.width}" / f"{kind}.bs{counts[0]}.rank{r.rank}.json"
-            path.write_text(json.dumps(committed.view(len(counts), -1).tolist()))
+            write_tokens(path, committed.view(len(counts), -1), device, group)
         result["tests"].append(record)
         return data, keep
 
     gold = []
     reference, fast = features(bucket)
+    result["reference_features"] = sorted(reference)
     if r.rank == 0:
         print(f"DP8 M{bucket.width} start {batches} ipc={bucket.ipc} mode={mode}", flush=True)
     for label, flags in [("reference", reference), ("optimized", fast)]:
@@ -245,9 +271,7 @@ def execute(r, batches, mode, torch, dist):
             for _ in range(2):
                 tick()
             sync()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
-                tick()
+            graph = capture_step(torch, stream, tick)
             sync()
             try:
                 reset(initial)

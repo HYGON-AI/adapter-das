@@ -8,7 +8,7 @@ from pathlib import Path
 
 from bs64_bench import create_llm
 from buckets import HISTORY, STEPS, Bucket
-from dynamic_driver import capacity
+from dynamic_driver import capacity, write_tokens
 
 BATCH = 64
 # SHA-256 of the reference's 1024 x 64 little-endian int64 output IDs.
@@ -101,7 +101,8 @@ def replay(runner, torch, dist, stream):
         dist.all_reduce(elapsed, op=dist.ReduceOp.MAX, group=runner.text.tp)
         seconds = elapsed.item()
         data = generated.cpu()
-        Path(f"selected_full.tokens.rank{runner.rank}.json").write_text(json.dumps(data.tolist()))
+        path = Path(f"selected_full.tokens.rank{runner.rank}.json")
+        write_tokens(path, data, runner.device, runner.text.tp)
         return {
             "rank": runner.rank,
             "local_seconds": local,

@@ -66,7 +66,10 @@ Use the same 08 owner, placement and HIP library for the entire matrix. Set
 qualification. This mode requires C4 and enables the test-only prefix reset endpoint. The worker selects the DeepEP schedule
 from its validated layout and HIP library. For serving without the test endpoint,
 leave `GLM54_PREFILL_53` unset. Run `test_prefill_matrix.py`
-and `check_c4_layout.py` in the image first. Run `check_prefill_ep8.sh` on eight available gfx938 devices with the built `GLM54_C4_LIB` for the synthetic LT, restore, attention and DeepEP checks. The three supported suffix
+and `check_c4_layout.py` in the image first. Run `check_prefill_ep8.sh` on eight available gfx938 devices with the built `GLM54_C4_LIB` for the synthetic LT, restore, attention and DeepEP checks. Use the matching Plugin with the tuned 08 schedule and value BMM for this check.
+It compares the torch and Triton projections using the same sparse indices
+and checks the actual dispatch lengths and Combine configurations for both
+the original and tuned schedules. The three supported suffix
 steps are 16384, 32768 and 49152 uncached tokens. With PCP8 each rank gets
 2048, 4096 or 6144 rows. With the tuned 08 Plugin, the 2048-row step
 uses two 1024-row waves on 16 SM. The 4096-row step uses two 2048-row

@@ -29,7 +29,9 @@ class Geometry(unittest.TestCase):
             self.assertEqual(p.host_bytes(HISTORY), p.width * 78 * HISTORY * 576)
             self.assertEqual(sum(p.live_bytes(n, r, HISTORY) for r in range(8)), 78 * n * HISTORY * 576)
             self.assertGreater(p.gpu_bytes(HISTORY, STEPS), p.width * 21 * (HISTORY + STEPS) * 256)
-            _, chosen = features(p)
+            reference, chosen = features(p)
+            self.assertNotIn("greedy_reduce", reference)
+            self.assertIn("greedy_reduce", chosen)
             self.assertEqual(p.width <= 12, "ipc_merge" in chosen)
             self.assertEqual(p.width > 12, "fp32_exchange" in chosen)
             self.assertTrue(

@@ -16,6 +16,8 @@ python3 -B graph/aligned/dispatch.py ./check-results sweep check
 
 Replay requires physical devices 0–7 in preload order. An explicit HIP, ROCR or CUDA visibility list must match `0,1,2,3,4,5,6,7`. Hidden, partial and reordered lists fail before worker startup. All workers check NUMA affinity before registration and confirm restoration and diagnostic output before proceeding. Run `python3 -B graph/aligned/test_numa.py` in the Linux image to check both paths with CPU Gloo.
 
+Run `python3 -B test_replay_validation.py` in the image to inject incorrect greedy IDs and a one-rank output error on CPU. Both Gloo ranks must report the write failure and complete the next collective.
+
 Use a new output directory for each invocation. The launcher validates the entire list before creating it. The physical global batch must be a multiple of eight in [8, 128]. `sweep check` covers all 15 non-frozen sizes. **Explicitly requesting 64 always runs the fixed 1,024-step profile**, including in a mixed list. The fixed worker uses pinned projection plans and features and checks all eight output digests against the archived reference. It does not run a search.
 
 | Mode for other sizes | Independent zero history per request | Reference comparison |
@@ -27,6 +29,8 @@ Use a new output directory for each invocation. The launcher validates the entir
 ```bash
 python3 -B graph/aligned/dispatch.py ./full-results 8,16,32,64,96,128 full
 ```
+
+For dynamic batches the reference gathers all vocabulary shards and applies argmax. Only the optimized graph uses sharded greedy reduction. Each receipt lists `reference_features` and `features`. Ranks vote after saving tokens, outside the timed window. A failed write invalidates the run even if some rank files exist. The fixed BS64 path still checks its pinned digest.
 
 Large histories are expensive. Each request needs 78 independent 576-byte KV rows per history position in mapped host memory. At BS128 this is about 790 GiB. The launcher reserves another 160 GiB of available host memory and checks minimum free device memory across ranks. Long runs above BS96 use separate processes per width and FP32 RCCL returns. Smaller buckets use sparse HIP IPC returns in the optimized path. All workers keep FP32 routing weights and return accumulation and BF16 index keys. The benchmark uses greedy decoding without speculation.
 

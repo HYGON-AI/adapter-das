@@ -5,6 +5,8 @@ from functools import cache
 
 from vllm.model_executor.model_loader.weight_cache.ipc_loader import IpcModelLoader
 
+from .ifb_config import DRAFT_ARCH, FORMAT, check_spec
+
 
 def serving_mode(pc):
     """Resolve the topology before requesting any IPC weights."""
@@ -30,7 +32,7 @@ def producer_key(key, rank, *, pcp=False):
 
 
 class GlmIpcLoader(IpcModelLoader):
-    """Never fall back to reading the W4A8 checkpoint in a serving worker."""
+    """The main model is IPC-only. IFB explicitly loads just the prediction layer."""
     def __init__(self, load_config):
         super().__init__(load_config)
         if (load_config.model_loader_extra_config or {}).get("fallback", False) is not False:
@@ -44,6 +46,27 @@ class GlmIpcLoader(IpcModelLoader):
 
         self.pcp = serving_mode(vllm_config.parallel_config) == "pcp"
         group = get_pcp_group() if self.pcp else get_dp_group()
+        if self.load_config.load_format == FORMAT:
+            if self.pcp or group.world_size != 8:
+                raise ValueError("GLM54 IFB requires DP8 EP8")
+            spec = vllm_config.speculative_config
+            check_spec(spec)
+            if spec is not None and model_config is spec.draft_model_config:
+                from vllm.model_executor.model_loader.utils import initialize_model
+                if (model_config.hf_config.architectures != [DRAFT_ARCH]
+                        or model_config.model != spec.target_model_config.model):
+                    raise ValueError("GLM54 MTP must match the IPC checkpoint")
+                import torch
+                with torch.device(vllm_config.device_config.device):
+                    model = initialize_model(vllm_config=vllm_config, model_config=model_config,
+                                             prefix=prefix)
+                model.read_prediction_layer(vllm_config, model_config.model)
+                return model.eval()
+            from .ifb import bind
+            self.consumer_rank = group.rank_in_group
+            model = super().load_model(vllm_config, model_config, prefix)
+            bind(model)
+            return model
         if group.world_size != 8 or vllm_config.speculative_config is not None:
             raise ValueError("GLM54 requires eight IPC consumers without speculative decoding")
         self.consumer_rank = group.rank_in_group
@@ -62,3 +85,4 @@ def install():
     from vllm.model_executor.model_loader import register_model_loader
 
     register_model_loader("glm54_ipc")(GlmIpcLoader)
+    register_model_loader(FORMAT)(GlmIpcLoader)

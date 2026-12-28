@@ -185,9 +185,9 @@ class Reader:
             raise ValueError(key)
         return w, s.float()
 
-    def experts(self, base, layer_id):
+    def experts(self, base, layer_id, *, draft=False):
         layout = static_layout()
-        order = list(range(256)) if layout is None else layout[layer_id-3]
+        order = list(range(256)) if layout is None else layout[0 if draft else layer_id-3]
         local = len(order)//8
         tensors = []
         for projs, n, k in [(("gate_proj", "up_proj"), 2048, 6144), (("down_proj",), 6144, 2048)]:
@@ -211,7 +211,7 @@ class Reader:
             return prepack(packed)
         return packed
 
-    def layer(self, i):
+    def layer(self, i, *, draft=False):
         base = f"model.language_model.layers.{i}."
         attn = base + "self_attn."
         mlp = base + "mlp."
@@ -223,7 +223,7 @@ class Reader:
             qa=self.linear(attn + "q_a_proj"), qb=self.linear(attn + "q_b_proj", 0),
             ka=self.linear(attn + "kv_a_proj_with_mqa"), kb=self.linear(attn + "kv_b_proj", 0),
             out=self.linear(attn + "o_proj", 1))
-        if self.indexers[i] == "full":
+        if draft or self.indexers[i] == "full":
             ix = attn + "indexer."
             layer["index"] = dict(wq=self.linear(ix + "wq_b"), wk=self.linear(ix + "wk"),
                                   ln_w=self.get(ix + "k_norm.weight").float(),
@@ -232,7 +232,7 @@ class Reader:
         if i >= 3:
             layer["router"] = self.get(mlp + "gate.weight").float()
             layer["bias"] = self.get(mlp + "gate.e_score_correction_bias")
-            layer["packed"] = self.experts(mlp + "experts",i)
+            layer["packed"] = self.experts(mlp + "experts", i, draft=draft)
             mlp += "shared_experts."
         layer.update(gate=self.linear(mlp + "gate_proj", 0),
                      up=self.linear(mlp + "up_proj", 0), down=self.linear(mlp + "down_proj", 1))

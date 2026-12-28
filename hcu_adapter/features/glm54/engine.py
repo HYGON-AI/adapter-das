@@ -68,6 +68,25 @@ class GlmLoopForConditionalGeneration(nn.Module):
         cfg = vllm_config
         pc = cfg.parallel_config
         from .ipc_loader import serving_mode
+        from .ifb_config import FORMAT
+        self.ifb = cfg.load_config.load_format == FORMAT
+        if self.ifb:
+            from vllm.distributed import get_dp_group
+            from .ifb import IFBStack, make_slots
+            from .ifb_config import slot_plan
+            from .preload import use_default_08
+            use_default_08()
+            if (serving_mode(pc) != "dp" or cfg.model_config.dtype != torch.bfloat16
+                    or cfg.cache_config.cache_dtype not in ("auto", "bfloat16")):
+                raise ValueError("GLM54 IFB expects DP8 EP8 with BF16 backing for E4M3")
+            self.text = LoopText(cfg.model_config.model, get_dp_group().device_group,
+                                 get_ep_group().device_group, ipc_only=True)
+            plan = slot_plan(self.text.indexers)
+            # Cache daemon tensors are published under slots.<i>._{k,v}_scale.
+            self.slots = make_slots(cfg, plan)
+            self.model = IFBStack(vllm_config=cfg, plan=plan,
+                                  names=tuple(slot.layer_name for slot in self.slots))
+            return
         ipc = cfg.load_config.load_format == "glm54_ipc"
         mode = serving_mode(pc) if ipc else None
         self.native_dp = mode == "dp"
@@ -182,6 +201,8 @@ class GlmLoopForConditionalGeneration(nn.Module):
     def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None, **kwargs):
         bind_weights(self.text)
         x = self.embed_input_ids(input_ids) if inputs_embeds is None else inputs_embeds
+        if self.ifb:
+            return self.model(x, positions)
         ctx = get_forward_context()
         metadata = ctx.attn_metadata
         if self.native_dp:
@@ -281,6 +302,8 @@ class GlmLoopForConditionalGeneration(nn.Module):
         return torch.cat(outputs)
 
     def compute_logits(self, hidden_states):
+        if self.ifb:
+            return self.lm_head(hidden_states).float()
         if self.native_dp:
             return nn.functional.linear(hidden_states, self.dp_head).float()
         return self.text.logits(hidden_states)

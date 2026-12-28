@@ -27,7 +27,7 @@ python3 -m pip install --no-build-isolation --no-deps -e packaging/hcu-adapter
 - 每卡的 `GLM54 published` 与 `GLM54 IPC bound` 日志应具有相同的张量数、字节数和标识。只改 forward 或算子可以复用 preload。更改权重、并行布局、加载或打包规则时，先停止服务和 preload，更新 `hcu_adapter/features/glm54/preload.py` 的布局版本并重新预加载。禁止原地修改共享权重。
 - 可将上面各进程的标准输出和错误输出分别保存到日志，在工作区执行 `python3 check_preload.py preload.log serve1.log serve2.log` 核对同一批权重的两次映射。消费者设置 `--gpu-memory-utilization 0.80`，单卡 KV 预算固定为 8 GiB。脚本不自动清理其他进程。
 
-## 实现与适用范围
+## 基础 serve.sh 的实现与适用范围
 
 - `hcu_adapter/features/glm54/model.py` 从索引按 rank 读取权重。每卡负责 8 个注意力头、1/8 的共享和稠密 MLP 中间维度、1/8 的词表输出，默认使用 08 静态布局，每卡 33 个专家槽位。普通 IPC 消费者也通过静态专家映射处理已预打包的权重。该路径没有跨节点 all-to-all。
 - 注意力及共享、稠密 MLP 使用逐通道 INT8 权重和逐 token 动态 INT8 激活。路由专家沿用压缩张量的低位优先 INT4 打包格式及 BF16 通道缩放。路由打分在 FP32 执行。
@@ -37,6 +37,23 @@ python3 -m pip install --no-build-isolation --no-deps -e packaging/hcu-adapter
 - `probe.sh` 是脱离 HTTP 服务的八卡短文本检查，需单独运行。`test_adapter.py` 检查页布局、注意力、位置旋转、权重索引等。`verify_quant.py` 使用实际权重对照 CPU 算术。这两个 Python 测试均需将 `MODEL` 设为同一份权重目录。
 
 循环和索引逻辑对照 [vLLM 的 GLM Loop 实现](https://github.com/vllm-project/vllm/pull/77252) 与 [Transformers 参考实现](https://github.com/huggingface/transformers/pull/52355)，使用的提交分别为 `435c10a3342b406cb34aee128e2fd6b84c445cd4`、`253bd4a79290501c0b8872347e2ce5a15a237566`。当前适配不要求安装这两个 PR。
+
+## DP8EP8 混合服务（IFB）
+
+安装配套的 0.33 Plugin，保留第一个终端的 08 预加载。使用默认 IPC 目录时，在第二个终端执行以下命令。主模型从 IPC 获取，MTP 仅从同一检查点读取第 78 号预测层，复用主模型的词嵌入和输出头。
+
+```bash
+vllm serve "$MODEL" --served-model-name glm54 --host 127.0.0.1 \
+  -dp 8 --enable-expert-parallel --api-server-count 1 --load-format glm54_ifb \
+  --max-model-len 32K --max-num-seqs 8 --max-num-batched-tokens 256 \
+  --gpu-memory-utilization 0.8 --kv-cache-memory-bytes 4G \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+  --reasoning-parser glm47 --enable-auto-tool-choice --tool-call-parser glm47
+```
+
+每个 DP 调度器将新提示、在途生成和投机验证行一起送入主模型。106 个执行层各执行一次，层内根据请求选择注意力实现，随后共同执行 EP。混批使用分段图，统一解码使用整步图。第二轮循环的 28 层只保留 128 个位置的滑窗，第一轮的历史和索引仍可用。
+
+默认开启思考。单次请求可以传入 `"chat_template_kwargs":{"enable_thinking":false}`。在空闲服务上运行 `python3 check_ifb.py`，检查同卡插入请求、文本检索、思考字段、工具调用和 MTP 指标。自定义端口可传 `--base http://127.0.0.1:8054`。
 
 ## 可选的 CP8 预填充与 DP8 解码
 

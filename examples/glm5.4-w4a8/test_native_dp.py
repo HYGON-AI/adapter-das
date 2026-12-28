@@ -107,7 +107,7 @@ class NativeDPTest(unittest.TestCase):
         group = SimpleNamespace(world_size=8, rank_in_group=3)
         for cp, dp, want in ((8, 1, "pcp"), (1, 8, "dp"), (8, 8, None), (1, 1, None), (4, 2, None)):
             pc.prefill_context_parallel_size, pc.data_parallel_size = cp, dp
-            loader = GlmIpcLoader(SimpleNamespace(model_loader_extra_config=None))
+            loader = GlmIpcLoader(SimpleNamespace(model_loader_extra_config=None, load_format="glm54_ipc"))
             with (self.subTest(cp=cp, dp=dp), patch.dict(os.environ, {"GLM54_PCP": "1"}, clear=True),
                   patch.object(parallel_state, "get_pcp_group", return_value=group) as get_cp,
                   patch.object(parallel_state, "get_dp_group", return_value=group) as get_dp,

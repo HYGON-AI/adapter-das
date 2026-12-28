@@ -12,11 +12,17 @@ from .preload import bind_weights
 from .model import LoopText, HEADS, LIMIT, TOP_K
 
 
-def token_pages(buf, block_size, fp8=False):
+def token_pages(buf, block_size, fp8=False, compact=False):
     """LBNHC is exposed as [block, head, token, K+V]. Never copy KV writes."""
     # The IPC owner uses the default BF16 allocator. GLM owns the payload
     # format, as in the packed PCP path. Four storage heads give 4096 B/token,
     # exactly the space of eight FP8 storage heads. The model still has 64 heads.
+    if compact:
+        if not fp8 or buf.dtype != torch.bfloat16 or buf.ndim != 4 or buf.shape[1:] != (1, block_size, 320):
+            raise ValueError("invalid compact GLM graph pages")
+        if not buf.is_contiguous():
+            raise ValueError("expected contiguous single-head KV")
+        return buf.view(torch.uint8).view(-1, 640)
     heads = HEADS // 2 if fp8 else HEADS
     if (buf.dtype != torch.bfloat16 or buf.ndim != 4
             or buf.shape[1:] != (heads, block_size, 512)
@@ -28,11 +34,16 @@ def token_pages(buf, block_size, fp8=False):
 
 def decode_profile(config):
     options = (config.additional_config or {}).get("glm54_decode", {})
-    if not isinstance(options, dict) or options.keys() - {"profile"}:
-        raise ValueError("glm54_decode accepts only the profile option")
+    if not isinstance(options, dict) or options.keys() - {"profile", "cudagraph"}:
+        raise ValueError("glm54_decode accepts only profile and cudagraph")
     profile = options.get("profile")
     if profile not in (None, "fp8_flashmla"):
         raise ValueError("unsupported GLM54 decode profile")
+    graph = options.get("cudagraph", False)
+    if not isinstance(graph, bool) or (graph and profile is None):
+        raise ValueError("cudagraph requires a boolean and the fp8_flashmla profile")
+    if graph and os.getenv("GLM54_DECODE_LL", "0") != "0":
+        raise ValueError("online CUDAGraph requires RCCL, disable GLM54_DECODE_LL")
     if profile is None:
         return False
     if os.getenv("GLM54_PCP") == "1" or config.speculative_config is not None:
@@ -57,9 +68,10 @@ class GlmLoopForConditionalGeneration(nn.Module):
         cfg = vllm_config
         pc = cfg.parallel_config
         self.decode_profile = decode_profile(cfg)
+        self.online_graph = (cfg.additional_config or {}).get("glm54_decode", {}).get("cudagraph", False)
         if self.decode_profile and (cfg.model_config.max_model_len > 2048
-                                    or cfg.scheduler_config.max_num_seqs > 16):
-            raise ValueError("fp8_flashmla profile is validated for max length 2048 and up to 16 sequences")
+                                    or cfg.scheduler_config.max_num_seqs > (128 if self.online_graph else 16)):
+            raise ValueError("fp8_flashmla profile is validated for max length 2048 and up to 16 sequences (128 with graph)")
         self.pcp = os.getenv("GLM54_PCP") == "1"
         if self.decode_profile or (os.getenv("HCU_ADAPTER_GLM54_PHASE_PARALLEL") == "1"
                                    and os.getenv("GLM54_DECODE_FAST") == "1"):
@@ -68,6 +80,10 @@ class GlmLoopForConditionalGeneration(nn.Module):
         if self.decode_profile:
             from .preload import use_default_08
             use_default_08()
+        self.graph_libs = None
+        if self.online_graph:
+            from .runtime import graph_libraries
+            self.graph_libs = graph_libraries(cfg.scheduler_config.max_num_seqs)
         self.decode_fp8 = self.decode_profile or os.getenv("GLM54_DECODE_FP8") == "1"
         if self.decode_fp8 and (self.pcp or not (
                 self.decode_profile or (os.getenv("HCU_ADAPTER_GLM54_PHASE_PARALLEL") == "1"
@@ -120,6 +136,8 @@ class GlmLoopForConditionalGeneration(nn.Module):
         heads, width = ((1, 64) if tiered else (3, 128)) if self.pcp else (HEADS, 256)
         if self.decode_fp8:
             heads = HEADS // 2
+        if self.online_graph:
+            heads, width = 1, 160
         if tiered and os.getenv("GLM54_C4") == "1":
             from hcu_vllm_das.parallel import glm54_c4
 
@@ -188,8 +206,10 @@ class GlmLoopForConditionalGeneration(nn.Module):
         if self.phased:
             if self.runner is None:
                 from .phase import PhaseRunner
-                pages = [token_pages(s.kv_cache, self.block_size, self.decode_fp8) for s in self.slots]
-                self.runner = PhaseRunner(self.text, pages, self.block_size, decode_profile=self.decode_profile)
+                pages = [token_pages(s.kv_cache, self.block_size, self.decode_fp8, self.online_graph) for s in self.slots]
+                self.runner = PhaseRunner(self.text, pages, self.block_size,
+                                          decode_profile=self.decode_profile, online_graph=self.online_graph,
+                                          graph_libs=self.graph_libs)
             return self.runner(x, positions, starts, meta.block_table, ctx.slot_mapping[name])
         # Sequence-local masks, block tables and gate states must not mix.
         outputs = []

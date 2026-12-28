@@ -39,7 +39,7 @@ Set the same MODEL in the preload shell. Run `bash preload.sh --static` only whe
 
 ## Online FlashMLA
 
-Run `bash serve_fp8.sh` in this example directory. The vLLM entry uses `--additional-config '{"glm54_decode":{"profile":"fp8_flashmla"}}'`. The profile loads the plugin's packaged library and enforces IPC-only weights, including when launched directly. No extra kernel build or library path is needed for online Decode.
+Run `bash serve_fp8.sh` in this example directory. The vLLM entry uses `--additional-config '{"glm54_decode":{"profile":"fp8_flashmla"}}'`. The profile loads the plugin's packaged library and enforces IPC-only weights, including when launched directly. This default profile requires no extra build.
 
 The equivalent single-node invocation below uses the native IPC directory.
 Check the preload health first. Keep the communication settings until verified
@@ -62,6 +62,77 @@ vllm serve "$MODEL" --served-model-name glm54 --host 127.0.0.1 --port 8054 \
 The profile enables native FP8 KV with unit scale, FlashMLA and DeepEP LL on eligible decode groups. The scheduler supports 16 live sequences in two DP8 waves, a 256-token step budget, 2,048 positions per sequence and 8 GiB of KV memory per device. Speculation is disabled in this profile.
 
 Run `python3 bench_decode.py` in a different terminal after 8054 is healthy. The client submits 32 requests at concurrency 16, each with 1,024 input IDs and 128 generated tokens. It verifies token counts and reports end-to-end output token/s. `--smoke` uses 16 requests and 8 output tokens. Check logs for eight successful IPC bindings and FlashMLA coverage of both waves with 106 attention calls and 28 sliding windows per rank. The benchmark uses seeded synthetic token IDs. Its score depends on the machine and input.
+
+### Online Decode with CUDAGraph
+
+Install the gfx938 Plugin wheel with Decode ABI 1 and IPC ABI 1 first.
+The Plugin build includes all four HIP IPC libraries. No separate kernel
+build or editable Adapter checkout is needed. Both the launcher and direct
+serving validate the exact 08 map before loading weights. Other mappings,
+including 32-slot layouts, are rejected for Graph. Eager keeps its own
+layout and library checks.
+
+| Maximum sequences | Additional libraries checked at startup |
+|---|---|
+| 1–16 | None (RCCL only) |
+| 17–32 | ep4.so |
+| 33–64 | ep4.so, ep8.so |
+| 65–96 | ep4.so, ep8.so, ep12.so |
+| 97–128 | ep4.so, ep8.so, ep12.so, ep16.so |
+
+The optional `GLM54_DECODE_VERIFY=1` compares projections with the reference
+and checks FlashMLA outputs for finite values during each Decode bucket's
+warm-up. These checks run outside capture and replay. On vLLM 0.33 graph
+cleanup, workers reset captures and close peer mappings before freeing local
+buffers. All ranks must participate in normal worker shutdown.
+
+Use `bash serve_fp8.sh --cudagraph`. In the direct command above, keep
+`--enforce-eager` for the outer vLLM runner and replace the corresponding
+options with the following values.
+
+```bash
+--max-num-seqs 128 --max-num-batched-tokens 8320 --no-enable-chunked-prefill \
+--kv-cache-memory-bytes 11274289152 \
+--additional-config '{"glm54_decode":{"profile":"fp8_flashmla","cudagraph":true}}'
+```
+
+The adapter captures the 106-slot Decode forward in a HIP Graph. It chooses
+the smallest of 8, 16, 32, 64, 96 and 128 slots that fits the scheduled rows.
+Each graph warms up on first use. Every replay refreshes positions, inputs,
+the active rows per rank and physical KV addresses. Check the eight workers
+for advancing `GLM54 online CUDAGraph replay=` counters. At full concurrency
+expect `live=128 width=16`. Leave DeepEP LL off for this profile.
+
+The graph keeps FP8 Q scales separate for each request and stages new KV
+locally until one AllGather at the end of the step. For widths 8, 12 and 16,
+four streams issue the independent MLA calls and rejoin before the output
+projection. For four or more rows per rank the graph uses a tiled BF16
+Q projection and HIP IPC for expert dispatch and returns. The 16-row bucket splits V
+projection and router scores into two eight-row blocks to preserve the
+small-batch results. Every rank receives the
+writes before the scheduler can migrate requests. The compact 640-byte
+allocation reserves private padding outside the scheduler's KV slots. This
+profile needs the 2,048-token context cap and the static 08 IPC layout. At
+10.5 GiB per card, total KV capacity can limit concurrency before the 128
+sequence cap for longer inputs. Check the startup message for actual capacity.
+
+The 8,320-token scheduler budget fits eight 1,024-token inputs plus active
+Decode rows. A separate HIP Graph handles groups of three to eight adjacent,
+complete 1,024-token prompts. Each rank attends to one request. Inactive ranks
+repeat the last input but skip all KV writes. The graph exchanges FP8 KV,
+packs Top-8 expert routes into aligned HIPC segments and preserves the
+original CP8 reduction order. Look for `GLM54 prompt wave live=` in the logs.
+The first use includes graph warm-up and capture.
+
+Other prompt sizes, partial inputs and smaller groups continue through CP8.
+Before the first prompt wave, CP8 can capture one recurring whole-prompt
+shape from 512 to 2,048. The first wave retires that graph to bound memory.
+Subsequent CP8 inputs run eagerly. CP projections with 6,144 output columns
+pad to 16, 128 or 256 rows to bound the number of resident hipBLASLt plans.
+Padding is removed before returning to the layer. Scheduling, embedding,
+logits and sampling stay in vLLM. The default launcher without
+`--cudagraph` retains its existing settings. Run `python3 test_online_graph.py`
+for CPU checks.
 
 ## Offline HIP Graph
 

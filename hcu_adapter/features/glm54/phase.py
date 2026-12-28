@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CP8 prefill and DP8 decode on the eight existing IPC workers."""
 import os
+from contextlib import contextmanager
 from pathlib import Path
 
 import torch
@@ -17,20 +18,44 @@ def expand(latent, layer):
     return torch.stack((k, v), 1)
 
 
+def prompt_count(starts, row):
+    """Count adjacent requests eligible for one 8-rank whole-prompt replay."""
+    stop = min(len(starts) - 1, row + 8)
+    for i in range(row, stop):
+        if starts[i + 1] - starts[i] != 1024:
+            return i - row
+    return stop - row
+
+
+class GraphVerificationError(RuntimeError):
+    """Every DP rank observed the same failed warm-up vote."""
+
+
 class PhaseRunner:
     def project(self, x, pair, *, swiglu=False):
         if getattr(self, "fast_step", False):
-            out = self.dense.project(x, pair, swiglu=swiglu)
-            if self.verify and (len(x), pair[0].shape) not in self.verified:
+            project = self.graph_mla.projection if self.graph_mla is not None else self.dense.project
+            if not self.verify or (len(x), pair[0].shape) in self.verified:
+                return project(x, pair, swiglu=swiglu)
+            with self.verification("decode projection"):
+                out = project(x, pair, swiglu=swiglu)
                 ref = ops.project(x, pair, swiglu=swiglu)
                 if not torch.equal(out, ref):
                     raise RuntimeError(f"decode projection mismatch {pair[0].shape}")
-                self.verified.add((len(x), pair[0].shape))
-                print(f"rank={self.rank} GLM54 projection verified {tuple(pair[0].shape)}", flush=True)
+            self.verified.add((len(x), pair[0].shape))
+            print(f"rank={self.rank} GLM54 projection verified {tuple(pair[0].shape)}", flush=True)
             return out
+        if getattr(self, "online_graph", None) is not None and pair[0].size(0) == 6144:
+            # Each hipBLASLt plan retains device memory outside the graph
+            # pool. Bound the row counts across all CP request lengths.
+            rows = len(x)
+            width = 16 if rows <= 16 else 128 if rows <= 128 else 256
+            if rows < width:
+                padded = F.pad(x, (0, 0, 0, width - rows))
+                return ops.project(padded, pair, swiglu=swiglu)[:rows]
         return ops.project(x, pair, swiglu=swiglu)
 
-    def __init__(self, text, pages, block, *, decode_profile=False):
+    def __init__(self, text, pages, block, *, decode_profile=False, online_graph=False, graph_libs=None):
         props = torch.cuda.get_device_properties(text.emb.device)
         if props.gcnArchName.split(":")[0] != "gfx938":
             raise ValueError("GLM54 phase operators require gfx938")
@@ -60,6 +85,16 @@ class PhaseRunner:
             if not self.flashmla:
                 print(f"rank={self.rank} GLM54 FP8 E4M3FN group=64 compressed=612 expanded={fp8.ROW} index=BF16", flush=True)
         for p in pages:
+            if online_graph:
+                # Only dense KV lives in this profile. Leave private slots for
+                # padding without changing the capacity advertised to vLLM.
+                n = len(p)
+                if n * 640 < (n + 128) * 576:
+                    raise ValueError("insufficient online KV reserve")
+                raw = p.flatten()[:(n + 128) * 576].view(-1, 576)
+                self.pages.append(self.flashmla.DensePage(raw, self.kv_scale))
+                self.capacity = n
+                continue
             if self.fp8:
                 page, index, hot = self.fp8.split(p)
                 if self.flashmla:
@@ -85,7 +120,8 @@ class PhaseRunner:
         if placement:
             from hcu_vllm_das.parallel.glm54_decode.moe import StaticEP
             self.expert = StaticEP(self.layers, placement, text.emb.device, text.ep, self.rank,
-                                   self.fast and os.getenv("GLM54_DECODE_LL", "1" if decode_profile else "0") == "1")
+                                   self.fast and not online_graph and
+                                   os.getenv("GLM54_DECODE_LL", "1" if decode_profile else "0") == "1")
         if self.fast:
             from hcu_vllm_das.parallel.glm54_decode import dense, direct, layout
             self.dense, self.direct, self.layout = dense, direct, layout
@@ -97,6 +133,16 @@ class PhaseRunner:
                     layer["absorbed_kb"] = self.flashmla.absorb(layer["kb"])
                 else:
                     layer["prepacked_kb"] = layout.pack(layer["kb"][0], 1)
+        self.graph_mla = None
+        self.online_graph = None
+        self.prompt_wave = None
+        self.prompt_graph = None
+        self.prompt_lengths = set()
+        self.prompt_widths = set()
+        if online_graph:
+            from .online_graph import OnlineDecodeGraph
+            self.graph_libs = graph_libs
+            self.online_graph = OnlineDecodeGraph(self)
         self.previous = None
         self.logged = set()
         self.trace_dir = os.getenv("GLM54_TRACE_DIR")
@@ -112,11 +158,74 @@ class PhaseRunner:
             return page.index_select(0, self.read[:self.end])
         return None
 
+    def release_prompt(self, name):
+        capture = getattr(self, name, None)
+        if capture is None:
+            return
+        if capture.graph is not None:
+            torch.cuda.synchronize()
+            capture.graph.reset()
+            capture.graph = None
+        # PromptWave's copied runner holds bound attention and MLP methods.
+        capture.runner = None
+        setattr(self, name, None)
+
     def kv_page(self, slot):
         return self.pages[slot] if self.fp8 else self.pages[slot][:, :576]
 
+    @contextmanager
+    def verification(self, label):
+        if self.graph_mla is None:
+            yield
+            return
+
+        # Allocate before running local kernels. MIN selects the first failed
+        # DP rank. A failed vote itself must never authorize EP barriers.
+        size = dist.get_world_size(self.dp)
+        status = torch.full((1,), size, device=self.text.emb.device, dtype=torch.int32)
+        error = None
+        try:
+            yield
+        except Exception as exc:  # noqa: BLE001 - all local checks must join the vote
+            error = exc
+            status.fill_(dist.get_rank(self.dp))
+        dist.all_reduce(status, op=dist.ReduceOp.MIN, group=self.dp)
+        failed = status.item()
+        if failed != size:
+            detail = f": {error}" if error is not None else ""
+            raise GraphVerificationError(f"{label} failed on DP rank {failed}{detail}") from error
+
+    def check_mla(self, y, second):
+        if not torch.isfinite(y).all().item():
+            raise RuntimeError("nonfinite FlashMLA output")
+        bucket = self.graph_mla
+        if bucket is None:
+            fields = f"context_length={len(self.read)}"
+        else:
+            live = int(bucket.local_live.item())
+            lengths = (bucket.position[:live] + 1).tolist()
+            fields = f"width={bucket.width} live_rows={live} context_lengths={lengths}"
+        print(f"rank={self.rank} GLM54 FlashMLA output finite {second=} {fields}", flush=True)
+
     def attention(self, qr, kv, cs, pos, layer, slot, selected):
         latent = F.rms_norm(kv[:, :512], (512,), layer["knorm"], 1.e-5)
+        if self.graph_mla is not None:
+            self.graph_mla.kv.stage(slot, kv, latent, cs)
+            q = self.project(qr, layer["qb"]).view(-1, 64, 256)
+            second = 54 <= slot < 82
+            main = self.kv_page(slot - 28 if second else slot)
+            window = self.kv_page(slot) if second else None
+            args = (q, layer["absorbed_kb"], main, window, slot, cs)
+            if self.verify and ("mla", second) not in self.verified:
+                with self.verification("FlashMLA"):
+                    y = self.graph_mla.attention(*args)
+                    self.check_mla(y, second)
+                self.verified.add(("mla", second))
+            else:
+                y = self.graph_mla.attention(*args)
+            self.mla_calls += 1
+            self.mla_windows += int(second)
+            return self.project(y, layer["out"])
         rot = rotary(kv[:, None, 512:], *cs).squeeze(1)
         local = torch.cat((latent, rot), -1)
         if self.fast_step:
@@ -147,10 +256,8 @@ class PhaseRunner:
                 self.mla_calls += 1
                 self.mla_windows += int(second)
                 if self.verify and ("mla", second) not in self.verified:
-                    if not torch.isfinite(y).all():
-                        raise RuntimeError("nonfinite FlashMLA output")
+                    self.check_mla(y, second)
                     self.verified.add(("mla", second))
-                    print(f"rank={self.rank} GLM54 FlashMLA output finite {second=} n={len(self.read)}", flush=True)
             else:
                 y = self.paged_attention(q, page, layer, slot)
             return self.project(y, layer["out"])
@@ -227,7 +334,13 @@ class PhaseRunner:
         return out
 
     def mlp(self, h, layer):
+        if getattr(self, "graph_mla", None) is not None:
+            return self.graph_mla.mlp(h, layer)
         if getattr(self, "expert", None) is not None:
+            if (getattr(self, "online_graph", None) is not None and not self.fast_step
+                    and self.phase.size > 512 and "packed" in layer):
+                from .online_ops import prompt_mlp
+                return prompt_mlp(self.expert, h, layer, self.phase.size, self.project)
             return self.expert(h, layer, self.phase.size, self.project, self.fast_step)
         return ops.mlp(h, layer, self.text.ep, self.rank, self.phase.size)
 
@@ -239,6 +352,12 @@ class PhaseRunner:
             phase.width = 8
             phase.begin = 8*min(self.rank,len(rows)-1)
             phase.decode = True
+        if not decode and getattr(self, "online_graph", None) is not None:
+            # New CP widths can allocate hipBLASLt plans outside the PyTorch
+            # pool. Return unused warm-up blocks before the first such call.
+            if phase.width not in self.prompt_widths:
+                torch.cuda.empty_cache()
+                self.prompt_widths.add(phase.width)
         self.capture_draft = hasattr(self.text,"dflash")
         self.draft_taps = []
         self.write = write.long()
@@ -274,8 +393,21 @@ class PhaseRunner:
             print(f"rank={self.rank} GLM54 {kind}+EP8 rows={len(x)} width={phase.width} "
                   f"begin={phase.begin} context={total} hot_hit={self.hit} paged={self.paged}", flush=True)
 
+        if (not decode and getattr(self, "online_graph", None) is not None
+                and self.prompt_wave is None and len(x) == total and 512 <= total <= TOP_K
+                and not self.trace_dir):
+            if self.prompt_graph is None and total in self.prompt_lengths:
+                from .online_graph import PromptGraph
+                self.prompt_graph = PromptGraph(self, x, local_pos)
+            self.prompt_lengths.add(total)
+            if self.prompt_graph is not None and self.prompt_graph.n == total:
+                return self.prompt_graph(self, x, local_pos)
+
         def step():
-            out = self.text(phase.shard(x), local_pos, None, self.index_cache, phase=self)
+            # This profile never reads DSA keys. It admits at most TOP_K
+            # positions and cannot switch to long Decode within a request.
+            index_cache = None if getattr(self, "online_graph", None) is not None else self.index_cache
+            out = self.text(phase.shard(x), local_pos, None, index_cache, phase=self)
             if self.capture_draft:
                 self.text.dflash.store(self, self.draft_taps, positions)
                 self.draft_taps.clear()
@@ -323,15 +455,39 @@ class PhaseRunner:
             return result
         decode, indices = [], []
         result = torch.empty_like(x)
+        skip = 0
         for row, (begin, end) in enumerate(zip(starts, starts[1:])):
-            if end - begin == 1:
+            if row < skip:
+                continue
+            wave = 0
+            if (getattr(self, "online_graph", None) is not None and end - begin == 1024
+                    and not self.trace_dir):
+                wave = prompt_count(starts, row)
+            # Below three prompts, CP8 costs less than padding an entire wave.
+            if wave >= 3 and not positions[begin:starts[row + wave]:1024].any():
+                if self.prompt_wave is None:
+                    from .online_prompt import PromptWave
+                    # Only one prompt pool may coexist with the Decode buckets.
+                    # Drain any previous CP replay before releasing its storage.
+                    self.release_prompt("prompt_graph")
+                    torch.cuda.empty_cache()
+                    self.prompt_wave = PromptWave(self, x[begin:end], positions[begin:end])
+                sl = slice(begin, starts[row + wave])
+                result[sl] = self.prompt_wave(x[sl], positions[sl], mapping[sl])
+                skip = row + wave
+            elif end - begin == 1:
                 decode.append(row)
                 indices.append(begin)
             elif end > begin:
                 result[begin:end] = self.run(x[begin:end], positions[begin:end], table,
                                              mapping[begin:end], [row], False)
-        # One ordinary query per DP rank. Keep row identities from the
-        # scheduler even when CP rows or padding separate the requests.
+        # Keep scheduler row identities even when CP rows separate queries.
+        # A graph packs the full batch. Eager keeps one query per DP rank.
+        if decode and getattr(self, "online_graph", None) is not None:
+            idx = torch.tensor(indices, device=x.device)
+            out = self.online_graph(x[idx], positions[idx], table, mapping[idx], decode)
+            result.index_copy_(0, idx, out)
+            return result
         for offset in range(0, len(decode), 8):
             self.wave = offset // 8
             group = decode[offset:offset + 8]

@@ -1029,7 +1029,7 @@ jobs:
       pip-trusted-host: ${{ inputs.pip_trusted_host || vars.PIP_TRUSTED_HOST }}
 
   vllm-parallel:
-    name: vLLM TP2 and EP2
+    name: vLLM TP2, EP2 and synchronous PP3
     if: inputs.hosts != 'sglang' && needs.vllm-build.outputs.layout == 'dual'
     needs: [image, vllm-build]
     uses: ./.github/workflows/vllm-validation.yml

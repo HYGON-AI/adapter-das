@@ -16,6 +16,8 @@ from tools.vllm_numerics_worker import (
     SWITCH,
     _check_quantization,
     _probe_input,
+    effective_config,
+    engine_options,
     extract,
 )
 from tools.vllm_readiness import check_replay
@@ -113,6 +115,74 @@ def test_three_modes_are_isolated(monkeypatch):
             assert env[SWITCH] == mode and env["HCU_LIGHTOP_PER_TOKEN_FP8"] == "1"
 
 
+def test_diagnostic_options_are_opt_in_and_restricted():
+    base = ["--device", "5", "--out", "result"]
+    assert engine_options(suite.parse_args(base).requested) == {}
+    assert (suite.parse_args(base).model_root / suite.MODEL).as_posix() == (
+        "/public/opendas/DL_DATA/llm-models/qwen2.5/Qwen2.5-0.5B-Instruct"
+    )
+    custom = suite.parse_args(base + ["--model-root", "/model"])
+    assert (custom.model_root / suite.MODEL).as_posix() == "/model/qwen2.5/Qwen2.5-0.5B-Instruct"
+    for backend, dtype in (("FLASH_ATTN", None), (None, "model"), ("TRITON_ATTN", "float32")):
+        args, expected = base.copy(), {}
+        if backend:
+            args += ["--attention-backend", backend]
+            expected["attention_config"] = {"backend": backend}
+        if dtype:
+            expected["hf_overrides"] = {"head_dtype": dtype}
+            args += ["--hf-overrides", json.dumps(expected["hf_overrides"])]
+        assert engine_options(suite.parse_args(args).requested) == expected
+    with pytest.raises(SystemExit):
+        suite.parse_args(base + ["--attention-backend", "FLASHMLA"])
+    for text in ("{", "null", "[]", "{}", '{"head_dtype":"float16"}', '{"head_dtype":"model","x":1}'):
+        with pytest.raises(SystemExit):
+            suite.parse_args(base + ["--hf-overrides", text])
+
+
+def test_diagnostic_settings_are_observed_and_equal_in_all_engines():
+    def layer(name):
+        return SimpleNamespace(get_attn_backend=lambda: SimpleNamespace(get_name=lambda: name))
+
+    layers = {"first": layer("FLASH_ATTN"), "last": layer("FLASH_ATTN"), "other": object()}
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(dtype="torch.bfloat16", head_dtype="torch.float32"),
+        attention_config=SimpleNamespace(backend=None),
+        compilation_config=SimpleNamespace(static_forward_context=layers),
+    )
+    requested = {"attention_backend": "FLASH_ATTN", "hf_overrides": {"head_dtype": "float32"}}
+    with pytest.raises(ValueError, match="measured logits"):
+        effective_config(config, ["bfloat16"])
+    runs = {
+        m: {"requested": dict(requested), "effective": effective_config(config, ["float32"])}
+        for m in MODES
+    }
+    assert suite.checked_config(runs, requested) == {
+        "attention_backend": "FLASH_ATTN", "dtype": "bfloat16", "head_dtype": "float32",
+    }
+    runs["default"]["effective"]["head_dtype"] = "bfloat16"
+    with pytest.raises(ValueError, match="inconsistent"):
+        suite.checked_config(runs, requested)
+    for run in runs.values():
+        run["effective"]["head_dtype"] = "bfloat16"
+    with pytest.raises(ValueError, match="head_dtype"):
+        suite.checked_config(runs, requested)
+    requested["hf_overrides"] = {"head_dtype": "model"}
+    for run in runs.values():
+        run["requested"] = dict(requested)
+    assert suite.checked_config(runs, requested)["head_dtype"] == "bfloat16"
+    for run in runs.values():
+        run["effective"]["attention_backend"] = "TRITON_ATTN"
+    with pytest.raises(ValueError, match="attention backend"):
+        suite.checked_config(runs, requested)
+    for run in runs.values():
+        run["effective"]["dtype"] = "float32"
+    with pytest.raises(ValueError, match="BF16"):
+        suite.checked_config(runs, requested)
+    layers["last"] = layer("TRITON_ATTN")
+    with pytest.raises(ValueError, match="single active"):
+        effective_config(config, ["float32"])
+
+
 def test_accuracy_and_provider_can_fail_independently():
     cases, runs, ref = evidence()
     items, metrics, _ = suite.evaluate(cases, runs, lambda p, t: ref)
@@ -121,7 +191,11 @@ def test_accuracy_and_provider_can_fail_independently():
     # Shift the sampled token's logprob but keep the same greedy answer.
     runs["1"]["rows"][2]["top20"][1][0] = (-0.8, 31)
     runs["default"]["quant_probe"]["lightop_hits"] = 0
-    items, _, detail = suite.evaluate(cases, runs, lambda p, t: ref)
+    items, metrics, detail = suite.evaluate(cases, runs, lambda p, t: ref)
+    assert metrics["1"]["worst_tv"] == {"label": "context-512", "step": 2}
+    assert metrics["0"]["worst_tv"] == {"label": "short-en", "step": 1}
+    old = accuracy.compare_top20(ref, runs["1"]["rows"][2]["top20"], include_tv=True)
+    assert {key: detail["1"]["rows"][2][key] for key in old} == pytest.approx(old)
     assert {k for k, v in items.items() if v == "FAIL"} == {"fp32-1", "provider-default"}
     assert detail["1"]["decision"]["maxima"]["max_logprob_error"] > 0.15
     assert detail["1"]["first_difference_vs_off"]["context-512"] is None

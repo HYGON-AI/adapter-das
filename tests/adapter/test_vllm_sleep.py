@@ -69,7 +69,7 @@ def sleep_config(monkeypatch):
     monkeypatch.setattr(cumem.current_platform, "is_rocm", lambda: True)
     monkeypatch.setattr(cumem.current_platform, "is_cuda_alike", lambda: True)
     monkeypatch.setattr(bridge, "detect_hcu", lambda: NS(detected=True))
-    monkeypatch.setattr(bridge, "version", lambda _: "0.33.0+test")
+    monkeypatch.setattr(bridge, "version", lambda _: "0.36.0+test")
     names = ("__init__", "sleep", "wake_up", "discard", "_python_free_callback")
     for name in names:
         monkeypatch.setattr(
@@ -88,8 +88,8 @@ def rocm_allocator(monkeypatch, sleep_config):
     memory = RocmMemory()
     monkeypatch.setattr(bridge, "_Transfer", lambda: memory)
     assert bridge.install(sleep_config)
-    monkeypatch.setattr(cumem, "create_and_map", memory.map)
-    monkeypatch.setattr(cumem, "unmap_and_release", memory.unmap)
+    monkeypatch.setattr(cumem.CuMemAllocator, "_create_and_map", staticmethod(memory.map))
+    monkeypatch.setattr(cumem.CuMemAllocator, "_unmap_and_release", staticmethod(memory.unmap))
     monkeypatch.setattr(cumem.torch.accelerator, "empty_cache", lambda: None)
     monkeypatch.setattr(cumem.torch.accelerator, "synchronize", lambda *_: None)
     return cumem.CuMemAllocator(), memory
@@ -251,3 +251,30 @@ def test_free_releases_mapping_awaiting_restore(rocm_allocator):
 
     assert set(allocator.pointer_to_data) == {40}
     assert memory.values == {40: 0}
+
+
+@pytest.mark.parametrize("discardable, expected", [
+    ((), [20, 30]),
+    ((21,), [30]),
+    ((21, 31), [30]),
+    ((21, 31, 32), []),
+])
+def test_sleep_respects_core_allocation_boundaries(rocm_allocator, discardable, expected):
+    allocator, memory = rocm_allocator
+    for address in (20, 30):
+        memory.register(allocator, address, "weights", 42)
+    pool = NS(snapshot=lambda: [
+        {"address": 20, "blocks": [
+            {"address": 21, "state": "active_allocated"},
+            {"address": 22, "state": "inactive"},
+        ]},
+        {"address": 30, "blocks": [
+            {"address": 31, "state": "active_allocated"},
+            {"address": 32, "state": "active_allocated"},
+        ]},
+    ])
+    allocator.allocator_and_pools["weights"] = [(pool, None)]
+    allocator.sleep("weights", discardable=discardable)
+    assert [ptr for op, ptr in memory.events if op == "save"] == expected
+    allocator.wake_up()
+    assert memory.values == {ptr: 42 if ptr in expected else 0 for ptr in (20, 30)}

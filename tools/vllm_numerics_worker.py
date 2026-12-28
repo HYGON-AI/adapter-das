@@ -15,6 +15,53 @@ from tools.checkpoint_files import fingerprint
 from tools.vllm_upstream_gate import write_json
 
 SWITCH = "VLLM_HCU_USE_CUSTOM_OPS"
+BACKENDS = ("FLASH_ATTN", "TRITON_ATTN")
+
+
+def engine_options(requested):
+    """Only allow the two diagnostic controls in the shared input manifest."""
+    options = {}
+    if set(requested) - {"attention_backend", "hf_overrides"}:
+        raise ValueError("unexpected diagnostic option")
+    if "attention_backend" in requested:
+        backend = requested["attention_backend"]
+        if backend not in BACKENDS:
+            raise ValueError("unsupported attention backend")
+        options["attention_config"] = {"backend": backend}
+    if "hf_overrides" in requested:
+        overrides = requested["hf_overrides"]
+        if overrides not in ({"head_dtype": "float32"}, {"head_dtype": "model"}):
+            raise ValueError("expected hf_overrides with only head_dtype=float32 or model")
+        options["hf_overrides"] = dict(overrides)
+    return options
+
+
+def probe_head(model):
+    """Measure the projection after generation, outside the dispatch trace."""
+    import torch
+
+    weight = model.lm_head.weight
+    with torch.inference_mode():
+        logits = model.compute_logits(weight.new_zeros((1, weight.shape[1])))
+    return str(logits.dtype).removeprefix("torch.")
+
+
+def effective_config(config, head_dtypes):
+    # Auto-selection can leave attention_config.backend unset. Read the loaded
+    # Qwen2 layers in this single-process engine, not the requested enum.
+    layers = config.compilation_config.static_forward_context.values()
+    backends = {layer.get_attn_backend().get_name() for layer in layers
+                if hasattr(layer, "get_attn_backend")}
+    if len(backends) != 1:
+        raise ValueError(f"expected a single active attention backend, got {backends}")
+    model = config.model_config
+    if head_dtypes != [str(model.head_dtype).removeprefix("torch.")]:
+        raise ValueError(f"measured logits dtype differs from head_dtype: {head_dtypes}")
+    return {
+        "attention_backend": backends.pop(),
+        "dtype": str(model.dtype).removeprefix("torch."),
+        "head_dtype": head_dtypes[0],
+    }
 
 
 def extract(request, case):
@@ -105,6 +152,7 @@ def run(model, out, mode):
         raise RuntimeError("expected a single reserved HCU and the requested vLLM Adapter runtime")
     data = json.loads((out / "inputs.json").read_text())
     validate_cases(data["batches"])
+    requested = data.get("requested", {})
     if fingerprint(model) != data["weights"]:
         raise ValueError("checkpoint changed before generation")
     engine = vllm.LLM(
@@ -119,6 +167,7 @@ def run(model, out, mode):
         gpu_memory_utilization=0.35,
         generation_config="vllm",
         seed=395,
+        **engine_options(requested),
     )
     params = vllm.SamplingParams(
         temperature=0, max_tokens=STEPS, ignore_eos=True, detokenize=False, logprobs=20
@@ -154,6 +203,8 @@ def run(model, out, mode):
     }
     result = {
         "mode": mode,
+        "requested": requested,
+        "effective": effective_config(engine.llm_engine.vllm_config, engine.apply_model(probe_head)),
         "enabled": hcu_env.vllm_custom_ops_allowed(),
         "rows": rows,
         "vllm": vllm.__version__,

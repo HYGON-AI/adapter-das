@@ -22,15 +22,26 @@ def caches(pages=5, page=32, rows=4, width=128, device='cpu'):
             # Use the target's real writer for native tests. Identity RoPE and
             # no query norm keep this a finite KV packing fixture, not a model.
             from vllm import _custom_ops  # noqa: F401; registers the native op
-            kv = kv.reshape(-1, 512).to(device)
+            source = kv.reshape(-1, 512)
             cache = torch.zeros((pages, page, 584), dtype=torch.uint8, device=device)
             positions = torch.arange(pages * page, device=device, dtype=torch.int64)
             cos_sin = torch.zeros((pages * page, 64), device=device)
             cos_sin[:, :32] = 1
             torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
                 torch.zeros((pages * page, 64, 512), dtype=torch.bfloat16, device=device),
-                kv, cache.view(pages, -1), positions, positions, cos_sin,
+                source.to(device), cache.view(pages, -1), positions, positions, cos_sin,
                 64, 1e-6, page, False, False)
+            # Decode and its reference both consume this cache. Check the
+            # writer independently against the untouched CPU input first.
+            actual = unpack_cache(cache)
+            assert torch.isfinite(actual).all()
+            assert actual.abs().amax(dim=-1).gt(0).all(), "empty KV row after native insert"
+            nope = source[:, :448].float().reshape(-1, 7, 64)
+            amax = nope.abs().amax(dim=-1, keepdim=True).clamp_min(1e-4)
+            scale = torch.exp2(torch.ceil(torch.log2(amax / 448.0)))
+            expected = (nope / scale).to(torch.float8_e4m3fn).float() * scale
+            torch.testing.assert_close(actual[:, :448], expected.flatten(1), rtol=0, atol=0)
+            torch.testing.assert_close(actual[:, 448:], source[:, 448:].float(), rtol=0, atol=0)
             return cache
         # CPU recorder tests need valid storage, not a vendor quantizer. A
         # fixed scale of 1 is legal for these small finite inputs. Core stores
@@ -466,23 +477,15 @@ def test_graph_builds_selectors_after_eager_warmup_in_same_forward(
             assert_decode_numerics(a)
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="known-baseline (2026-11-19): vllm _C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert "
-           "registers but writes NOTHING on this stack (probed: cache nonzero bytes 0/93440), so the "
-           "fixture cache is all zeros and both reference and output are zeros -> cosine 0/0, not an "
-           "adapter read-path issue (triton and emu readers agree). Ledger: docs/tier-disposition.md.",
-)
 @pytest.mark.parametrize('heads', [64, 128])
 def test_native_decode_graph_fresh_plans(native_provider, heads):
     provider, meta = native_provider
     rows, width = 8, 128
-    a = arguments(rows=rows, heads=heads, device='cuda')
-    swa, extra = caches(rows=rows, width=width, device='cuda')
-    a['swa_k_cache'], a['kv_cache'] = swa, extra
+    a = arguments(rows=rows, heads=heads, width=width, device='cuda')
+    swa = a['swa_k_cache']
     slots = swa.shape[0] * swa.shape[1]
-    a['swa_indices'], a['swa_lens'] = selectors(rows, width, slots, 'cuda')
-    a['topk_indices'], a['topk_lens'] = selectors(rows, width, extra.shape[0] * extra.shape[1], 'cuda')
+    # The two sets must not alias when replay changes just one of them.
+    a['topk_indices'], a['topk_lens'] = selectors(rows, width, slots, 'cuda')
     a['q'] = torch.randn(rows, heads, 512, device='cuda').bfloat16() * .2
     a['output'] = torch.zeros_like(a['q'])
     from vllm.v1.attention.ops.rocm_aiter_mla_sparse import rocm_inverse_rope_mxfp8_rows
@@ -493,12 +496,14 @@ def test_native_decode_graph_fresh_plans(native_provider, heads):
     with torch.cuda.graph(graph):
         assert kernel.try_decode(**a, provider=provider, metadata_factory=meta,
                                  epilogue=rocm_inverse_rope_mxfp8_rows) == 0
+    a['output'].fill_(float('nan'))
     graph.replay()
     assert_decode_numerics(a)
     for step in range(3):
         a['q'].add_(.03)
         a['swa_indices'].add_(step + 1).remainder_(slots)
         a['topk_lens'].add_(1)
+        a['output'].fill_(float('nan'))
         graph.replay()
         assert_decode_numerics(a)
 

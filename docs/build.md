@@ -163,6 +163,10 @@ python3 -c "import zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); print(z.read([n 
 
 ## 8. CI
 
+主线 vLLM 镜像标签、Core 和 Plugin 版本统一取自 `ci/line_card.json`
+的 `targets.vllm.version`。构建时检查 Python CLI 和 Rust 前端版本。
+SGLang 镜像继续读取 `ci/line_version`。开发分支和 MR 均以 `main` 为基线。
+
 main 线的 nightly 由
 [.github/workflows/nightly-wheel.yml](../.github/workflows/nightly-wheel.yml)
 在 push 时构建两张同标签 wheel 并一次性上传 nightly 归档（L0 结构门禁已在 MR

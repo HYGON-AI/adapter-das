@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 """FP4 cache admission before any model/cache allocation. No framework imports."""
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 from dataclasses import dataclass
 
 from hcu_adapter.infra import hcu_env
@@ -158,7 +160,7 @@ def validate_config(cfg, *, block_size=None):
     # on request and must be validated before it is treated as supported.
     if cfg.lora_config is not None:
         errors.append('LoRA unsupported')
-    if not cfg.use_v2_model_runner or not (
+    if not uses_gpu_model_runner(cfg) or not (
             cfg.model_config.enforce_eager or _graph_capture_allowed(cfg)):
         errors.append('eager MRV2, PIECEWISE breakable Graph, or PCP1 FULL Graph required')
     # JIT warmup is NOT rejected here: `register_warmup()` only queues a compile

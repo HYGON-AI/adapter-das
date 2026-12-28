@@ -3,20 +3,22 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # vLLM host lane -- the vLLM-side adapter suite. Every file runs in its own
-# fresh interpreter with the vLLM host bridges installed
+# fresh interpreter. Host tests run with the vLLM bridges installed
 # (HCU_ADAPTER_HOST=vllm): the suites' isolated fixtures demand a CUDA-clean
 # process, so one pytest per file is the contracted lane form (see the
 # docstring in tests/adapter/conftest.py, which scopes these files out of
-# every other host's session).
+# every other host's session). Native Core checks explicitly disable both
+# Adapter activation and platform plugins before Python starts.
 #
 # Usage:  bash ci/vllm_host_lane.sh [GPU_ID]     # omitted -> device 0
+# Shards share a fresh HCU_L1_SHARD_DIR and HCU_L1_SHARD_COUNT. Run once
+# per HCU_L1_SHARD_INDEX (zero based), then run with --summary to gate.
 # Budget: ~10-15 min on one gfx938 card; each file pays one vllm import
 #         (~40-60 s) and is capped at 300 s x HCU_L1_TIMEOUT_SCALE.
 # Exit:   blocking mode (default) 0 green / 1 red.
 #         VLLM_LANE_MODE=observe reports the same per-file inventory but
-#         exits 0 unless the lane itself is broken (no vllm / no files) --
-#         graduation tier for the known-red backlog, same pattern as
-#         L15_MANIFEST_MODE=observe.
+#         only tolerates failures in the existing host backlog. The native
+#         Core checks remain mandatory even in the nightly observe job.
 # Summary: "VLLM-LANE: <file> PASS|FAIL|EMPTY".
 #
 # VLLM_TARGET_ROOT (optional): the audited vLLM checkout the source-byte
@@ -30,6 +32,7 @@ ROOT="$(dirname "$HERE")"
 cd "$ROOT" || exit 1
 
 GPU="${1:-0}"
+if [[ "$GPU" == --summary ]]; then GPU=""; fi
 TSCALE="${HCU_L1_TIMEOUT_SCALE:-1}"
 export HIP_VISIBLE_DEVICES="$GPU"
 # The suites' docstrings claim "no Plugin import/activation": tests drive the
@@ -109,23 +112,97 @@ for f in tests/adapter/cases/vllm_*.py;  do [ -f "$f" ] && FILES+=("$f"); done
 
 # L0 already enforces exhaustive CPU/GPU classification. Reuse the GPU
 # inventory so newly classified vLLM kernels cannot miss this host lane.
-kernels="$(HCU_ADAPTER_HOST=none python3 -m tools.vllm_lane)" || exit 1
+inventory=(--installed)
+if [[ "${1:-}" == --summary ]]; then inventory+=(--summary); fi
+kernels="$(HCU_ADAPTER_HOST=none VLLM_PLUGINS=none python3 -m tools.vllm_lane "${inventory[@]}")" || exit 1
 [ -n "$kernels" ] || { echo "VLLM-LANE: missing kernel inventory"; exit 1; }
-while IFS= read -r f; do FILES+=("$f"); done <<< "$kernels"
+declare -A native=()
+arch=""
+while read -r f kind; do
+    if [[ "$kind" == architecture ]]; then arch="$f"; continue; fi
+    FILES+=("$f")
+    if [[ "$kind" == native ]]; then native["$f"]=1; fi
+done <<< "$kernels"
+
+strict_file() { [[ "$1" == tests/kernels/* || -n "${native[$1]:-}" ]]; }
+
+die() { echo "VLLM-LANE: $*" >&2; exit 1; }
+log_dir=/tmp
+sharded=0
+if [[ "${1:-}" == --summary || -v HCU_L1_SHARD_COUNT || -v HCU_L1_SHARD_INDEX ]]; then
+    sharded=1
+    count="${HCU_L1_SHARD_COUNT:-}"
+    index="${HCU_L1_SHARD_INDEX:-}"
+    run="${HCU_L1_SHARD_DIR:-}"
+    [[ -n "$run" && "$count" =~ ^[1-9][0-9]{0,5}$ && "$count" -le ${#FILES[@]} ]] \
+        || die "set HCU_L1_SHARD_DIR and HCU_L1_SHARD_COUNT in 1..${#FILES[@]}"
+    if [[ "${1:-}" == --summary ]]; then
+        # Require a completed report for every shard, in exact inventory order.
+        [[ ! -e "$run/duplicate" ]] || die "duplicate shard or reused run directory"
+        passed=0 incomplete=0
+        for ((s=0; s<count; s++)); do
+            report="$run/shard-$s/results"
+            [[ -s "$report" ]] || die "missing or failed shard $s"
+            if [[ -n "$arch" && "$(<"$run/shard-$s/arch")" != "$arch" ]]; then
+                die "inconsistent architecture for shard $s"
+            fi
+            mapfile -t lines < "$report" || die "cannot read $report"
+            j=0
+            for ((i=s; i<${#FILES[@]}; i+=count)); do
+                f="${FILES[i]}"
+                read -r path marker ok missing extra <<< "${lines[j]:-}"
+                [[ "$path" == "$f" && "$marker" == VLLM-RESULT && -z "$extra" &&
+                   "$ok" =~ ^passed=[1-9][0-9]*$ && "$missing" =~ ^incomplete=(0|[1-9][0-9]*)$ ]] \
+                    || die "shard $s invalid or missing result for $f"
+                if strict_file "$path" && [[ "$missing" != incomplete=0 ]]; then
+                    die "shard $s incomplete result for $f"
+                fi
+                ((passed+=${ok#*=}, incomplete+=${missing#*=}))
+                echo "VLLM-LANE: $path PASS -- $marker $ok $missing"
+                ((j++))
+            done
+            [[ "$j" == "${#lines[@]}" ]] || die "unexpected results for shard $s"
+        done
+        echo "VLLM-LANE: GREEN (${#FILES[@]} files) shards=$count passed=$passed incomplete=$incomplete"
+        exit 0
+    fi
+    [[ "$index" =~ ^(0|[1-9][0-9]{0,5})$ && "$index" -lt "$count" ]] \
+        || die "HCU_L1_SHARD_INDEX must be in 0..$((count-1))"
+    selected=()
+    for ((i=index; i<${#FILES[@]}; i+=count)); do selected+=("${FILES[i]}"); done
+    FILES=("${selected[@]}")
+    log_dir="$run/shard-$index"
+    if ! mkdir "$log_dir"; then
+        # Do not let a stale successful report cover a failed duplicate launch.
+        if [[ -d "$log_dir" ]]; then touch "$run/duplicate"; fi
+        die "use a fresh shared HCU_L1_SHARD_DIR and distinct indices"
+    fi
+    if [[ -n "$arch" ]]; then echo "$arch" > "$log_dir/arch" || die "cannot record architecture"; fi
+    echo "VLLM-LANE: shard $index/$count logs=$log_dir"
+fi
 
 FAILS=()
 for f in "${FILES[@]}"; do
-    log="/tmp/l1_vllm_$(basename "$f" .py).log"
-    timeout $((300 * TSCALE)) env HCU_ADAPTER_HOST=vllm \
-        python3 -m pytest -p tools.vllm_lane "$f" -q --no-header > "$log" 2>&1
+    log="$log_dir/l1_vllm_$(basename "$f" .py).log"
+    if [[ -n "${native[$f]:-}" ]]; then
+        cmd=(env -u _HCU_ADAPTER_ACTIVE_HOST HCU_ADAPTER_HOST=none VLLM_PLUGINS=none
+             PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTEST_ADDOPTS=
+             python3 -m tools.vllm_lane --native "$f")
+    else
+        cmd=(env HCU_ADAPTER_HOST=vllm python3 -m pytest -p tools.vllm_lane "$f" -q --no-header)
+    fi
+    timeout $((300 * TSCALE)) "${cmd[@]}" > "$log" 2>&1
     rc=$?
     summary="$(grep -E '^VLLM-RESULT passed=[0-9]+ incomplete=[0-9]+$' "$log" | tail -1)"
     if [[ "$rc" == 0 && "$summary" == "VLLM-RESULT passed="[1-9]* ]]; then
-        if [[ "$f" != tests/kernels/* || "$summary" == *" incomplete=0" ]]; then
+        if ! strict_file "$f" || [[ "$summary" == *" incomplete=0" ]]; then
             echo "VLLM-LANE: $f PASS -- $summary"
+            if ((sharded)); then
+                echo "$f $summary" >> "$log_dir/results.tmp" || die "cannot write shard report"
+            fi
             continue
         fi
-    elif [[ "$f" != tests/kernels/* ]] && {
+    elif [[ "$sharded" == 0 ]] && ! strict_file "$f" && {
         [[ "$rc" == 5 ]] || [[ "$rc" == 0 && "$summary" == "VLLM-RESULT passed=0 "* ]]
     }; then
         # Legacy host helpers and conditional suites may have no runnable tests.
@@ -139,7 +216,15 @@ done
 
 if [ ${#FAILS[@]} -gt 0 ]; then
     echo "VLLM-LANE: RED (${#FILES[@]} files, ${#FAILS[@]} failed)"
-    [ "${VLLM_LANE_MODE:-blocking}" = observe ]         && { echo "VLLM-LANE: observe mode -- reported, not gating"; exit 0; }
+    for f in "${FAILS[@]}"; do
+        if [[ -n "${native[$f]:-}" ]]; then exit 1; fi
+    done
+    [ "${VLLM_LANE_MODE:-blocking}" = observe ] && { echo "VLLM-LANE: observe mode -- reported, not gating"; exit 0; }
     exit 1
+fi
+if ((sharded)); then
+    mv "$log_dir/results.tmp" "$log_dir/results" || die "cannot publish shard report"
+    echo "VLLM-LANE: shard $index/$count complete (${#FILES[@]} files), run --summary to gate"
+    exit 0
 fi
 echo "VLLM-LANE: GREEN (${#FILES[@]} files)"

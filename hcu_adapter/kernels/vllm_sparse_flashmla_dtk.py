@@ -23,7 +23,8 @@ def _glm5next_packed_nope(cfg, architecture):
 
     model = getattr(cfg, 'model_config', None)
     text = getattr(model, 'hf_text_config', None)
-    if architecture == 'gfx938' and getattr(text, 'model_type', None) == 'glm5_next_text':
+    if (architecture == 'gfx938' and getattr(text, 'model_type', None) == 'glm5_next_text'
+            and getattr(cfg, 'kv_transfer_config', None) is not None):
         pc = cfg.parallel_config
         kv = getattr(cfg, 'kv_transfer_config', None)
         role = getattr(kv, 'kv_role', None)
@@ -44,7 +45,11 @@ def _glm5next_packed_nope(cfg, architecture):
             and (text.kv_lora_rank, text.qk_rope_head_dim, text.index_kpool) == (512, 0, 4)
             and getattr(text, 'n_routed_experts', None) == 288
         )
-    if architecture != 'gfx936' or getattr(text, 'model_type', None) != 'glm5_next_text':
+    if architecture not in ('gfx936', 'gfx938') or getattr(text, 'model_type', None) != 'glm5_next_text':
+        return False
+    # Unsplit inference shares the same padded cache reader. Keep the
+    # GLM5Next PD profile above separate from ordinary tensor parallelism.
+    if architecture == 'gfx938' and getattr(model, 'quantization', None) != 'fp8':
         return False
     parallel = cfg.parallel_config
     attention = cfg.attention_config
@@ -54,7 +59,7 @@ def _glm5next_packed_nope(cfg, architecture):
         and cfg.cache_config.cache_dtype == 'fp8_ds_mla'
         and model.dtype == torch.bfloat16 and cfg.speculative_config is None
         and attention.hisparse_config is None
-        and parallel.tensor_parallel_size == 8
+        and parallel.tensor_parallel_size == (4 if architecture == 'gfx938' else 8)
         and parallel.pipeline_parallel_size == parallel.data_parallel_size == 1
         and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
         and (text.kv_lora_rank, text.qk_rope_head_dim, text.num_attention_heads) == (512, 0, 64)
@@ -217,14 +222,28 @@ def build_backend(vendor):
         # DTK reports the key-only LSE with sinks. Do not advertise the native
         # CUDA DCP merge until its single-sink normalization is restored.
         supports_dcp = False
-        _bf16_flash_mla_kernel = bind_native(NativeImpl._bf16_flash_mla_kernel,
-            {'flash_mla_sparse_fwd': sparse_entry(vendor.flash_mla_sparse_fwd)})
-        _fp8_flash_mla_kernel = bind_native(NativeImpl._fp8_flash_mla_kernel,
-            {'flash_mla_with_kvcache': vendor.flash_mla_with_kvcache})
+        # In 0.36 Core splits BF16 prefill from its optional CUDA-only
+        # FlashInfer decode fast path. Retain that dispatcher and its guards.
+        if hasattr(NativeImpl, '_bf16_prefill_kernel'):
+            _bf16_prefill_kernel = bind_native(NativeImpl._bf16_prefill_kernel,
+                {'flash_mla_sparse_fwd': sparse_entry(vendor.flash_mla_sparse_fwd)})
+            # With topk_length Core requests a new schedule inside the kernel.
+            _fp8_flash_mla_kernel = bind_native(NativeImpl._fp8_flash_mla_kernel, {
+                'flash_mla_with_kvcache': vendor.flash_mla_with_kvcache,
+                'get_mla_metadata': vendor.get_mla_metadata,
+            })
+        else:
+            _bf16_flash_mla_kernel = bind_native(NativeImpl._bf16_flash_mla_kernel,
+                {'flash_mla_sparse_fwd': sparse_entry(vendor.flash_mla_sparse_fwd)})
+            _fp8_flash_mla_kernel = bind_native(NativeImpl._fp8_flash_mla_kernel,
+                {'flash_mla_with_kvcache': vendor.flash_mla_with_kvcache})
 
     class HcuSparseFlashMLAMetadataBuilder(NativeBuilder):
         def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
             super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+            # v0.36 determines HiSparse from the attention config. The HCU
+            # PCP workspace also uses this flag to exclude host-backed layers.
+            self.use_hisparse = vllm_config.attention_config.hisparse_config is not None
             self.supports_draft_decode_metadata_update = (
                 self.pcp_world_size == self.dcp_world_size == 1
                 and not self.use_hisparse

@@ -21,12 +21,26 @@ class UpstreamGateTests(unittest.TestCase):
                 "cases": [{"id": "norm", "nodeids": ["tests/kernels/test_x.py::test_x[a]"],
                            "timeout": 60, "mode": "observe"}]}
 
+    def test_missing_upstream_conftest_dependency_fails_before_device_probe(self):
+        # A stdlib-only interpreter reproduces a missing tblib on any CI host.
+        run = subprocess.run
+
+        def isolated(command, **kwargs):
+            return run([command[0], "-I", "-S", *command[1:]], **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+                gate.subprocess, "run", side_effect=isolated):
+            out = Path(tmp)
+            with self.assertRaisesRegex(gate.GateError, "tblib"):
+                gate.runtime_inventory("0.36.0", dict(os.environ), out)
+            self.assertIn("tblib", (out / "inventory.log").read_text())
+
     def test_family_manifest_and_isolated_fallbacks(self):
         data = gate.validate_manifest(json.loads(gate.DEFAULT_MANIFEST.read_text()))
         key = "VLLM_HCU_USE_CUSTOM_OPS"
         env = {key: "1", "HIP_VISIBLE_DEVICES": "0"}
         runs = {c["id"]: (c, e) for c, e in gate.trials(data["cases"], env)}
-        for name in ("dense-hnd", "mla-gather", "moe-routing", "quantization-fp8", "mamba-state"):
+        for name in ("dense-hnd", "mla-gather", "moe-routing", "quantization-fp8", "mamba-state", "awq-triton"):
             base, normal = runs[name]
             fallback, off = runs[name + "-fallback"]
             self.assertNotIn(key, normal)
@@ -34,8 +48,71 @@ class UpstreamGateTests(unittest.TestCase):
             self.assertEqual(base["nodeids"], fallback["nodeids"])
             self.assertEqual(base["mode"], fallback["mode"])
         self.assertEqual(runs["activation"][1][key], "1")
-        self.assertEqual(sum(len(c["nodeids"]) for c, _ in runs.values()), 76)
+        self.assertEqual(sum(len(c["nodeids"]) for c, _ in runs.values()), 233)
+        for name, n in (("synthetic-acceptance", 9), ("decode-bench-fill", 42), ("step5-csa", 57)):
+            self.assertEqual(len(runs[name][0]["nodeids"]), n)
+            self.assertEqual(runs[name][0]["mode"], "blocking")
         self.assertEqual(env[key], "1")
+
+    def test_offline_view_links_config_and_shards_without_executable_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = root/"Qwen"/"Qwen3.5-0.8B"
+            model.mkdir(parents=True)
+            for name in ("config.json", "weights.safetensors", "modeling_custom.py"):
+                (model/name).write_text("{}")
+            view = root/"view"
+            gate.expose_model_configs(view, root)
+            files = list((view/"Qwen"/model.name).iterdir())
+            self.assertEqual(sorted(f.name for f in files), ["config.json", "weights.safetensors"])
+            self.assertEqual(files[0].read_text(), "{}")
+            self.assertFalse((view/"Qwen"/"Qwen3-0.6B").exists())
+
+    def test_mounted_model_layouts_and_order(self):
+        model = "Qwen3.5-0.8B"
+        hub = "Qwen/" + model
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            # Add candidates in ascending priority. Only link from the winner.
+            for i, layout in enumerate([model + "/" + model, model, hub + "/" + model, hub]):
+                with self.subTest(layout=layout):
+                    src = root / layout
+                    src.mkdir(parents=True, exist_ok=True)
+                    (src / "config.json").write_text("{}")
+                    (src / "modeling.py").write_text("ignored")
+                    view = root / str(i)
+                    self.assertEqual(gate.expose_model_configs(view, root), {hub: layout})
+                    self.assertEqual((view / hub / "config.json").resolve(), src / "config.json")
+                    self.assertFalse((view / hub / "modeling.py").exists())
+            self.assertEqual(gate.expose_model_configs(root / "tp2", root, preload=True), {})
+            self.assertEqual(gate.expose_model_configs(root / "empty", None), {})
+
+    def test_split_mounts_do_not_mix_checkpoint_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first, second = root / "models", root / "fixtures"
+            opt, qwen = "facebook/opt-125m", "Qwen/Qwen3.5-0.8B"
+            name = Path(qwen).name
+            for model in (first / name / name, second / opt, second / qwen):
+                model.mkdir(parents=True)
+                (model / "config.json").write_text("{}")
+            (second / qwen / "other.safetensors").touch()
+            view = root / "view"
+            self.assertEqual(gate.expose_model_configs(view, [first, second]), {
+                opt: f"root[1]/{opt}", qwen: f"root[0]/{name}/{name}",
+            })
+            self.assertEqual((view / opt / "config.json").resolve(), second / opt / "config.json")
+            self.assertFalse((view / qwen / "other.safetensors").exists())
+
+    def test_tp2_daemon_failures_run_in_a_separate_lane(self):
+        path = gate.DEFAULT_MANIFEST.with_name("vllm_l15_preload_tp2_v036.json")
+        data = gate.validate_manifest(json.loads(path.read_text()))
+        self.assertEqual(data["devices"], 2)
+        self.assertEqual(len(data["cases"][0]["nodeids"]), 3)
+        self.assertNotIn("::test_preload_rank_failure", gate.DEFAULT_MANIFEST.read_text())
+        for invalid in (True, 0, "2", 3):
+            with self.subTest(invalid=invalid), self.assertRaises(gate.GateError):
+                gate.validate_manifest(dict(data, devices=invalid))
 
     def test_invalid_or_colliding_fallbacks(self):
         data = self.manifest()

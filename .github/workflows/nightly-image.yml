@@ -62,7 +62,7 @@ jobs:
         run: |
           images='[
             {"image": "sglang", "dockerfile": "docker/Dockerfile.sglang"},
-            {"image": "vllm", "version": "0.33.0", "dockerfile": "docker/Dockerfile.vllm"}
+            {"image": "vllm", "dockerfile": "docker/Dockerfile.vllm"}
           ]'
           selected="$(jq -c --arg image "${IMAGE:-all}" \
             'if $image == "all" then . else map(select(.image == $image)) end' <<< "${images}")"
@@ -109,7 +109,8 @@ jobs:
             IMAGE_VERSION="$(tr -d ' \t\r\n' < ci/line_version)"
             [ -n "${IMAGE_VERSION}" ] || { echo "::error::ci/line_version is empty"; exit 1; }
           else
-            IMAGE_VERSION="${{ matrix.version }}"
+            IMAGE_VERSION="$(python3 -c 'import json; print(json.load(open("ci/line_card.json"))["targets"]["vllm"]["version"])')"
+            [[ "$IMAGE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
           fi
           STAMP="$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)"
           TAG="${REGISTRY}/${IMAGE_NAMESPACE}/${{ matrix.image }}:${IMAGE_VERSION}-${OS_TAG}-dtk${DTK_VER}-py${PY_VER}-${STAMP}"

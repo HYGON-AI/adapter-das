@@ -1,0 +1,2 @@
+# CI controllers are sourced by Bash, including from Windows-exported archives.
+ci/*.sh text eol=lf

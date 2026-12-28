@@ -20,8 +20,39 @@ def passes(maxima, limits):
     return all(maxima[key] <= limit for key, limit in limits.items())
 
 
-def complete(report):
+def _matches_run(report, requested):
+    # Historical artifacts predate overrides. They can only prove a default run.
+    if not {"requested", "diagnostic", "effective"}.intersection(report):
+        return requested == {}
+    effective = report.get("effective")
+    if (
+        not isinstance(requested, dict)
+        or requested.keys() - {"attention_backend", "hf_overrides"}
+        or report.get("requested") != requested
+        or report.get("diagnostic") is not bool(requested)
+        or not isinstance(effective, dict)
+        or effective.get("dtype") != "bfloat16"
+    ):
+        return False
+    backend = effective.get("attention_backend")
+    if not isinstance(backend, str) or not backend:
+        return False
+    if "attention_backend" in requested and (
+        backend not in ("FLASH_ATTN", "TRITON_ATTN") or backend != requested["attention_backend"]
+    ):
+        return False
+    head = requested.get("hf_overrides", {"head_dtype": "model"})
+    if head not in ({"head_dtype": "model"}, {"head_dtype": "float32"}):
+        return False
+    expected = "bfloat16" if head["head_dtype"] == "model" else "float32"
+    return effective.get("head_dtype") == expected
+
+
+def complete(report, *, requested=None):
+    """CI expects the default run. Only the diagnostic CLI opts into overrides."""
     if not isinstance(report, dict) or report.get("policy") != POLICY_NAME:
+        return False
+    if not _matches_run(report, {} if requested is None else requested):
         return False
     items, metrics = report.get("items"), report.get("metrics")
     expected = {f"{key}-{mode}" for mode in MODES for key in ("fp32", "provider")}
@@ -32,6 +63,8 @@ def complete(report):
         or not isinstance(metrics, dict)
         or set(metrics) != set(MODES)
     ):
+        return False
+    if requested and report.get("verdict") != ("FAIL" if "FAIL" in items.values() else "PASS"):
         return False
     for mode in MODES:
         row = metrics[mode]
@@ -69,9 +102,17 @@ def complete(report):
 
 
 def lines(report):
-    if not complete(report):
+    # Permit rendering diagnostic evidence without admitting it as default CI.
+    requested = report.get("requested") if isinstance(report, dict) else None
+    if not complete(report, requested=requested):
         return ["**vLLM 精度与算子** 缺少完整的三组证据"]
     rows = []
+    if requested:
+        actual = report["effective"]
+        rows.append(
+            f"**vLLM 独立诊断 {report['verdict']}** · {actual['attention_backend']} · "
+            f"head_dtype={actual['head_dtype']} · 不计入默认 CI"
+        )
     for mode, label in zip(MODES, ("关闭", "开启", "默认")):
         m = report["metrics"][mode]
         hits = m["hits"] if m.get("hits") is not None else "无结果"

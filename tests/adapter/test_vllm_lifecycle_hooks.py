@@ -11,7 +11,7 @@ from hcu_adapter import model_load as api
 
 pytest.importorskip("vllm")
 from vllm import envs
-from vllm.v1.worker import gpu_model_runner as v1, worker_base
+from vllm.v1.worker import worker_base
 from vllm.v1.worker.gpu import model_runner as v2
 import vllm.plugins
 import test_vllm_post_model_load as helpers
@@ -38,7 +38,7 @@ def isolated(monkeypatch, request):
     assert not torch.cuda.is_initialized()
 
 
-@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("version", [2])
 @pytest.mark.parametrize("operation", ["reload", "target", "draft"])
 @pytest.mark.parametrize("refuse", [False, True])
 def test_public_pair_real_load_then_real_mutation_entry(monkeypatch, version, operation, refuse):
@@ -72,7 +72,7 @@ def test_public_pair_real_load_then_real_mutation_entry(monkeypatch, version, op
     assert state["frozen"] and events[-1] == "pair-freeze"
     worker = wrapper.worker
     events.clear()
-    module = v1 if version == 1 else v2
+    module = v2
     monkeypatch.setattr(module, "reload_weights", lambda *args, **kwargs: events.append("CPU-reload-provider"))
     runner.reset_lora_state = lambda: events.append("reset-lora")
     runner.reset_encoder_cache = lambda: events.append("reset-encoder")
@@ -100,5 +100,5 @@ def test_public_pair_real_load_then_real_mutation_entry(monkeypatch, version, op
     else:
         invoke()
         assert events == ["pair-guard-pass"] + (
-            ["CPU-reload-provider", "reset-lora", "reset-encoder", "reset-mm"] if operation == "reload" else
+            ["CPU-reload-provider", "reset-encoder", "reset-mm"] if operation == "reload" else
             ["CPU-draft-retarget", "CPU-transfer-start"] if operation == "draft" else ["CPU-transfer-start"])

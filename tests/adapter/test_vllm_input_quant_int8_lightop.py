@@ -83,6 +83,84 @@ def _x(m=4, hidden=HIDDEN):
     return torch.randn(m, hidden, dtype=torch.bfloat16)
 
 
+@pytest.fixture
+def channel_graph(monkeypatch):
+    ns = types.SimpleNamespace
+    _activate(monkeypatch)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv(bridge._GRAPH_ENV, "1")
+    assert bridge.install(_make_module())
+    group = dict(targets=["Linear"], weights=dict(strategy="channel", type="int", num_bits=8,
+                                                  dynamic=False, symmetric=True),
+                 input_activations=dict(strategy="token", type="int", num_bits=8,
+                                        dynamic=True, symmetric=True))
+    text = ns(hidden_act="silu", quantization_config=dict(
+        quant_method="compressed-tensors", config_groups={"group_0": group}))
+    return ns(model_config=ns(hf_text_config=text, dtype=torch.bfloat16, enforce_eager=False),
+              compilation_config=ns(custom_ops=["+sparse_attn_indexer"], backend="inductor"),
+              kernel_config=ns(ir_op_priority=ns(rms_norm=[], fused_add_rms_norm=[])),
+              attention_config=ns(backend=ns(name="FLASH_ATTN")),
+              cache_config=ns(cache_dtype="fp8_e5m2"))
+
+
+def test_channel_graph_preserves_core_ops_and_is_idempotent(channel_graph):
+    for _ in range(2):
+        bridge.configure_channel_graph(channel_graph, "gfx936")
+    assert channel_graph.compilation_config.custom_ops == ["+sparse_attn_indexer", "+silu_and_mul"]
+    priority = channel_graph.kernel_config.ir_op_priority
+    assert priority.rms_norm == priority.fused_add_rms_norm == ["vllm_c"]
+    assert priority.rms_norm is not priority.fused_add_rms_norm
+
+
+@pytest.mark.parametrize("case", [
+    "master", "graph", "lost_owner", "arch", "eager", "backend", "dtype", "kv", "triton", "mla", "auto",
+    "activation", "mixed", "fp8", "static", "asymmetric", "disabled", "none", "rms", "fused",
+])
+def test_channel_graph_leaves_other_policies_untouched(channel_graph, monkeypatch, case):
+    cfg = channel_graph
+    text = cfg.model_config.hf_text_config
+    groups = text.quantization_config["config_groups"]
+    cc = cfg.compilation_config
+    priority = cfg.kernel_config.ir_op_priority
+    if case == "master":
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    elif case == "graph":
+        monkeypatch.setenv(bridge._GRAPH_ENV, "0")
+    elif case == "lost_owner":
+        bridge._BINDING[0].scaled_int8_quant = _upstream
+    elif case == "eager":
+        cfg.model_config.enforce_eager = True
+    elif case == "backend":
+        cc.backend = "eager"
+    elif case == "dtype":
+        cfg.model_config.dtype = torch.float16
+    elif case == "kv":
+        cfg.cache_config.cache_dtype = "auto"
+    elif case == "triton":
+        cfg.attention_config.backend.name = "TRITON_ATTN"
+    elif case == "mla":
+        cfg.attention_config.backend.name = "TRITON_MLA"
+    elif case == "auto":
+        cfg.attention_config.backend = None
+    elif case == "activation":
+        text.hidden_act = "gelu"
+    elif case == "mixed":
+        groups["other"] = dict(groups["group_0"], weights={"num_bits": 4})
+    elif case == "fp8":
+        groups["group_0"]["weights"]["type"] = "float"
+    elif case == "static":
+        groups["group_0"]["input_activations"]["dynamic"] = False
+    elif case == "asymmetric":
+        groups["group_0"]["input_activations"]["symmetric"] = False
+    elif case in ("disabled", "none"):
+        cc.custom_ops.append("-silu_and_mul" if case == "disabled" else "none")
+    elif case in ("rms", "fused"):
+        setattr(priority, "rms_norm" if case == "rms" else "fused_add_rms_norm", ["native"])
+    before = repr(cfg)
+    bridge.configure_channel_graph(cfg, "gfx938" if case == "arch" else "gfx936")
+    assert repr(cfg) == before
+
+
 def test_install_rebinds_and_hits(monkeypatch):
     calls = _activate(monkeypatch)
     module = _make_module()

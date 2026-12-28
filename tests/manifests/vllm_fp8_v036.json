@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "models": [
+    {"id": "q3-w8a8-tp2-flash", "path": "Qwen3-8B-Channel-INT8-w8a8", "explicit_only": true, "tp": 2, "expected_dtype": "bfloat16", "expected_weight_format": "w8a8", "rust": false, "kv_cache_dtype": "fp8", "attention_backend": "FLASH_ATTN", "max_model_len": 16384, "kv_cache_memory_bytes": 4294967296, "reasoning_parser": "qwen3", "chat_max_tokens": 8192, "model_sampling": true, "verify_sampling": true},
+    {"id": "q3-w8a8-tp2-triton", "path": "Qwen3-8B-Channel-INT8-w8a8", "explicit_only": true, "tp": 2, "expected_dtype": "bfloat16", "expected_weight_format": "w8a8", "rust": false, "kv_cache_dtype": "fp8", "attention_backend": "TRITON_ATTN", "max_model_len": 16384, "kv_cache_memory_bytes": 4294967296, "reasoning_parser": "qwen3", "chat_max_tokens": 8192, "model_sampling": true, "verify_sampling": true},
+    {"id": "glm47-fp8-tp2", "path": "GLM-4.7-Flash", "explicit_only": true, "tp": 2, "expected_dtype": "bfloat16", "expected_weight_format": "bf16", "rust": false, "kv_cache_dtype": "fp8", "attention_backend": "FLASHMLA", "max_model_len": 17408, "kv_cache_memory_bytes": 8589934592, "enable_expert_parallel": true, "mtp": 3, "verify_sampling": true},
+    {"id": "glm47-fp8-tp2-rust", "path": "GLM-4.7-Flash", "explicit_only": true, "tp": 2, "expected_dtype": "bfloat16", "expected_weight_format": "bf16", "rust": true, "kv_cache_dtype": "fp8", "attention_backend": "FLASHMLA", "max_model_len": 17408, "kv_cache_memory_bytes": 8589934592, "enable_expert_parallel": true, "mtp": 3, "verify_sampling": true},
+    {"id": "q3-fp8", "path": "Qwen3-8B", "tp": 1, "expected_dtype": "bfloat16", "kv_cache_dtype": "fp8", "attention_backend": "FLASH_ATTN", "max_model_len": -1, "kv_cache_memory_bytes": 2147483648},
+    {"id": "q3-e4m3", "path": "Qwen3-8B", "explicit_only": true, "tp": 1, "expected_dtype": "bfloat16", "kv_cache_dtype": "fp8_e4m3", "attention_backend": "FLASH_ATTN", "max_model_len": -1, "kv_cache_memory_bytes": 2147483648},
+    {"id": "q3-e5m2", "path": "Qwen3-8B", "explicit_only": true, "tp": 1, "expected_dtype": "bfloat16", "kv_cache_dtype": "fp8_e5m2", "attention_backend": "FLASH_ATTN", "max_model_len": -1, "kv_cache_memory_bytes": 2147483648},
+    {"id": "glm53-sparse", "path": "ZhipuAI/GLM-5.3-Flash", "tp": 4, "expected_dtype": "bfloat16", "kv_cache_dtype": "fp8_ds_mla", "attention_backend": "FLASHMLA_SPARSE", "max_model_len": 4096, "kv_cache_memory_bytes": 4294967296, "rust": true, "reasoning_parser": "glm47", "python_text_only": true}
+  ]
+}

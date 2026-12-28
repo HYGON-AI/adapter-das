@@ -13,10 +13,10 @@ from tools import checkpoint_accuracy as accuracy
 from tools.checkpoint_files import fingerprint
 from tools.l15_checkpoint_reference import compare
 from tools.vllm_gate_process import install_sigterm_handler
-from tools.vllm_numerics_worker import SWITCH
+from tools.vllm_numerics_worker import BACKENDS, SWITCH, engine_options
 from tools.vllm_upstream_gate import ROOT, execute, write_json
 
-MODEL = Path("/public/opendas/DL_DATA/llm-models/qwen2.5/Qwen2.5-0.5B-Instruct")
+MODEL = Path("qwen2.5/Qwen2.5-0.5B-Instruct")
 
 
 def worker_env(mode, device):
@@ -70,7 +70,14 @@ def score(case, evidence, reference):
     # Reference logits at step t use this engine's generated tokens strictly before t.
     # Never compare distributions conditioned on another engine's divergent suffix.
     logp = reference(case["input_ids"], ids)
-    head = accuracy.compare_top20(logp, top, include_tv=True)
+    # All top20 metrics are maxima over positions. Keep the earliest 1-based
+    # step attaining the maximum TV without another model forward.
+    steps = [
+        accuracy.compare_top20(logp[i:i + 1], [row], include_tv=True)
+        for i, row in enumerate(top)
+    ]
+    head = {key: max(s[key] for s in steps) for key in steps[0]}
+    worst_step = max(range(STEPS), key=lambda i: steps[i]["max_top20_tail_tv"]) + 1
     sampled = []
     for token, row in zip(ids, top):
         scores = {idx: lp for lp, idx in row}
@@ -79,7 +86,8 @@ def score(case, evidence, reference):
         sampled.append(scores[token])
     row = compare(logp, ids, sampled)
     row.update(
-        head, label=case["label"], first_top1_difference=first_difference(ids, logp.argmax(-1).tolist())
+        head, label=case["label"], worst_tv_step=worst_step,
+        first_top1_difference=first_difference(ids, logp.argmax(-1).tolist())
     )
     return row
 
@@ -133,9 +141,11 @@ def evaluate(cases, runs, reference):
             "policy": POLICY_NAME, "limits": LIMITS, "maxima": maxima, "passed": passes(maxima, LIMITS),
         }
         details[mode] = {"decision": decision, "v1": v1, "rows": rows}
+        worst = max(rows, key=lambda row: row["max_top20_tail_tv"])
         items[f"fp32-{mode}"] = "PASS" if decision["passed"] else "FAIL"
         items[f"provider-{mode}"] = "PASS" if check_provider(record) else "FAIL"
         metrics[mode] = {
+            "worst_tv": {"label": worst["label"], "step": worst["worst_tv_step"]},
             "matches": sum(r["reference_top1_matches"] for r in rows),
             "positions": len(rows) * STEPS,
             "jsd": maxima["max_top20_tail_jsd"],
@@ -181,7 +191,23 @@ def cpu_reference(model):
     return reference
 
 
-def run(model, out, device):
+def checked_config(runs, requested):
+    effective = runs["0"]["effective"]
+    if any(r["requested"] != requested or r["effective"] != effective for r in runs.values()):
+        raise ValueError("inconsistent engine settings across switch modes")
+    if effective["dtype"] != "bfloat16":
+        raise ValueError("expected a BF16 model for the CPU FP32 comparison")
+    backend = requested.get("attention_backend")
+    if backend is not None and backend != effective["attention_backend"]:
+        raise ValueError("attention backend override did not take effect")
+    if "hf_overrides" in requested:
+        head = requested["hf_overrides"]["head_dtype"]
+        if effective["head_dtype"] != (effective["dtype"] if head == "model" else head):
+            raise ValueError("head_dtype override did not take effect")
+    return effective
+
+
+def run(model, out, device, *, requested=None):
     import torch
     from transformers import AutoTokenizer
 
@@ -203,7 +229,8 @@ def run(model, out, device):
     tokenizer = AutoTokenizer.from_pretrained(str(model), local_files_only=True, trust_remote_code=False)
     batches = accuracy.cases(tokenizer)
     accuracy.validate_cases(batches)
-    write_json(out / "inputs.json", {"weights": weights, "batches": batches})
+    requested = requested or {}
+    write_json(out / "inputs.json", {"weights": weights, "batches": batches, "requested": requested})
     runs = {}
     for mode in MODES:
         command = [sys.executable, "-m", "tools.vllm_numerics_worker", str(model), str(out), mode]
@@ -214,6 +241,7 @@ def run(model, out, device):
         runs[mode] = json.loads((out / f"engine-{mode}.json").read_text())
     if fingerprint(model) != weights:
         raise ValueError("checkpoint changed before CPU reference")
+    effective = checked_config(runs, requested)
     items, metrics, details = evaluate(batches, runs, cpu_reference(model))
     if fingerprint(model) != weights:
         raise ValueError("checkpoint changed during CPU reference")
@@ -221,6 +249,9 @@ def run(model, out, device):
     passed = all(v == "PASS" for v in items.values())
     return {
         "suite": "vllm-numerics",
+        "diagnostic": bool(requested),
+        "requested": requested,
+        "effective": effective,
         "policy": POLICY_NAME,
         "items": items,
         "metrics": metrics,
@@ -228,14 +259,28 @@ def run(model, out, device):
     }
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser()
+    parser.add_argument("--model-root", type=Path, default=Path("/public/opendas/DL_DATA/llm-models"))
     parser.add_argument("--device", required=True)
     parser.add_argument("--out", type=Path, required=True)
-    args = parser.parse_args()
+    parser.add_argument("--attention-backend", choices=BACKENDS, default=argparse.SUPPRESS)
+    parser.add_argument("--hf-overrides", type=json.loads, default=argparse.SUPPRESS,
+                        help='JSON with only "head_dtype" set to "float32" or "model"')
+    args = parser.parse_args(argv)
+    args.requested = {k: vars(args)[k] for k in ("attention_backend", "hf_overrides") if k in vars(args)}
+    try:
+        engine_options(args.requested)
+    except ValueError as exc:
+        parser.error(str(exc))
+    return args
+
+
+def main():
+    args = parse_args()
     out = args.out.resolve()
-    summary = run(MODEL, out, args.device)
-    if not complete(summary):
+    summary = run((args.model_root / MODEL).resolve(), out, args.device, requested=args.requested)
+    if not complete(summary, requested=args.requested):
         raise ValueError("incomplete numeric evidence")
     write_json(out / "summary.json", summary)
     print(summary)

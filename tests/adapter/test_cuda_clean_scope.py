@@ -93,7 +93,8 @@ def test_scaled_mm_cpu_contracts_preserve_loaded_host_scoping(monkeypatch):
     conftest = _conftest()
     monkeypatch.setattr(conftest, "sys", SimpleNamespace(modules={}))
     monkeypatch.setenv("_HCU_ADAPTER_ACTIVE_HOST", "none")
-    names = ("test_vllm_scaled_mm_bridge.py", "test_vllm_scaled_mm_failed_shapes.py")
+    names = ("test_vllm_scaled_mm_bridge.py", "test_vllm_scaled_mm_failed_shapes.py",
+             "test_vllm_input_quant_int8_lightop.py")
     for name in names:
         assert not conftest._is_vllm_host_file(str(HERE / name))
 

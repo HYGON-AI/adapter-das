@@ -123,12 +123,22 @@ jobs:
         # One interpreter per file: in a shared session the files leak sys.meta_path finders and
         # patched modules into each other.
         run: python -m tools.cpu_contracts run --junit cpu-results.xml
+      - name: Record skipped cases and the tested source tree
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          python -m tools.cpu_contracts skips --junit cpu-results.xml --out cpu-skips.json
+          git show -s --format='checkout=%H%ntree=%T' HEAD > cpu-checkout.txt
+          printf 'head=%s\n' "$PR_HEAD" >> cpu-checkout.txt
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: adapter-cpu-results
-          path: cpu-results.xml
+          path: |
+            cpu-results.xml
+            cpu-skips.json
+            cpu-checkout.txt
           if-no-files-found: ignore
 
   tokenizer-aliases:

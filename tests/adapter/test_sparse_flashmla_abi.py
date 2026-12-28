@@ -29,6 +29,13 @@ def test_glm5next_packed_nope_requires_qualified_layout(monkeypatch, ep):
     assert enabled(cfg, 'gfx936')
     assert not enabled(None, 'gfx936')
     assert not enabled(cfg, 'gfx938')
+    with monkeypatch.context() as patch:
+        patch.setattr(cfg.model_config, 'quantization', 'fp8', raising=False)
+        assert not enabled(cfg, 'gfx938')
+        patch.setattr(parallel, 'tensor_parallel_size', 4)
+        assert enabled(cfg, 'gfx938')
+        patch.setattr(cfg, 'kv_transfer_config', ns(kv_role='kv_consumer'), raising=False)
+        assert not enabled(cfg, 'gfx938')
     for obj, attr, value in (
         (text, 'model_type', 'glm_moe_dsa'), (text, 'qk_rope_head_dim', 64),
         (text, 'kv_lora_rank', 448), (text, 'index_topk', 1024),
@@ -122,7 +129,11 @@ def test_built_classes_retain_core_forward_metadata_and_sink_validation():
     assert builder.build is Builder.build
     assert impl._bf16_flash_mla_kernel.__code__ is Native._bf16_flash_mla_kernel.__code__
     assert impl._fp8_flash_mla_kernel.__code__ is Native._fp8_flash_mla_kernel.__code__
-    assert impl._bf16_flash_mla_kernel.__globals__ is not Native._bf16_flash_mla_kernel.__globals__
+    assert impl._bf16_flash_mla_kernel is Native._bf16_flash_mla_kernel
+    assert impl._bf16_prefill_kernel.__code__ is Native._bf16_prefill_kernel.__code__
+    assert impl._bf16_prefill_kernel.__globals__ is not Native._bf16_prefill_kernel.__globals__
+    assert impl._fp8_flash_mla_kernel.__globals__['get_mla_metadata'] is vendor.get_mla_metadata
+    assert impl._fp8_flash_mla_kernel.__globals__['flash_mla_with_kvcache'] is vendor.flash_mla_with_kvcache
 
 
 def test_registration_uses_public_backend_registry_and_checks_owner(monkeypatch):
@@ -192,11 +203,16 @@ def test_index_group_uses_native_decode_capacity_not_prefill_budget(monkeypatch)
     import vllm.config
     cfg = SimpleNamespace(scheduler_config=SimpleNamespace(
         max_num_batched_tokens=98304, max_num_seqs=256),
-        speculative_config=SimpleNamespace(num_speculative_tokens=3, parallel_drafting=False),
+        speculative_config=SimpleNamespace(num_speculative_tokens=3, max_num_new_slots_for_drafting=0),
         use_v2_model_runner=True, attention_config=SimpleNamespace(hisparse_config=None))
     monkeypatch.setattr(vllm.config, 'get_current_vllm_config', lambda: cfg)
-    monkeypatch.setattr(index_group, '_create_side_stream', lambda device: object())
-    monkeypatch.setattr(index_group, '_create_event', object)
+    from unittest.mock import Mock
+    # Keep the real meta allocations and isolate only device resources.
+    ops = Mock(wraps=torch)
+    ops.Stream = lambda device: object()
+    ops.Event = object
+    ops.int32 = torch.int32
+    monkeypatch.setattr(index_group, 'torch', ops)
     logical = torch.empty((98304, 2048), dtype=torch.int32, device='meta')
     builder = kernel.make_index_group_builder(logical)
     group, _ = builder.register_layer(True, cfg)
@@ -373,3 +389,26 @@ def test_glm5next_gfx938_pd(monkeypatch, role, pcp, dp):
     pc.data_parallel_size = 4
     with pytest.raises(ValueError, match="gfx938.*P/D"):
         impl(head_size=512, kv_cache_dtype="fp8_ds_mla")
+
+
+@pytest.mark.parametrize("hisparse", [None, object()])
+@pytest.mark.parametrize("pcp,dcp,dtype", [(1, 1, "fp8_ds_mla"), (2, 1, "fp8_ds_mla"),
+                                           (1, 2, "fp8_ds_mla"), (1, 1, "auto")])
+def test_builder_draft_update_uses_attention_config(monkeypatch, hisparse, pcp, dcp, dtype):
+    from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseMetadataBuilder
+
+    def init(self, spec, names, config, device):
+        self.pcp_world_size = pcp
+        self.dcp_world_size = dcp
+
+    monkeypatch.setattr(FlashMLASparseMetadataBuilder, "__init__", init)
+    vendor = SimpleNamespace(flash_mla_sparse_fwd=vendor_sparse,
+                             flash_mla_with_kvcache=lambda **kw: None,
+                             get_mla_metadata=lambda *a, **kw: None)
+    builder = kernel.build_backend(vendor).get_builder_cls()
+    cfg = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=hisparse),
+                          cache_config=SimpleNamespace(cache_dtype=dtype))
+    metadata = builder(None, ["layer"], cfg, "cpu")
+    assert metadata.use_hisparse is (hisparse is not None)
+    expected = hisparse is None and pcp == dcp == 1 and dtype == "fp8_ds_mla"
+    assert metadata.supports_draft_decode_metadata_update is expected

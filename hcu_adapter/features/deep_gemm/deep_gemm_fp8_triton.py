@@ -1,7 +1,11 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Triton w8a8 block-scaled fp8 grouped GEMMs for the DeepEP layouts.
+"""Triton FP8 grouped GEMMs for the DeepEP layouts.
+
+The optional channel_scales path is for raw DTK channel weights on gfx936.
+It uses one FP32 factor per token and one per output channel. The default
+block-scale path retains its original recipe and kernel specialization.
 
 The DTK deepgemm fork's fp8 grouped kernels are per-channel-scale-only with
 broken signed numerics (R-04, 2026-10-18: contiguous rel 0.88 on unit
@@ -49,6 +53,7 @@ def _fp8_masked_kernel(
     stride_be, stride_bn,
     stride_bse, stride_bsn, stride_bsk,
     stride_oe, stride_om,
+    CHANNEL: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
 ):
     e = tl.program_id(0)
@@ -78,13 +83,14 @@ def _fp8_masked_kernel(
         # scale block is 128 regardless of BLOCK_K (BK=64 covers half a block)
         kb = k0 // 128
         a_s = tl.load(as_rows + kb * stride_ask, mask=live, other=0.0)
-        b_s = tl.load(
-            bs_ptr
-            + e.to(tl.int64) * stride_bse
-            + pid_n * stride_bsn
-            + kb * stride_bsk
-        )
-        acc += p * a_s[:, None] * b_s
+        if CHANNEL:
+            # Input scales are per token, weight scales per output channel.
+            b_s = tl.load(bs_ptr + e.to(tl.int64) * stride_bse + offs_n * stride_bsn)
+            acc += p * a_s[:, None] * b_s[None, :]
+        else:
+            b_s = tl.load(bs_ptr + e.to(tl.int64) * stride_bse
+                          + pid_n * stride_bsn + kb * stride_bsk)
+            acc += p * a_s[:, None] * b_s
 
     o = (
         out_ptr
@@ -112,6 +118,7 @@ def fp8_m_grouped_gemm_nt_masked(
     signal=None,
     recipe_a=None,
     recipe_b=None,
+    channel_scales=False,
     **unknown,
 ):
     """d[e,m,:] = (a[e,m,:] * a_s[e,m,kb]) @ (b[e] * b_s[e,nb,kb]).T, m < masked_m[e]."""
@@ -132,12 +139,16 @@ def fp8_m_grouped_gemm_nt_masked(
     assert (E, K) == (E2, K2), f"lhs/rhs group/K mismatch {a.shape} vs {b.shape}"
     assert out.shape == (E, Mmax, N), f"out {out.shape} vs ({E},{Mmax},{N})"
     assert K % 128 == 0 and N % 128 == 0, "triton fp8 grouped GEMM needs K,N % 128"
-    assert a_s.dim() == 3 and a_s.shape[:2] == (E, Mmax) and a_s.shape[2] == K // 128, (
-        f"a_s {tuple(a_s.shape)} != ({E},{Mmax},{K // 128})"
-    )
-    assert b_s.dim() == 3 and b_s.shape == (E, N // 128, K // 128), (
-        f"b_s {tuple(b_s.shape)} != ({E},{N // 128},{K // 128})"
-    )
+    if channel_scales:
+        a_s = a_s.reshape(E, Mmax, 1)
+        b_s = b_s.reshape(E, N, 1)
+    else:
+        assert a_s.dim() == 3 and a_s.shape[:2] == (E, Mmax) and a_s.shape[2] == K // 128, (
+            f"a_s {tuple(a_s.shape)} != ({E},{Mmax},{K // 128})"
+        )
+        assert b_s.dim() == 3 and b_s.shape == (E, N // 128, K // 128), (
+            f"b_s {tuple(b_s.shape)} != ({E},{N // 128},{K // 128})"
+        )
     assert a_s.dtype == torch.float32 and b_s.dtype == torch.float32
     assert out.dtype in (torch.bfloat16, torch.float16) and out.is_contiguous()
     assert masked_m.numel() == E
@@ -156,11 +167,11 @@ def fp8_m_grouped_gemm_nt_masked(
         a, a_s, b, b_s, out, masked_m.to(torch.int32).contiguous(),
         Mmax, N, K,
         a.stride(0), a.stride(1),
-        a_s.stride(0), a_s.stride(1), a_s.stride(2),
+        a_s.stride(0), a_s.stride(1), 0 if channel_scales else a_s.stride(2),
         b.stride(0), b.stride(1),
         b_s.stride(0), b_s.stride(1), b_s.stride(2),
         out.stride(0), out.stride(1),
-        BLOCK_M=block_m, BLOCK_N=128, BLOCK_K=64,
+        CHANNEL=channel_scales, BLOCK_M=block_m, BLOCK_N=128, BLOCK_K=64,
         # w4/s3 is the sweep winner on gfx938 (validation-host-16 2026-10-21): the fp8
         # tile + convert working set at num_warps=8 serializes (11.9ms ->
         # 2.15ms on the E32 m16 K4096 N4096 bench); bf16 masked uses w8.
@@ -179,6 +190,7 @@ def _fp8_contig_kernel(
     stride_wse, stride_wsn, stride_wsk,
     stride_om,
     NUM_EXPERTS: tl.constexpr, PSUM_ALIGNMENT: tl.constexpr,
+    CHANNEL: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
 ):
     pid_m = tl.program_id(0)
@@ -222,17 +234,19 @@ def _fp8_contig_kernel(
         kb = k0 // 128
         x_s = tl.load(xs_ptr + offs_m.to(tl.int64) * stride_xs_m + kb * stride_xs_k,
                       mask=m_mask, other=0.0)
-        w_s = tl.load(
-            ws_ptr + e * stride_wse + pid_n * stride_wsn + kb * stride_wsk
-        )
-        acc += p * x_s[:, None] * w_s
+        if CHANNEL:
+            w_s = tl.load(ws_ptr + e * stride_wse + offs_n * stride_wsn)
+            acc += p * x_s[:, None] * w_s[None, :]
+        else:
+            w_s = tl.load(ws_ptr + e * stride_wse + pid_n * stride_wsn + kb * stride_wsk)
+            acc += p * x_s[:, None] * w_s
 
     o_ptrs = out_ptr + offs_m[:, None].to(tl.int64) * stride_om + offs_n[None, :]
     tl.store(o_ptrs, acc.to(out_ptr.dtype.element_ty), mask=m_mask[:, None])
 
 
 def m_grouped_fp8_gemm_nt_contiguous(
-    lhs, rhs, out, m_indices, *, use_psum_layout=False, **unknown
+    lhs, rhs, out, m_indices, *, use_psum_layout=False, channel_scales=False, **unknown
 ):
     """Grouped GEMM using per-row expert IDs or Core's aligned expert ends."""
     if unknown:
@@ -257,10 +271,14 @@ def m_grouped_fp8_gemm_nt_contiguous(
     if m_indices.numel() != expected or m_indices.shape[0] != expected:
         raise ValueError(f"expected {expected} grouped layout entries")
     assert K % 128 == 0 and N % 128 == 0
-    assert a_s.dim() == 2 and a_s.shape == (M, K // 128), (
-        f"a_s {tuple(a_s.shape)} != ({M},{K // 128})"
-    )
-    assert b_s.dim() == 3 and b_s.shape == (E, N // 128, K // 128)
+    if channel_scales:
+        a_s = a_s.reshape(M, 1)
+        b_s = b_s.reshape(E, N, 1)
+    else:
+        assert a_s.dim() == 2 and a_s.shape == (M, K // 128), (
+            f"a_s {tuple(a_s.shape)} != ({M},{K // 128})"
+        )
+        assert b_s.dim() == 3 and b_s.shape == (E, N // 128, K // 128)
     assert a_s.dtype == torch.float32 and b_s.dtype == torch.float32
     assert out.dtype in (torch.bfloat16, torch.float16)
     if not a.is_contiguous():
@@ -277,12 +295,12 @@ def m_grouped_fp8_gemm_nt_contiguous(
         a, a_s, b, b_s, out, m_indices.to(torch.int32).contiguous(),
         M, N, K,
         a.stride(0),
-        a_s.stride(0), a_s.stride(1),
+        a_s.stride(0), 0 if channel_scales else a_s.stride(1),
         b.stride(0), b.stride(1),
         b_s.stride(0), b_s.stride(1), b_s.stride(2),
         out.stride(0),
         NUM_EXPERTS=E if use_psum_layout else 0, PSUM_ALIGNMENT=alignment,
-        BLOCK_M=64, BLOCK_N=128, BLOCK_K=64,
+        CHANNEL=channel_scales, BLOCK_M=64, BLOCK_N=128, BLOCK_K=64,
         num_warps=4, num_stages=3,
     )
     return out

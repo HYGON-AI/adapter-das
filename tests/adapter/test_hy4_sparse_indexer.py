@@ -239,3 +239,26 @@ def test_paged_overrides_optional_layout_with_normal():
     query, weights = NS(shape=(2, 2, 32, 128)), NS(shape=(4, 32))
     assert make_paged(provider)((query, None), 'kv', weights, 'lengths', 'table', None, 128) == 'modern'
     assert calls == ['NORMAL']
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_indexer_v036_decode_and_prefill_score_dtype(dtype):
+    from hcu_adapter.features.dsa.hy4_sparse_indexer import make_paged, make_prefill
+
+    scores = torch.tensor([[1.0, 0.312, -0.24]])
+    query = torch.ones(1, 1, 4, dtype=torch.float8_e4m3fn)
+    weights = torch.ones(1, 1)
+    paged = make_paged(lambda *args: scores)
+    decode = paged((query, None), None, weights, None, None, None, 3, logits_dtype=dtype)
+    torch.testing.assert_close(decode, scores.to(dtype))
+    keys = torch.ones(3, 4, dtype=query.dtype)
+
+    def compact(source, output, starts, ends, offset):
+        output[offset:].copy_(source)
+
+    prefill = make_prefill(lambda *args: scores, compact, 256)
+    result = prefill((query, None), (keys, torch.ones(3)), weights,
+                     torch.tensor([0]), torch.tensor([3]), 3, logits_dtype=dtype)
+    torch.testing.assert_close(result, scores.to(dtype))
+    with pytest.raises(ValueError, match="logits dtype"):
+        paged((query, None), None, weights, None, None, None, 3, logits_dtype=torch.int8)

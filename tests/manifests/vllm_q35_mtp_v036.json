@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "defaults": {
+    "tp": 2,
+    "enable_expert_parallel": true,
+    "mtp": 3,
+    "expected_dtype": "bfloat16",
+    "max_model_len": 16384,
+    "reasoning_parser": "qwen3",
+    "chat_max_tokens": 8192,
+    "model_sampling": true,
+    "tool_probe": {
+      "parser": "qwen3_coder",
+      "start_token": "<tool_call>",
+      "temperature": 1,
+      "top_p": 0.95,
+      "top_k": 20,
+      "presence_penalty": 1.5,
+      "seed": 0,
+      "max_tokens": 8192
+    }
+  },
+  "models": [
+    {"id": "q35-bf-pp1-tp2-ep-mtp3", "path": "Qwen3.5-35B-A3B"},
+    {"id": "q35-bf-pp2-tp2-ep-mtp3", "path": "Qwen3.5-35B-A3B", "pp": 2},
+    {"id": "q35-int8-pp1-tp2-ep-mtp3", "path": "Qwen3.5-35B-A3B-Channel-INT8-w8a8"},
+    {"id": "q35-fp8-pp1-tp2-ep-mtp3", "path": "Qwen3.5-35B-A3B-CHANNEL-FP8", "expected_weight_format": "fp8", "explicit_only": true}
+  ]
+}

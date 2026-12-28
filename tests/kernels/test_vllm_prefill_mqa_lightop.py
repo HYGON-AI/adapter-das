@@ -1,13 +1,21 @@
-"""Ordered C4 numerical, independent-output and changing-input Graph contracts."""
+"""C4 device admission, ordered scores, independent outputs and Graph replay."""
 
 import pytest
 import torch
 
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or not torch.version.hip,
-    reason='requires an actual gfx938 HIP device',
-)
+_HIP = torch.cuda.is_available() and torch.version.hip
+pytestmark = pytest.mark.skipif(not _HIP, reason='requires an actual HIP device')
+
+
+def _device_cases():
+    if _HIP:
+        arch = torch.cuda.get_device_properties(0).gcnArchName.split(':')[0]
+        if arch in ('gfx928', 'gfx92a', 'gfx936', 'gfx946'):
+            return [pytest.param(None, None, id=f'{arch}-reject-native-fp8')]
+        if arch != 'gfx938':
+            raise ValueError(f'unknown HCU architecture: {arch}')
+    return [(1, 17), (17, 129), (64, 513), (257, 1025)]
 
 
 def inputs(rows, columns):
@@ -36,11 +44,20 @@ def expected(query, kv, weights, starts, ends):
     )
 
 
-@pytest.mark.parametrize('rows,columns', [(1, 17), (17, 129), (64, 513), (257, 1025)])
-def test_ordered_c4_signed_math_owned_outputs_and_changed_graph(rows, columns):
-    if torch.cuda.get_device_properties(0).gcnArchName.split(':')[0] != 'gfx938':
-        pytest.skip('native FP8 scorer is qualified on gfx938 only')
+@pytest.mark.parametrize('rows,columns', _device_cases())
+def test_c4_prefill_device_contract(rows, columns):
     from hcu_adapter.kernels.vllm_prefill_mqa_lightop import fp8_mqa_logits
+
+    if rows is None:
+        # Supply valid descriptors without converting FP8 values or launching LightOp.
+        query = torch.empty((1, 64, 128), device='cuda', dtype=torch.float8_e4m3fn)
+        keys = torch.empty((1, 128), device='cuda', dtype=query.dtype)
+        scales = torch.ones(1, device='cuda', dtype=torch.float32)
+        weights = torch.ones((1, 64), device='cuda', dtype=torch.float32)
+        starts = torch.zeros(1, device='cuda', dtype=torch.int32)
+        with pytest.raises(ValueError, match='qualified on gfx938 only'):
+            fp8_mqa_logits(query, (keys, scales), weights, starts, starts + 1)
+        return
 
     torch.manual_seed(330028)
     tensors = inputs(rows, columns)

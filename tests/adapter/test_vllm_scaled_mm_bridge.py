@@ -444,3 +444,173 @@ def test_int8_biased_cold_fallback_uses_logical_scales(startup, monkeypatch, whi
     if min(b.shape) < 512:
         expected_calls.append('triton')
     assert calls == expected_calls
+
+
+def test_v036_int8_preserves_zero_point_semantics(startup):
+    module, _ = startup
+    exec("""
+def triton_scaled_mm(input, weight, scale_a, scale_b, out_dtype, bias=None,
+                     azp_adj=None, azp=None):
+    return (azp_adj, azp)
+def _int8_scaled_mm_func(*args, **kwargs):
+    return triton_scaled_mm(*args, **kwargs)
+""", module.__dict__)
+    assert bridge.install()
+    call = module._int8_scaled_mm_func
+    args = (None,) * 6
+    assert call(*args, azp_adj=None, azp=None) == 'custom-op'
+    assert call(*args, None, None) == 'custom-op'
+    assert call(*args, azp_adj=12, azp=None) == (12, None)
+    assert call(*args, None, 4) == (None, 4)
+    with pytest.raises(TypeError):
+        call(*args, None, azp_adj=None)
+    with pytest.raises(TypeError):
+        call(*args, unknown=None)
+
+
+def test_v036_zero_points_follow_tuning_parameters():
+    params = ("block_size_m", "block_size_n", "block_size_k", "use_heuristic",
+              "use_td", "azp_adj", "azp")
+    empty = dict(azp_adj=None, azp=None)
+    assert not bridge.requires_native_scaled_mm(params, (), empty)
+    assert bridge.requires_native_scaled_mm(params, (None,), empty)
+    assert bridge.requires_native_scaled_mm(params, (), dict(use_td=None))
+    assert bridge.requires_native_scaled_mm(params, (), dict(azp_adj=torch.tensor(0)))
+
+
+@pytest.mark.parametrize("invariant,master,initial,loaded,expected", [
+    (False, "1", None, False, None),
+    (False, "1", "1", False, "1"),
+    (True, "1", None, False, "1"),
+    (True, "1", "0", False, "0"),
+    (True, "0", None, False, None),
+    (True, "1", None, True, None),
+])
+def test_fa_import_policy(startup, monkeypatch, invariant, master, initial, loaded, expected):
+    import sys
+    from hcu_adapter.bridges import vllm_batch_invariant as bi
+
+    envs = SimpleNamespace(VLLM_BATCH_INVARIANT=invariant)
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(envs=envs))
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+    interface = "flash_attn.flash_attn_interface"
+    monkeypatch.delitem(sys.modules, interface, raising=False)
+    if loaded:
+        monkeypatch.setitem(sys.modules, interface, SimpleNamespace(FA_BATCH_INVARIANCE_ENABLE=False))
+    name = "FA_BATCH_INVARIANCE_ENABLE"
+    environment = {} if initial is None else {name: initial}
+    monkeypatch.setattr(bi, "os", SimpleNamespace(environ=environment))
+    bi.prepare_flash_attention()
+    bi.prepare_flash_attention()
+    assert environment.get(name) == expected
+
+
+@pytest.mark.parametrize("arch", ["gfx936", "gfx938"])
+def test_batch_invariant_stages_preserve_upstream_tuning(startup, monkeypatch, arch):
+    import sys
+    from hcu_adapter.bridges import vllm_batch_invariant as bi
+
+    envs = SimpleNamespace(VLLM_BATCH_INVARIANT=False)
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(envs=envs))
+    native = SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.determinism",
+                        SimpleNamespace(batch_invariant=native))
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    assert not bi.install()
+    envs.VLLM_BATCH_INVARIANT = True
+    assert not bi.install()  # An upstream version without this selector.
+
+    fallback = dict(BLOCK_SIZE_M=128, BLOCK_SIZE_N=128, BLOCK_SIZE_K=64,
+                    GROUP_SIZE_M=8, num_stages=3, num_warps=8)
+    tuned = fallback.copy()
+
+    def select(M, N, K, dtype, default):
+        return tuned if N == 256 else default
+
+    native._get_matmul_config = select
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert not bi.install()
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("HCU_DISABLE_OPS", "vllm_batch_invariant")
+    assert not bi.install()
+    monkeypatch.delenv("HCU_DISABLE_OPS")
+    monkeypatch.setattr(host, "detect_hcu", lambda: host.HcuDetection(True, "gfx928", "fixture"))
+    assert not bi.install()
+    assert native._get_matmul_config is select
+
+    monkeypatch.setattr(host, "detect_hcu", lambda: host.HcuDetection(True, arch, "fixture"))
+    assert bi.install()
+    assert not bi.install()
+    choose = native._get_matmul_config
+    for dtype in (torch.bfloat16, torch.float16):
+        for rows in (1, 5, 8, 129):
+            assert choose(rows, 512, 4096, dtype, fallback) == dict(fallback, num_stages=2)
+            assert choose(rows, 256, 4096, dtype, fallback) is tuned
+        for field in ("BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K", "num_stages"):
+            changed = dict(fallback, **{field: fallback[field] // 2})
+            assert choose(5, 512, 4096, dtype, changed) is changed
+    assert choose(1, 512, 4096, torch.float32, fallback) is fallback
+    assert fallback == tuned and fallback["num_stages"] == 3
+
+
+def test_empty_linear_restores_width_and_keeps_upstream_paths(startup, monkeypatch):
+    from hcu_adapter.bridges import vllm_empty_linear as empty
+
+    class Packed:
+        def __init__(self, x):
+            self.x = x
+            self.orig_shape = x.shape
+
+        def flatten(self):
+            return Packed(self.x.view(-1, self.x.shape[-1]))
+
+    def native(fn, x):
+        if x.ndim <= 2 or not x.is_contiguous():
+            return fn(x)
+        return fn(x.view(-1, x.shape[-1])).view(*x.shape[:-1], -1)
+
+    linear = SimpleNamespace(apply_flattened=native, QuantizedActivation=Packed)
+    monkeypatch.setattr(empty, "import_module", lambda _: linear)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert not empty.install()
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("HCU_DISABLE_OPS", "vllm_empty_linear")
+    assert not empty.install()
+    assert linear.apply_flattened is native
+    monkeypatch.delenv("HCU_DISABLE_OPS")
+    assert empty.install()
+    assert not empty.install()
+    calls = []
+
+    def project(x):
+        x = x.x if isinstance(x, Packed) else x
+        calls.append(x.shape)
+        return x.new_empty((x.size(0), 7))
+
+    for shape in [(0, 3, 5), (2, 0, 5), (2, 0, 4, 5)]:
+        x = torch.empty(shape)
+        for arg in (x, Packed(x)):
+            assert linear.apply_flattened(project, arg).shape == (*shape[:-1], 7)
+    assert calls == [(0, 5)] * 6
+    linear.apply_flattened(project, torch.ones(2, 3, 5))
+    assert calls[-1] == (6, 5)
+    for x in (torch.empty(0, 5), torch.ones(3, 2, 5).transpose(0, 1)):
+        assert linear.apply_flattened(lambda t: t, x) is x
+    def failed(_):
+        raise RuntimeError("kernel")
+
+    with pytest.raises(RuntimeError, match="kernel"):
+        linear.apply_flattened(failed, torch.empty(0, 3, 5))
+
+
+def test_empty_linear_defers_to_fixed_core(startup, monkeypatch):
+    from hcu_adapter.bridges import vllm_empty_linear as empty
+
+    def upstream(fn, x):
+        return fn(x)
+
+    linear = SimpleNamespace(apply_flattened=upstream)
+    monkeypatch.setattr(empty, "import_module", lambda _: linear)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    assert not empty.install()
+    assert linear.apply_flattened is upstream

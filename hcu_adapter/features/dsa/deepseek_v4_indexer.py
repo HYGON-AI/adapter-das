@@ -121,7 +121,7 @@ def prepare(layer, config):
     from vllm.v1.attention.ops.rocm_aiter_mla_sparse import rocm_aiter_sparse_attn_indexer
     from hcu_adapter.features.dsa.sparse_indexer_abi import require_indexer_abi
 
-    require_indexer_abi(rocm_aiter_sparse_attn_indexer)
+    require_indexer_abi(rocm_aiter_sparse_attn_indexer, allow_parallel_defaults=True)
     parameters = inspect.signature(rocm_aiter_sparse_attn_indexer).parameters
     provider = prefill_provider_path(config) if 'prefill_logits_provider' in parameters else None
     if provider:

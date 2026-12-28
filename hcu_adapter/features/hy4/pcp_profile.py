@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 """Bound MRV2's local dummy profile without changing the global scheduler budget."""
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 from hcu_adapter.bridges import vllm_model_runner as factory
 from hcu_adapter.infra import registry
 from hcu_adapter.infra.kill_switch import op_disabled
@@ -16,7 +18,7 @@ def matches(cfg):
     if getattr(getattr(model, 'hf_config', None), 'model_type', None) != 'hy_v4':
         return False
     p = cfg.parallel_config
-    return (cfg.use_v2_model_runner and model.enforce_eager
+    return (uses_gpu_model_runner(cfg) and model.enforce_eager
         and p.prefill_context_parallel_size > 1
         and p.decode_context_parallel_size == 1 and p.tensor_parallel_size == 1)
 

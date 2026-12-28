@@ -3,6 +3,7 @@
 
 """tools/cpu_contracts.py: the manifest that decides what the PR CPU job runs."""
 
+import hashlib
 import json
 import re
 import xml.etree.ElementTree as ET
@@ -101,11 +102,40 @@ def test_shipped_manifest_classifies_the_whole_tree():
     # Keep CPU-only regressions from drifting back into the GPU lane.
     for path in ("tests/adapter/test_ar_norm_install.py", "tests/adapter/test_hisparse_host_model.py",
                  "tests/adapter/test_hisparse_registered_span.py",
+                 "tests/adapter/test_vllm_input_quant_int8_lightop.py",
                  "tests/adapter/test_vllm_scaled_mm_bridge.py",
                  "tests/adapter/test_vllm_scaled_mm_failed_shapes.py",
                  "tests/kernels/test_dsv41_candidate_mask_oracle.py"):
         assert path in cpu, path
     assert all(reason.strip() for reason in gpu.values())
+
+
+@pytest.mark.parametrize("shadow, node, ok", [(True, True, False), (False, False, False), (False, True, True)])
+def test_cpu_preflight_checks_the_actual_child_environment(monkeypatch, shadow, node, ok):
+    def child(command, **kwargs):
+        assert "PYTHONPATH" not in kwargs["env"]
+        assert kwargs["env"]["HCU_ADAPTER_HOST"] == "none"
+        assert kwargs["cwd"] == cpu_contracts.ROOT
+        root = cpu_contracts.ROOT
+        package = (root / "old-wheel" if shadow else root) / "hcu_adapter" / "__init__.py"
+        output = json.dumps([str(package), "node" if node else None])
+        return cpu_contracts.subprocess.CompletedProcess(command, 0, stdout=output)
+
+    monkeypatch.setenv("PYTHONPATH", "stale")
+    monkeypatch.setattr(cpu_contracts.subprocess, "run", child)
+    assert cpu_contracts.cpu_preflight() is ok
+
+
+def test_cpu_preflight_keeps_child_diagnostics_private(monkeypatch, capsys):
+    def child(command, **kwargs):
+        assert kwargs["stderr"] == cpu_contracts.subprocess.DEVNULL
+        raise cpu_contracts.subprocess.CalledProcessError(1, command, stderr="private startup message")
+
+    monkeypatch.setattr(cpu_contracts.subprocess, "run", child)
+    assert not cpu_contracts.cpu_preflight()
+    captured = capsys.readouterr()
+    assert "preflight failed" in captured.err
+    assert "private startup message" not in captured.out + captured.err
 
 
 def test_the_cpu_job_takes_its_list_from_the_manifest():
@@ -141,3 +171,84 @@ def test_merge_junit_counts_every_file(tmp_path):
     suites = ET.parse(target).getroot().findall("testsuite")
     assert [s.get("name") for s in suites] == ["tests/a.py", "tests/b.py", "tests/c.py"]
     assert suites[2].find("testcase/error").get("message").startswith("no junit output")
+
+
+@pytest.fixture
+def skip_xml(tmp_path, monkeypatch):
+    file = "tests/adapter/test_a.py"
+    monkeypatch.setattr(cpu_contracts, "load", lambda: {"cpu": [file]})
+    base, rerun = tmp_path / "cpu.xml", tmp_path / "rerun.xml"
+    # Five tests include two successful subtests without their own testcase.
+    base.write_text(
+        '<testsuites name="cpu-contracts" tests="5" skipped="2" errors="0" failures="0">'
+        f'<testsuite name="{file}" tests="5" skipped="2" errors="0" failures="0">'
+        '<testcase classname="tests.adapter.test_a" name="test_op[cpu]"><skipped message="device"/></testcase>'
+        '<testcase classname="tests.adapter.test_a" name="test_op[hip]"><skipped message="device"/></testcase>'
+        '<testcase classname="tests.adapter.test_a" name="test_config"/></testsuite></testsuites>')
+    rerun.write_text(
+        '<testsuites><testsuite name="pytest" tests="3" skipped="1" errors="0" failures="0">'
+        '<testcase classname="tests.adapter.test_a" name="test_op[cpu]"><skipped type="pytest.xfail"/></testcase>'
+        '<testcase classname="tests.adapter.test_a" name="test_op[hip]"/>'
+        '<testcase classname="tests.adapter.test_a" name="test_extra"/>'
+        '</testsuite></testsuites>')
+    return base, rerun
+
+
+def test_skips_cli_deduplicates_by_parametrized_case_and_keeps_xfail_open(skip_xml, tmp_path):
+    base, rerun = skip_xml
+    pending = cpu_contracts.skip_report(base)
+    assert pending["skipped"] == pending["remaining"] == 2
+    assert pending["baseline"] == {"files": 1, "tests": 5, "testcases": 3,
+                                   "sha256": hashlib.sha256(base.read_bytes()).hexdigest()}
+    out = tmp_path / "skips.json"
+    assert cpu_contracts.main(["skips", "--junit", str(base), "--out", str(out),
+                               "--recheck", f"a={rerun}", "--recheck", f"b={rerun}"]) == 0
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert report["matched_passed"] == report["remaining"] == 1
+    assert report["by_reason"] == {"device": {"skipped": 2, "matched_passed": 1, "remaining": 1}}
+    assert report["rechecks"]["a"] == {"matched": 2, "passed": 1, "unmatched": 1,
+                                       "sha256": hashlib.sha256(rerun.read_bytes()).hexdigest()}
+    assert {c["name"]: c["passed_by"] for c in report["cases"]} == {
+        "test_op[cpu]": [], "test_op[hip]": ["a", "b"]}
+
+
+@pytest.mark.parametrize("index,old,new", [
+    (0, 'name="tests/adapter/test_a.py"', 'name="tests/adapter/test_b.py"'),
+    (0, 'skipped="2"', 'skipped="1"'),
+    (0, 'test_op[hip]', 'test_op[cpu]'),
+    (1, 'test_op[hip]', 'test_op[cpu]'),
+    (1, 'tests.adapter.test_a', 'tests.adapter.test_b'),
+    (1, 'test_op', 'other_op'),
+    (1, 'failures="0"', 'failures="1"'),
+    (1, 'name="test_extra"/>', 'name="test_extra"><failure/></testcase>'),
+    (1, 'name="test_op[hip]"', 'name=""'),
+    (1, 'skipped="1"', 'skipped="0"'),
+    (1, 'tests="3"', 'tests="0"'),
+])
+def test_skips_rejects_invalid_evidence(skip_xml, index, old, new):
+    base, rerun = skip_xml
+    path = skip_xml[index]
+    path.write_text(path.read_text().replace(old, new))
+    with pytest.raises(ValueError):
+        cpu_contracts.skip_report(base, [f"run={rerun}"])
+
+
+def test_skips_rejects_missing_empty_or_ambiguous_rechecks(skip_xml, tmp_path):
+    base, rerun = skip_xml
+    with pytest.raises(FileNotFoundError):
+        cpu_contracts.skip_report(base, [f"run={tmp_path / 'absent.xml'}"])
+    with pytest.raises(ValueError, match="unique"):
+        cpu_contracts.skip_report(base, [f"run={rerun}", f"run={rerun}"])
+    rerun.write_text('<testsuite tests="3" skipped="0" errors="0" failures="0"/>')
+    with pytest.raises(ValueError, match="empty"):
+        cpu_contracts.skip_report(base, [f"run={rerun}"])
+
+
+def test_skips_output_cannot_replace_either_input(skip_xml):
+    base, rerun = skip_xml
+    for path in skip_xml:
+        original = path.read_bytes()
+        with pytest.raises(SystemExit) as exc:
+            cpu_contracts.main(["skips", "--junit", str(base), "--out", str(path), "--recheck", f"run={rerun}"])
+        assert exc.value.code == 2
+        assert path.read_bytes() == original

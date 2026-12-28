@@ -6,7 +6,15 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${HCU_GPU_IDS:?explicit reservation required}" "${OUTPUT_DIR:?fresh run directory required}"
 case "$1" in
-  parallel|vllm-comm) [[ "$HCU_GPU_IDS" =~ ^[0-9]+,[0-9]+$ ]] ;;
+  vllm-pp-mtp-bf16|vllm-pp-mtp-fp8|vllm-pp-mtp-w4a8|vllm-pp-mtp-slimquant|vllm-pp-mtp-bf16-rust|vllm-pp-mtp-fp8-rust|vllm-pp-mtp-w4a8-rust|vllm-pp-mtp-slimquant-rust) [[ "$HCU_GPU_IDS" =~ ^[0-9]+(,[0-9]+){3}$ ]] ;;
+  parallel) [[ "$HCU_GPU_IDS" =~ ^[0-9]+(,[0-9]+){1,2}$ ]] ;;
+  vllm-kv-gfx928|vllm-kv-gfx92a|vllm-kv-gfx936|vllm-kv-gfx938|vllm-kv-gfx946) [[ "$HCU_GPU_IDS" =~ ^(0|[1-9][0-9]*)$ ]] ;;
+  vllm-mooncake|vllm-comm) [[ "$HCU_GPU_IDS" =~ ^[0-9]+,[0-9]+$ ]] ;;
+  vllm-preload|vllm-g5-gfx936|vllm-g5-gfx938)
+    [[ "$HCU_GPU_IDS" =~ ^[0-9]+,[0-9]+$ ]]
+    [[ "${HIP_VISIBLE_DEVICES-$HCU_GPU_IDS}" == "$HCU_GPU_IDS" &&
+       "${CUDA_VISIBLE_DEVICES-$HCU_GPU_IDS}" == "$HCU_GPU_IDS" ]] || exit 2
+    ;;
   vllm-readiness|vllm-observe|vllm-numerics) [[ "$HCU_GPU_IDS" != *,* ]] ;;
   *) exit 2 ;;
 esac
@@ -32,7 +40,51 @@ export HIP_VISIBLE_DEVICES="$HCU_GPU_IDS" CUDA_VISIBLE_DEVICES="$HCU_GPU_IDS"
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" HF_HUB_OFFLINE=1
 export HCU_ADAPTER_HOST=vllm VLLM_PLUGINS=hcu_adapter
 rc=0
+model_args=()
+if [[ -n "${HCU_VLLM_MODEL_ROOT:-}" ]]; then
+  model_args+=(--model-root "$HCU_VLLM_MODEL_ROOT")
+fi
 case "$1" in
+  vllm-g5-*)
+    unset HCU_ADAPTER_HOST VLLM_PLUGINS
+    # A runner may also host opt-in batch-invariance probes. Keep G5 on defaults.
+    unset VLLM_BATCH_INVARIANT FA_BATCH_INVARIANCE_ENABLE
+    python3 -m ci.vllm_g5_report --arch "${1#vllm-g5-}" --devices "$HCU_GPU_IDS" \
+      --out "$OUTPUT_DIR" "${model_args[@]}"
+    [[ -s "$OUTPUT_DIR/g5.json" ]] || exit 1
+    exit 0
+    ;;
+  vllm-kv-*)
+    unset VLLM_PLUGINS
+    export HCU_ADAPTER_HOST=none
+    python3 -m ci.vllm_kv_report --arch "${1#vllm-kv-}" --device "$HCU_GPU_IDS" \
+      --out "$OUTPUT_DIR" "${model_args[@]}"
+    exit 0
+    ;;
+  vllm-pp-mtp-*)
+    unset VLLM_PLUGINS
+    export HCU_ADAPTER_HOST=none
+    python3 -m tools.vllm_model_suite --manifest tests/manifests/vllm_pp_mtp_v036.json \
+      --devices "$HCU_GPU_IDS" --out "$OUTPUT_DIR" --compare-graphs "${model_args[@]}" \
+      "q36-${1#vllm-pp-mtp-}-pp2-tp2-ep-mtp3"
+    exit 0
+    ;;
+  vllm-preload)
+    unset HCU_ADAPTER_HOST VLLM_PLUGINS
+    # Keep the controller's empty output directory separate from the reservation.
+    mkdir "$OUTPUT_DIR/reuse"
+    python3 -m tools.vllm_preload_reuse --devices "$HCU_GPU_IDS" \
+      --model "${HCU_VLLM_MODEL_ROOT:-/models}/Qwen3-8B" --out "$OUTPUT_DIR/reuse"
+    [[ -s "$OUTPUT_DIR/reuse/summary.json" ]] || exit 1
+    exit 0
+    ;;
+  vllm-mooncake)
+    unset HCU_ADAPTER_HOST VLLM_PLUGINS
+    python3 -m tools.vllm_mooncake_ci --out "$OUTPUT_DIR" --devices "$HCU_GPU_IDS" \
+      --upstream "${UPSTREAM_TREE:?pinned upstream checkout is required}" \
+      --model "${HCU_MOONCAKE_MODEL:-/models/Qwen3-8B}" --device "${HCU_MOONCAKE_DEVICE:-}"
+    exit 0
+    ;;
   vllm-comm)
     export VLLM_PLUGINS=none HCU_DEEPEP_BRIDGE=1
     for flag in 0 1; do
@@ -53,7 +105,7 @@ case "$1" in
   vllm-numerics)
     # The CPU reference never imports an active host. Only fresh workers see the reserved HCU.
     HCU_ADAPTER_HOST=none VLLM_PLUGINS=none HIP_VISIBLE_DEVICES=-1 CUDA_VISIBLE_DEVICES=-1 \
-      timeout 5400 python3 -m tools.vllm_numerics --out "$OUTPUT_DIR" --device "$HCU_GPU_IDS"
+      timeout 5400 python3 -m tools.vllm_numerics --out "$OUTPUT_DIR" --device "$HCU_GPU_IDS" "${model_args[@]}"
     exit 0
     ;;
   vllm-observe)
@@ -64,7 +116,7 @@ case "$1" in
     if [[ -n "${HCU_VLLM_BASELINE:-}" ]]; then
       args+=(--baseline "$HCU_VLLM_BASELINE")
     fi
-    HCU_ADAPTER_HOST=none python3 -m tools.vllm_model_suite --observe "${args[@]}" \
+    HCU_ADAPTER_HOST=none python3 -m tools.vllm_model_suite --observe "${model_args[@]}" "${args[@]}" \
       --devices "$HCU_GPU_IDS" --out "$OUTPUT_DIR" "${HCU_VLLM_MODEL_ID:-q25-05b}"
     exit 0
     ;;

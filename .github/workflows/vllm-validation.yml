@@ -33,6 +33,15 @@ on:
       l0-commit:
         type: string
         default: ''
+      weight-loading:
+        type: string
+        default: ''
+      compare-graphs:
+        type: boolean
+        default: true
+      compare-frontends:
+        type: boolean
+        default: false
       models:
         type: string
         default: 'q25-05b q3-32b q3-30b-a3b'
@@ -54,7 +63,9 @@ permissions:
 jobs:
   validate:
     name: vLLM ${{ inputs.suite == 'models' && 'L2 e2e models' || inputs.suite == 'upstream' && 'L1.5 upstream gate' || inputs.suite }}
-    runs-on: ${{ (inputs.suite == 'models' || inputs.suite == 'vllm-comm' || inputs.suite == 'parallel') && 'hygon-bw1100-4card' || 'hygon-bw1100-1card' }}
+    # Map each manual KV or G5 suite name to a reserved runner for that
+    # architecture. G5 requires two devices, even on the fallback runner.
+    runs-on: ${{ (github.event_name == 'workflow_dispatch' && (startsWith(inputs.suite, 'vllm-kv-') || startsWith(inputs.suite, 'vllm-g5-')) && fromJSON(vars.HCU_VLLM_KV_RUNNERS || '{}')[inputs.suite]) || ((startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) || startsWith(inputs.suite, 'vllm-g5-') || inputs.suite == 'vllm-preload' || inputs.suite == 'vllm-mooncake' || inputs.suite == 'models' || inputs.suite == 'vllm-comm' || inputs.suite == 'parallel') && 'hygon-bw1100-4card' || 'hygon-bw1100-1card' }}
     timeout-minutes: 240
     container:
       image: ${{ inputs.image }}
@@ -63,8 +74,10 @@ jobs:
         shell: bash
     env:
       HCU_ADAPTER_HOST: none
-      HIP_VISIBLE_DEVICES: ${{ (inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
-      CUDA_VISIBLE_DEVICES: ${{ (inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
+      HIP_VISIBLE_DEVICES: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) && '0,1,2,3' || (inputs.suite == 'parallel' && inputs.nightly) && '0,1,2' || (startsWith(inputs.suite, 'vllm-g5-') || inputs.suite == 'vllm-preload' || inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
+      CUDA_VISIBLE_DEVICES: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) && '0,1,2,3' || (inputs.suite == 'parallel' && inputs.nightly) && '0,1,2' || (startsWith(inputs.suite, 'vllm-g5-') || inputs.suite == 'vllm-preload' || inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
+      RELAY_PP: ${{ inputs.nightly && '3' || '2' }}
+      HCU_VLLM_MODEL_ROOT: ${{ vars.HCU_VLLM_MODEL_ROOT || (inputs.suite == 'vllm-preload' && '/models') || '/public/opendas/DL_DATA/llm-models' }}
       PIP_INDEX_URL: ${{ inputs.pip-index-url || vars.PIP_INDEX_URL }}
       PIP_TRUSTED_HOST: ${{ inputs.pip-trusted-host || vars.PIP_TRUSTED_HOST }}
     outputs:
@@ -81,9 +94,14 @@ jobs:
       - name: Validate suite and reserved device
         env:
           SUITE: ${{ inputs.suite }}
+          NIGHTLY: ${{ inputs.nightly && '1' || '0' }}
         run: |
           case "$SUITE" in
-            upstream|models|parallel|vllm-comm|vllm-readiness|vllm-observe|vllm-numerics) ;;
+            vllm-preload) [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$NIGHTLY" == 0 ]] || exit 2 ;;
+            vllm-g5-gfx936|vllm-g5-gfx938) [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$NIGHTLY" == 0 ]] || exit 2 ;;
+            vllm-kv-gfx928|vllm-kv-gfx92a|vllm-kv-gfx936|vllm-kv-gfx938|vllm-kv-gfx946) [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$NIGHTLY" == 0 ]] || exit 2 ;;
+            vllm-pp-mtp-bf16|vllm-pp-mtp-fp8|vllm-pp-mtp-w4a8|vllm-pp-mtp-slimquant|vllm-pp-mtp-bf16-rust|vllm-pp-mtp-fp8-rust|vllm-pp-mtp-w4a8-rust|vllm-pp-mtp-slimquant-rust) [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || exit 2 ;;
+            upstream|models|parallel|vllm-mooncake|vllm-comm|vllm-readiness|vllm-observe|vllm-numerics) ;;
             *) exit 2 ;;
           esac
           python3 -m tools.hcu_ci_preflight --devices "$HIP_VISIBLE_DEVICES"
@@ -124,29 +142,12 @@ jobs:
           dir="$SUITE"
           if [[ "$SUITE" == parallel ]]; then dir=vllm-parallel; fi
           HCU_GPU_IDS="$HIP_VISIBLE_DEVICES" OUTPUT_DIR="$PWD/results/$dir" bash ci/vllm_extended.sh "$SUITE" --prepare
-      - name: Run optional vLLM validation on the installed build
-        id: extended
-        if: startsWith(inputs.suite, 'vllm-')
-        continue-on-error: ${{ inputs.nightly }}
-        env:
-          SUITE: ${{ inputs.suite }}
-          HCU_VLLM_MODEL_ID: ${{ vars.HCU_VLLM_MODEL_ID }}
-          HCU_VLLM_BASELINE: ${{ vars.HCU_VLLM_BASELINE }}
-          HCU_VLLM_GSM8K_JSONL: ${{ vars.HCU_VLLM_GSM8K_JSONL }}
-        run: |
-          HCU_GPU_IDS="$HIP_VISIBLE_DEVICES" OUTPUT_DIR="$PWD/results/$SUITE" bash ci/vllm_extended.sh "$SUITE" --run-prepared
-      - name: Isolate upstream evidence for this attempt
-        id: upstream_results
-        if: always() && inputs.suite == 'upstream'
-        run: |
-          root=$(mktemp -d "$RUNNER_TEMP/vllm-evidence.XXXXXXXX")
-          echo "UPSTREAM_ROOT=$root" >> "$GITHUB_ENV"
       - name: Checkout pinned upstream tests
         id: upstream_checkout
-        if: inputs.suite == 'upstream'
+        if: inputs.suite == 'upstream' || inputs.suite == 'vllm-mooncake'
         env:
           UPSTREAM_URL: https://github.com/vllm-project/vllm.git
-          UPSTREAM_SHA: 4ba787ec9959e566d3b587a796dff07673324da5
+          UPSTREAM_SHA: 770a0d5eab903ce8c34f7fd24334cb190dabae94
           GIT_TERMINAL_PROMPT: '0'
         run: |
           # A partial clone can also lose its connection during lazy blob checkout.
@@ -156,7 +157,7 @@ jobs:
             git -C "$tree" remote add origin "$UPSTREAM_URL"
             git -C "$tree" config http.version HTTP/1.1
             git -C "$tree" sparse-checkout init --cone
-            git -C "$tree" sparse-checkout set tests
+            git -C "$tree" sparse-checkout set tests examples/disaggregated/mooncake_connector
             if timeout 300 git -C "$tree" fetch --no-tags --depth=1 --filter=blob:none origin "$UPSTREAM_SHA" &&
                timeout 300 git -C "$tree" checkout --detach "$UPSTREAM_SHA"; then
               echo "tree=$tree" >> "$GITHUB_OUTPUT"
@@ -167,6 +168,26 @@ jobs:
           done
           echo "::error::Cannot check out vLLM $UPSTREAM_SHA"
           exit 1
+      - name: Run optional vLLM validation on the installed build
+        id: extended
+        if: startsWith(inputs.suite, 'vllm-')
+        continue-on-error: ${{ inputs.nightly }}
+        env:
+          SUITE: ${{ inputs.suite }}
+          HCU_VLLM_MODEL_ID: ${{ vars.HCU_VLLM_MODEL_ID }}
+          HCU_MOONCAKE_MODEL: ${{ vars.HCU_MOONCAKE_MODEL }}
+          HCU_MOONCAKE_DEVICE: ${{ vars.HCU_MOONCAKE_DEVICE }}
+          UPSTREAM_TREE: ${{ steps.upstream_checkout.outputs.tree }}
+          HCU_VLLM_BASELINE: ${{ vars.HCU_VLLM_BASELINE }}
+          HCU_VLLM_GSM8K_JSONL: ${{ vars.HCU_VLLM_GSM8K_JSONL }}
+        run: |
+          HCU_GPU_IDS="$HIP_VISIBLE_DEVICES" OUTPUT_DIR="$PWD/results/$SUITE" bash ci/vllm_extended.sh "$SUITE" --run-prepared
+      - name: Isolate upstream evidence for this attempt
+        id: upstream_results
+        if: always() && inputs.suite == 'upstream'
+        run: |
+          root=$(mktemp -d "$RUNNER_TEMP/vllm-evidence.XXXXXXXX")
+          echo "UPSTREAM_ROOT=$root" >> "$GITHUB_ENV"
       - name: Install upstream test-only dependencies
         id: upstream_deps
         if: inputs.suite == 'upstream'
@@ -176,24 +197,50 @@ jobs:
         if: inputs.suite == 'upstream'
         env:
           UPSTREAM_TREE: ${{ steps.upstream_checkout.outputs.tree }}
-        run: python3 -m tools.vllm_upstream_gate --up-tree "$UPSTREAM_TREE" --out "${UPSTREAM_ROOT:?}/vllm-l15"
+          NIGHTLY: ${{ inputs.nightly && '1' || '0' }}
+        run: |
+          args=(--up-tree "$UPSTREAM_TREE" --model-root "$HCU_VLLM_MODEL_ROOT" --out "${UPSTREAM_ROOT:?}/vllm-l15")
+          if [[ "$NIGHTLY" == 1 ]]; then
+            python3 -m tools.vllm_upstream_matrix --devices "$HIP_VISIBLE_DEVICES" "${args[@]}"
+          else
+            python3 -m tools.vllm_upstream_gate "${args[@]}"
+          fi
       - name: vLLM L2 real server suite
         if: inputs.suite == 'models'
         env:
+          WEIGHT_LOADING: ${{ inputs.weight-loading }}
           MODEL_IDS: ${{ inputs.models }}
+          COMPARE_GRAPHS: ${{ inputs.compare-graphs }}
+          COMPARE_FRONTENDS: ${{ inputs.compare-frontends }}
+          NIGHTLY: ${{ inputs.nightly && '1' || '0' }}
         run: |
           read -r -a models <<< "$MODEL_IDS"
           [ "${#models[@]}" -gt 0 ]
-          python3 -m tools.vllm_model_suite --devices 0 --out results/vllm-l2 "${models[@]}"
-      - name: vLLM two-device model suite
+          options=(--model-root "$HCU_VLLM_MODEL_ROOT")
+          if [ -n "$WEIGHT_LOADING" ]; then
+            options+=(--weight-loading "$WEIGHT_LOADING")
+          fi
+          if [ "$COMPARE_FRONTENDS" = true ]; then
+            options+=(--compare-frontends)
+          elif [ "$COMPARE_GRAPHS" = true ]; then
+            options+=(--compare-graphs)
+            if [ "$NIGHTLY" = 1 ]; then
+              options+=(--probe-logprobs)
+            fi
+          fi
+          python3 -m tools.vllm_model_suite --devices "$HIP_VISIBLE_DEVICES" --out results/vllm-l2 "${options[@]}" "${models[@]}"
+      - name: vLLM TP2, EP2 and synchronous pipeline relay
         id: parallel
         if: inputs.suite == 'parallel'
         continue-on-error: ${{ inputs.nightly }}
-        env:
-          VLLM_PLUGINS: hcu_adapter
         run: |
+          status=0
           python3 -m tools.vllm_model_suite --devices "$HIP_VISIBLE_DEVICES" \
-            --manifest tests/manifests/vllm_parallel_models.json --out results/vllm-parallel
+            --model-root "$HCU_VLLM_MODEL_ROOT" \
+            --manifest tests/manifests/vllm_parallel_models.json --out results/vllm-parallel || status=1
+          unset HCU_ADAPTER_HOST VLLM_PLUGINS
+          timeout 600 python3 -m tools.vllm_pp_relay --pp "$RELAY_PP" --out results/vllm-parallel/relay.json || status=1
+          exit "$status"
       - name: Summarize validation
         id: summary
         if: always()
@@ -212,7 +259,24 @@ jobs:
           root = os.environ.get('UPSTREAM_ROOT') if suite == 'upstream' else 'results'
           path = Path(root) / dirs.get(suite, suite) / 'summary.json' if root else None
           gate = os.environ.get('UPSTREAM_GATE')
-          if suite == 'upstream' and (gate == 'skipped' or not root):
+          if suite == 'vllm-preload':
+              from ci.vllm_preload_report import validate_reuse
+              value = validate_reuse(path.parent / 'reuse', os.environ['HCU_VLLM_MODEL_ROOT'],
+                                     os.environ['HIP_VISIBLE_DEVICES'])
+          elif suite.startswith('vllm-g5-'):
+              from ci.vllm_g5_report import verify_report
+              arch = suite.removeprefix('vllm-g5-')
+              try:
+                  value = verify_report(path.parent, arch, os.environ['HIP_VISIBLE_DEVICES'])
+                  items = {case['id']: case['verdict'] for case in value['cases']}
+                  if value['arch'] != arch or not items or len(items) != len(value['cases']):
+                      raise ValueError('G5 report does not match the requested architecture or cases')
+                  value['items'] = items
+                  if set(items.values()) != {'PASS'}:
+                      value['verdict'] = 'FAIL'
+              except (OSError, ValueError, KeyError, TypeError) as exc:
+                  value = {'verdict': 'FAIL', 'arch': arch, 'items': {'evidence': 'FAIL'}, 'error': str(exc)}
+          elif suite == 'upstream' and (gate == 'skipped' or not root):
               stage = 'setup'
               if os.environ['UPSTREAM_CHECKOUT'] == 'failure':
                   stage = 'upstream-checkout'
@@ -227,8 +291,20 @@ jobs:
               if suite == 'upstream' and gate != 'success':
                   value['verdict'] = 'FAIL'
           if suite == 'parallel':
-              from ci.vllm_parallel_report import validate
-              value = validate(value)
+              from ci.vllm_parallel_report import validate_pair
+              value = validate_pair(value, path.parent, int(os.environ.get('RELAY_PP', '2')))
+          if suite.startswith('vllm-pp-mtp-'):
+              from ci.vllm_parallel_report import validate_pp_mtp
+              value = validate_pp_mtp(value, path.parent, suite)
+          if suite.startswith('vllm-kv-'):
+              target = suite.removeprefix('vllm-kv-')
+              if (value.get('target_arch') != target or value.get('observed_architectures') != [target]
+                      or value.get('status') != 'VERIFIED' or value.get('items') != {'q3-fp8': 'PASS'}):
+                  value.update(verdict='FAIL', items={'q3-fp8': 'FAIL'})
+                  value.setdefault('status', 'MISSING_EVIDENCE')
+          if suite == 'vllm-mooncake' and value.get('items') != {'pd': 'PASS', 'store': 'PASS'}:
+              value['verdict'] = 'FAIL'
+              value.setdefault('items', {})['incomplete-mooncake'] = 'FAIL'
           if suite == 'vllm-numerics':
               from ci.vllm_numerics_report import complete
               if not complete(value):
@@ -243,6 +319,14 @@ jobs:
               (path.parent / 'workflow-summary.json').write_text(json.dumps(value) + '\n')
           print('summary=' + json.dumps(value, separators=(',', ':')))
           print('models=' + json.dumps(value.get('models', {}), separators=(',', ':')))
+          if suite == 'vllm-preload' and value.get('verdict') != 'PASS':
+              raise SystemExit('Missing or failed TP2 preload reuse evidence')
+          if suite.startswith('vllm-pp-mtp-') and value.get('verdict') != 'PASS':
+              raise SystemExit('Missing or failed four-device PP/MTP evidence')
+          if suite.startswith('vllm-kv-') and value.get('verdict') != 'PASS':
+              raise SystemExit('Missing or failed target HCU FP8 KV evidence')
+          if suite.startswith('vllm-g5-') and value.get('verdict') != 'PASS':
+              raise SystemExit('Missing or failed two-device G5 evidence')
           PY
       - name: Upload validation evidence
         if: always() && (inputs.suite != 'upstream' || steps.upstream_results.outcome == 'success')

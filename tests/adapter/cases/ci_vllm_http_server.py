@@ -24,7 +24,12 @@ def main():
             data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             prompt = data["messages"][0]["content"]
             text = "BLUEBIRD42" if "secret passphrase" in prompt else "4" if "2 + 2" in prompt else "Hello ocean."
-            self.send({"choices": [{"message": {"content": text},
+            msg = {"content": text}
+            if mode == "thinking":
+                if data["max_tokens"] != 2048 or data["chat_template_kwargs"]["enable_thinking"] is not True:
+                    return self.send({"error": "wrong reasoning request"})
+                msg["reasoning"] = "private scratch"
+            self.send({"choices": [{"message": msg,
                                      "finish_reason": "length" if mode == "truncated" else "stop"}],
                        "usage": {"prompt_tokens": 12 if mode == "short-context" else 3000}})
 

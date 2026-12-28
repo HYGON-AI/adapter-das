@@ -115,6 +115,83 @@ assert "deep_ep" not in sys.modules
 """, extra_env={"HCU_DEEPEP_BRIDGE": "1"})
 
 
+def test_xdp_capacity_uses_current_device_and_native_size():
+    _run(r"""
+import ctypes
+from types import SimpleNamespace
+from hcu_adapter.infra import hip_metadata as hip
+
+runtime = SimpleNamespace()
+hip._runtime = lambda: runtime
+hip.current_device = lambda: 3
+assert hip.xdp_capacity() is None
+
+def query(enabled, size, device):
+    assert device == 3
+    ctypes.cast(enabled, ctypes.POINTER(ctypes.c_int))[0] = active
+    ctypes.cast(size, ctypes.POINTER(ctypes.c_size_t))[0] = 1 << 32
+    return 0
+
+runtime.duGetXdpSize = query
+active = 1
+assert hip.xdp_capacity() == (1 << 32)
+active = 0
+assert hip.xdp_capacity() == 0
+""")
+
+
+def test_dtk_xdp_heap_admission_and_constructor_scope():
+    _run(_DTK_WHEEL + r"""
+import os
+from hcu_adapter.bridges import vllm_deep_ep
+from hcu_adapter.infra import hip_metadata
+
+flag = "ROCSHMEM_GDR_DISABLE_XDP"
+os.environ.pop(flag, None)
+seen = []
+
+def construct(self, group, num_nvl_bytes=0, num_rdma_bytes=0, low_latency_mode=False):
+    seen.append((num_rdma_bytes, os.environ.get(flag)))
+    if group == "fail":
+        raise RuntimeError("native failure")
+
+Buffer.__init__ = construct
+utils = types.ModuleType("deep_ep.utils")
+utils._get_rocshmem_heap_size = lambda size: size + 64
+sys.modules["deep_ep.utils"] = utils
+hip_metadata.xdp_capacity = lambda: 4096
+assert vllm_deep_ep.install()
+wrapped = Buffer.__init__
+assert vllm_deep_ep.install() and Buffer.__init__ is wrapped
+assert inspect.signature(wrapped) == inspect.signature(construct)
+Buffer("ht", num_rdma_bytes=5000)
+Buffer("ll", 0, 4032, True)
+Buffer("ll", low_latency_mode=True, num_rdma_bytes=4033)
+assert seen == [(5000, None), (4032, None), (4033, "1")], seen
+assert flag not in os.environ
+try:
+    Buffer("fail", 0, 4050, True)
+except RuntimeError as exc:
+    assert str(exc) == "native failure"
+else:
+    raise AssertionError("constructor failure suppressed")
+assert seen[-1] == (4050, "1") and flag not in os.environ
+for explicit in ("0", "1", ""):
+    os.environ[flag] = explicit
+    Buffer("ll", 0, 4051, True)
+    assert seen[-1] == (4051, explicit) and os.environ[flag] == explicit
+del os.environ[flag]
+for capacity in (0, None):
+    hip_metadata.xdp_capacity = lambda: capacity
+    Buffer("ll", 0, 4052, True)
+    assert seen[-1] == (4052, None)
+hip_metadata.xdp_capacity = lambda: 4096
+os.environ["VLLM_HCU_USE_CUSTOM_OPS"] = "0"
+Buffer("ll", 0, 4053, True)
+assert seen[-1] == (4053, None)
+""")
+
+
 @pytest.mark.parametrize("master", ["0", "1"])
 def test_dispatch_translation_for_vllm_callshape(master):
     _run(r"""

@@ -37,8 +37,19 @@ def add_config_switches(parser):
         return
     with _lock:
         switches = tuple(_switches.values())
-    if not switches or parser.get_default("additional_config") is None:
+    if parser.get_default("additional_config") is None:
         return
+    from .vllm_gemm import BACKENDS, KEY
+
+    # 0.36 validates LinearBackend as a closed Literal. Transport the HCU
+    # provider as a native compile factor in additional_config instead.
+    native = next((a for a in parser._actions if "--linear-backend" in a.option_strings), None)
+    if native is not None:
+        if native.choices is not None and "boltops" not in native.choices:
+            native.choices = [*native.choices, "boltops"]
+        parser.add_argument("--gemm-backend", dest="_hcu_gemm", choices=BACKENDS,
+                            default=argparse.SUPPRESS,
+                            help="HCU dense linear GEMM provider. Default follows vLLM.")
     bindings = {}
     for switch in switches:
         dest = "_hcu_cli_" + switch.key
@@ -52,6 +63,21 @@ def add_config_switches(parser):
 
     def parse_known_args(args=None, namespace=None):
         parsed, remaining = parse(args, namespace)
+        gemm = vars(parsed).pop("_hcu_gemm", None)
+        if getattr(parsed, "linear_backend", None) == "boltops":
+            if gemm == "auto":
+                parser.error("--gemm-backend auto conflicts with --linear-backend boltops")
+            gemm = "boltops"
+            parsed.linear_backend = "auto"
+        if gemm is not None:
+            extra = dict(parsed.additional_config or {})
+            if KEY in extra and extra[KEY] != gemm:
+                parser.error(f"--gemm-backend conflicts with --additional-config {KEY}")
+            if gemm == "boltops":
+                if getattr(parsed, "linear_backend", "auto") != "auto":
+                    parser.error("--gemm-backend boltops conflicts with --linear-backend")
+                extra[KEY] = gemm
+                parsed.additional_config = extra
         for dest, switch in bindings.items():
             if not vars(parsed).pop(dest, False):
                 continue

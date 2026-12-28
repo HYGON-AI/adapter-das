@@ -45,7 +45,7 @@ JOBS = [
     ("vllm-readiness", "vLLM 启动与图模式"),
     ("vllm-observe", "vLLM 模型观察"),
     ("vllm-numerics", "vLLM 精度与算子"),
-    ("vllm-parallel", "vLLM TP2 / EP2"),
+    ("vllm-parallel", "vLLM TP2 / EP2 / PP3"),
 ]
 ICON = {"success": "✅", "failure": "❌", "cancelled": "⚪", "skipped": "⏭️"}
 GATES = [
@@ -98,6 +98,12 @@ def model_results(outputs, jid):
     return models if isinstance(models, dict) else {}
 
 
+def nightly_relay_ok(report):
+    return (isinstance(report, dict) and isinstance(report.get("items"), dict)
+            and report["items"].get("sync-pp3") == "PASS"
+            and parallel.valid_relay(report.get("relay"), 3))
+
+
 def job_results(needs):
     results = {}
     for jid, _ in JOBS:
@@ -116,7 +122,8 @@ def job_results(needs):
                 state = "failure"
             elif jid == "vllm-parallel":
                 models = model_results(needs[jid]["outputs"], jid)
-                if models != report.get("models") or parallel.failures(items, models):
+                if (models != report.get("models") or parallel.failures(items, models)
+                        or not nightly_relay_ok(report)):
                     state = "failure"
         results[jid] = state
     return results
@@ -184,6 +191,13 @@ def l2_markdown(needs, jid="l2", label="SGLang L2", order_env="L2_MODELS"):
                 # 文件被 judge_model 截断或 G1 之后就中断时会缺门
                 parts.append(f"{gate_label} ⏭️")
         lines.append(f"**{mid}**  " + "  ".join(parts))
+    if jid == "vllm-parallel":
+        try:
+            summary = json.loads(needs[jid]["outputs"]["summary"])
+        except (KeyError, ValueError, TypeError):
+            summary = None
+        lines.append("**同步 PP3**  " + ("逐 token ✅" if nightly_relay_ok(summary)
+                                      else "逐 token ❌（缺少或未通过验证）"))
     return "\n".join(lines)
 
 
@@ -294,7 +308,7 @@ def build_card(needs, results, status_text, template):
     for jid, label, order in (
         ("l2", "SGLang L2", "L2_MODELS"),
         ("vllm-l2", "vLLM L2", "VLLM_L2_MODELS"),
-        ("vllm-parallel", "vLLM TP2 / EP2", None),
+        ("vllm-parallel", "vLLM TP2 / EP2 / PP3", None),
     ):
         if results.get(jid, "skipped") != "skipped":
             elements.append({"tag": "div", "text": {"tag": "lark_md", "content":

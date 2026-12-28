@@ -16,7 +16,7 @@
 #     --build-arg BASE_IMAGE=192.0.2.152:5000/hcu/base/dtk:26.10-ubuntu22.04-py3.12 \
 #     --build-arg PYPI_URL=http://<pypi-host>/pypi \
 #     --build-arg RESOURCE_SERVER_URL=http://<resource-server> \
-#     -t adapter:vllm0.33.0-dtk2610-py312 .
+#     -t adapter:vllm0.36.0-dtk2610-py312 .
 
 # 基础镜像来自镜像总表 ${HARBOR_SITE}/hcu/base/dtk:<DTK版本>-<OS>-py<Python版本>；
 # 基础镜像自带 ENV DTK_VERSION（token 格式 dtk2604/dtk2610），pip 归档路径用它拼接。
@@ -62,24 +62,33 @@ RUN pip install --no-cache-dir amdsmi==1.0.0+630c16a6.dirty && \
     echo "export LD_LIBRARY_PATH=$(python3 -c 'import os, amdsmi; print(os.path.dirname(amdsmi.__file__))'):\$LD_LIBRARY_PATH" >> ~/.bashrc
 
 # ---- adapter 栈：按 extra 分 RUN，控制单层体积 ----
-# ADAPTER_VERSION 留空 = 取 main 主线（0.0.1）最新；要复现某次构建就传完整
-# 版本号（0.0.1+dtk<DTK>.torch<TORCH>.<时间>.g<commit>）。
+# ADAPTER_VERSION 留空 = 取本分支 packaging/hcu-adapter/VERSION 的公共版本
+# （去掉 +hcu.<n> 本地段），不在 Dockerfile 里写死线路版本；要复现某次构建
+# 就传完整版本号（0.0.1+dtk<DTK>.torch<TORCH>.<时间>.g<commit>）。
+# 构建 context 必须是仓库根目录（下面的 COPY 依赖 VERSION 文件）。
 ARG ADAPTER_VERSION=
+COPY packaging/hcu-adapter/VERSION /tmp/hcu-adapter-version
+COPY ci/line_card.json /tmp/line_card.json
 
 # 1) 先装最小的 aux 组（torchvision/torchaudio）：torch/triton 大件与同戳
 #    sgl-kernel 随 adapter 基础依赖一起落在这一层。首个 adapter 安装按线路
-#    版本钉死（PEP 440 的 ==0.0.1 会匹配 0.0.1+dtk... 构建并取最新）；后续层
+#    版本钉死（PEP 440 的 ==<VERSION 公共版本> 会匹配 <版本>+dtk... 构建并取最新）；后续层
 #    不带版本号，pip 不会升级已安装的 adapter，只会补齐 extra 依赖。
-RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
-        "hcu-adapter[hcu-runtime-aux]==${ADAPTER_VERSION:-0.0.1}"
+RUN ADAPTER_BASE="$(tr -d ' \t\r\n' < /tmp/hcu-adapter-version)"; \
+    ADAPTER_BASE="${ADAPTER_BASE%%+*}"; \
+    [ -n "${ADAPTER_BASE}" ] || { echo "empty packaging/hcu-adapter/VERSION" >&2; exit 1; }; \
+    HCU_ADAPTER_HOST=none pip install --no-cache-dir \
+        "hcu-adapter[hcu-runtime-aux]==${ADAPTER_VERSION:-${ADAPTER_BASE}}"
 
 # 2) 内核组（aiter/flash_attn/deepgemm 等）
 RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
     "hcu-adapter[hcu-runtime-kernels]"
 
-# 3) 服务组（vllm/tilelang/lmcache/mooncake/nixl）
-RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
-    "hcu-adapter[hcu-runtime-serve]"
+# 3) 主线同时维护多个框架，Core 和 Plugin 取同一 vLLM 目标版本。
+RUN python3 -c 'import json; print(json.load(open("/tmp/line_card.json"))["targets"]["vllm"]["version"])' > /tmp/vllm-version && \
+    grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' /tmp/vllm-version && \
+    HCU_ADAPTER_HOST=none pip install --no-cache-dir \
+    "hcu-adapter[hcu-runtime-serve]" "vllm==$(cat /tmp/vllm-version)"
 
 # 4) vLLM 侧运行时依赖
 RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
@@ -89,7 +98,10 @@ RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
 RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
     "hcu-adapter[hcu-runtime]"
 
-RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir hcu_vllm_das_plugin==0.33.0
+# 在构建期检查 Python CLI 和随包安装的 Rust 前端，无需模型或设备。
+RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir --no-deps "hcu_vllm_das_plugin==$(cat /tmp/vllm-version)" && \
+    HCU_ADAPTER_HOST=none vllm --version && \
+    HCU_ADAPTER_HOST=none VLLM_USE_RUST_FRONTEND=1 python3 -c 'import subprocess; from vllm import envs; subprocess.run([envs.VLLM_RUST_FRONTEND_PATH, "--version"], check=True)'
 
 # tvm-ffi dlpack 附加库一次性预热；必须带 none，否则 builder 自繁殖（docs/image-dtk2610.md §3）
 RUN HCU_ADAPTER_HOST=none python3 -c "import tvm_ffi"

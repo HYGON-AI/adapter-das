@@ -176,3 +176,15 @@ def _check_experts(monkeypatch, dtype, activation_name, geometry, ep_size=1, ep_
         assert addresses == [t.data_ptr() for t in (x, w1, w2, ids, weights, out)]
     torch.testing.assert_close(w1, original_w1, atol=0, rtol=0)
     torch.testing.assert_close(w2, original_w2, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    torch.version.hip is None or not torch.cuda.is_available(), reason="requires HCU"
+)
+@pytest.mark.parametrize("geometry", ((128, 2048, 768, 8), (256, 2048, 512, 8)))
+@torch.inference_mode()
+def test_gfx938_ep2_changed_input_graph(monkeypatch, geometry):
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx938":
+        pytest.skip("requires gfx938")
+    for rank in range(2):
+        _check_experts(monkeypatch, torch.bfloat16, "SILU", geometry, 2, rank)

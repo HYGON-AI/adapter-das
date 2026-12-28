@@ -7,12 +7,13 @@ module neither imports Torch nor starts a compiler or device runtime.
 """
 
 
-def extension(root, *, libraries, extra_link_args):
+def extension(root, *, libraries, extra_link_args, private=False):
     from torch.utils.cpp_extension import CUDAExtension
 
+    source = 'hisparse_private.cu' if private else 'hisparse_cpp.cu'
     return CUDAExtension(
-        name='sgl_kernel.hisparse_ops',
-        sources=[str(root / 'csrc/hisparse/hisparse_cpp.cu')],
+        name='sgl_kernel.hisparse_private' if private else 'sgl_kernel.hisparse_ops',
+        sources=[str(root / 'csrc/hisparse' / source)],
         libraries=libraries,
         extra_link_args=extra_link_args,
         extra_compile_args={'cxx': ['-O2', '-std=c++17'],

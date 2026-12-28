@@ -141,6 +141,12 @@ mkdir -p "$ROOT/dist"
 echo "== building native sgl-kernel ${KERNEL_BUILD_VERSION} (setup_hip.py) =="
 ( cd "$ROOT" && "$PY" setup_hip.py bdist_wheel --dist-dir "$ROOT/dist" )
 
+# Main also ships these native modules in the vLLM image.
+if [[ -n "${AMDGPU_TARGETS:-}" && ( "${LINE_HOST:-}" == vllm || "${LINE_KIND:-}" == development ) ]]; then
+    "$PY" -B "$ROOT/tools/vllm_wheel_targets.py" --targets "$AMDGPU_TARGETS" \
+        "$ROOT/dist/sgl_kernel-${KERNEL_BUILD_VERSION}-"*.whl
+fi
+
 echo "== building hcu-adapter ${ADAPTER_BUILD_VERSION} (packaging/hcu-adapter) =="
 "$PY" -m pip wheel --no-deps --no-build-isolation \
     --wheel-dir "$ROOT/dist" "$ROOT/packaging/hcu-adapter"

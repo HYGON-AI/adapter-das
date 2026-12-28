@@ -397,6 +397,56 @@ def native_quant_binding(module):
     return current
 
 
+def _channel_w8a8(group):
+    if not isinstance(group, dict) or group.get("targets") != ["Linear"]:
+        return False
+    for field, strategy, dynamic in (("weights", "channel", False),
+                                     ("input_activations", "token", True)):
+        spec = group.get(field)
+        if (not isinstance(spec, dict) or spec.get("num_bits") != 8
+                or spec.get("type") != "int" or spec.get("strategy") != strategy
+                or spec.get("symmetric") is not True or spec.get("dynamic") is not dynamic):
+            return False
+    return True
+
+
+def configure_channel_graph(config, architecture):
+    """Align Core's BF16 operators ahead of dynamic INT8 quantization."""
+    from hcu_adapter.infra import hcu_env
+
+    owner = _BINDING
+    if (architecture != "gfx936" or owner is None
+            or getattr(owner[0], "scaled_int8_quant", None) is not owner[1]
+            or not hcu_env.vllm_custom_ops_allowed() or not hcu_env.enabled(_ENV)
+            or os.getenv(_GRAPH_ENV, "1") != "1"):
+        return
+    model = config.model_config
+    text = model.hf_text_config
+    cc = config.compilation_config
+    if (model.enforce_eager or model.dtype != torch.bfloat16 or cc.backend != "inductor"
+            or getattr(text, "hidden_act", None) != "silu"
+            or getattr(config.attention_config.backend, "name", None) != "FLASH_ATTN"
+            or config.cache_config.cache_dtype != "fp8_e5m2"):
+        return
+    quant = getattr(text, "quantization_config", None)
+    if not isinstance(quant, dict) or quant.get("quant_method") != "compressed-tensors":
+        return
+    groups = quant.get("config_groups")
+    if not isinstance(groups, dict) or not groups or not all(map(_channel_w8a8, groups.values())):
+        return
+    priority = config.kernel_config.ir_op_priority
+    if (priority.rms_norm or priority.fused_add_rms_norm
+            or {"all", "none", "-silu_and_mul", "+silu_and_mul"}.intersection(cc.custom_ops)):
+        return
+    # Core appends its platform fallback after this hook. Keep Inductor and
+    # graph capture enabled. Small BF16 differences can change INT8 rounding
+    # before the attention output projection and the MLP down projection.
+    priority.rms_norm = ["vllm_c"]
+    priority.fused_add_rms_norm = ["vllm_c"]
+    cc.custom_ops.append("+silu_and_mul")
+    LOG.info("HCU W8A8: selecting Core RMSNorm and SiLU for dynamic INT8 inputs")
+
+
 def install(module=None) -> bool:
     """Rebind `vllm._custom_ops.scaled_int8_quant` when the contract holds."""
     from hcu_adapter.infra import hcu_env

@@ -197,3 +197,21 @@ def test_prefill_uses_triton_scorer_without_torch_chunks(monkeypatch):
     assert args[0] is q and args[1] is k and args[3] is weights
     assert args[2].shape == (keys,) and args[2].data_ptr() == scales.data_ptr()
     assert args[4] is starts and args[5] is ends
+
+
+@pytest.mark.parametrize("layout,ratio,ranks,steps", [
+    ("NORMAL", 1, 1, 1), (None, 4, 1, 1), ("SHUFFLE", 1, 2, 1), (None, 1, 1, 3),
+])
+def test_decode_delegates_nonlocal_geometry_to_core(monkeypatch, layout, ratio, ranks, steps):
+    seen = []
+    expected = object()
+
+    def core(*args, **kwargs):
+        seen.append((args, kwargs))
+        return expected
+
+    monkeypatch.setattr(rocm, "rocm_fp8_paged_mqa_logits", core)
+    args = (torch.empty(1, steps, HEADS, D), object(), object(), object(), object(), None, 32)
+    options = dict(cache_layout=layout, compress_ratio=ratio, dcp_world_size=ranks)
+    assert candidate.decode_logits(*args, **options) is expected
+    assert seen == [(args, options)]

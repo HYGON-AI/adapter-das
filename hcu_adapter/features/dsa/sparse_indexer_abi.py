@@ -12,19 +12,28 @@ DEFAULTS = dict(skip_k_cache_insert=False, compress_ratio=1, candidate_blocks=No
                 candidate_block_size=0, candidate_write=False)
 
 
-def require_indexer_abi(function, *, require_provider=False):
+_PARALLEL_DEFAULTS = dict(use_pcp=False, pcp_shard_decode_requests=False,
+                          cache_layout=None, dcp_rank=0, dcp_world_size=1,
+                          cp_interleave=1)
+
+
+def require_indexer_abi(function, *, require_provider=False, allow_parallel_defaults=False):
     parameters = inspect.signature(function).parameters
     extended = PARAMETERS + ('prefill_logits_provider',)
-    if tuple(parameters) not in (PARAMETERS, extended):
+    accepted = (PARAMETERS, extended)
+    if allow_parallel_defaults:
+        local = PARAMETERS + tuple(_PARALLEL_DEFAULTS)
+        accepted += (local, local + ('prefill_logits_provider',))
+    if tuple(parameters) not in accepted:
         raise RuntimeError('Core sparse indexer ABI changed')
     for name, parameter in parameters.items():
-        expected = DEFAULTS.get(name, inspect.Parameter.empty)
+        expected = DEFAULTS.get(name, _PARALLEL_DEFAULTS.get(name, inspect.Parameter.empty))
         if name == 'prefill_logits_provider':
             expected = ''
         if (parameter.default != expected
                 or parameter.kind != inspect.Parameter.POSITIONAL_OR_KEYWORD):
             raise RuntimeError('Core sparse indexer ABI changed')
-    if require_provider and tuple(parameters) != extended:
+    if require_provider and 'prefill_logits_provider' not in parameters:
         raise RuntimeError('C4 native prefill requires the explicit Core prefill_logits_provider seam')
 
 

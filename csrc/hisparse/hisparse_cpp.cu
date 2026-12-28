@@ -1608,7 +1608,11 @@ void hisparse_gather_compact(at::Tensor const& host_cache,
 }
 
 // Loaded explicitly as a dispatcher library, never imported as a Python module.
+#ifdef HCU_HISPARSE_PRIVATE
+TORCH_LIBRARY_FRAGMENT(hcu_hisparse, m) {
+#else
 TORCH_LIBRARY_FRAGMENT(_C_cache_ops, m) {
+#endif
   m.def("hcu_hisparse_validate_residency(int device_index, int device_buffer_size, "
         "int max_union_rows) -> ()", &validate_hisparse_residency_capacity);
   m.def(
@@ -1662,7 +1666,11 @@ TORCH_LIBRARY_FRAGMENT(_C_cache_ops, m) {
       "                        Tensor miss_counts) -> ()");
 
 }
+#ifdef HCU_HISPARSE_PRIVATE
+TORCH_LIBRARY_IMPL(hcu_hisparse, CUDA, m) {
+#else
 TORCH_LIBRARY_IMPL(_C_cache_ops, CUDA, m) {
+#endif
   m.impl("hisparse_resolve_residency", &hisparse_resolve_residency);
   m.impl("hisparse_invalidate_written_slots", &hisparse_invalidate_written_slots);
   m.impl("hisparse_gather_plan", &hisparse_gather_plan);

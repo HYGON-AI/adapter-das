@@ -82,7 +82,7 @@ def _require_restored(allocator):
         )
 
 
-def _sleep(self, offload_tags=None):
+def _sleep(self, offload_tags=None, discardable=()):
     _require_restored(self)
     if offload_tags is None:
         offload_tags = (self.default_tag,)
@@ -92,18 +92,20 @@ def _sleep(self, offload_tags=None):
         raise TypeError("offload_tags must be a tuple, string, or None")
     transfer = _Transfer()
     backups = {}
+    discarded = core.discardable_allocations(self.allocator_and_pools, discardable)
     total_bytes = 0
     backup_bytes = 0
     for ptr, data in self.pointer_to_data.items():
+        offload = data.tag in offload_tags and ptr not in discarded
         if data.is_asleep:
-            if (data.tag in offload_tags) != (data.cpu_backup_tensor is not None):
+            if offload != (data.cpu_backup_tensor is not None):
                 LOG.warning(
                     "HCU sleep retains the policy of already sleeping allocations"
                 )
             continue
         size = data.handle[1]
         total_bytes += size
-        if data.tag in offload_tags:
+        if offload:
             region = mmap.mmap(-1, size)
             backup = torch.frombuffer(region, dtype=torch.uint8)
             transfer.run(data.handle[0], ptr, size, backup, to_host=True)
@@ -113,7 +115,7 @@ def _sleep(self, offload_tags=None):
     # Otherwise DTK can reuse a released device range for a later host backup.
     for ptr, data in self.pointer_to_data.items():
         if not data.is_asleep:
-            core.unmap_and_release(data.handle)
+            self._unmap_and_release(data.handle)
             data.is_asleep = True
             data.cpu_backup_tensor = backups.get(ptr)
     LOG.info(
@@ -139,7 +141,7 @@ def _wake_up(self, tags=None):
         raise RuntimeError("Retry HCU wake-up with the unfinished tags.")
     for ptr, data in selected.items():
         if data.is_asleep:
-            core.create_and_map(data.handle)
+            self._create_and_map(data.handle)
             data.is_asleep = False
             pending.add(ptr)
     transfer = _Transfer()
@@ -153,7 +155,7 @@ def install(vllm_config):
     """Install once before the official worker creates its allocator instance."""
     if (
         not vllm_config.model_config.enable_sleep_mode
-        or Version(version("vllm")).release[:2] != (0, 33)
+        or Version(version("vllm")).release[:2] != (0, 36)
         or not detect_hcu().detected
         or not core.PIN_MEMORY
     ):
@@ -166,7 +168,7 @@ def install(vllm_config):
         return False
     signatures = {
         "__init__": ("self",),
-        "sleep": ("self", "offload_tags"),
+        "sleep": ("self", "offload_tags", "discardable"),
         "wake_up": ("self", "tags"),
         "discard": ("self", "tags"),
         "_python_free_callback": ("self", "ptr"),

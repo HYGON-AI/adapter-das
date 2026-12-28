@@ -91,3 +91,20 @@ def test_paged_scorer_accepts_only_known_layout_extension(layout):
     ])
     with pytest.raises(RuntimeError, match='paged scorer ABI changed'):
         require_paged_abi(scorer)
+
+
+def test_v036_local_glm_admission_cannot_enable_unverified_parallel_defaults():
+    function = core_function()
+    params = list(inspect.signature(function).parameters.values())
+    additions = dict(use_pcp=False, pcp_shard_decode_requests=False,
+                     cache_layout=None, dcp_rank=0, dcp_world_size=1, cp_interleave=1)
+    params.extend(inspect.Parameter(key, inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                    default=value) for key, value in additions.items())
+    function.__signature__ = inspect.Signature(params)
+    require_indexer_abi(function, allow_parallel_defaults=True)
+    with pytest.raises(RuntimeError, match="ABI changed"):
+        require_indexer_abi(function)
+    params[-2] = params[-2].replace(default=2)
+    function.__signature__ = inspect.Signature(params)
+    with pytest.raises(RuntimeError, match="ABI changed"):
+        require_indexer_abi(function, allow_parallel_defaults=True)

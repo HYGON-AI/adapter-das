@@ -14,6 +14,7 @@ reds of 2026-12-01 were CPU-runnable tests that only the GPU lane executed.
 
     python -m tools.cpu_contracts files              # the cpu list, one path per line
     python -m tools.cpu_contracts run [--junit XML]  # the PR CPU job: every cpu file, one process each
+    python -m tools.cpu_contracts skips --junit cpu-results.xml --out skips.json [--recheck LABEL=FILE.xml ...]
     python -m tools.cpu_contracts check              # what l0_gate runs; exit 1 on any finding
     python -m tools.cpu_contracts probe --out FILE   # run test files on this machine without a card and
                                                      # record the evidence a classification is based on
@@ -28,6 +29,7 @@ pytest plugins). Its result is evidence for a classification, not the classifica
 passes the probe on a developer box still has to pass the CPU job before it is trusted.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -113,11 +115,45 @@ def findings(document=None):
     return problems
 
 
+def _child_env():
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTEST_ADDOPTS")}
+    env.update(PROBE_ENV)
+    return env
+
+
+def cpu_preflight():
+    """Check the checkout and the UI test runtime in a fresh CPU interpreter."""
+    # A wheel's startup .pth can import hcu_adapter before Python adds cwd.
+    # Looking at the parent process (which may have PYTHONPATH) can miss it.
+    probe = (
+        "import importlib.util, json, shutil; "
+        "spec = importlib.util.find_spec('hcu_adapter'); "
+        "print(json.dumps([spec and spec.origin, shutil.which('node')]))"
+    )
+    # Startup hooks can emit private environment values. Never relay their output.
+    try:
+        result = subprocess.run([sys.executable, "-c", probe], cwd=ROOT, env=_child_env(),
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                text=True, timeout=60, check=True)
+        origin, node = json.loads(result.stdout.splitlines()[-1])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError, TypeError):
+        print("CPU interpreter preflight failed. Check the test virtual environment.", file=sys.stderr)
+        return False
+    expected = ROOT / "hcu_adapter" / "__init__.py"
+    if not origin or Path(origin).resolve() != expected.resolve():
+        print(f"Expected {expected}, found {origin}. Run CPU tests in a clean venv without "
+              "an installed Adapter wheel.", file=sys.stderr)
+        return False
+    if not node:
+        print("Node.js is required on PATH for the paged MQA configuration UI tests.", file=sys.stderr)
+        return False
+    return True
+
+
 def run_one(path, timeout, junit=None):
     """Run one test file the way the CPU job does -- its own interpreter, no device, no plugins
     -- and summarize pytest's own last line. ``rc`` is None when the time box ran out."""
-    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTEST_ADDOPTS")}
-    env.update(PROBE_ENV)
+    env = _child_env()
     command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=line",
                "-rfE", "--color=no"]
     if junit:
@@ -176,8 +212,86 @@ def merge_junit(parts, target):
     return dict(totals)
 
 
+def _junit_cases(path, *, baseline=False):
+    """Read pytest JUnit without treating a suite's aggregate as evidence of a pass."""
+    raw = Path(path).read_bytes()
+    root = ET.fromstring(raw)
+    suites = [root] if root.tag == "testsuite" else list(root)
+    if (root.tag not in ("testsuites", "testsuite") or not suites
+            or any(s.tag != "testsuite" for s in suites)):
+        raise ValueError(f"{path}: expected nonempty pytest JUnit")
+    if baseline and (root.tag != "testsuites" or root.get("name") != "cpu-contracts"
+                     or Counter(s.get("name") for s in suites) != Counter(load()["cpu"])):
+        raise ValueError(f"{path}: baseline must contain every CPU manifest file exactly once")
+    if root.find(".//error") is not None or root.find(".//failure") is not None:
+        raise ValueError(f"{path}: failed JUnit run")
+
+    totals, cases = Counter(), {}
+    for suite in suites:
+        rows = suite.findall("testcase")
+        counts = {k: int(suite.get(k, "-1")) for k in ("tests", "skipped", "errors", "failures")}
+        # Pytest counts successful subtests without emitting a testcase per subtest.
+        if (not rows or counts["tests"] < len(rows) or counts["errors"] or counts["failures"]
+                or counts["skipped"] != len(suite.findall("testcase/skipped"))):
+            raise ValueError(f"{path}: empty, failed or inconsistent suite {suite.get('name')}")
+        totals.update(counts)
+        for row in rows:
+            key = row.get("classname", ""), row.get("name", "")
+            if not all(part.strip() for part in key) or key in cases:
+                raise ValueError(f"{path}: missing or duplicate testcase identity {key}")
+            if (len(row.findall("skipped")) > 1 or row.get("status") not in (None, "run", "passed")
+                    or any(e.tag not in ("properties", "system-out", "system-err", "skipped") for e in row)):
+                raise ValueError(f"{path}: ambiguous testcase outcome {key}")
+            skip = row.find("skipped")
+            reason = None
+            if skip is not None:  # Includes pytest.xfail.
+                reason = (skip.get("message") or "").strip() or skip.get("type") or "unspecified"
+            cases[key] = (suite.get("name"), reason)
+    if (len(cases) != len(root.findall(".//testcase"))
+            or any(int(root.get(k, "-1")) != v for k, v in totals.items() if baseline or k in root.attrib)):
+        raise ValueError(f"{path}: inconsistent JUnit totals")
+    return {"sha256": hashlib.sha256(raw).hexdigest(), "files": len(suites),
+            "tests": totals["tests"], "testcases": len(cases)}, cases
+
+
+def skip_report(junit, rechecks=()):
+    """Join exact (classname, parametrized name) pairs across independent reports."""
+    baseline, cases = _junit_cases(junit, baseline=True)
+    skipped = {key: {"file": file, "classname": key[0], "name": key[1],
+                     "reason": reason, "passed_by": []}
+               for key, (file, reason) in cases.items() if reason is not None}
+    sources = {}
+    for spec in rechecks:
+        label, _, path = spec.partition("=")
+        if not label.strip() or label != label.strip() or not path or label in sources:
+            raise ValueError("each --recheck needs a unique LABEL=FILE.xml")
+        info, rerun = _junit_cases(path)
+        matched = skipped.keys() & rerun.keys()
+        if not matched:
+            raise ValueError(f"{label}: no matching CPU skip in {path}")
+        passed = [key for key in matched if rerun[key][1] is None]
+        for key in passed:
+            skipped[key]["passed_by"].append(label)
+        sources[label] = {"sha256": info["sha256"], "matched": len(matched),
+                          "passed": len(passed), "unmatched": len(rerun) - len(matched)}
+
+    by_reason = {}
+    for case in skipped.values():
+        group = by_reason.setdefault(case["reason"], {"skipped": 0, "matched_passed": 0, "remaining": 0})
+        group["skipped"] += 1
+        group["matched_passed" if case["passed_by"] else "remaining"] += 1
+    covered = sum(bool(case["passed_by"]) for case in skipped.values())
+    return {"scope": "Exact JUnit classname and name matches only. Rechecks do not establish hardware "
+                     "or release qualification, runtime identity or source revision.",
+            "baseline": baseline, "skipped": len(skipped), "matched_passed": covered,
+            "remaining": len(skipped) - covered, "by_reason": by_reason, "rechecks": sources,
+            "cases": list(skipped.values())}
+
+
 def run(timeout, workers, junit):
     """The PR CPU job: every 'cpu' file in its own process, ``workers`` at a time."""
+    if not cpu_preflight():
+        return 1
     paths = load()["cpu"]
     work = Path(tempfile.mkdtemp(prefix="cpu-contracts-"))
 
@@ -226,13 +340,32 @@ def probe(paths, timeout, workers):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("command", choices=("files", "run", "check", "probe"))
-    ap.add_argument("--out", help="probe: write the evidence JSON here")
-    ap.add_argument("--junit", help="run: merged xunit report of every file")
+    ap.add_argument("command", choices=("files", "run", "check", "probe", "skips"))
+    ap.add_argument("--out", help="probe/skips: write the evidence JSON here")
+    ap.add_argument("--junit", help="merged xunit report of every file (run: output, skips: input)")
+    ap.add_argument("--recheck", action="append", default=[], metavar="LABEL=FILE.xml",
+                    help="skips: match an additional pytest report (repeatable)")
     ap.add_argument("--timeout", type=int, default=600, help="run/probe: per-file seconds (default 600)")
     ap.add_argument("--workers", type=int, default=4, help="run/probe: files in flight (default 4)")
     ap.add_argument("--all", action="store_true", help="probe: every test file, not only the unclassified ones")
     args = ap.parse_args(argv)
+    if args.recheck and args.command != "skips":
+        ap.error("--recheck requires skips")
+    if args.command == "skips":
+        if not args.junit or not args.out:
+            ap.error("skips requires --junit and --out")
+        try:
+            report = skip_report(args.junit, args.recheck)
+            out = Path(args.out)
+            inputs = [args.junit, *(spec.partition("=")[2] for spec in args.recheck)]
+            if out.exists() and any(out.samefile(path) for path in inputs):
+                ap.error("--out must differ from all input reports")
+            out.write_text(json.dumps(report, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+        except (ET.ParseError, ValueError, OSError) as exc:
+            ap.error(str(exc))
+        print(f"CPU skips: {report['skipped']}, matched passes: {report['matched_passed']}, "
+              f"remaining: {report['remaining']}")
+        return 0
     if args.command == "files":
         sys.stdout.write("\n".join(load()["cpu"]) + "\n")
         return 0

@@ -33,7 +33,10 @@ class _C4Workspace:
 
 
 def _c4_paged_logits(q_fp8, cache, weights, lengths, tables, metadata,
-                     max_model_len, *, compress_ratio=1):
+                     max_model_len, *, compress_ratio=1, cache_layout=None,
+                     dcp_world_size=1):
+    if dcp_world_size != 1 or cache_layout not in (None, 'NORMAL'):
+        raise ValueError('HCU C4 requires local block-flat indexer storage')
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as core
 
     if compress_ratio != 4 or cache.shape[1] <= 1:
@@ -58,7 +61,10 @@ def _has_aiter_paged_mqa(core):
 
 
 def _tp_paged_logits(q_fp8, kv_cache_fp8, weights, context_lens, block_tables,
-                     schedule_metadata, max_model_len, *, compress_ratio=1):
+                     schedule_metadata, max_model_len, *, compress_ratio=1, cache_layout=None,
+                     dcp_world_size=1):
+    if dcp_world_size != 1 or cache_layout not in (None, 'NORMAL'):
+        raise ValueError('HCU C4 requires local block-flat indexer storage')
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as core
 
     # Core's Torch fallback reads lengths on the host for single rows (including
@@ -102,7 +108,7 @@ def _native_operator(*, tp=False):
     original = inspect.unwrap(core.rocm_aiter_sparse_attn_indexer)
     from hcu_adapter.features.dsa.sparse_indexer_abi import require_indexer_abi, require_prefill_abi
 
-    require_indexer_abi(original)
+    require_indexer_abi(original, allow_parallel_defaults=True)
     require_prefill_abi(core.rocm_fp8_mqa_logits)
     required = {'rocm_fp8_mqa_logits', 'rocm_fp8_paged_mqa_logits'}
     if not tp:

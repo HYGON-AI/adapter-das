@@ -146,7 +146,8 @@ hcu-runtime-kernels = [
     "sageattention-das",
 ]
 hcu-runtime-serve = [
-    "vllm",
+    # vLLM 本体按线路钉死，避免 nightly 归档同时有 0.33/0.36 时解析到其他线路。
+    "vllm==0.33.0",
     "tilelang",
     "lmcache",
     "mooncake-transfer-engine",

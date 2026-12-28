@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Register the model and both serving modes before vLLM parses its CLI."""
 from functools import cache
-import logging
 import os
 
 from transformers import AutoConfig, PreTrainedConfig
@@ -10,7 +9,6 @@ from vllm.model_executor.models.config import MODELS_CONFIG_MAP, VerifyAndUpdate
 from .ipc_loader import serving_mode
 
 _ARCH = "GlmLoopForConditionalGeneration"
-logger = logging.getLogger(__name__)
 
 
 class GlmLoopConfig(PreTrainedConfig):
@@ -51,9 +49,7 @@ class GlmServingConfig(VerifyAndUpdateConfig):
         if config.use_v2_model_runner != v2:
             raise ValueError(f"GLM54 {mode} requires Model Runner V{2 if v2 else 1}. "
                              "Unset VLLM_USE_V2_MODEL_RUNNER and restart the service.")
-        beta = os.environ.setdefault("LIGHTOP_MQA_LOGITS_BETA", "1")
-        logger.info("GLM54 %s runner=V%d LightOP MQA beta=%s max_model_len=%d",
-                    mode, 2 if v2 else 1, beta, config.model_config.max_model_len)
+        os.environ.setdefault("LIGHTOP_MQA_LOGITS_BETA", "1")
 
 
 @cache

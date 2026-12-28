@@ -10,8 +10,8 @@ def fa2_impl():
     if not torch.version.hip or not torch.cuda.is_available():
         pytest.skip("Requires a HIP device and the DTK FlashAttention wheel")
     arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
-    if arch != "gfx936":
-        pytest.skip("HCU diffusion FA2 is registered for gfx936")
+    if arch not in ("gfx936", "gfx92a"):
+        pytest.skip("This HCU diffusion FA2 suite targets gfx936 and gfx92a")
     pytest.importorskip("flash_attn")
     pytest.importorskip("sglang")
     from hcu_adapter.bridges.sglang_diffusion_fa2 import HcuFlashAttention2Backend

@@ -65,10 +65,27 @@ Run `python3 bench_decode.py` in a different terminal after 8054 is healthy. The
 
 ### Online Decode with CUDAGraph
 
-For this profile, use an editable Adapter installation and run
-`bash build_online_ep.sh` once from this example directory after applying the
-patch. This builds the four gfx938 HIP IPC return kernels with DTK aicc.
-Keep this installation and the shared objects identical on all workers.
+Install the gfx938 Plugin wheel with Decode ABI 1 and IPC ABI 1 first.
+The Plugin build includes all four HIP IPC libraries. No separate kernel
+build or editable Adapter checkout is needed. Both the launcher and direct
+serving validate the exact 08 map before loading weights. Other mappings,
+including 32-slot layouts, are rejected for Graph. Eager keeps its own
+layout and library checks.
+
+| Maximum sequences | Additional libraries checked at startup |
+|---|---|
+| 1–16 | None (RCCL only) |
+| 17–32 | ep4.so |
+| 33–64 | ep4.so, ep8.so |
+| 65–96 | ep4.so, ep8.so, ep12.so |
+| 97–128 | ep4.so, ep8.so, ep12.so, ep16.so |
+
+The optional `GLM54_DECODE_VERIFY=1` compares projections with the reference
+and checks FlashMLA outputs for finite values during each Decode bucket's
+warm-up. These checks run outside capture and replay. On vLLM 0.33 graph
+cleanup, workers reset captures and close peer mappings before freeing local
+buffers. All ranks must participate in normal worker shutdown.
+
 Use `bash serve_fp8.sh --cudagraph`. In the direct command above, keep
 `--enforce-eager` for the outer vLLM runner and replace the corresponding
 options with the following values.

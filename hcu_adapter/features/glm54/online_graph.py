@@ -38,8 +38,19 @@ class OnlineDecodeGraph:
     def __init__(self, runner):
         if runner.flashmla is None or runner.expert is None or runner.expert.ll is not None:
             raise ValueError("online graph requires FP8 FlashMLA and RCCL static EP")
+        if runner.expert.e != 33:
+            raise ValueError("online graph requires 33 expert slots per rank")
         self.runner = runner
         self.graphs = {}
+        # vLLM 0.33 clears this weak registry before destroying process groups.
+        # Keep collective teardown out of Python destructors.
+        from vllm.compilation.cuda_graph import CUDAGraphWrapper
+        CUDAGraphWrapper._all_instances.add(self)
+
+    def clear_graphs(self):
+        for width in sorted(self.graphs):
+            self.graphs[width].close()
+        self.graphs.clear()
 
     def __call__(self, x, positions, table, write, rows):
         size = len(rows)
@@ -48,7 +59,14 @@ class OnlineDecodeGraph:
         width = bucket_width(size)
         if width not in self.graphs:
             self.graphs[width] = DecodeBucket(self.runner, width, x, positions)
-        return self.graphs[width](x, positions, table, write, rows)
+        bucket = self.graphs[width]
+        try:
+            return bucket(x, positions, table, write, rows)
+        except Exception:
+            if bucket.calls == 0:
+                bucket.close()
+                del self.graphs[width]
+            raise
 
 
 class DecodeBucket:
@@ -67,13 +85,10 @@ class DecodeBucket:
         r.fast_step = r.paged = True
         r.use_hot = r.capture_draft = False
         r.graph_mla = self
-        r.project = Projection(r.rank)
+        self.projection = Projection(r.rank)
+        r.verified = set()
         self.permutations = tie_order(x.device)
         self.transport = None
-        if width >= 4:
-            from pathlib import Path
-            from .ep_ipc_bench import IpcTransport
-            self.transport = IpcTransport(Path(__file__).with_name(f'ep{width}.so'), r.expert.group, width)
         self.local_live = positions.new_zeros(1, dtype=torch.int32)
         self.kv = StepKV(r.pages, width, x.device)
         self.capacity = r.capacity
@@ -88,6 +103,20 @@ class DecodeBucket:
         self.graph = None
         self.calls = 0
         self.seen = set()
+        # Last operation so that an earlier scratch allocation cannot leak IPC.
+        if width >= 4:
+            from .ep_ipc_bench import IpcTransport
+            self.transport = IpcTransport(r.graph_libs[width], r.expert.group, width)
+
+    def close(self):
+        if self.graph is not None:
+            torch.cuda.synchronize()
+            self.graph.reset()
+            self.graph = None
+        if self.transport is not None:
+            self.transport.close()
+            self.transport = None
+        self.runner.graph_mla = None
 
     def _step(self):
         r = self.runner
@@ -198,6 +227,8 @@ class DecodeBucket:
             with torch.cuda.stream(stream):
                 for _ in range(2):
                     self._step()
+                # Only warm-up may synchronize or run a reference projection.
+                r.verify = False
                 self.counter.zero_()
             torch.cuda.current_stream().wait_stream(stream)
             torch.cuda.synchronize()

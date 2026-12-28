@@ -80,6 +80,10 @@ class GlmLoopForConditionalGeneration(nn.Module):
         if self.decode_profile:
             from .preload import use_default_08
             use_default_08()
+        self.graph_libs = None
+        if self.online_graph:
+            from .runtime import graph_libraries
+            self.graph_libs = graph_libraries(cfg.scheduler_config.max_num_seqs)
         self.decode_fp8 = self.decode_profile or os.getenv("GLM54_DECODE_FP8") == "1"
         if self.decode_fp8 and (self.pcp or not (
                 self.decode_profile or (os.getenv("HCU_ADAPTER_GLM54_PHASE_PARALLEL") == "1"
@@ -204,7 +208,8 @@ class GlmLoopForConditionalGeneration(nn.Module):
                 from .phase import PhaseRunner
                 pages = [token_pages(s.kv_cache, self.block_size, self.decode_fp8, self.online_graph) for s in self.slots]
                 self.runner = PhaseRunner(self.text, pages, self.block_size,
-                                          decode_profile=self.decode_profile, online_graph=self.online_graph)
+                                          decode_profile=self.decode_profile, online_graph=self.online_graph,
+                                          graph_libs=self.graph_libs)
             return self.runner(x, positions, starts, meta.block_table, ctx.slot_mapping[name])
         # Sequence-local masks, block tables and gate states must not mix.
         outputs = []

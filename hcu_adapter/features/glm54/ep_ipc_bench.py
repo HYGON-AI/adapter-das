@@ -2,7 +2,6 @@
 """HIP IPC expert returns. Each worker owns its mappings for the graph lifetime."""
 
 import ctypes as ct
-from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -13,7 +12,7 @@ PACKET = 6212
 
 
 class IpcTransport:
-    def __init__(self, path, group, width):
+    def __init__(self, lib, group, width):
         from deepgemm import mega
 
         if dist.get_world_size(group) != RANKS:
@@ -21,22 +20,39 @@ class IpcTransport:
         self.rank = dist.get_rank(group)
         self.group = group
         self.native = mega._C
-        self.lib = ct.CDLL(str(Path(path).resolve()))
-        self.lib.bs64_ipc_rows.restype = ct.c_int
-        self.rows = self.lib.bs64_ipc_rows()
-        if self.rows != width or width not in (4, 8, 12, 16):
-            raise ValueError("wrong HIP IPC library for online Decode")
-        self.lib.bs64_ipc_bytes.restype = ct.c_int
-        self.arena, self.ptr, handle = self.native.allocate_hip_ipc_buffer(self.lib.bs64_ipc_bytes())
+        self.lib = lib
+        self.rows = width
+        self.ptr = self.arena = self.peers = None
+        self.opened = [0] * RANKS
+        handle = error = None
+        try:
+            self.arena, self.ptr, handle = self.native.allocate_hip_ipc_buffer(lib.bs64_ipc_bytes())
+        except Exception as exc:  # noqa: BLE001 - all workers must join the status exchange
+            error = exc
+
         handles = [None] * RANKS
         dist.all_gather_object(handles, handle, group)
-        self.opened = self.native.open_hip_ipc_handles(handles, self.rank)
-        addresses = self.opened.copy()
-        addresses[self.rank] = self.ptr
-        self.peers = torch.tensor(addresses, dtype=torch.int64, device=self.arena.device)
+        if None in handles:
+            self._free()
+            raise RuntimeError("HIP IPC allocation failed on a worker") from error
 
-        torch.cuda.synchronize()
-        dist.barrier(group=group)
+        try:
+            # The native bulk opener cannot return partial progress on failure.
+            # Open one peer at a time so rollback owns every acquired mapping.
+            for i, peer in enumerate(handles):
+                if i != self.rank:
+                    self.opened[i] = self.native.open_hip_ipc_handles([handle, peer], 0)[1]
+            addresses = self.opened.copy()
+            addresses[self.rank] = self.ptr
+            self.peers = torch.tensor(addresses, dtype=torch.int64, device=self.arena.device)
+            torch.cuda.synchronize()
+        except Exception as exc:  # noqa: BLE001 - all workers must join the status exchange
+            error = exc
+        ready = [None] * RANKS
+        dist.all_gather_object(ready, error is None, group)
+        if not all(ready):
+            self.close()
+            raise RuntimeError("HIP IPC mapping failed on a worker") from error
 
     def packet(self, data, send):
         kernel = self.lib.send_packets if send else self.lib.collect_packets
@@ -80,9 +96,17 @@ class IpcTransport:
             raise RuntimeError(f"HIP IPC merge launch failed ({error})")
         return output
 
+    def _free(self):
+        if self.ptr is not None:
+            self.native.free_hip_ipc_buffer(self.ptr)
+            self.ptr = self.arena = self.peers = None
+
     def close(self):
+        if self.ptr is None:
+            return
         torch.cuda.synchronize()
         dist.barrier(group=self.group)
         self.native.close_hip_ipc_handles(self.opened)
+        self.opened = [0] * RANKS
         dist.barrier(group=self.group)
-        self.native.free_hip_ipc_buffer(self.ptr)
+        self._free()

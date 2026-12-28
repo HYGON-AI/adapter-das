@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU checks for the online GLM-5.4 graph inside the vLLM image."""
 import os
+import sys
 import unittest
 from itertools import pairwise
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import torch
 
@@ -189,7 +191,7 @@ class TestOnlineGraph(unittest.TestCase):
 
     def test_update_and_reuse(self):
         for rank in range(8):
-            runner = SimpleNamespace(rank=rank, block=4, dp=None, capacity=2048, pages=[],
+            runner = SimpleNamespace(rank=rank, block=4, dp=None, capacity=2048, pages=[], graph_libs=dict.fromkeys((4, 8, 12, 16)),
                                          expert=SimpleNamespace(group=None))
             for width in (1, 2, 4, 8, 12, 16):
                 x = torch.arange(128).view(-1, 1)
@@ -215,6 +217,121 @@ class TestOnlineGraph(unittest.TestCase):
                         self.assertEqual(g.position[i], pos[local])
                         self.assertEqual(g.rows[i,0].item(), 8*rows[local])
                         self.assertTrue((g.rows[i, pos[local]:] == slots[local]).all())
+
+    def test_reachable_ipc_libraries(self):
+        from hcu_vllm_das.parallel import glm54_decode, glm54_placement
+
+        from hcu_adapter.features.glm54 import preload, runtime
+
+        layout = glm54_placement.load(Path(preload.__file__).with_name("pcp_c4_08.json"))
+        native = Mock()
+        with (patch.object(preload, "static_layout", return_value=layout),
+              patch.dict(sys.modules, deepgemm=SimpleNamespace(mega=SimpleNamespace(_C=native))),
+              patch.object(glm54_decode, "IPC_ABI", 1, create=True),
+              patch.object(glm54_decode, "load_ipc_library", create=True) as load):
+            for n, widths in ((16, []), (17, [4]), (32, [4]), (33, [4, 8]), (64, [4, 8]),
+                              (65, [4, 8, 12]), (96, [4, 8, 12]), (97, [4, 8, 12, 16]),
+                              (128, [4, 8, 12, 16])):
+                load.reset_mock()
+                self.assertEqual(list(runtime.graph_libraries(n)), widths)
+                self.assertEqual(load.call_args_list, [call(w) for w in widths])
+            native.free_hip_ipc_buffer = None
+            with self.assertRaisesRegex(RuntimeError, "free_hip_ipc_buffer"):
+                runtime.graph_libraries(17)
+            with patch.object(glm54_decode, "IPC_ABI", 0):
+                self.assertEqual(runtime.graph_libraries(16), {})
+                with self.assertRaisesRegex(RuntimeError, "IPC ABI"):
+                    runtime.graph_libraries(17)
+
+    def test_graph_startup_rejects_missing_library(self):
+        from hcu_vllm_das.parallel import glm54_decode
+
+        from hcu_adapter.features.glm54 import preload, runtime
+        from hcu_adapter.features.glm54.engine import GlmLoopForConditionalGeneration
+
+        cfg = SimpleNamespace(
+            parallel_config=None, speculative_config=None,
+            model_config=SimpleNamespace(max_model_len=2048),
+            scheduler_config=SimpleNamespace(max_num_seqs=128),
+            additional_config={"glm54_decode": {"profile": "fp8_flashmla", "cudagraph": True}},
+        )
+        with (patch.dict(os.environ, {}, clear=True), patch.object(preload, "_use_08", True),
+              patch.object(runtime, "decode_library"), patch.object(glm54_decode, "IPC_ABI", 1, create=True),
+              patch.object(glm54_decode, "load_ipc_library", create=True,
+                           side_effect=[Mock(), Mock(), FileNotFoundError("ep12.so")])):
+            preload.static_layout.cache_clear()
+            self.addCleanup(preload.static_layout.cache_clear)
+            with self.assertRaisesRegex(FileNotFoundError, "ep12.so"):
+                GlmLoopForConditionalGeneration(vllm_config=cfg)
+
+    def test_layout_before_ipc(self):
+        from hcu_vllm_das.parallel.glm54_placement import load
+
+        from hcu_adapter.features.glm54 import preload, runtime
+
+        other = load(Path(preload.__file__).with_name("pcp_c4_08.json"))
+        other[0][0], other[0][1] = other[0][1], other[0][0]
+        for rows in ([list(range(256))] * 75, other):
+            with (patch.object(preload, "static_layout", return_value=rows),
+                  self.assertRaisesRegex(ValueError, "08 layout")):
+                runtime.graph_libraries(128)
+
+    def test_graph_warmup_validation(self):
+        r = PhaseRunner.__new__(PhaseRunner)
+        r.verify = r.fast_step = True
+        r.verified = set()
+        r.text = SimpleNamespace(emb=torch.empty(0))
+        r.dp = None
+        r.graph_mla = SimpleNamespace(projection=Mock(return_value=torch.ones(1)))
+        with (patch("torch.distributed.all_reduce") as vote,
+              patch("hcu_adapter.features.glm54.phase.ops.project", return_value=torch.zeros(1)) as ref):
+            with self.assertRaisesRegex(RuntimeError, "nonfinite"):
+                r.check_mla(torch.tensor([float("inf")]), False)
+            with self.assertRaisesRegex(RuntimeError, "projection mismatch"):
+                r.project(torch.ones(1), (torch.empty(1), None))
+            self.assertEqual(vote.call_count, 2)
+            self.assertFalse(r.verified)
+            r.verify = False
+            r.project(torch.ones(1), (torch.empty(1), None))
+            r.check_mla(torch.ones(1), True)
+            self.assertEqual(vote.call_count, 2)
+            ref.assert_called_once()
+
+    def test_graph_registry_cleanup(self):
+        from vllm.compilation.cuda_graph import CUDAGraphWrapper
+
+        from hcu_adapter.features.glm54.online_graph import OnlineDecodeGraph
+
+        runner = SimpleNamespace(flashmla=object(), expert=SimpleNamespace(ll=None, e=33))
+        order = []
+        with patch.object(CUDAGraphWrapper, "_all_instances", set()):
+            graph = OnlineDecodeGraph(runner)
+            for w in (16, 4, 8):
+                graph.graphs[w] = SimpleNamespace(close=lambda width=w: order.append(width))
+            CUDAGraphWrapper.clear_all_graphs()
+            CUDAGraphWrapper.clear_all_graphs()
+            self.assertEqual(order, [4, 8, 16])
+            self.assertFalse(graph.graphs)
+
+    def test_partial_ipc_open(self):
+        from hcu_adapter.features.glm54.ep_ipc_bench import IpcTransport
+
+        native = Mock()
+        native.allocate_hip_ipc_buffer.return_value = (torch.empty(1), 42, b"local")
+        native.open_hip_ipc_handles.side_effect = [[0, 55], RuntimeError("injected")]
+
+        def gather(items, value, group):
+            items[:] = [value] * 8
+
+        with (patch.dict(sys.modules, deepgemm=SimpleNamespace(mega=SimpleNamespace(_C=native))),
+              patch("torch.distributed.get_rank", return_value=0),
+              patch("torch.distributed.get_world_size", return_value=8),
+              patch("torch.distributed.all_gather_object", side_effect=gather),
+              patch("torch.cuda.synchronize"), patch("torch.distributed.barrier")):
+            with self.assertRaisesRegex(RuntimeError, "mapping failed"):
+                IpcTransport(Mock(), None, 4)
+            native.close_hip_ipc_handles.assert_called_once_with([0, 55, 0, 0, 0, 0, 0, 0])
+            native.free_hip_ipc_buffer.assert_called_once_with(42)
 
 
 if __name__ == "__main__":

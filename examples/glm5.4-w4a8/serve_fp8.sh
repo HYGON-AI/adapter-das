@@ -27,6 +27,12 @@ cd "$launch_dir"
 export NCCL_IB_DISABLE="${NCCL_IB_DISABLE:-1}" ROCSHMEM_BACKEND=ipc ROCSHMEM_GDR_DISABLE_HDP=1
 export HIP_GRAPH_ACCUMULATE_DISPATCH=0
 python3 -c 'from hcu_adapter.features.glm54.runtime import decode_library; print(decode_library())' >/dev/null
+if [[ $seqs == 128 ]]; then
+    python3 -c 'from hcu_adapter.features.glm54.preload import use_default_08
+from hcu_adapter.features.glm54.runtime import graph_libraries
+use_default_08()
+graph_libraries(128)'
+fi
 curl -fsS --max-time 4 http://127.0.0.1:8053/health
 loader_config=$(ipc_config)
 exec vllm serve "$MODEL" --served-model-name glm54 --host 127.0.0.1 --port 8054 \

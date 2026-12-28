@@ -29,11 +29,11 @@ def prompt_count(starts, row):
 class PhaseRunner:
     def project(self, x, pair, *, swiglu=False):
         if getattr(self, "fast_step", False):
-            out = self.dense.project(x, pair, swiglu=swiglu)
+            project = self.graph_mla.projection if self.graph_mla is not None else self.dense.project
+            out = project(x, pair, swiglu=swiglu)
             if self.verify and (len(x), pair[0].shape) not in self.verified:
                 ref = ops.project(x, pair, swiglu=swiglu)
-                if not torch.equal(out, ref):
-                    raise RuntimeError(f"decode projection mismatch {pair[0].shape}")
+                self.check_result(torch.equal(out, ref), f"decode projection mismatch {pair[0].shape}")
                 self.verified.add((len(x), pair[0].shape))
                 print(f"rank={self.rank} GLM54 projection verified {tuple(pair[0].shape)}", flush=True)
             return out
@@ -47,7 +47,7 @@ class PhaseRunner:
                 return ops.project(padded, pair, swiglu=swiglu)[:rows]
         return ops.project(x, pair, swiglu=swiglu)
 
-    def __init__(self, text, pages, block, *, decode_profile=False, online_graph=False):
+    def __init__(self, text, pages, block, *, decode_profile=False, online_graph=False, graph_libs=None):
         props = torch.cuda.get_device_properties(text.emb.device)
         if props.gcnArchName.split(":")[0] != "gfx938":
             raise ValueError("GLM54 phase operators require gfx938")
@@ -133,6 +133,7 @@ class PhaseRunner:
         self.prompt_widths = set()
         if online_graph:
             from .online_graph import OnlineDecodeGraph
+            self.graph_libs = graph_libs
             self.online_graph = OnlineDecodeGraph(self)
         self.previous = None
         self.logged = set()
@@ -152,6 +153,21 @@ class PhaseRunner:
     def kv_page(self, slot):
         return self.pages[slot] if self.fp8 else self.pages[slot][:, :576]
 
+    def check_result(self, ok, message):
+        # Keep all graph workers on the same side of a warm-up failure.
+        if self.graph_mla is not None:
+            flag = torch.tensor([int(ok)], device=self.text.emb.device, dtype=torch.int32)
+            dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=self.dp)
+            ok = flag.item()
+        if not ok:
+            raise RuntimeError(message)
+
+    def check_mla(self, y, second):
+        if self.verify and ("mla", second) not in self.verified:
+            self.check_result(torch.isfinite(y).all().item(), "nonfinite FlashMLA output")
+            self.verified.add(("mla", second))
+            print(f"rank={self.rank} GLM54 FlashMLA output finite {second=} n={len(self.read)}", flush=True)
+
     def attention(self, qr, kv, cs, pos, layer, slot, selected):
         latent = F.rms_norm(kv[:, :512], (512,), layer["knorm"], 1.e-5)
         if self.graph_mla is not None:
@@ -163,6 +179,7 @@ class PhaseRunner:
             y = self.graph_mla.attention(q, layer["absorbed_kb"], main, window, slot, cs)
             self.mla_calls += 1
             self.mla_windows += int(second)
+            self.check_mla(y, second)
             return self.project(y, layer["out"])
         rot = rotary(kv[:, None, 512:], *cs).squeeze(1)
         local = torch.cat((latent, rot), -1)
@@ -193,11 +210,7 @@ class PhaseRunner:
                                                 page if second else None, self.window)
                 self.mla_calls += 1
                 self.mla_windows += int(second)
-                if self.verify and ("mla", second) not in self.verified:
-                    if not torch.isfinite(y).all():
-                        raise RuntimeError("nonfinite FlashMLA output")
-                    self.verified.add(("mla", second))
-                    print(f"rank={self.rank} GLM54 FlashMLA output finite {second=} n={len(self.read)}", flush=True)
+                self.check_mla(y, second)
             else:
                 y = self.paged_attention(q, page, layer, slot)
             return self.project(y, layer["out"])

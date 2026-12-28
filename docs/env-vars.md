@@ -102,8 +102,10 @@ adapter 包内的 08 静态布局。Decode 内核随 gfx938 版 Plugin 构建并
 无需指定库路径。该配方及 ipc_cache 消费者默认禁止从磁盘重读权重。
 常规 preload 仍可读取权重。该配方使用缩放系数 1，
 启动时会拒绝冲突的 GLM54_MLA_KV_SCALE 覆盖。profiling 验证开关
-GLM54_DECODE_VERIFY 保持关闭，显式设置可在受控检查中开启。GLM54_DECODE_LL
-可显式关闭以使用 RCCL。图回放保留独立离线路径。
+GLM54_DECODE_VERIFY 默认关闭。设为 1 后，在线 Decode Graph 在各批量档位
+捕获前的预热阶段比对参考投影，检查 FlashMLA 输出是否有限。正式回放不执行这些检查。
+启用 glm54_decode.cudagraph 时仅支持 08 映射，GLM54_DECODE_LL 必须保持关闭。
+超过 16 条序列时，启动阶段还会检查 gfx938 Plugin 的 IPC ABI 1 和可达档位的动态库。
 
 ## 全量变量表
 

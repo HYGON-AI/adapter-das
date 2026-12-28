@@ -177,6 +177,16 @@ TP all-reduce (+fused AR+RMSNorm seam, HCU_AR_NORM_IMPL)
 
 路由变量：`1`/`0`
 
+## batch_invariant_mean
+
+SGLang batch_invariant_ops.mean_dim
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Multi-dimensional launch grid on HIP |
+
+路由变量：（auto）
+
 ## glm53_block_fp8_determinism
 
 GLM-5.3-Flash blockwise FP8 TP8 deterministic inference

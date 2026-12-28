@@ -295,18 +295,19 @@ def install():
         from hcu_adapter.hcu_env import enabled
 
         fixed_dense_gemm = None
-        if enabled("HCU_FIXED_BLOCK_FP8_DENSE"):
-            from .dense_block_fp8 import gemm_nt
-
-            fixed_dense_gemm = gemm_nt
 
         def _fp8_gemm_nt(lhs, rhs, out, **_unknown):
+            nonlocal fixed_dense_gemm
             if _unknown:
                 raise TypeError(
                     f"fp8_gemm_nt dequant wrapper: unexpected kwargs "
                     f"{sorted(_unknown)}"
                 )
-            if fixed_dense_gemm is not None:
+            if enabled("HCU_FIXED_BLOCK_FP8_DENSE"):
+                if fixed_dense_gemm is None:
+                    from .dense_block_fp8 import gemm_nt
+
+                    fixed_dense_gemm = gemm_nt
                 result = fixed_dense_gemm(lhs, rhs, out)
                 if result is not None:
                     return result

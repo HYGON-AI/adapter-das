@@ -3135,6 +3135,7 @@ def install() -> None:
         try:
             from hcu_adapter.bridges import sglang_glm53_determinism
 
+            sglang_glm53_determinism.install_native_bridge()
             sglang_glm53_determinism.install(_he)
         except Exception:
             logging.getLogger("hcu.adapter").warning(

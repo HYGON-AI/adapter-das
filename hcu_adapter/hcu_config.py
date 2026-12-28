@@ -267,6 +267,14 @@ BACKEND_CATALOG = {
                      "note": "fallback (HCU_AITER_AR=0); graph-correct"},
         },
     },
+    "batch_invariant_mean": {
+        "var": None,
+        "summary": "SGLang batch_invariant_ops.mean_dim",
+        "backends": {
+            "triton": {"status": "candidate",
+                       "note": "Multi-dimensional launch grid on HIP"},
+        },
+    },
     "glm53_block_fp8_determinism": {
         "vars": {"fixed": {
             "HCU_ORDERED_TP8_BF16_REDUCE": "1",

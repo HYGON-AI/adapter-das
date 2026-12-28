@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CP8 prefill and DP8 decode on the eight existing IPC workers."""
 import os
+from contextlib import contextmanager
 from pathlib import Path
 
 import torch
@@ -26,16 +27,23 @@ def prompt_count(starts, row):
     return stop - row
 
 
+class GraphVerificationError(RuntimeError):
+    """Every DP rank observed the same failed warm-up vote."""
+
+
 class PhaseRunner:
     def project(self, x, pair, *, swiglu=False):
         if getattr(self, "fast_step", False):
             project = self.graph_mla.projection if self.graph_mla is not None else self.dense.project
-            out = project(x, pair, swiglu=swiglu)
-            if self.verify and (len(x), pair[0].shape) not in self.verified:
+            if not self.verify or (len(x), pair[0].shape) in self.verified:
+                return project(x, pair, swiglu=swiglu)
+            with self.verification("decode projection"):
+                out = project(x, pair, swiglu=swiglu)
                 ref = ops.project(x, pair, swiglu=swiglu)
-                self.check_result(torch.equal(out, ref), f"decode projection mismatch {pair[0].shape}")
-                self.verified.add((len(x), pair[0].shape))
-                print(f"rank={self.rank} GLM54 projection verified {tuple(pair[0].shape)}", flush=True)
+                if not torch.equal(out, ref):
+                    raise RuntimeError(f"decode projection mismatch {pair[0].shape}")
+            self.verified.add((len(x), pair[0].shape))
+            print(f"rank={self.rank} GLM54 projection verified {tuple(pair[0].shape)}", flush=True)
             return out
         if getattr(self, "online_graph", None) is not None and pair[0].size(0) == 6144:
             # Each hipBLASLt plan retains device memory outside the graph
@@ -150,23 +158,54 @@ class PhaseRunner:
             return page.index_select(0, self.read[:self.end])
         return None
 
+    def release_prompt(self, name):
+        capture = getattr(self, name, None)
+        if capture is None:
+            return
+        if capture.graph is not None:
+            torch.cuda.synchronize()
+            capture.graph.reset()
+            capture.graph = None
+        # PromptWave's copied runner holds bound attention and MLP methods.
+        capture.runner = None
+        setattr(self, name, None)
+
     def kv_page(self, slot):
         return self.pages[slot] if self.fp8 else self.pages[slot][:, :576]
 
-    def check_result(self, ok, message):
-        # Keep all graph workers on the same side of a warm-up failure.
-        if self.graph_mla is not None:
-            flag = torch.tensor([int(ok)], device=self.text.emb.device, dtype=torch.int32)
-            dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=self.dp)
-            ok = flag.item()
-        if not ok:
-            raise RuntimeError(message)
+    @contextmanager
+    def verification(self, label):
+        if self.graph_mla is None:
+            yield
+            return
+
+        # Allocate before running local kernels. MIN selects the first failed
+        # DP rank. A failed vote itself must never authorize EP barriers.
+        size = dist.get_world_size(self.dp)
+        status = torch.full((1,), size, device=self.text.emb.device, dtype=torch.int32)
+        error = None
+        try:
+            yield
+        except Exception as exc:  # noqa: BLE001 - all local checks must join the vote
+            error = exc
+            status.fill_(dist.get_rank(self.dp))
+        dist.all_reduce(status, op=dist.ReduceOp.MIN, group=self.dp)
+        failed = status.item()
+        if failed != size:
+            detail = f": {error}" if error is not None else ""
+            raise GraphVerificationError(f"{label} failed on DP rank {failed}{detail}") from error
 
     def check_mla(self, y, second):
-        if self.verify and ("mla", second) not in self.verified:
-            self.check_result(torch.isfinite(y).all().item(), "nonfinite FlashMLA output")
-            self.verified.add(("mla", second))
-            print(f"rank={self.rank} GLM54 FlashMLA output finite {second=} n={len(self.read)}", flush=True)
+        if not torch.isfinite(y).all().item():
+            raise RuntimeError("nonfinite FlashMLA output")
+        bucket = self.graph_mla
+        if bucket is None:
+            fields = f"context_length={len(self.read)}"
+        else:
+            live = int(bucket.local_live.item())
+            lengths = (bucket.position[:live] + 1).tolist()
+            fields = f"width={bucket.width} live_rows={live} context_lengths={lengths}"
+        print(f"rank={self.rank} GLM54 FlashMLA output finite {second=} {fields}", flush=True)
 
     def attention(self, qr, kv, cs, pos, layer, slot, selected):
         latent = F.rms_norm(kv[:, :512], (512,), layer["knorm"], 1.e-5)
@@ -176,10 +215,16 @@ class PhaseRunner:
             second = 54 <= slot < 82
             main = self.kv_page(slot - 28 if second else slot)
             window = self.kv_page(slot) if second else None
-            y = self.graph_mla.attention(q, layer["absorbed_kb"], main, window, slot, cs)
+            args = (q, layer["absorbed_kb"], main, window, slot, cs)
+            if self.verify and ("mla", second) not in self.verified:
+                with self.verification("FlashMLA"):
+                    y = self.graph_mla.attention(*args)
+                    self.check_mla(y, second)
+                self.verified.add(("mla", second))
+            else:
+                y = self.graph_mla.attention(*args)
             self.mla_calls += 1
             self.mla_windows += int(second)
-            self.check_mla(y, second)
             return self.project(y, layer["out"])
         rot = rotary(kv[:, None, 512:], *cs).squeeze(1)
         local = torch.cat((latent, rot), -1)
@@ -210,7 +255,9 @@ class PhaseRunner:
                                                 page if second else None, self.window)
                 self.mla_calls += 1
                 self.mla_windows += int(second)
-                self.check_mla(y, second)
+                if self.verify and ("mla", second) not in self.verified:
+                    self.check_mla(y, second)
+                    self.verified.add(("mla", second))
             else:
                 y = self.paged_attention(q, page, layer, slot)
             return self.project(y, layer["out"])
@@ -422,9 +469,7 @@ class PhaseRunner:
                     from .online_prompt import PromptWave
                     # Only one prompt pool may coexist with the Decode buckets.
                     # Drain any previous CP replay before releasing its storage.
-                    if self.prompt_graph is not None:
-                        torch.cuda.synchronize()
-                        self.prompt_graph = None
+                    self.release_prompt("prompt_graph")
                     torch.cuda.empty_cache()
                     self.prompt_wave = PromptWave(self, x[begin:end], positions[begin:end])
                 sl = slice(begin, starts[row + wave])

@@ -11,6 +11,7 @@ from hcu_vllm_das.parallel.glm54_parallel import Phase
 from .model import TOP_K
 from .online_kv import StepKV, prepare_query
 from .online_ops import Projection, expert_partial, tie_order
+from .phase import GraphVerificationError
 
 
 @triton.jit
@@ -42,12 +43,19 @@ class OnlineDecodeGraph:
             raise ValueError("online graph requires 33 expert slots per rank")
         self.runner = runner
         self.graphs = {}
+        self.failed = False
         # vLLM 0.33 clears this weak registry before destroying process groups.
         # Keep collective teardown out of Python destructors.
         from vllm.compilation.cuda_graph import CUDAGraphWrapper
         CUDAGraphWrapper._all_instances.add(self)
 
     def clear_graphs(self):
+        if self.failed:
+            # An uncoordinated worker failure may have invalidated the device
+            # or communicator. Leave those resources to process teardown.
+            return
+        self.runner.release_prompt("prompt_graph")
+        self.runner.release_prompt("prompt_wave")
         for width in sorted(self.graphs):
             self.graphs[width].close()
         self.graphs.clear()
@@ -57,15 +65,18 @@ class OnlineDecodeGraph:
         if len(x) != size or len(write) != size:
             raise ValueError("expected 1..128 single-token requests")
         width = bucket_width(size)
-        if width not in self.graphs:
-            self.graphs[width] = DecodeBucket(self.runner, width, x, positions)
-        bucket = self.graphs[width]
+        if self.failed:
+            raise RuntimeError("online Decode worker requires restart")
         try:
-            return bucket(x, positions, table, write, rows)
+            if width not in self.graphs:
+                self.graphs[width] = DecodeBucket(self.runner, width, x, positions)
+            return self.graphs[width](x, positions, table, write, rows)
+        except GraphVerificationError:
+            # All workers completed the DP vote and can close in EP order.
+            self.graphs.pop(width).close()
+            raise
         except Exception:
-            if bucket.calls == 0:
-                bucket.close()
-                del self.graphs[width]
+            self.failed = True
             raise
 
 

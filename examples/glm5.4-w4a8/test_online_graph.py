@@ -2,20 +2,98 @@
 """CPU checks for the online GLM-5.4 graph inside the vLLM image."""
 import os
 import sys
+import tempfile
 import unittest
+from datetime import timedelta
 from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import torch
-
+import torch.distributed as dist
+import torch.multiprocessing as mp
 from hcu_adapter.features.glm54.engine import decode_profile, token_pages
-from hcu_adapter.features.glm54.online_graph import DecodeBucket, bucket_width
-from hcu_adapter.features.glm54.phase import PhaseRunner
+from hcu_adapter.features.glm54.online_graph import (
+    DecodeBucket,
+    OnlineDecodeGraph,
+    bucket_width,
+)
+from hcu_adapter.features.glm54.phase import GraphVerificationError, PhaseRunner
+
+
+def warmup_faults(rank, store):
+    timeout = timedelta(seconds=15)
+    dist.init_process_group("gloo", init_method=store, world_size=2, rank=rank, timeout=timeout)
+    try:
+        dp = dist.new_group([0, 1], timeout=timeout)
+        runner = PhaseRunner.__new__(PhaseRunner)
+        runner.flashmla = runner.verify = runner.fast_step = True
+        runner.dp = dp
+        runner.expert = SimpleNamespace(ll=None, e=33)
+        runner.text = SimpleNamespace(emb=torch.empty(0))
+        runner.verified = set()
+        graph = OnlineDecodeGraph(runner)
+        x = torch.ones(17, 1)
+        runner.graph_mla = SimpleNamespace(projection=Mock(return_value=x))
+        for bad, fault in enumerate((None, RuntimeError("injected reference error"))):
+            bucket = Mock(side_effect=lambda *args: runner.project(x, (x, None)))
+            # Model the EP cleanup barrier on a group distinct from the DP vote.
+            bucket.close.side_effect = dist.barrier
+            graph.graphs[4] = bucket
+            with patch("hcu_adapter.features.glm54.phase.ops.project",
+                       side_effect=fault if rank == bad else None,
+                       return_value=torch.zeros_like(x) if rank == bad else x):
+                try:
+                    graph(x, None, None, x, list(range(17)))
+                except GraphVerificationError as exc:
+                    assert f"rank {bad}" in str(exc)
+                    assert (exc.__cause__ is not None) == (rank == bad)
+                    if fault and rank == bad:
+                        assert exc.__cause__ is fault
+                else:
+                    raise AssertionError("warm-up should fail on both ranks")
+            bucket.close.assert_called_once()
+            assert not graph.graphs and not runner.verified
+            dist.barrier(group=dp)
+    finally:
+        dist.destroy_process_group()
 
 
 class TestOnlineGraph(unittest.TestCase):
+    def test_peer_warmup_failure(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, GLOO_SOCKET_IFNAME="lo"):
+            mp.spawn(warmup_faults, args=((Path(root) / "store").as_uri(),), nprocs=2, join=True)
+
+    def test_failed_collective_skips_ipc_barriers(self):
+        runner = PhaseRunner.__new__(PhaseRunner)
+        runner.flashmla = True
+        runner.expert = SimpleNamespace(ll=None, e=33)
+        graph = OnlineDecodeGraph(runner)
+        bucket = graph.graphs[4] = Mock(side_effect=RuntimeError("communicator lost"))
+        x = torch.ones(17, 1)
+        with self.assertRaisesRegex(RuntimeError, "communicator lost"):
+            graph(x, None, None, x, list(range(17)))
+        graph.clear_graphs()
+        bucket.close.assert_not_called()
+
+    def test_mla_context_logging(self):
+        runner = PhaseRunner.__new__(PhaseRunner)
+        runner.rank = 0
+        runner.graph_mla = SimpleNamespace(width=4, local_live=torch.tensor([2]),
+                                           position=torch.tensor([11, 42, 42, 42]))
+        runner.read = torch.arange(100)
+        with patch("builtins.print") as log:
+            runner.check_mla(torch.ones(1), False)
+            self.assertIn("width=4 live_rows=2 context_lengths=[12, 43]", log.call_args.args[0])
+            runner.graph_mla.local_live.zero_()
+            runner.check_mla(torch.ones(1), True)
+            self.assertIn("live_rows=0 context_lengths=[]", log.call_args.args[0])
+            runner.graph_mla = None
+            runner.check_mla(torch.ones(1), False)
+            self.assertIn("context_length=100", log.call_args.args[0])
+
+
     def test_admission(self):
         def check(**opts):
             cfg = SimpleNamespace(additional_config={"glm54_decode": opts}, speculative_config=None)
@@ -155,7 +233,8 @@ class TestOnlineGraph(unittest.TestCase):
         runner.trace_dir = None
         runner.online_graph = object()
         runner.prompt_wave = None
-        runner.prompt_graph = object()
+        runner.prompt_graph = SimpleNamespace(graph=Mock())
+        old_handle = runner.prompt_graph.graph
         starts = [0, 1024, 2048, 3072]
         pos = torch.arange(1024).repeat(3)
         slots = torch.arange(3072)
@@ -173,6 +252,7 @@ class TestOnlineGraph(unittest.TestCase):
             for _ in range(2):
                 self.assertTrue(torch.equal(runner(x, pos, starts, None, slots), x + 1))
         sync.assert_called_once()
+        old_handle.reset.assert_called_once()
         wave.assert_called_once()
 
     def test_cp_projection_plans(self):
@@ -219,9 +299,8 @@ class TestOnlineGraph(unittest.TestCase):
                         self.assertTrue((g.rows[i, pos[local]:] == slots[local]).all())
 
     def test_reachable_ipc_libraries(self):
-        from hcu_vllm_das.parallel import glm54_decode, glm54_placement
-
         from hcu_adapter.features.glm54 import preload, runtime
+        from hcu_vllm_das.parallel import glm54_decode, glm54_placement
 
         layout = glm54_placement.load(Path(preload.__file__).with_name("pcp_c4_08.json"))
         native = Mock()
@@ -244,10 +323,9 @@ class TestOnlineGraph(unittest.TestCase):
                     runtime.graph_libraries(17)
 
     def test_graph_startup_rejects_missing_library(self):
-        from hcu_vllm_das.parallel import glm54_decode
-
         from hcu_adapter.features.glm54 import preload, runtime
         from hcu_adapter.features.glm54.engine import GlmLoopForConditionalGeneration
+        from hcu_vllm_das.parallel import glm54_decode
 
         cfg = SimpleNamespace(
             parallel_config=None, speculative_config=None,
@@ -265,9 +343,8 @@ class TestOnlineGraph(unittest.TestCase):
                 GlmLoopForConditionalGeneration(vllm_config=cfg)
 
     def test_layout_before_ipc(self):
-        from hcu_vllm_das.parallel.glm54_placement import load
-
         from hcu_adapter.features.glm54 import preload, runtime
+        from hcu_vllm_das.parallel.glm54_placement import load
 
         other = load(Path(preload.__file__).with_name("pcp_c4_08.json"))
         other[0][0], other[0][1] = other[0][1], other[0][0]
@@ -283,9 +360,11 @@ class TestOnlineGraph(unittest.TestCase):
         r.text = SimpleNamespace(emb=torch.empty(0))
         r.dp = None
         r.graph_mla = SimpleNamespace(projection=Mock(return_value=torch.ones(1)))
-        with (patch("torch.distributed.all_reduce") as vote,
+        with (patch("torch.distributed.get_world_size", return_value=8),
+              patch("torch.distributed.get_rank", return_value=3),
+              patch("torch.distributed.all_reduce") as vote,
               patch("hcu_adapter.features.glm54.phase.ops.project", return_value=torch.zeros(1)) as ref):
-            with self.assertRaisesRegex(RuntimeError, "nonfinite"):
+            with self.assertRaisesRegex(RuntimeError, "nonfinite"), r.verification("FlashMLA"):
                 r.check_mla(torch.tensor([float("inf")]), False)
             with self.assertRaisesRegex(RuntimeError, "projection mismatch"):
                 r.project(torch.ones(1), (torch.empty(1), None))
@@ -293,23 +372,30 @@ class TestOnlineGraph(unittest.TestCase):
             self.assertFalse(r.verified)
             r.verify = False
             r.project(torch.ones(1), (torch.empty(1), None))
-            r.check_mla(torch.ones(1), True)
             self.assertEqual(vote.call_count, 2)
             ref.assert_called_once()
 
     def test_graph_registry_cleanup(self):
         from vllm.compilation.cuda_graph import CUDAGraphWrapper
 
-        from hcu_adapter.features.glm54.online_graph import OnlineDecodeGraph
 
-        runner = SimpleNamespace(flashmla=object(), expert=SimpleNamespace(ll=None, e=33))
+        runner = PhaseRunner.__new__(PhaseRunner)
+        runner.flashmla = object()
+        runner.expert = SimpleNamespace(ll=None, e=33)
+        handles = [Mock(), Mock()]
+        runner.prompt_graph, runner.prompt_wave = [SimpleNamespace(graph=h) for h in handles]
         order = []
         with patch.object(CUDAGraphWrapper, "_all_instances", set()):
             graph = OnlineDecodeGraph(runner)
             for w in (16, 4, 8):
                 graph.graphs[w] = SimpleNamespace(close=lambda width=w: order.append(width))
-            CUDAGraphWrapper.clear_all_graphs()
-            CUDAGraphWrapper.clear_all_graphs()
+            with patch("torch.cuda.synchronize"):
+                CUDAGraphWrapper.clear_all_graphs()
+                CUDAGraphWrapper.clear_all_graphs()
+            for handle in handles:
+                handle.reset.assert_called_once()
+            self.assertIsNone(runner.prompt_graph)
+            self.assertIsNone(runner.prompt_wave)
             self.assertEqual(order, [4, 8, 16])
             self.assertFalse(graph.graphs)
 

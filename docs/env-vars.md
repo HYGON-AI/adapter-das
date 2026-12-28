@@ -368,6 +368,10 @@ When the preset XML GPU count matches the visible count, the guard also compares
 
 ### GLM-5.3-Flash blockwise FP8 TP8 确定性
 
+HIP 上，SGLang v0.5.22 的 `--enable-deterministic-inference` 或 `rl_on_policy_target` 为此模型应用 `glm53_block_fp8_determinism: fixed`。嵌入式 Engine / Ray 脚本需设 `HCU_ADAPTER_HOST=sglang`。桥接保留 DSA，radix cache 沿用上游和调用方设置。
+HIP 上的 `batch_invariant_ops.mean_dim` 多维网格补丁在整个进程生效（不限于 GLM-5.3-Flash），避免 Wave64 在 `M*K >= 2^24` 时触及一维 `2^32` 线程上限。
+原生开关默认关闭 TileLang mHC（显式设为 `true` 时保留），默认设 `HCU_FUSED_MOE_IMPL=triton`。显式环境变量优先于 HCU_CONFIG，两者均优先于默认值。额外开启 `HCU_GLM53_LIGHTOP_BLOCK_FP8_MOE=1` 时仍需配 `HCU_FUSED_MOE_IMPL=triton`。目前仅做了 CPU 路径测试，尚未验证真机多卡、图重放、端到端精度和性能。
+
 下列开关默认均为 `0`。部署配置的 `ops` 下设置 `glm53_block_fp8_determinism: fixed` 可一起启用。两节点 gfx938 TP8 复现见 [启动与验收示例](../examples/glm5.3-flash-blockfp8/README.md)。
 
 | 开关 | 启用范围 |

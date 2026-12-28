@@ -28,7 +28,6 @@ from hcu_adapter.fla_hcu.utils import (
 from hcu_adapter.hcu_env import enabled
 
 BS_LIST = [32, 64] if check_shared_mem() else [16, 32]
-_FIXED_SAFE_GATE_ANCHOR = enabled("HCU_KDA_FIXED_SAFE_GATE_ANCHOR")
 
 
 def cdiv(a: int, b: int) -> int:
@@ -857,7 +856,7 @@ def kda_gate_chunk_cumsum(
         return (cdiv(meta["S"], meta["BS"]), NT, B * H)
 
     if (
-        _FIXED_SAFE_GATE_ANCHOR
+        enabled("HCU_KDA_FIXED_SAFE_GATE_ANCHOR")
         and cu_seqlens is not None
         and A_log is not None
         and lower_bound is not None
@@ -959,7 +958,7 @@ def chunk_kda_fwd(
     # The 16-token diagonal tile has at most 15 gate increments. A bound
     # of -5 keeps the fixed first-row anchor inside the FP32 exp range.
     fixed_gate_anchor = (
-        _FIXED_SAFE_GATE_ANCHOR
+        enabled("HCU_KDA_FIXED_SAFE_GATE_ANCHOR")
         and A_log is not None
         and lower_bound is not None
         and -5.0 <= lower_bound <= 0.0

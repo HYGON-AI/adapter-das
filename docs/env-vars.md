@@ -91,6 +91,12 @@ GLM-5.4 分支在 vLLM 0.33 中默认注册模型。`bash preload.sh` 选择包�
 缓存失效直接报错。预加载与服务共用 vLLM 的私有 IPC 目录。若自定义目录或
 `GLM54_STATIC_MAP`，两端必须一致。变更布局后重新预加载。
 
+`glm54_ipc` 根据并行参数选择 Runner，CP8EP8 使用 V2，DP8EP8 使用 V1。
+在新进程启动服务，若已有 `VLLM_USE_V2_MODEL_RUNNER` 与拓扑冲突，清除后重启。
+两种服务均默认启用 LightOP MQA 新后端，显式设置 `LIGHTOP_MQA_LOGITS_BETA=0`
+可做对照。`--max-model-len` 按权重中 `text_config.max_position_embeddings`
+校验，保留原有 IPC 权重标识，无需设置 `VLLM_ALLOW_LONG_MAX_MODEL_LEN`。
+
 - CP8EP8 使用 `--prefill-context-parallel-size 8 --enable-expert-parallel`。
   默认启用 Host KV、FP8 传输和 C4。Plugin 安装时编译算子，服务校验 ABI
   和导出符号。调试时可用 `GLM54_C4=0` 运行标准 PCP 对照。

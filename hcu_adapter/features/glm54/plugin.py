@@ -1,8 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Register the model and both serving modes before vLLM parses its CLI."""
 from functools import cache
+import logging
+import os
 
 from transformers import AutoConfig, PreTrainedConfig
+from vllm.model_executor.models.config import MODELS_CONFIG_MAP, VerifyAndUpdateConfig
+
+from .ipc_loader import serving_mode
+
+_ARCH = "GlmLoopForConditionalGeneration"
+logger = logging.getLogger(__name__)
 
 
 class GlmLoopConfig(PreTrainedConfig):
@@ -14,10 +22,38 @@ class GlmLoopConfig(PreTrainedConfig):
         for key in ("model_type", "layer_types", "mlp_layer_types", "indexer_types",
                     "rope_parameters", "num_nextn_predict_layers"):
             text.pop(key, None)
+        # vLLM includes max_position_embeddings in the IPC RoPE fingerprint.
+        # Keep the producer's 8K value and expose the real limit separately
+        # for explicit --max-model-len requests. LoopText computes RoPE on demand.
+        limit = text.get("max_position_embeddings")
         text.update(kwargs)
+        if limit is not None:
+            if type(limit) is not int or limit <= 0:
+                raise ValueError("Invalid GLM54 text context length")
+            text["model_max_length"] = limit
         text.update(num_hidden_layers=106, head_dim=256, max_position_embeddings=8192,
                     rope_parameters={"rope_type": "default", "rope_theta": 8000000.0})
         super().__init__(**text)
+
+
+class GlmServingConfig(VerifyAndUpdateConfig):
+    """Select the runner before vLLM validates the graph and spawns workers."""
+
+    @staticmethod
+    def verify_and_update_config(config):
+        if config.load_config.load_format != "glm54_ipc":
+            return
+        mode = serving_mode(config.parallel_config)
+        v2 = mode == "pcp"
+        # The vLLM 0.33 runner switch is process-wide. The CLI starts one
+        # service per process and its spawned workers inherit this choice.
+        os.environ.setdefault("VLLM_USE_V2_MODEL_RUNNER", "1" if v2 else "0")
+        if config.use_v2_model_runner != v2:
+            raise ValueError(f"GLM54 {mode} requires Model Runner V{2 if v2 else 1}. "
+                             "Unset VLLM_USE_V2_MODEL_RUNNER and restart the service.")
+        beta = os.environ.setdefault("LIGHTOP_MQA_LOGITS_BETA", "1")
+        logger.info("GLM54 %s runner=V%d LightOP MQA beta=%s max_model_len=%d",
+                    mode, 2 if v2 else 1, beta, config.model_config.max_model_len)
 
 
 @cache
@@ -28,4 +64,6 @@ def register():
     ipc_loader.install()
     pcp.install()
     AutoConfig.register("glm_loop", GlmLoopConfig, exist_ok=True)
-    ModelRegistry.register_model("GlmLoopForConditionalGeneration", "hcu_adapter.features.glm54.engine:GlmLoopForConditionalGeneration")
+    if MODELS_CONFIG_MAP.setdefault(_ARCH, GlmServingConfig) is not GlmServingConfig:
+        raise RuntimeError("GLM54 model configuration already registered")
+    ModelRegistry.register_model(_ARCH, "hcu_adapter.features.glm54.engine:GlmLoopForConditionalGeneration")

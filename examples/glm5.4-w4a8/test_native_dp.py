@@ -13,6 +13,79 @@ from hcu_adapter.features.glm54.ipc_loader import GlmIpcLoader, producer_key, se
 from hcu_adapter.features.glm54.native_dp import LocalBucket, PromptLayout, prompt_batches, prompt_waves
 
 
+class ServingDefaultsTest(unittest.TestCase):
+    def test_checkpoint_limit_keeps_ipc_rope_identity(self):
+        from vllm.config.model import _get_and_verify_max_len
+        from vllm.model_executor.model_loader.weight_cache.protocol import hash_rope_parameters
+        from hcu_adapter.features.glm54.plugin import GlmLoopConfig
+
+        cfg = GlmLoopConfig(text_config={"max_position_embeddings": 148480})
+        self.assertEqual(cfg.model_max_length, 148480)
+        self.assertEqual(cfg.max_position_embeddings, 8192)
+        self.assertEqual(hash_rope_parameters(SimpleNamespace(hf_text_config=cfg)),
+                         hash_rope_parameters(SimpleNamespace(hf_text_config=GlmLoopConfig())))
+        arch = SimpleNamespace(derived_max_model_len_and_key=(8192, "max_position_embeddings"))
+        with patch.dict(os.environ, {}, clear=True):
+            for limit in (147457, 148480):
+                self.assertEqual(_get_and_verify_max_len(cfg, arch, None, limit, False, None), limit)
+            with self.assertRaisesRegex(ValueError, "148481"):
+                _get_and_verify_max_len(cfg, arch, None, 148481, False, None)
+            self.assertNotIn("VLLM_ALLOW_LONG_MAX_MODEL_LEN", os.environ)
+        for bad in (0, -1, True, "1048576"):
+            with self.subTest(limit=bad), self.assertRaises(ValueError):
+                GlmLoopConfig(text_config={"max_position_embeddings": bad})
+
+    @staticmethod
+    def config(cp, dp, loader="glm54_ipc"):
+        from vllm.config import VllmConfig
+
+        class Config:
+            use_v2_model_runner = VllmConfig.use_v2_model_runner
+            attention_config = SimpleNamespace(hisparse_config=None)
+            model_config = SimpleNamespace(max_model_len=147457)
+            load_config = SimpleNamespace(load_format=loader)
+            parallel_config = SimpleNamespace(
+                prefill_context_parallel_size=cp, data_parallel_size=dp,
+                enable_expert_parallel=True, tensor_parallel_size=1, pipeline_parallel_size=1,
+                enable_eplb=False, decode_context_parallel_size=1)
+
+        return Config()
+
+    def test_automatic_runner_and_lightop(self):
+        from hcu_adapter.features.glm54.plugin import GlmServingConfig
+        for cp, dp in ((8, 1), (1, 8)):
+            with self.subTest(cp=cp, dp=dp), patch.dict(os.environ, {}, clear=True):
+                cfg = self.config(cp, dp)
+                GlmServingConfig.verify_and_update_config(cfg)
+                self.assertEqual(cfg.use_v2_model_runner, cp == 8)
+                self.assertEqual(os.environ["LIGHTOP_MQA_LOGITS_BETA"], "1")
+                self.assertNotIn("VLLM_ALLOW_LONG_MAX_MODEL_LEN", os.environ)
+                GlmServingConfig.verify_and_update_config(cfg)
+
+    def test_wrong_runner_and_explicit_lightop(self):
+        from hcu_adapter.features.glm54.plugin import GlmServingConfig
+        for cp, dp in ((8, 1), (1, 8)):
+            with self.subTest(cp=cp, dp=dp), patch.dict(os.environ, {}, clear=True):
+                os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "1" if dp == 8 else "0"
+                with self.assertRaisesRegex(ValueError, "VLLM_USE_V2_MODEL_RUNNER"):
+                    GlmServingConfig.verify_and_update_config(self.config(cp, dp))
+                self.assertNotIn("LIGHTOP_MQA_LOGITS_BETA", os.environ)
+                del os.environ["VLLM_USE_V2_MODEL_RUNNER"]
+                os.environ["LIGHTOP_MQA_LOGITS_BETA"] = "0"
+                GlmServingConfig.verify_and_update_config(self.config(cp, dp))
+                self.assertEqual(os.environ["LIGHTOP_MQA_LOGITS_BETA"], "0")
+
+    def test_preload_and_invalid_topology_do_not_change_environment(self):
+        from hcu_adapter.features.glm54.plugin import GlmServingConfig
+        with patch.dict(os.environ, {}, clear=True):
+            for loader in ("auto", "ipc_cache"):
+                GlmServingConfig.verify_and_update_config(self.config(1, 1, loader))
+            with self.assertRaisesRegex(ValueError, "CP8EP8 or DP8EP8"):
+                GlmServingConfig.verify_and_update_config(self.config(8, 8))
+            self.assertNotIn("VLLM_USE_V2_MODEL_RUNNER", os.environ)
+            self.assertNotIn("LIGHTOP_MQA_LOGITS_BETA", os.environ)
+
+
 class NativeDPTest(unittest.TestCase):
     def test_ipc_only(self):
         for opts in (None, {}, {"fallback": False}):

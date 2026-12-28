@@ -1,91 +1,182 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exercise vLLM device discovery without a GPU or a vLLM installation."""
+"""Exercise vLLM worker discovery without a GPU or a vLLM installation."""
 
+import multiprocessing as mp
 import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
-from hcu_adapter.bridges.vllm_first_device import select_first_device, worker_index
+from hcu_adapter.bridges import vllm_first_device as first
+from hcu_adapter.bridges.vllm import detect_hcu
+from hcu_adapter.bridges.vllm_first_device import select_first_device
+
+
+class _Parallel:
+    def __init__(self, offset=0, assigned=None):
+        self.offset = offset
+        self.assigned_physical_gpu_ids = assigned
+
+    def get_local_gpu_index(self, local_rank):
+        return local_rank + self.offset
+
+
+def _runtime(count=4):
+    runtime = Mock()
+    runtime.device_count.return_value = count
+    runtime.is_initialized.return_value = False
+    runtime.get_device_properties.return_value = NS(gcnArchName="gfx936")
+    return runtime
+
+
+def _worker(local_rank, parallel):
+    return NS(_kwargs={"vllm_config": NS(parallel_config=parallel), "local_rank": local_rank})
+
+
+# Imported by a real spawn child while it resolves the target. Record both
+# discovery during import and the subsequent entry into the worker function.
+_EXECUTOR_SOURCE = """
+from multiprocessing import current_process
+from types import SimpleNamespace as NS
+from hcu_adapter.bridges.vllm_first_device import select_first_device
+
+bindings = []
+runtime = NS(device_count=lambda: 4, is_initialized=lambda: False, set_device=bindings.append)
+early = select_first_device(runtime)
+class WorkerProc:
+    @staticmethod
+    def worker_main(pipe, *, vllm_config, local_rank):
+        with pipe:
+            pipe.send((early, bindings, current_process().name, local_rank))
+"""
 
 
 class FirstDeviceTest(unittest.TestCase):
-    def test_no_launch_flags_or_fixed_world_size(self):
+    def test_spawn_resolves_device_before_import(self):
+        from importlib.util import module_from_spec, spec_from_file_location
+
+        ctx = mp.get_context("spawn")
+        original = ctx.Process
+        with TemporaryDirectory() as tmp, patch.object(sys, "path", [tmp, *sys.path]):
+            root = Path(tmp)
+            for package in ("vllm", "v1", "executor"):
+                root /= package
+                root.mkdir()
+                (root / "__init__.py").touch()
+            path = root / "multiproc_executor.py"
+            path.write_text(_EXECUTOR_SOURCE, encoding="utf-8")
+            spec = spec_from_file_location(first._EXECUTOR, path)
+            executor = module_from_spec(spec)
+            with patch.dict(sys.modules, {first._EXECUTOR: executor}):
+                spec.loader.exec_module(executor)
+                mapper = Mock()
+                executor.current_platform = NS(logical_device_id_to_visible_device_id=mapper)
+                scoped = first._spawn_context(ctx, executor)
+                self.assertIs(ctx.Process, original)
+                for rank, parallel, visible in (
+                    (1, _Parallel(), 1),
+                    (1, _Parallel(offset=2), 3),
+                    (1, _Parallel(assigned=[3, 2]), None),
+                    (3, _Parallel(), 1),
+                    (1, _Parallel(), 2),
+                ):
+                    with self.subTest(rank=rank, visible=visible):
+                        mapper.reset_mock()
+                        mapper.return_value = visible
+                        name = f"VllmWorker-{rank}"
+                        self._run_worker(scoped, executor, name, parallel, visible)
+                        if parallel.assigned_physical_gpu_ids is None:
+                            mapper.assert_called_once_with(1 + parallel.offset)
+                        else:
+                            mapper.assert_not_called()
+
+    def _run_worker(self, ctx, executor, name, parallel, visible):
+        reader, writer = ctx.Pipe(duplex=False)
+        proc = ctx.Process(
+            name=name, target=executor.WorkerProc.worker_main, args=(writer,),
+            kwargs=_worker(1, parallel)._kwargs,
+        )
+        with reader, writer:
+            proc.start()
+            writer.close()
+            try:
+                self.assertTrue(reader.poll(30))
+                bindings = [] if visible is None else [visible]
+                self.assertEqual(reader.recv(), (visible, bindings, name, 1))
+            finally:
+                proc.join(10)
+                if proc.is_alive():
+                    proc.terminate()
+                    proc.join()
+            self.assertEqual(proc.exitcode, 0)
+
+    def test_non_spawn_and_unrelated_targets_are_unchanged(self):
+        executor = NS(WorkerProc=NS(worker_main=Mock()))
+        other = NS(get_start_method=lambda: "fork")
+        self.assertIs(first._spawn_context(other, executor), other)
+        ctx = mp.get_context("spawn")
+        scoped = first._spawn_context(ctx, executor)
+        self.assertIs(scoped.Process(target=print, kwargs=_worker(1, _Parallel())._kwargs)._target, print)
+
+    def test_no_binding_from_name_or_inherited_ranks(self):
+        env = {"LOCAL_RANK": "1", "RANK": "3", "WORLD_SIZE": "8", "LOCAL_WORLD_SIZE": "2"}
+        runtime = _runtime()
+        for name in ("VllmWorker-3", "MainProcess", "EngineCore"):
+            with patch.dict(os.environ, env), patch.object(mp, "current_process", return_value=NS(name=name)):
+                self.assertIsNone(select_first_device(runtime))
+        runtime.set_device.assert_not_called()
+
+    def test_executor_mapping_respects_visible_ordinals(self):
         for count in (1, 2, 4, 6, 8, 16, 32):
-            for rank in range(count):
-                with self.subTest(count=count, rank=rank):
-                    worker = NS(name=f"VllmWorker-{rank}")
-                    self.assertEqual(worker_index(worker, {}), rank)
-                    self.assertEqual(worker_index(worker, {"WORLD_SIZE": str(count)}), rank)
-
-    def test_unrelated_processes(self):
-        for name in ("MainProcess", "EngineCore", "VllmWorker-00", "VllmWorker-1-extra",
-                     "VllmWorker-1\n", "xVllmWorker-0", "VllmWorker--1"):
-            self.assertIsNone(worker_index(NS(name=name), {"LOCAL_RANK": "1"}))
-
-    def test_executor_local_mapping_wins(self):
-        parallel = NS(get_local_gpu_index=Mock(return_value=5))
-        worker = NS(name="worker", _kwargs={
-            "vllm_config": NS(parallel_config=parallel), "local_rank": 1,
-        })
-        self.assertEqual(worker_index(worker, {"LOCAL_RANK": "0"}), 5)
-        parallel.get_local_gpu_index.assert_called_once_with(1)
-        parallel.assigned_physical_gpu_ids = [5, 2]
-        self.assertIsNone(worker_index(worker, {}))
-
-    def test_multinode_and_conflicting_ranks(self):
-        worker = NS(name="VllmWorker-13")
-        env = {"RANK": "13", "WORLD_SIZE": "16", "LOCAL_WORLD_SIZE": "4"}
-        self.assertEqual(worker_index(worker, env), 1)
-        self.assertEqual(worker_index(worker, {**env, "LOCAL_RANK": "1"}), 1)
-        self.assertEqual(worker_index(worker, {"RANK": "13", "LOCAL_RANK": "1"}), 1)
-        for key, value in (("RANK", "12"), ("LOCAL_RANK", "0"), ("WORLD_SIZE", "13"),
-                           ("LOCAL_WORLD_SIZE", "0"), ("LOCAL_WORLD_SIZE", "bad"),
-                           ("LOCAL_RANK", "-1"), ("WORLD_SIZE", "x")):
-            self.assertIsNone(worker_index(worker, {**env, key: value}))
-        self.assertIsNone(worker_index(worker, {"LOCAL_RANK": "0"}))
-
-    def test_logical_ordinals_ignore_physical_order(self):
-        from hcu_adapter.bridges.vllm import detect_hcu
-
-        for count, rank, env in (
-            (1, 0, {}), (2, 1, {"HIP_VISIBLE_DEVICES": "7,3"}),
-            (4, 3, {"ROCR_VISIBLE_DEVICES": "6,2,4,0"}),
-            (8, 6, {"HCU_HY4_FLASH_PCP_MQA_G4": "0"}),
-            (16, 15, {"VLLM_WORKER_MULTIPROC_METHOD": "fork"}),
-        ):
-            runtime = Mock()
-            runtime.device_count.return_value = count
-            runtime.is_initialized.return_value = False
-            runtime.get_device_properties.return_value.gcnArchName = "gfx936"
-            worker = NS(name=f"VllmWorker-{rank}")
-            with patch.dict(os.environ, env, clear=True), \
-                    patch("multiprocessing.current_process", return_value=worker):
+            runtime = _runtime(count)
+            env = {"HIP_VISIBLE_DEVICES": ",".join(map(str, reversed(range(count))))}
+            worker = _worker(count - 1, _Parallel())
+            with patch.dict(os.environ, env, clear=True), patch.object(mp, "current_process", return_value=worker):
                 detect_hcu(NS(cuda=runtime, version=NS(hip="test")))
-                runtime.set_device.assert_called_once_with(rank)
-                runtime.get_device_properties.assert_called_once_with(rank)
+                runtime.set_device.assert_called_once_with(count - 1)
+                runtime.get_device_properties.assert_called_once_with(count - 1)
                 self.assertEqual(dict(os.environ), env)
 
-    def test_early_binding_failures_preserve_detection(self):
-        from hcu_adapter.bridges.vllm import detect_hcu
+    def test_repeated_discovery_uses_the_bound_device(self):
+        runtime = _runtime()
+        runtime.set_device.side_effect = lambda index: setattr(runtime.current_device, "return_value", index)
 
-        runtime = Mock()
-        runtime.device_count.return_value = 4
-        runtime.is_initialized.return_value = False
-        runtime.get_device_properties.return_value.gcnArchName = "gfx936"
-        worker = NS(name="VllmWorker-4")
-        with patch.dict(os.environ, {}, clear=True), \
-                patch("multiprocessing.current_process", return_value=worker):
-            self.assertIsNone(select_first_device(runtime))
-            worker.name = "VllmWorker-2"
+        def properties(index):
             runtime.is_initialized.return_value = True
-            self.assertIsNone(select_first_device(runtime))
+            return NS(gcnArchName=("gfx942", "gfx938")[index])
+
+        runtime.get_device_properties.side_effect = properties
+        torch = NS(cuda=runtime, version=NS(hip="test"))
+        with patch.object(mp, "current_process", return_value=_worker(1, _Parallel())):
+            self.assertEqual([detect_hcu(torch).architecture for _ in range(2)], ["gfx938", "gfx938"])
+        runtime.set_device.assert_called_once_with(1)
+        self.assertEqual(runtime.get_device_properties.call_args_list, [call(1), call(1)])
+
+    def test_initialized_runtime_owns_the_current_device(self):
+        runtime = _runtime()
+        runtime.is_initialized.return_value = True
+        runtime.current_device.side_effect = [3, 2]
+        with patch.object(mp, "current_process", return_value=_worker(1, _Parallel())):
+            self.assertEqual(select_first_device(runtime), 3)
+            self.assertEqual(select_first_device(runtime), 2)
+        runtime.set_device.assert_not_called()
+
+    def test_unresolved_or_failed_binding_preserves_detection(self):
+        for local, parallel in ((-1, _Parallel()), (True, _Parallel()), (4, _Parallel()),
+                                (1, _Parallel(assigned=[3, 2])), (1, None)):
+            runtime = _runtime()
+            with patch.object(mp, "current_process", return_value=_worker(local, parallel)):
+                self.assertIsNone(select_first_device(runtime))
             runtime.set_device.assert_not_called()
-            runtime.is_initialized.return_value = False
-            runtime.set_device.side_effect = RuntimeError("unavailable")
-            detect_hcu(NS(cuda=runtime, version=NS(hip="test")))
+        runtime = _runtime()
+        runtime.set_device.side_effect = RuntimeError("unavailable")
+        with patch.object(mp, "current_process", return_value=_worker(2, _Parallel())):
+            self.assertTrue(detect_hcu(NS(cuda=runtime, version=NS(hip="test"))).detected)
             runtime.get_device_properties.assert_called_once_with(0)
 
 

@@ -702,6 +702,9 @@ def hcu_runtime_plugin() -> None:
             LOG.info("VLLM_HCU_USE_CUSTOM_OPS=0: retaining upstream paths for optional vLLM operators")
         vllm_version = _ensure_vllm_compatible()
         _ensure_hcu_platform_selected()
+        from hcu_adapter.bridges import vllm_first_device
+
+        vllm_first_device.install()
         configure_vllm_hip_runtime_path()
         _require_vllm_hip_runtime_abi()
         if vllm_version.split(".")[:2] == ["0", "33"]:

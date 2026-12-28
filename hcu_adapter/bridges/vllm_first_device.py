@@ -1,79 +1,116 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Choose the worker's logical device before the first HIP property query."""
+"""Resolve a vLLM worker's visible device before its first HIP property query."""
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+from copy import copy
+from functools import wraps
 import os
-import re
-from collections.abc import Mapping
+import sys
 
 
-def _ordinal(value: object) -> int | None:
-    if type(value) is int:
-        return value if value >= 0 else None
-    if isinstance(value, str) and re.fullmatch(r"0|[1-9][0-9]*", value):
-        return int(value)
-    return None
+_EXECUTOR = "vllm.v1.executor.multiproc_executor"
+_import_device = ContextVar("vllm_import_device", default=None)
 
 
-def worker_index(process, env: Mapping[str, str]) -> int | None:
-    # Once available, the executor's assignment takes precedence over inherited
-    # launcher variables. In particular DP can offset the local ordinal.
-    args = getattr(process, "_kwargs", None)
-    if isinstance(args, dict) and "vllm_config" in args and "local_rank" in args:
-        parallel = getattr(args["vllm_config"], "parallel_config", None)
-        local = _ordinal(args["local_rank"])
-        # A physical assignment requires the platform mapper, which isn't
-        # installed during discovery. Leave this case to GPUWorker.init_device.
-        if local is None or getattr(parallel, "assigned_physical_gpu_ids", None) is not None:
-            return None
-        return _ordinal(parallel.get_local_gpu_index(local))
-
-    # During spawn imports Python has restored the vLLM worker name but may
-    # not have unpickled the executor kwargs yet. The suffix is a global rank.
-    match = re.fullmatch(r"VllmWorker-([0-9]+)", process.name)
-    if match is None:
+def _logical_device(args):
+    if not isinstance(args, dict):
         return None
-    rank = _ordinal(match[1])
-    if rank is None or ("RANK" in env and _ordinal(env["RANK"]) != rank):
+    local = args.get("local_rank")
+    parallel = getattr(args.get("vllm_config"), "parallel_config", None)
+    if type(local) is not int or local < 0 or parallel is None:
         return None
-    world = _ordinal(env.get("WORLD_SIZE"))
-    if "WORLD_SIZE" in env and (world is None or rank >= world):
+    # GPUWorker publishes explicit physical assignments later. The parent
+    # platform's mapping may not yet describe this worker.
+    if getattr(parallel, "assigned_physical_gpu_ids", None) is not None:
         return None
-    size = _ordinal(env.get("LOCAL_WORLD_SIZE"))
-    if "LOCAL_WORLD_SIZE" in env and (not size or (world and size > world)):
-        return None
-    # vLLM's mp executor assigns consecutive ranks within each node.
-    if size:
-        local = rank % size
-        if "LOCAL_RANK" in env and _ordinal(env["LOCAL_RANK"]) != local:
-            return None
-        return local
-    if "LOCAL_RANK" in env:
-        local = _ordinal(env["LOCAL_RANK"])
-        if local is None or local > rank:
-            return None
-        # An inherited launcher rank must not redirect every child to one GPU.
-        if local != rank and "RANK" not in env:
-            return None
-        return local
-    return rank
+    device = parallel.get_local_gpu_index(local)
+    return device if type(device) is int and device >= 0 else None
+
+
+def _restore_worker_main(ordinal):
+    # Resolving the target imports current_platform before spawn restores
+    # process kwargs. Make the parent's ordinal visible only for that import.
+    token = _import_device.set((os.getpid(), ordinal))
+    try:
+        from vllm.v1.executor.multiproc_executor import WorkerProc
+
+        return WorkerProc.worker_main
+    finally:
+        _import_device.reset(token)
+
+
+class _WorkerTarget:
+    def __init__(self, ordinal):
+        self.ordinal = ordinal
+
+    def __reduce__(self):
+        return _restore_worker_main, (self.ordinal,)
+
+
+def _spawn_context(context, executor):
+    if context.get_start_method() != "spawn":
+        return context
+
+    def process(*args, **options):
+        if options.get("target") is executor.WorkerProc.worker_main:
+            try:
+                logical = _logical_device(options.get("kwargs"))
+                if logical is not None:
+                    platform = executor.current_platform
+                    visible = platform.logical_device_id_to_visible_device_id(logical)
+                    if type(visible) is int and visible >= 0:
+                        options["target"] = _WorkerTarget(visible)
+            except (AttributeError, IndexError, RuntimeError, TypeError, ValueError):
+                # Defer unknown mappings to Core without changing the target.
+                pass
+        return context.Process(*args, **options)
+
+    # The stdlib context is a shared singleton. Only the executor's copy
+    # gets the worker factory, including for concurrent worker launches.
+    scoped = copy(context)
+    scoped.Process = process
+    return scoped
+
+
+def install():
+    """EngineCore loads general plugins after resolving its executor class."""
+    executor = sys.modules.get(_EXECUTOR)
+    original = getattr(executor, "get_mp_context", None)
+    if (getattr(original, "__module__", None) != "vllm.utils.system_utils"
+            or hasattr(original, "__wrapped__")
+            or not hasattr(getattr(executor, "WorkerProc", None), "worker_main")):
+        return
+    from hcu_adapter.infra import registry
+
+    @wraps(original)
+    def get_context(*args, **kwargs):
+        return _spawn_context(original(*args, **kwargs), executor)
+
+    registry.replace(executor, "get_mp_context", get_context,
+                     namespace="hcu_vllm_first_device", expected=original)
 
 
 def select_first_device(accelerator) -> int | None:
-    """Bind a visible ordinal only. HIP already handles visibility and ordering."""
+    """Bind only before initialization. Later probes follow the current device."""
     from multiprocessing import current_process
 
     try:
-        device = worker_index(current_process(), os.environ)
-        if device is None or accelerator.is_initialized():
+        initialized = accelerator.is_initialized()
+        hint = _import_device.get()
+        if initialized:
+            device = accelerator.current_device()
+        elif hint is not None and hint[0] == os.getpid():
+            device = hint[1]
+        else:
+            device = _logical_device(getattr(current_process(), "_kwargs", None))
+        if type(device) is not int or not 0 <= device < accelerator.device_count():
             return None
-        if device >= accelerator.device_count():
-            return None
-        accelerator.set_device(device)
+        if not initialized:
+            accelerator.set_device(device)
+        return device
     except (AttributeError, IndexError, RuntimeError, TypeError, ValueError):
-        # Discovery must keep working when no reliable early binding exists.
         return None
-    return device

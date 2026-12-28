@@ -16,41 +16,88 @@ import torch
 
 # Set once by the fixed HIP bridge, after plugin ownership is resolved.
 _ordered = False
+_TEMP_BYTES = 128 * 1024 * 1024
 
 
-def _topk_local_indices(score, lengths, topk, row_starts=None):
-    """Per-row top-k of the [row_start, row_start+length) window.
+def _chunk_rows(width, k, element_size):
+    """Budget explicit temporaries, excluding the input and final output."""
+    # One shared int32 column vector. Reserve two bool masks, masked scores
+    # and a full value/index sort pair (stable argsort or a topk sort path).
+    value_bytes = max(4, element_size)
+    per_col = 2 + value_bytes + (value_bytes + 8)
+    # Selected values/indices, int32 locals, and room for either reordering
+    # or page lookup (int64 addresses, gathered slots and validity masks).
+    per_pick = value_bytes + 8 + 4 + 32
+    per_row = width * per_col + min(width, k) * per_pick + 64  # row metadata
+    return max(1, (_TEMP_BYTES - width * 4) // per_row)
 
-    Returns int32 [B, topk] indices local to the window start, -1 padded.
-    """
+
+def _select_local(score, lengths, starts, cols, k):
+    starts = starts.to(dtype=torch.int32, device=score.device)[:, None]
+    lengths = lengths.to(dtype=torch.int32, device=score.device)[:, None]
+    invalid = cols < starts
+    invalid.logical_or_(cols >= starts + lengths)
+    masked = score.masked_fill(invalid, float("-inf"))
+    del invalid
+
+    if _ordered:
+        # Break ties by column, then emit selected columns in logical order.
+        width = score.shape[1]
+        idx = torch.argsort(masked, descending=True, stable=True)[:, :k]
+        padding = masked.gather(1, idx) == float("-inf")
+        idx = idx.masked_fill(padding, width).sort(dim=1).values
+        padding = idx == width
+    else:
+        values, idx = torch.topk(masked, k, dim=-1)
+        padding = values == float("-inf")
+    return idx.to(torch.int32).sub_(starts).masked_fill_(padding, -1)
+
+
+def _page_indices(local, table, cu_seqlens_q, r0):
+    r1 = r0 + local.shape[0]
+    safe = local.clamp_min(0).long()
+    # Packed requests can have zero queries even when requests == rows.
+    # Search with global query IDs, without expanding the entire page table.
+    if cu_seqlens_q is not None and table.shape[0] == cu_seqlens_q.numel() - 1:
+        rows = torch.arange(r0, r1, device=local.device, dtype=cu_seqlens_q.dtype)
+        requests = torch.searchsorted(cu_seqlens_q[1:], rows, right=True)[:, None]
+        valid = (local >= 0) & (local < table.shape[1]) & (requests < table.shape[0])
+        requests.clamp_max_(table.shape[0] - 1)
+        safe.clamp_max_(table.shape[1] - 1)
+        gathered = table[requests, safe]
+    else:
+        valid = local >= 0
+        gathered = table[r0:r1].gather(1, safe)
+    return torch.where(valid, gathered.to(torch.int32), -1)
+
+
+def _topk_local_indices(
+    score, lengths, topk, row_starts=None, *, page_table=None, cu_seqlens_q=None, offsets=None,
+):
+    """Select within [start, start + length), mapping each block before release."""
     batch, width = score.shape
     out = score.new_full((batch, topk), -1, dtype=torch.int32)
-    if batch == 0 or topk == 0 or width == 0:
-        return out
-    if row_starts is None:
-        row_starts = torch.zeros_like(lengths)
-    row_starts = row_starts.to(dtype=torch.int32, device=score.device)
-    lengths = lengths.to(dtype=torch.int32, device=score.device)
-
-    cols = torch.arange(width, dtype=torch.int32, device=score.device).unsqueeze(0)
-    valid = (cols >= row_starts.unsqueeze(1)) & (
-        cols < (row_starts + lengths).unsqueeze(1)
-    )
-    masked = score.masked_fill(~valid, float("-inf"))
     k = min(topk, width)
-    if _ordered:
-        # Stable selection breaks equal scores by column. Sort only the
-        # selected columns before translating to the caller's address space.
-        idx = torch.argsort(masked, descending=True, stable=True)[:, :k]
-        valid_idx = masked.gather(1, idx) != float("-inf")
-        idx = idx.masked_fill(~valid_idx, width).sort(dim=1).values
-        local = idx.to(torch.int32) - row_starts.unsqueeze(1)
-        out[:, :k] = local.masked_fill(idx == width, -1)
+    if batch == 0 or k == 0 or (page_table is not None and page_table.numel() == 0):
         return out
-    values, idx = torch.topk(masked, k, dim=-1)
-    local = idx.to(torch.int32) - row_starts.unsqueeze(1)
-    local = local.masked_fill(values == float("-inf"), -1)
-    out[:, :k] = local
+
+    lengths = lengths.expand(batch)
+    if row_starts is None:
+        row_starts = score.new_zeros(1, dtype=torch.int32)
+    starts = row_starts.expand(batch)
+    if offsets is not None:
+        offsets = offsets.reshape(-1, 1).expand(batch, 1)
+    cols = torch.arange(width, dtype=torch.int32, device=score.device)
+    chunk_rows = _chunk_rows(width, k, score.element_size())
+    for r0 in range(0, batch, chunk_rows):
+        rows = slice(r0, r0 + chunk_rows)
+        local = _select_local(score[rows], lengths[rows], starts[rows], cols, k)
+        if page_table is not None:
+            local = _page_indices(local, page_table, cu_seqlens_q, r0)
+        elif offsets is not None:
+            local = torch.where(local < 0, -1, local + offsets[rows].to(torch.int32))
+        out[rows, :k] = local
+        del local
     return out
 
 
@@ -63,32 +110,15 @@ def fast_topk_transform_fused(
     row_starts=None,
 ):
     """Top-k + page-table transform (page_size=1 table gather)."""
-    local = _topk_local_indices(score, lengths, topk, row_starts)
-    safe = local.clamp(min=0).long()
-    table = page_table_size_1.to(torch.int32)
-    if table.numel() == 0:
-        return torch.full_like(local, -1)
-    # A request can have zero queries even when requests == query rows.
-    # An already expanded table instead has one row per query.
-    if cu_seqlens_q is not None and table.shape[0] == cu_seqlens_q.numel() - 1:
-        # Map packed queries without duplicating a full page table per token.
-        rows = torch.arange(score.shape[0], device=score.device, dtype=cu_seqlens_q.dtype)
-        table_rows = torch.searchsorted(cu_seqlens_q[1:], rows, right=True)
-        valid = (local >= 0) & (local < table.shape[1]) & (table_rows[:, None] < table.shape[0])
-        gathered = table[table_rows.clamp_max(table.shape[0] - 1)[:, None],
-                         safe.clamp_max(table.shape[1] - 1)]
-        return torch.where(valid, gathered, -1)
-    gathered = table.gather(1, safe)
-    return torch.where(local < 0, local.new_full(local.shape, -1), gathered)
+    return _topk_local_indices(
+        score, lengths, topk, row_starts,
+        page_table=page_table_size_1, cu_seqlens_q=cu_seqlens_q,
+    )
 
 
 def fast_topk_transform_ragged_fused(score, lengths, topk_indices_offset, topk=2048, row_starts=None):
     """Top-k + ragged-KV base offset transform (extend path)."""
-    local = _topk_local_indices(score, lengths, topk, row_starts)
-    offset = topk_indices_offset.to(torch.int32).reshape(-1, 1)
-    return torch.where(
-        local < 0, local.new_full(local.shape, -1), local + offset
-    )
+    return _topk_local_indices(score, lengths, topk, row_starts, offsets=topk_indices_offset)
 
 
 def fast_topk_v2(score, lengths, topk, row_starts=None):
@@ -139,11 +169,17 @@ def install_ordered_short_kpool():
         # This path skips logits because every logical token fits in the
         # selection budget. Match the native selector's sequence order.
         lengths = metadata.get_seqlens_expanded()
-        columns = torch.arange(
-            self.index_topk + self.index_kpool - 1, dtype=torch.int32, device=device
+        k = self.index_topk
+        out = torch.full(
+            (len(lengths), k + self.index_kpool - 1), -1, dtype=torch.int32, device=device
         )
-        valid = (columns < self.index_topk) & (columns < lengths[:, None])
-        return torch.where(valid, columns, -1)
+        columns = torch.arange(k, dtype=torch.int32, device=device)
+        # Only the comparison mask needs per-row storage on this path.
+        chunk_rows = max(1, (_TEMP_BYTES - columns.nbytes) // max(1, k))
+        for r0 in range(0, len(lengths), chunk_rows):
+            rows = slice(r0, r0 + chunk_rows)
+            out[rows, :k].copy_(columns).masked_fill_(columns >= lengths[rows, None], -1)
+        return out
 
     ordered_short_topk._hcu_ordered_short_kpool = True
     # kpool_fp8_index imports this exact symbol inside the transform on each

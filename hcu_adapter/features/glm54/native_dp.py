@@ -99,17 +99,19 @@ class PromptLayout:
     RCCL uses different FP32 sum orders for different destinations. Keep the
     destination independent of the worker that happens to own this request.
     """
-    def __init__(self, lengths, rank, device):
-        counts = [sum(group) for group in lengths]
+    def __init__(self, segments, rank, device):
+        counts = [sum(n for n, _ in group) for group in segments]
         self.width = max(counts)
-        self.stride = sum((n + 7) // 8 for group in lengths for n in group)
+        self.stride = sum((n + offset + 7) // 8 for group in segments for n, offset in group)
         base = 0
         live, dest = [], []
-        for r, group in enumerate(lengths):
+        for r, group in enumerate(segments):
             live.extend(range(r * self.width, r * self.width + counts[r]))
-            for n in group:
-                tile = (n + 7) // 8
-                dest.extend((j // tile) * self.stride + base + j % tile for j in range(n))
+            for n, offset in group:
+                # An unfinished block retains its CP lanes. Never redispatch
+                # the cached rows or reduce a resumed last row on lane zero.
+                tile = (n + offset + 7) // 8
+                dest.extend((j // tile) * self.stride + base + j % tile for j in range(offset, offset + n))
                 base += tile
         self.live = torch.tensor(live, device=device, dtype=torch.long)
         self.dest = torch.tensor(dest, device=device, dtype=torch.long)
@@ -124,11 +126,19 @@ def prompt_waves(groups, block):
     for group in groups:
         rows = [[], [], []]
         start = 0
-        for i, n in enumerate(group):
-            head = ((n - 1) // block) * block
-            if head:
-                rows[0].append((i, start, start + head))
-            rows[2 if n - head == 1 else 1].append((i, start + head, start + n))
+        for i, (n, offset) in enumerate(group):
+            # The scheduler can stop mid-block when another request takes
+            # part of the step budget. Only split rows present in this step.
+            tail_rows = min(n, (offset + n - 1) % block + 1)
+            head = n - tail_rows
+            # Finish a partial first block separately from the aligned body
+            # so it cannot shift the CP tile boundaries of the next block.
+            if head and offset:
+                rows[0].append((i, start, start + block - offset, offset))
+            aligned = start + (block - offset if offset else 0)
+            if aligned < start + head:
+                rows[0].append((i, aligned, start + head, 0))
+            rows[2 if tail_rows == 1 else 1].append((i, start + head, start + n, 0 if head else offset))
             start += n
         prefix.append(rows[0])
         tail.append(rows[1])
@@ -138,8 +148,12 @@ def prompt_waves(groups, block):
 
 def prompt_batches(groups, block):
     prefix, tail, decode = prompt_waves(groups, block)
-    if any(prefix):
-        yield False, prefix
+    # Finish interrupted blocks first. A dense fragment up to TOP_K must
+    # not keep its expanded history alive during a streamed DSA call.
+    for partial in (True, False):
+        wave = [[row for row in group if bool(row[3]) == partial] for group in prefix]
+        if any(wave):
+            yield False, wave
     # Keep the last block on the same dense projection plan irrespective
     # of DP concurrency. Never split a request across two tail batches.
     size = max(1, 128 // block)
@@ -195,11 +209,15 @@ class NativeDP(PhaseRunner):
         lengths = [b - a for a, b in zip(starts, starts[1:]) if a < n]
         if sum(lengths) != n or any(length <= 0 for length in lengths) or len(lengths) > 16:
             raise ValueError("invalid native DP request lengths")
-        sizes = positions.new_tensor(lengths + [0] * (16 - len(lengths)))
-        matrix = ops.gather(sizes, self.dp).view(8, 16).tolist()
-        groups = [[count for count in row if count] for row in matrix]
-        width = max(map(sum, groups))
-        if not width:
+        ends = positions[:n].tolist()
+        # Share the physical batch lengths and request-local block offsets
+        # together. Idle workers must derive the same sequence of EP calls.
+        descriptors = [(length, ends[start] % self.block)
+                       for start, length in zip(starts, lengths)]
+        sizes = positions.new_tensor(descriptors + [(0, 0)] * (16 - len(descriptors)))
+        matrix = ops.gather(sizes, self.dp).view(8, 16, 2).tolist()
+        groups = [[(count, offset) for count, offset in row if count] for row in matrix]
+        if not any(groups):
             if meta is not None and len(x) in self.widths:
                 if len(x) not in buckets:
                     buckets[len(x)] = LocalBucket(self, len(x), x, positions)
@@ -208,26 +226,29 @@ class NativeDP(PhaseRunner):
 
         if self.rank == 0 and "prompt" not in self.logged:
             self.logged.add("prompt")
-            print(f"GLM54 native DP prompt counts={list(map(sum, groups))}", flush=True)
+            counts = [sum(count for count, _ in group) for group in groups]
+            print(f"GLM54 native DP prompt counts={counts}", flush=True)
         out = torch.zeros_like(x)
-        ends = positions[:n].tolist()
         for decode, plan in prompt_batches(groups, self.block):
             local = plan[self.rank]
-            ids = positions.new_tensor([j for _, a, b in local for j in range(a, b)], dtype=torch.long)
+            ids = positions.new_tensor([j for _, a, b, _ in local for j in range(a, b)], dtype=torch.long)
             if decode:
                 result = self.single_step(x, positions, meta, slots, ids, plan)
             else:
                 self.parts = []
                 cursor = 0
-                for i, a, b in local:
+                for i, a, b, offset in local:
                     if ends[b - 1] - ends[a] != b - a - 1:
                         raise ValueError("invalid DP request offsets")
                     logical = torch.arange(ends[b - 1] + 1, device=x.device)
                     read = meta.block_table[i, logical // self.block].long() * self.block + logical % self.block
-                    self.parts.append((slice(cursor, cursor + b - a), read, max(0, ends[a] - 127)))
+                    # Include the SWA window of the whole logical query tile.
+                    tile = (offset + b - a + 7) // 8
+                    first = ends[a] - (offset % tile if len(read) <= TOP_K else 0)
+                    self.parts.append((slice(cursor, cursor + b - a), read, max(0, first - 127)))
                     cursor += b - a
                 self.prompt.parts = self.parts
-                groups_wave = [[b - a for _, a, b in row] for row in plan]
+                groups_wave = [[(b - a, offset) for _, a, b, offset in row] for row in plan]
                 self.layout_dp = PromptLayout(groups_wave, self.rank, x.device)
                 cache = self.index_cache if self.sparse_dp else None
                 if local:
@@ -247,7 +268,7 @@ class NativeDP(PhaseRunner):
         bucket = copy.copy(self.online_graph.graphs[width])
         bucket.runner = copy.copy(bucket.runner)
         bucket.runner.graph_mla = bucket
-        rows = positions.new_tensor([i for i, _, _ in plan[self.rank]], dtype=torch.long)
+        rows = positions.new_tensor([i for i, _, _, _ in plan[self.rank]], dtype=torch.long)
         pad = width - len(ids)
         if len(ids):
             table = F.pad(meta.block_table.index_select(0, rows), (0, 0, 0, pad))
@@ -279,21 +300,28 @@ class NativeDP(PhaseRunner):
                 outputs.append(self.prompt.attend_part(q[sl], pos[sl], read, win, slot,
                                                        layer["kb"], selected[sl.start]))
                 continue
+            # Causal SDPA is sensitive to the key length, even if an extra
+            # future column is masked. Match the complete tile for a chunk
+            # ending between queries. Repeat a valid slot only in the read
+            # view, never write padding or read the next unallocated slot.
+            span = sl.stop - sl.start
+            first = len(read) - span
+            offset = first % self.block
+            tile = (span + offset + 7) // 8
+            pad = -(offset + span) % tile
+            if pad:
+                read = torch.cat((read, read[-1:].expand(pad)))
             window = None
             main = page
             if 54 <= slot < 82:
                 window = expand(page.index_select(0, read[win:]), layer)
                 main = self.kv_page(slot - 28)
             history = expand(main.index_select(0, read), layer)
-            # Match the validated CP reference's causal tile boundaries.
-            span = sl.stop - sl.start
-            tile = (span + 7) // 8
-            first = len(read) - span
-            for offset in range(0, span, tile):
-                end = min(offset + tile, span)
-                chunk = slice(sl.start + offset, sl.start + end)
-                stop = first + end
-                tail = window[max(0, first + offset - 127) - win:stop - win] if window is not None else None
+            for begin in range(-(offset % tile), span, tile):
+                start, end = max(0, begin), min(begin + tile, span)
+                chunk = slice(sl.start + start, sl.start + end)
+                stop = first + begin + tile
+                tail = window[max(0, first + begin - 127) - win:stop - win] if window is not None else None
                 query, at = q[chunk], pos[chunk]
                 count = len(query)
                 if count < tile:

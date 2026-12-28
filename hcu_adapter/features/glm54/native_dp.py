@@ -32,7 +32,7 @@ def check(cfg):
             and cfg.cache_config.cache_dtype in ("auto", "bfloat16")
             and cfg.scheduler_config.max_num_seqs <= 16
             and cfg.model_config.max_model_len <= config["text_config"]["max_position_embeddings"]
-            and os.getenv("GLM54_PCP") != "1" and os.getenv("GLM54_MLA_KV_SCALE", "1") == "1"):
+            and os.getenv("GLM54_MLA_KV_SCALE", "1") == "1"):
         raise ValueError("GLM54 DP requires DP8+EP8 BF16, <=16 sequences per worker and no draft")
     if (cc.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY or not widths
             or not set(widths) <= {1, 2, 4, 8, 12, 16}
@@ -161,6 +161,37 @@ def prompt_batches(groups, block):
         yield False, [rows[start:start + size] for rows in tail]
     if any(decode):
         yield True, decode
+
+
+def dense_part(q, pos, read, offset, main, second, layer):
+    # Causal SDPA is sensitive to the key length, even if an extra
+    # future column is masked. Match the complete tile for a chunk
+    # ending between queries. Repeat a valid slot only in the read
+    # view, never write padding or read the next unallocated slot.
+    span = len(q)
+    first = len(read) - span
+    outputs = []
+    tile = (span + offset + 7) // 8
+    pad = -(offset + span) % tile
+    if pad:
+        read = torch.cat((read, read[-1:].expand(pad)))
+    window = None
+    if second is not None:
+        win = max(0, first - offset % tile - 127)
+        window = expand(second.index_select(0, read[win:]), layer)
+    history = expand(main.index_select(0, read), layer)
+    for begin in range(-(offset % tile), span, tile):
+        start, end = max(0, begin), min(begin + tile, span)
+        chunk = slice(start, end)
+        stop = first + begin + tile
+        tail = window[max(0, first + begin - 127) - win:stop - win] if window is not None else None
+        query, at = q[chunk], pos[chunk]
+        count = len(query)
+        if count < tile:
+            query = torch.cat((query, query[-1:].expand(tile - count, -1, -1)))
+            at = torch.cat((at, at[-1:].expand(tile - count)))
+        outputs.append(ops.attend(query, history[:stop], at, None, tail)[:count])
+    return torch.cat(outputs)
 
 
 class NativeDP(PhaseRunner):
@@ -300,34 +331,11 @@ class NativeDP(PhaseRunner):
                 outputs.append(self.prompt.attend_part(q[sl], pos[sl], read, win, slot,
                                                        layer["kb"], selected[sl.start]))
                 continue
-            # Causal SDPA is sensitive to the key length, even if an extra
-            # future column is masked. Match the complete tile for a chunk
-            # ending between queries. Repeat a valid slot only in the read
-            # view, never write padding or read the next unallocated slot.
-            span = sl.stop - sl.start
-            first = len(read) - span
-            offset = first % self.block
-            tile = (span + offset + 7) // 8
-            pad = -(offset + span) % tile
-            if pad:
-                read = torch.cat((read, read[-1:].expand(pad)))
-            window = None
-            main = page
-            if 54 <= slot < 82:
-                window = expand(page.index_select(0, read[win:]), layer)
-                main = self.kv_page(slot - 28)
-            history = expand(main.index_select(0, read), layer)
-            for begin in range(-(offset % tile), span, tile):
-                start, end = max(0, begin), min(begin + tile, span)
-                chunk = slice(sl.start + start, sl.start + end)
-                stop = first + begin + tile
-                tail = window[max(0, first + begin - 127) - win:stop - win] if window is not None else None
-                query, at = q[chunk], pos[chunk]
-                count = len(query)
-                if count < tile:
-                    query = torch.cat((query, query[-1:].expand(tile - count, -1, -1)))
-                    at = torch.cat((at, at[-1:].expand(tile - count)))
-                outputs.append(ops.attend(query, history[:stop], at, None, tail)[:count])
+            second = 54 <= slot < 82
+            main = self.kv_page(slot - 28) if second else page
+            offset = (len(read) - (sl.stop - sl.start)) % self.block
+            outputs.append(dense_part(q[sl], pos[sl], read, offset, main,
+                                      page if second else None, layer))
         return self.project(torch.cat(outputs), layer["out"])
 
     def mlp(self, h, layer):

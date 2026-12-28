@@ -1,40 +1,88 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Map native DP ranks to the existing immutable eight-shard 08 owner."""
+"""Map CP8 or DP8 consumers to the same immutable eight-shard 08 owner."""
 from dataclasses import replace
 from functools import cache
 
 from vllm.model_executor.model_loader.weight_cache.ipc_loader import IpcModelLoader
 
+from .ifb_config import DRAFT_ARCH, FORMAT, check_spec
+
+
+def serving_mode(pc):
+    """Resolve the topology before requesting any IPC weights."""
+    if (pc.enable_expert_parallel and pc.tensor_parallel_size == pc.pipeline_parallel_size == 1
+            and not pc.enable_eplb and pc.decode_context_parallel_size == 1):
+        sizes = (pc.prefill_context_parallel_size, pc.data_parallel_size)
+        if sizes == (8, 1):
+            return "pcp"
+        if sizes == (1, 8):
+            return "dp"
+    raise ValueError("glm54_ipc requires CP8EP8 or DP8EP8 with TP1, PP1 and no EPLB")
+
+
+def producer_key(key, rank, *, pcp=False):
+    """Only translate the storage coordinates. Preserve the weight identity."""
+    dp = (1, 0) if pcp else (8, rank)
+    if (not 0 <= rank < 8 or key.tp_size != 1 or key.tp_rank != 0
+            or key.pp_size != 1 or key.pp_rank != 0 or (key.dp_size, key.dp_rank) != dp
+            or key.is_draft or not key.enable_expert_parallel
+            or key.model_arch != "GlmLoopForConditionalGeneration"):
+        raise ValueError("GLM54 producer layout mismatch")
+    return replace(key, tp_size=8, tp_rank=rank, dp_size=1, dp_rank=0)
+
 
 class GlmIpcLoader(IpcModelLoader):
-    """Never fall back to reading the W4A8 checkpoint in a serving worker."""
+    """The main model is IPC-only. IFB explicitly loads just the prediction layer."""
     def __init__(self, load_config):
         super().__init__(load_config)
         if (load_config.model_loader_extra_config or {}).get("fallback", False) is not False:
             raise ValueError("GLM54 consumers require fallback=false")
+        if self.mode != "zero_copy" or self.is_draft:
+            raise ValueError("GLM54 requires zero-copy IPC without a draft model")
         self.fallback = False
 
+    def load_model(self, vllm_config, model_config, prefix=""):
+        from vllm.distributed.parallel_state import get_dp_group, get_pcp_group
 
-def producer_key(key, rank):
-    if (key.tp_size != 1 or key.tp_rank != 0 or key.pp_size != 1 or key.pp_rank != 0
-            or key.dp_size != 8 or key.dp_rank != rank or not 0 <= rank < 8
-            or not key.enable_expert_parallel or key.is_draft
-            or key.model_arch != "GlmLoopForConditionalGeneration"):
-        raise ValueError("GLM54 requires one aligned DP8 + EP8 consumer group")
-    return replace(key, tp_size=8, tp_rank=rank, dp_size=1, dp_rank=0)
+        self.pcp = serving_mode(vllm_config.parallel_config) == "pcp"
+        group = get_pcp_group() if self.pcp else get_dp_group()
+        if self.load_config.load_format == FORMAT:
+            if self.pcp or group.world_size != 8:
+                raise ValueError("GLM54 IFB requires DP8 EP8")
+            spec = vllm_config.speculative_config
+            check_spec(spec)
+            if spec is not None and model_config is spec.draft_model_config:
+                from vllm.model_executor.model_loader.utils import initialize_model
+                if (model_config.hf_config.architectures != [DRAFT_ARCH]
+                        or model_config.model != spec.target_model_config.model):
+                    raise ValueError("GLM54 MTP must match the IPC checkpoint")
+                import torch
+                with torch.device(vllm_config.device_config.device):
+                    model = initialize_model(vllm_config=vllm_config, model_config=model_config,
+                                             prefix=prefix)
+                model.read_prediction_layer(vllm_config, model_config.model)
+                return model.eval()
+            from .ifb import bind
+            self.consumer_rank = group.rank_in_group
+            model = super().load_model(vllm_config, model_config, prefix)
+            bind(model)
+            return model
+        if group.world_size != 8 or vllm_config.speculative_config is not None:
+            raise ValueError("GLM54 requires eight IPC consumers without speculative decoding")
+        self.consumer_rank = group.rank_in_group
+        return super().load_model(vllm_config, model_config, prefix)
+
+    def _state_for_key(self, cache_key, *, is_reload=False):
+        if self.fallback or is_reload:
+            raise ValueError("GLM54 IPC does not support fallback or reload")
+        key = producer_key(cache_key, self.consumer_rank, pcp=self.pcp)
+        self._cache_key = key
+        return super()._state_for_key(key, is_reload=False)
 
 
 @cache
 def install():
-    from vllm.distributed.parallel_state import get_dp_group
     from vllm.model_executor.model_loader import register_model_loader
 
-    @register_model_loader("glm54_dp_ipc")
-    class GlmDpLoader(GlmIpcLoader):
-        def _state_for_key(self, cache_key, *, is_reload=False):
-            group = get_dp_group()
-            if (group.world_size != 8 or self.mode != "zero_copy" or self.fallback
-                    or self.is_draft or is_reload):
-                raise ValueError("GLM54 DP8 requires zero-copy IPC with fallback disabled")
-            self._cache_key = producer_key(cache_key, group.rank_in_group)
-            return super()._state_for_key(self._cache_key, is_reload=False)
+    register_model_loader("glm54_ipc")(GlmIpcLoader)
+    register_model_loader(FORMAT)(GlmIpcLoader)

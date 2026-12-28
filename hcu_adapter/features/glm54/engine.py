@@ -46,7 +46,7 @@ def decode_profile(config):
         raise ValueError("online CUDAGraph requires RCCL, disable GLM54_DECODE_LL")
     if profile is None:
         return False
-    if os.getenv("GLM54_PCP") == "1" or config.speculative_config is not None:
+    if config.parallel_config.prefill_context_parallel_size != 1 or config.speculative_config is not None:
         raise ValueError("fp8_flashmla profile requires non-PCP serving without speculation")
     for key in ("GLM54_DECODE_FP8", "GLM54_DECODE_FAST", "GLM54_DECODE_FLASHMLA",
                 "HCU_ADAPTER_GLM54_PHASE_PARALLEL"):
@@ -67,18 +67,43 @@ class GlmLoopForConditionalGeneration(nn.Module):
         super().__init__()
         cfg = vllm_config
         pc = cfg.parallel_config
-        self.native_dp = cfg.load_config.load_format == "glm54_dp_ipc"
+        from .ipc_loader import serving_mode
+        from .ifb_config import FORMAT
+        self.ifb = cfg.load_config.load_format == FORMAT
+        if self.ifb:
+            from vllm.distributed import get_dp_group
+            from .ifb import IFBStack, make_slots
+            from .ifb_config import slot_plan
+            from .preload import use_default_08
+            use_default_08()
+            if (serving_mode(pc) != "dp" or cfg.model_config.dtype != torch.bfloat16
+                    or cfg.cache_config.cache_dtype not in ("auto", "bfloat16")):
+                raise ValueError("GLM54 IFB expects DP8 EP8 with BF16 backing for E4M3")
+            self.text = LoopText(cfg.model_config.model, get_dp_group().device_group,
+                                 get_ep_group().device_group, ipc_only=True)
+            plan = slot_plan(self.text.indexers)
+            # Cache daemon tensors are published under slots.<i>._{k,v}_scale.
+            self.slots = make_slots(cfg, plan)
+            self.model = IFBStack(vllm_config=cfg, plan=plan,
+                                  names=tuple(slot.layer_name for slot in self.slots))
+            return
+        ipc = cfg.load_config.load_format == "glm54_ipc"
+        mode = serving_mode(pc) if ipc else None
+        self.native_dp = mode == "dp"
+        self.pcp = mode == "pcp"
         self.decode_profile = decode_profile(cfg) or self.native_dp
         self.online_graph = self.native_dp or (cfg.additional_config or {}).get("glm54_decode", {}).get("cudagraph", False)
         if self.decode_profile and not self.native_dp and (cfg.model_config.max_model_len > 2048
                                     or cfg.scheduler_config.max_num_seqs > (128 if self.online_graph else 16)):
             raise ValueError("fp8_flashmla profile is validated for max length 2048 and up to 16 sequences (128 with graph)")
-        self.pcp = os.getenv("GLM54_PCP") == "1"
         if self.decode_profile or (os.getenv("HCU_ADAPTER_GLM54_PHASE_PARALLEL") == "1"
                                    and os.getenv("GLM54_DECODE_FAST") == "1"):
             from .runtime import decode_library
             decode_library()
-        if self.decode_profile:
+        # The example preload publishes the static 08 layout. Its packed
+        # experts also require the phase runner on the ipc_cache test path.
+        static_ipc = cfg.load_config.load_format == "ipc_cache"
+        if self.decode_profile or self.pcp or static_ipc:
             from .preload import use_default_08
             use_default_08()
         self.graph_libs = None
@@ -133,20 +158,20 @@ class GlmLoopForConditionalGeneration(nn.Module):
         # read the checkpoint, even if the loader attempts a fallback.
         self.text = LoopText(
             cfg.model_config.model, group.device_group, get_ep_group().device_group,
-            ipc_only=self.decode_profile or cfg.load_config.load_format in ("ipc_cache", "glm54_pcp_ipc"),
+            ipc_only=ipc or self.decode_profile or static_ipc,
         )
-        self.phased = self.decode_profile or os.environ.get("HCU_ADAPTER_GLM54_PHASE_PARALLEL") == "1"
+        self.phased = static_ipc or self.decode_profile or os.environ.get("HCU_ADAPTER_GLM54_PHASE_PARALLEL") == "1"
         self.runner = None
         self.block_size = cfg.cache_config.block_size
         self.index_pages = {}
         self.logged_sparse = False
-        tiered = self.pcp and os.getenv("GLM54_HOST_KV") == "1"
+        tiered = self.pcp and os.getenv("GLM54_HOST_KV", "1") == "1"
         heads, width = ((1, 64) if tiered else (3, 128)) if self.pcp else (HEADS, 256)
         if self.decode_fp8:
             heads = HEADS // 2
         if self.online_graph:
             heads, width = 1, 160
-        if tiered and os.getenv("GLM54_C4") == "1":
+        if tiered and os.getenv("GLM54_C4", "1") == "1":
             from hcu_vllm_das.parallel import glm54_c4, glm54_c4_lib
             if glm54_c4_lib.C4_ABI != 1:
                 raise RuntimeError("GLM54 requires the packaged C4 ABI 1")
@@ -176,6 +201,8 @@ class GlmLoopForConditionalGeneration(nn.Module):
     def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None, **kwargs):
         bind_weights(self.text)
         x = self.embed_input_ids(input_ids) if inputs_embeds is None else inputs_embeds
+        if self.ifb:
+            return self.model(x, positions)
         ctx = get_forward_context()
         metadata = ctx.attn_metadata
         if self.native_dp:
@@ -206,7 +233,8 @@ class GlmLoopForConditionalGeneration(nn.Module):
                 self.runner = PCPForward(self.text, self.slots, self.block_size)
             return self.runner(x, positions, manager)
         if not metadata:
-            if self.phased and (self.decode_profile or os.getenv("GLM54_STATIC_MAP") or os.getenv("GLM54_C4") == "1"):
+            from .preload import static_layout
+            if self.phased and static_layout() is not None:
                 # An eager capacity probe has no real tokens or bound KV cache.
                 if any((t >= 0).any().item() for t in (ctx.slot_mapping or {}).values()):
                     raise RuntimeError("missing GLM54 attention metadata")
@@ -274,6 +302,8 @@ class GlmLoopForConditionalGeneration(nn.Module):
         return torch.cat(outputs)
 
     def compute_logits(self, hidden_states):
+        if self.ifb:
+            return self.lm_head(hidden_states).float()
         if self.native_dp:
             return nn.functional.linear(hidden_states, self.dp_head).float()
         return self.text.logits(hidden_states)

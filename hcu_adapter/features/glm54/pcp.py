@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """vLLM 0.33 PCP8 runner and explicit bridge to the immutable TP8 producer."""
 from contextvars import ContextVar
-from dataclasses import replace
 import os
 
 CURRENT = ContextVar("glm54_pcp_manager", default=None)
@@ -10,6 +9,7 @@ _installed = False
 
 def matches(cfg):
     return (cfg.model_config.hf_config.model_type == "glm_loop"
+            and cfg.load_config.load_format == "glm54_ipc"
             and cfg.parallel_config.prefill_context_parallel_size == 8)
 
 
@@ -22,7 +22,7 @@ def check(cfg):
     # RoPE angles directly from absolute positions and the original inv_freq.
     if cfg.model_config.max_model_len > text["max_position_embeddings"]:
         raise ValueError("request exceeds GLM54 checkpoint context")
-    if cfg.model_config.max_model_len > 8192 and os.getenv("GLM54_HOST_KV") != "1":
+    if cfg.model_config.max_model_len > 8192 and os.getenv("GLM54_HOST_KV", "1") != "1":
         raise ValueError("long GLM54 PCP requires tiered pages")
     if not (matches(cfg) and pc.enable_expert_parallel and pc.pcp_shard_decode_requests
             and pc.tensor_parallel_size == pc.pipeline_parallel_size == pc.data_parallel_size == 1
@@ -79,25 +79,7 @@ def install():
     global _installed
     if _installed:
         return
-    from vllm.model_executor.model_loader import register_model_loader
-    from .ipc_loader import GlmIpcLoader
-    from vllm.distributed.parallel_state import get_pcp_group
     from hcu_adapter.bridges.vllm_model_runner import register_model_runner_factory
-
-    @register_model_loader("glm54_pcp_ipc")
-    class GlmPcpLoader(GlmIpcLoader):
-        def _state_for_key(self, cache_key, *, is_reload=False):
-            group = get_pcp_group()
-            if (group.world_size != 8 or cache_key.tp_size != 1 or cache_key.dp_size != 1
-                    or not cache_key.enable_expert_parallel or self.mode != "zero_copy"
-                    or self.fallback or self.is_draft or is_reload
-                    or cache_key.model_arch != "GlmLoopForConditionalGeneration"):
-                raise ValueError("GLM54 producer layout mismatch")
-            # The producer owns eight disjoint CT expert and dense shards.
-            # Only change the two coordinates describing its storage layout.
-            key = replace(cache_key, tp_size=8, tp_rank=group.rank_in_group)
-            self._cache_key = key
-            return super()._state_for_key(key, is_reload=False)
 
     register_model_runner_factory("glm54_native_pcp", matches=matches, create=create_runner)
     _installed = True

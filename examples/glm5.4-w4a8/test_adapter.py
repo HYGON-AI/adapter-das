@@ -32,15 +32,25 @@ class TestAdapter(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "static layout"):
             local_routes(None, "cpu")
 
-    def test_registration_is_opt_in(self):
+    def test_default_registration(self):
         from hcu_adapter.features.glm54 import register
-        with patch("hcu_adapter.features.glm54.plugin.register") as activate:
-            with patch.dict(os.environ, {"HCU_ADAPTER_GLM54_W4A8": "0"}):
-                register()
-                activate.assert_not_called()
-            with patch.dict(os.environ, {"HCU_ADAPTER_GLM54_W4A8": "1"}):
-                register()
-                activate.assert_called_once_with()
+        with patch.dict(os.environ, {}, clear=True), patch("hcu_adapter.features.glm54.plugin.register") as activate:
+            register()
+            activate.assert_called_once_with()
+            self.assertNotIn("GLM54_PCP", os.environ)
+
+    def test_preload_worker_uses_packaged_map(self):
+        import runpy
+        from hcu_adapter.features.glm54 import preload
+        from hcu_vllm_das.parallel.glm54_placement import digest
+
+        with (patch.dict(os.environ, {}, clear=True), patch.object(preload, "_use_08", False),
+              patch("vllm.plugins.load_general_plugins")):
+            preload.static_layout.cache_clear()
+            self.addCleanup(preload.static_layout.cache_clear)
+            runpy.run_path(str(Path(__file__).with_name("preload_cli.py")), run_name="__mp_main__")
+            data = Path(preload.__file__).with_name("pcp_c4_08.json")
+            self.assertEqual(digest(preload.static_layout()), json.loads(data.read_text())["map_hash"])
 
     def test_ipc_guard_before_checkpoint_access(self):
         from types import SimpleNamespace as NS
@@ -51,7 +61,7 @@ class TestAdapter(unittest.TestCase):
             speculative_config=None,
             model_config=NS(model=os.environ["MODEL"], max_model_len=2048,
                             dtype=torch.bfloat16, enforce_eager=True),
-            parallel_config=NS(tensor_parallel_size=8, enable_expert_parallel=True,
+            parallel_config=NS(tensor_parallel_size=8, prefill_context_parallel_size=1, enable_expert_parallel=True,
                                data_parallel_size=1, pipeline_parallel_size=1, enable_eplb=False),
             scheduler_config=NS(max_num_seqs=8),
             cache_config=NS(block_size=16, enable_prefix_caching=False, cache_dtype="auto"),
@@ -64,13 +74,13 @@ class TestAdapter(unittest.TestCase):
               patch.object(engine, "Attention", side_effect=lambda *a, **kw: torch.nn.Identity()),
               patch.object(glm54_decode, "library_path"), patch.object(preload, "use_default_08"),
               patch.object(model, "checkpoint_id", side_effect=AssertionError("disk access")) as disk):
-            for fmt, fp8 in (("glm54_pcp_ipc", False), ("ipc_cache", False), ("ipc_cache", True), ("auto", True), ("auto", False)):
+            for fmt, fp8 in (("ipc_cache", False), ("ipc_cache", True), ("auto", True), ("auto", False)):
                 cfg.load_config = NS(load_format=fmt)
                 cfg.additional_config = {"glm54_decode": {"profile": "fp8_flashmla"}} if fp8 else {}
                 with self.subTest(fmt=fmt, fp8=fp8), patch.dict(os.environ, {}, clear=True):
                     net = engine.GlmLoopForConditionalGeneration(vllm_config=cfg)
                     disk.reset_mock()
-                    if fmt in ("ipc_cache", "glm54_pcp_ipc") or fp8:
+                    if fmt == "ipc_cache" or fp8:
                         for value in (None, "0"):
                             if value:
                                 os.environ["GLM54_IPC_ONLY"] = value
@@ -82,6 +92,41 @@ class TestAdapter(unittest.TestCase):
                         with self.assertRaisesRegex(AssertionError, "disk access"):
                             net.load_weights(())
                         disk.assert_called_once()
+
+    def test_native_ipc_never_reads_checkpoint(self):
+        from types import SimpleNamespace as NS
+        from hcu_adapter.features.glm54 import engine, preload, runtime
+
+        group = NS(device_group=None)
+        for cp, dp in ((8, 1), (1, 8)):
+            cfg = NS(
+                parallel_config=NS(prefill_context_parallel_size=cp, data_parallel_size=dp,
+                                   tensor_parallel_size=1, pipeline_parallel_size=1, enable_eplb=False,
+                                   decode_context_parallel_size=1, enable_expert_parallel=True),
+                load_config=NS(load_format="glm54_ipc"), additional_config={}, speculative_config=None,
+                model_config=NS(model=os.environ["MODEL"], max_model_len=4096),
+                scheduler_config=NS(max_num_seqs=16), cache_config=NS(block_size=16))
+            with (self.subTest(cp=cp, dp=dp), patch.dict(os.environ, {}, clear=True),
+                  patch.object(model.dist, "get_rank", return_value=0),
+                  patch.object(model.dist, "get_world_size", return_value=8),
+                  patch.object(engine, "get_tp_group", return_value=group),
+                  patch.object(engine, "get_ep_group", return_value=group),
+                  patch("vllm.distributed.parallel_state.get_pcp_group", return_value=group),
+                  patch("vllm.distributed.parallel_state.get_dp_group", return_value=group),
+                  patch("hcu_adapter.features.glm54.pcp.check"),
+                  patch("hcu_adapter.features.glm54.native_dp.check", return_value=(1, 2, 4, 8, 12, 16)),
+                  patch("hcu_vllm_das.parallel.glm54_c4.library") as c4,
+                  patch.object(runtime, "decode_library") as decode,
+                  patch.object(runtime, "graph_libraries"), patch.object(preload, "use_default_08") as layout,
+                  patch.object(engine, "Attention", side_effect=lambda *a, **kw: torch.nn.Identity()),
+                  patch.object(model, "checkpoint_id", side_effect=AssertionError("disk access")) as disk):
+                net = engine.GlmLoopForConditionalGeneration(vllm_config=cfg)
+                self.assertEqual((net.pcp, net.native_dp), (cp == 8, dp == 8))
+                self.assertEqual((c4.called, decode.called), (cp == 8, dp == 8))
+                layout.assert_called_once_with()
+                with self.assertRaisesRegex(RuntimeError, "Checkpoint reload disabled"):
+                    net.load_weights(())
+                disk.assert_not_called()
 
     def test_native_ipc_sockets(self):
         import socket
@@ -302,8 +347,9 @@ class TestAdapter(unittest.TestCase):
         from types import SimpleNamespace
         from hcu_adapter.features.glm54.engine import decode_profile
 
-        def config(settings, speculative=None):
-            return SimpleNamespace(additional_config=settings, speculative_config=speculative)
+        def config(settings, speculative=None, cp=1):
+            pc = SimpleNamespace(prefill_context_parallel_size=cp)
+            return SimpleNamespace(additional_config=settings, speculative_config=speculative, parallel_config=pc)
 
         with patch.dict(os.environ, {}, clear=True):
             self.assertFalse(decode_profile(config({})))
@@ -315,9 +361,8 @@ class TestAdapter(unittest.TestCase):
         with patch.dict(os.environ, {"GLM54_DECODE_FAST": "0"}, clear=True):
             with self.assertRaises(ValueError):
                 decode_profile(config({"glm54_decode": {"profile": "fp8_flashmla"}}))
-        with patch.dict(os.environ, {"GLM54_PCP": "1"}, clear=True):
-            with self.assertRaises(ValueError):
-                decode_profile(config({"glm54_decode": {"profile": "fp8_flashmla"}}))
+        with self.assertRaises(ValueError):
+            decode_profile(config({"glm54_decode": {"profile": "fp8_flashmla"}}, cp=8))
         for scale in ("0.5", "invalid"):
             with self.subTest(scale=scale), patch.dict(os.environ, {"GLM54_MLA_KV_SCALE": scale}, clear=True):
                 with self.assertRaisesRegex(ValueError, "GLM54_MLA_KV_SCALE=1"):

@@ -84,22 +84,23 @@ MiniMax prefill 优化使用正式配置 `ops.vllm_minimax_prefill`：准入模�
 `0` 用于关闭该优化做对照，`1` 用于显式测试其他合法的 264 槽 C4 布局，仍验证架构及 ABI。
 每个 worker 的 `GLM54_C4 EP policy` 日志记录实际开关和选择原因。
 
-`preload.sh --static` 和 `serve_pcp.sh` 默认使用 adapter 包内的 08 静态
-映射。`serve_pcp.sh` 同时启用 PCP、Host KV 和 FP8 传输，调试时可用
-`GLM54_C4=0` 切回标准 PCP 路径。手动调用 vLLM 或旧脚本仍可使用
-`GLM54_C4=1`。显式设置 `GLM54_STATIC_MAP` 时使用指定映射，生产者和消费者
-必须使用同一份布局。切换布局需要重建 preload。
-
-C4 HIP 算子随 gfx938 Plugin 一起构建，启动时校验包内动态库的 ABI 和全部必要符号。无需单独编译或传入库路径。
-
 ## GLM-5.4 原生并行服务
 
-启用 `HCU_ADAPTER_GLM54_W4A8=1`，用 `preload.sh --static` 预加载 08 权重。
-`glm54_pcp_ipc` 和 `glm54_dp_ipc` 都要求同机零拷贝，默认使用 vLLM 私有
-IPC 目录并禁用磁盘回退。自定义目录时，预加载与消费者需指向同一目录。
+GLM-5.4 分支在 vLLM 0.33 中默认注册模型。`bash preload.sh` 选择包内的 08
+静态专家布局。CP 和 DP 统一使用 `--load-format glm54_ipc`，只允许同机零拷贝，
+缓存失效直接报错。预加载与服务共用 vLLM 的私有 IPC 目录。若自定义目录或
+`GLM54_STATIC_MAP`，两端必须一致。变更布局后重新预加载。
 
-- CP8EP8 设置 `GLM54_PCP=1`，默认启用 C4、Host KV 和 FP8 传输。
-- DP8EP8 使用 `--data-parallel-size 8 --enable-expert-parallel --load-format glm54_dp_ipc`。
+`glm54_ipc` 根据并行参数选择 Runner，CP8EP8 使用 V2，DP8EP8 使用 V1。
+在新进程启动服务，若已有 `VLLM_USE_V2_MODEL_RUNNER` 与拓扑冲突，清除后重启。
+两种服务均默认启用 LightOP MQA 新后端，显式设置 `LIGHTOP_MQA_LOGITS_BETA=0`
+可做对照。`--max-model-len` 按权重中 `text_config.max_position_embeddings`
+校验，保留原有 IPC 权重标识，无需设置 `VLLM_ALLOW_LONG_MAX_MODEL_LEN`。
+
+- CP8EP8 使用 `--prefill-context-parallel-size 8 --enable-expert-parallel`。
+  默认启用 Host KV、FP8 传输和 C4。Plugin 安装时编译算子，服务校验 ABI
+  和导出符号。调试时可用 `GLM54_C4=0` 运行标准 PCP 对照。
+- DP8EP8 使用 `--data-parallel-size 8 --enable-expert-parallel`。
   每卡有独立的调度器、块表与前缀缓存。使用 vLLM V1 的 `FULL_DECODE_ONLY`
   捕获整步图，每卡捕获档位为 1、2、4、8、12、16，至少预热一次。
   建议同前缀请求路由至同一 DP rank。长上下文总长度包含输入和输出。

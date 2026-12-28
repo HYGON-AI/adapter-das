@@ -35,7 +35,7 @@ if [[ "${GLM54_PREFILL_53:-0}" == 1 || "${GLM54_CASE:-}" == c4_rr4.000_s42 ]]; t
     if [[ "${GLM54_PREFILL_53:-0}" == 1 ]]; then
         test "$(sha256sum "$PLACEMENT" | cut -d' ' -f1)" = 0af5bebc99053a1b83e987d143707a567f1f92cc1cef784a70cc9b62a971adf9
         docker exec "$CONTAINER" cat "/proc/$(cat "$RUN/pid")/environ" | tr '\0' '\n' |
-            grep -E '^(GLM54_(PREFILL_53|MLS_LIB|MLS_COMPACT|STATIC_MAP|C4[^=]*|PCP|FP8_WIRE)|NCCL_IB_DISABLE|GPU_MAX_HW_QUEUES|HIP_VISIBLE_DEVICES)=' |
+            grep -E '^(GLM54_(PREFILL_53|MLS_LIB|MLS_COMPACT|STATIC_MAP|C4[^=]*|HOST_KV|FP8_WIRE)|NCCL_IB_DISABLE|GPU_MAX_HW_QUEUES|HIP_VISIBLE_DEVICES)=' |
             sort > "$GLM54_GATE/server_env.txt"
         grep -qx 'GLM54_PREFILL_53=1' "$GLM54_GATE/server_env.txt"
         sha256sum "$GLM54_GATE/server_env.txt" >> "$GLM54_GATE/candidate.sha256"

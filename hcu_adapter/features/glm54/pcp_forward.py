@@ -23,11 +23,11 @@ class PCPForward:
     def __init__(self, text, slots, block):
         self.text, self.block = text, block
         self.layers = ops.replicas(text.layers, text.tp)
-        tiered = os.getenv("GLM54_HOST_KV") == "1"
-        self.fp8 = os.getenv("GLM54_FP8_WIRE") == "1"
+        tiered = os.getenv("GLM54_HOST_KV", "1") == "1"
+        self.fp8 = os.getenv("GLM54_FP8_WIRE", "1") == "1"
         self.suffix = self.c4 = None
         width = 128 if tiered else 768
-        if os.environ.get("GLM54_C4") == "1":
+        if os.getenv("GLM54_C4", "1") == "1":
             from hcu_vllm_das.parallel import glm54_c4
             if not (tiered and self.fp8):
                 raise ValueError("C4 requires FP8 packet cache")

@@ -30,7 +30,10 @@ from hcu_adapter.infra.extensions import (
 def _stub_runtime_owners(monkeypatch, calls=None, *, preserve=()):
     """Ordering doubles must not execute real providers on a synthetic HCU."""
     from importlib import import_module
+    from hcu_adapter.features import glm54
+    monkeypatch.setattr(glm54, "register", lambda: calls.append("glm54") if calls is not None else None)
     for name, action, label in (
+        ('vllm_audio', 'install', 'audio'),
         ('vllm_fp8', 'install', 'fp8'),
         ('vllm_scaled_mm', 'install', 'scaled-mm'),
         ('vllm_cutedsl_router', 'install', 'cutedsl-router'),
@@ -334,10 +337,12 @@ def test_runtime_plugin_runs_guards_then_extensions_once_and_keeps_reports(
         "platform",
         "dtk",
         "runtime-abi",
+        *(["audio"] if version == "0.33.0" else []),
         "fp8",
         "scaled-mm",
         *(["cutedsl-router", "input-fp8", "input-int8"] if version == "0.33.0" else []),
         "allreduce", "mhc", "indexer", "sparse-flashmla", "prefill", "decode", "pcp", "minimax-abi", "minimax-sparse",
+        *(["glm54"] if version == "0.33.0" else []),
         "adapter-version",
         ("extensions", "0.1.0", version),
     ]

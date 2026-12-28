@@ -8,7 +8,7 @@ if [[ $GLM54_DECODE_FAST == 1 ]]; then
     python3 -c 'from hcu_adapter.features.glm54.runtime import decode_library; print(decode_library())' >/dev/null
 fi
 export GLM54_DECODE_LL="${GLM54_DECODE_LL:-$GLM54_DECODE_FAST}"
-unset GLM54_PCP GLM54_TRACE_DIR
+unset GLM54_TRACE_DIR
 export GLM54_SEQS=${GLM54_SEQS:-8} GLM54_BATCH_TOKENS=${GLM54_BATCH_TOKENS:-1024} NCCL_IB_DISABLE=1
 export ROCSHMEM_BACKEND=ipc ROCSHMEM_GDR_DISABLE_HDP=1 HIP_GRAPH_ACCUMULATE_DISPATCH=0
 if [[ -n "${GLM54_DFLASH2:-}" ]]; then

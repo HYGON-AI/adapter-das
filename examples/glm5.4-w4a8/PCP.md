@@ -9,10 +9,10 @@ Use the matching adapter and plugin in editable mode and the same gfx938 contain
 ```bash
 base=adapter-das/examples/glm5.4-w4a8
 # Start only when the existing owner is absent. Leave running in its own terminal.
-bash "$base/preload.sh" --static
+bash "$base/preload.sh"
 ```
 
-The same frozen map and matching preload are reused across batch sizes. The active suffix schedule follows the rows in each PCP8 step. The frozen map has 33 slots on each rank at each of 75 physical MoE layers. The hottest eight experts have two copies. Hashing the position, layer and logical expert picks one copy per route. The producer converts packed CT weights into signed HIPC once. The placement digest, checkpoint metadata and producer rank are part of the binding check. For the plain TP8 IPC path, use `preload.sh` and `serve.sh` with `GLM54_C4` and `GLM54_STATIC_MAP` unset.
+The same frozen map and matching preload are reused across batch sizes. The active suffix schedule follows the rows in each PCP8 step. The frozen map has 33 slots on each rank at each of 75 physical MoE layers. The hottest eight experts have two copies. Hashing the position, layer and logical expert picks one copy per route. The producer converts packed CT weights into signed HIPC once. The placement digest, checkpoint metadata and producer rank are part of the binding check. Both serving modes use `--load-format glm54_ipc`. The parallel configuration selects CP8 or DP8.
 
 ## Qualification
 

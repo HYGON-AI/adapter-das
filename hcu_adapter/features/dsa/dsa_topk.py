@@ -16,7 +16,7 @@ import torch
 
 # Set once by the fixed HIP bridge, after plugin ownership is resolved.
 _ordered = False
-_TEMP_BYTES = 128 * 1024 * 1024
+_TEMP_BYTES = 512 * 1024 * 1024
 
 
 def _chunk_rows(width, k, element_size):

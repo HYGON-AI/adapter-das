@@ -55,8 +55,16 @@ def _spawn_context(context, executor):
     if context.get_start_method() != "spawn":
         return context
 
+    # The reducer restores the native entry point by name. A replacement
+    # installed only in the parent must keep its own pickling behavior.
+    worker_main = executor.WorkerProc.worker_main
+    if (getattr(worker_main, "__module__", None) != _EXECUTOR
+            or getattr(worker_main, "__qualname__", None) != "WorkerProc.worker_main"
+            or hasattr(worker_main, "__wrapped__")):
+        return context
+
     def process(*args, **options):
-        if options.get("target") is executor.WorkerProc.worker_main:
+        if options.get("target") is worker_main:
             try:
                 logical = _logical_device(options.get("kwargs"))
                 if logical is not None:

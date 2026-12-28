@@ -3,6 +3,7 @@
 
 """Exercise vLLM worker discovery without a GPU or a vLLM installation."""
 
+from functools import wraps
 import multiprocessing as mp
 import os
 from pathlib import Path
@@ -43,7 +44,7 @@ def _worker(local_rank, parallel):
 _EXECUTOR_SOURCE = """
 from multiprocessing import current_process
 from types import SimpleNamespace as NS
-from hcu_adapter.bridges.vllm_first_device import select_first_device
+from hcu_adapter.bridges.vllm_first_device import _import_device, select_first_device
 
 bindings = []
 runtime = NS(device_count=lambda: 4, is_initialized=lambda: False, set_device=bindings.append)
@@ -52,7 +53,7 @@ class WorkerProc:
     @staticmethod
     def worker_main(pipe, *, vllm_config, local_rank):
         with pipe:
-            pipe.send((early, bindings, current_process().name, local_rank))
+            pipe.send((early, bindings, current_process().name, local_rank, _import_device.get()))
 """
 
 
@@ -76,8 +77,21 @@ class FirstDeviceTest(unittest.TestCase):
                 spec.loader.exec_module(executor)
                 mapper = Mock()
                 executor.current_platform = NS(logical_device_id_to_visible_device_id=mapper)
-                scoped = first._spawn_context(ctx, executor)
+
+                def get_mp_context():
+                    return ctx
+
+                get_mp_context.__module__ = "vllm.utils.system_utils"
+                executor.get_mp_context = get_mp_context
+                with patch("hcu_adapter.infra.registry.replace") as replace:
+                    replace.side_effect = lambda obj, name, value, **kw: setattr(obj, name, value)
+                    first.install()
+                    first.install()
+                    replace.assert_called_once()
+                scoped = executor.get_mp_context()
                 self.assertIs(ctx.Process, original)
+                self.assertIsNot(scoped, ctx)
+                self.assertIs(scoped.Process(target=print)._target, print)
                 for rank, parallel, visible in (
                     (1, _Parallel(), 1),
                     (1, _Parallel(offset=2), 3),
@@ -107,7 +121,7 @@ class FirstDeviceTest(unittest.TestCase):
             try:
                 self.assertTrue(reader.poll(30))
                 bindings = [] if visible is None else [visible]
-                self.assertEqual(reader.recv(), (visible, bindings, name, 1))
+                self.assertEqual(reader.recv(), (visible, bindings, name, 1, None))
             finally:
                 proc.join(10)
                 if proc.is_alive():
@@ -115,13 +129,44 @@ class FirstDeviceTest(unittest.TestCase):
                     proc.join()
             self.assertEqual(proc.exitcode, 0)
 
-    def test_non_spawn_and_unrelated_targets_are_unchanged(self):
-        executor = NS(WorkerProc=NS(worker_main=Mock()))
+    def test_non_spawn_and_custom_worker_entry_points_are_unchanged(self):
+        def original():
+            pass
+
+        original.__module__ = first._EXECUTOR
+        original.__qualname__ = "WorkerProc.worker_main"
+
+        @wraps(original)
+        def decorated():
+            return original()
+
+        mapper = Mock(return_value=1)
+        platform = NS(logical_device_id_to_visible_device_id=mapper)
+        executor = NS(WorkerProc=NS(worker_main=original), current_platform=platform)
         other = NS(get_start_method=lambda: "fork")
         self.assertIs(first._spawn_context(other, executor), other)
         ctx = mp.get_context("spawn")
-        scoped = first._spawn_context(ctx, executor)
-        self.assertIs(scoped.Process(target=print, kwargs=_worker(1, _Parallel())._kwargs)._target, print)
+        for target in (print, decorated):
+            with self.subTest(target=target):
+                executor.WorkerProc.worker_main = target
+                scoped = first._spawn_context(ctx, executor)
+                proc = scoped.Process(target=target, kwargs=_worker(1, _Parallel())._kwargs)
+                self.assertIs(proc._target, target)
+        mapper.assert_not_called()
+
+    def test_import_hint_is_local_to_one_pid_and_restored_on_failure(self):
+        runtime = _runtime()
+        token = first._import_device.set((os.getpid() + 1, 2))
+        try:
+            with patch.object(mp, "current_process", return_value=NS()):
+                self.assertIsNone(select_first_device(runtime))
+            with patch.dict(sys.modules, {first._EXECUTOR: None}):
+                with self.assertRaises(ImportError):
+                    first._restore_worker_main(3)
+            self.assertEqual(first._import_device.get(), (os.getpid() + 1, 2))
+        finally:
+            first._import_device.reset(token)
+        runtime.set_device.assert_not_called()
 
     def test_no_binding_from_name_or_inherited_ranks(self):
         env = {"LOCAL_RANK": "1", "RANK": "3", "WORLD_SIZE": "8", "LOCAL_WORLD_SIZE": "2"}

@@ -12,7 +12,7 @@ Decode requires Decode ABI 1 and the packaged gfx938 library. Install a verified
 platform wheel or run the following from the plugin repository with DTK 26.10.
 
 ```sh
-HCU_REQUIRE_GLM54_GFX938=1 python3 -m pip install --no-build-isolation --no-deps -e ./adapter_extension
+python3 -m pip install --no-build-isolation --no-deps -e ./adapter_extension
 ```
 
 To check a release pair in Adapter CPU CI, run the workflow with
@@ -35,7 +35,7 @@ Direct vLLM commands must instead pass the matching `--weight-cache-socket-dir`
 on preload and `socket_dir` in the loader JSON on serve. Keep `fallback` false.
 A preload in a different directory or with a different layout cannot be reused.
 
-Set the same MODEL in the preload shell. Run `bash preload.sh --static` only when the matching preload is absent and all eight devices are available. This selects the packaged 08 placement for both profiles.
+Set the same MODEL in the preload shell. Run `bash preload.sh` only when the matching preload is absent and all eight devices are available. This selects the packaged 08 placement for both profiles.
 
 ## Online FlashMLA
 
@@ -46,7 +46,6 @@ Check the preload health first. Keep the communication settings until verified
 on your hardware. Set CPU threads, offline mode and Triton caching as needed.
 
 ```bash
-export HCU_ADAPTER_GLM54_W4A8=1
 export NCCL_IB_DISABLE=1 ROCSHMEM_BACKEND=ipc ROCSHMEM_GDR_DISABLE_HDP=1
 export HIP_GRAPH_ACCUMULATE_DISPATCH=0 VLLM_WORKER_MULTIPROC_METHOD=spawn
 curl -fsS http://127.0.0.1:8053/health

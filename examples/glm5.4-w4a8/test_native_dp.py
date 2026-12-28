@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU contracts for native DP8, run in the vLLM 0.33 environment."""
+import os
 import unittest
 from dataclasses import make_dataclass, replace
 from types import SimpleNamespace
@@ -8,7 +9,7 @@ from unittest.mock import patch
 import torch
 
 from hcu_adapter.features.glm54 import dp_sparse, native_dp
-from hcu_adapter.features.glm54.ipc_loader import GlmIpcLoader, producer_key
+from hcu_adapter.features.glm54.ipc_loader import GlmIpcLoader, producer_key, serving_mode
 from hcu_adapter.features.glm54.native_dp import LocalBucket, PromptLayout, prompt_batches, prompt_waves
 
 
@@ -20,6 +21,38 @@ class NativeDPTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             GlmIpcLoader(SimpleNamespace(model_loader_extra_config={"fallback": True}))
 
+        for opt in ({"mode": "copy"}, {"is_draft": True}):
+            with self.assertRaises(ValueError):
+                GlmIpcLoader(SimpleNamespace(model_loader_extra_config=opt))
+
+    def test_unified_ipc_topology(self):
+        from vllm.distributed import parallel_state
+        from vllm.model_executor.model_loader.weight_cache.ipc_loader import IpcModelLoader
+        pc = SimpleNamespace(enable_expert_parallel=True, tensor_parallel_size=1, pipeline_parallel_size=1,
+                             enable_eplb=False, decode_context_parallel_size=1)
+        cfg = SimpleNamespace(parallel_config=pc, speculative_config=None)
+        group = SimpleNamespace(world_size=8, rank_in_group=3)
+        for cp, dp, want in ((8, 1, "pcp"), (1, 8, "dp"), (8, 8, None), (1, 1, None), (4, 2, None)):
+            pc.prefill_context_parallel_size, pc.data_parallel_size = cp, dp
+            loader = GlmIpcLoader(SimpleNamespace(model_loader_extra_config=None))
+            with (self.subTest(cp=cp, dp=dp), patch.dict(os.environ, {"GLM54_PCP": "1"}, clear=True),
+                  patch.object(parallel_state, "get_pcp_group", return_value=group) as get_cp,
+                  patch.object(parallel_state, "get_dp_group", return_value=group) as get_dp,
+                  patch.object(IpcModelLoader, "load_model") as load):
+                if want is None:
+                    with self.assertRaises(ValueError):
+                        loader.load_model(cfg, None)
+                    load.assert_not_called()
+                    continue
+                self.assertEqual(serving_mode(pc), want)
+                loader.load_model(cfg, None)
+                self.assertEqual((get_cp.call_count, get_dp.call_count), (int(cp == 8), int(dp == 8)))
+                self.assertEqual(loader.consumer_rank, 3)
+                with self.assertRaises(ValueError):
+                    loader._state_for_key(None, is_reload=True)
+                with patch.object(group, "world_size", 4), self.assertRaises(ValueError):
+                    loader.load_model(cfg, None)
+
     def test_producer_identity(self):
         attrs = dict(tp_size=1, tp_rank=0, dp_size=8, dp_rank=0, pp_size=1, pp_rank=0,
                      is_draft=False, model_arch="GlmLoopForConditionalGeneration",
@@ -28,6 +61,10 @@ class NativeDPTest(unittest.TestCase):
         for rank in range(8):
             self.assertEqual(producer_key(replace(key, dp_rank=rank), rank),
                              replace(key, tp_rank=rank, tp_size=8, dp_size=1))
+            cp_key = replace(key, dp_size=1)
+            self.assertEqual(producer_key(cp_key, rank, pcp=True), replace(cp_key, tp_rank=rank, tp_size=8))
+            with self.assertRaises(ValueError):
+                producer_key(key, rank, pcp=True)
         for field, value in dict(dp_size=1, dp_rank=1, tp_size=8, tp_rank=1, pp_size=2,
                                  enable_expert_parallel=False, is_draft=True, model_arch="other").items():
             with self.subTest(field=field), self.assertRaises(ValueError):

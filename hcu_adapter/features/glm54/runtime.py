@@ -10,7 +10,7 @@ def decode_library() -> Path:
     hint = (
         "GLM54 fast Decode requires hcu-vllm-das-plugin with Decode ABI 1. "
         "Upgrade the plugin first using a gfx938 wheel, or run "
-        "HCU_REQUIRE_GLM54_GFX938=1 python3 -m pip install --no-deps "
+        "python3 -m pip install --no-deps "
         "--no-build-isolation -e ./adapter_extension in vllm-plugin-das."
     )
     try:

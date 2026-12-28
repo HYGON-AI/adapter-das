@@ -32,7 +32,7 @@ def check(cfg):
             and cfg.cache_config.cache_dtype in ("auto", "bfloat16")
             and cfg.scheduler_config.max_num_seqs <= 16
             and cfg.model_config.max_model_len <= config["text_config"]["max_position_embeddings"]
-            and os.getenv("GLM54_PCP") != "1" and os.getenv("GLM54_MLA_KV_SCALE", "1") == "1"):
+            and os.getenv("GLM54_MLA_KV_SCALE", "1") == "1"):
         raise ValueError("GLM54 DP requires DP8+EP8 BF16, <=16 sequences per worker and no draft")
     if (cc.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY or not widths
             or not set(widths) <= {1, 2, 4, 8, 12, 16}

@@ -88,8 +88,13 @@ def gate(run):
             raise RuntimeError("incomplete high-thinking HumanEval result")
     subprocess.run(["sha256sum","--status","-c",str(path/"candidate.sha256")],check=True)
     pid = int((run/"pid").read_text())
-    if (run/"exit").exists() or b"glm54_pcp_ipc" not in Path(f"/proc/{pid}/cmdline").read_bytes():
+    if (run/"exit").exists():
         raise RuntimeError("gated PCP server has exited")
+    argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    args = set(zip(argv, argv[1:]))
+    if ((b"--load-format", b"glm54_ipc") not in args
+            or (b"--prefill-context-parallel-size", b"8") not in args):
+        raise RuntimeError("expected the GLM54 CP8 IPC server")
 
 
 async def case(session,run,folder,case,prefix,suffix):
@@ -226,8 +231,8 @@ async def main(run,fixture):
         else:
             from hcu_adapter.features.glm54 import preload
             placement = Path(preload.__file__).with_name("pcp_c4_08.json")
-        required = ("PREFILL_53", "PCP", "C4", "FP8_WIRE")
-        if (any(env.get("GLM54_"+k) != "1" for k in required)
+        if (env.get("GLM54_PREFILL_53") != "1"
+                or any(env.get("GLM54_"+k, "1") != "1" for k in ("C4", "HOST_KV", "FP8_WIRE"))
                 or env.get("GLM54_C4_EP_SCHEDULE", "auto") not in ("auto", "1")
                 or any(env.get("GLM54_C4_"+k, "1") != "1" for k in ("EARLY_AG", "RADIX"))
                 or env.get("GLM54_MLS_LIB") or env.get("GLM54_MLS_COMPACT")

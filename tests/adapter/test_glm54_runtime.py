@@ -66,7 +66,9 @@ def test_preload_and_serve_arguments(tmp_path, custom):
             printf '%s\\n' "${TRITON_CACHE_DIR-unset}" "$@"
             exit 0
         }
-        source "$@"
+        entry=$1
+        shift
+        source "$entry" "$@"
     """
 
     def launch(name, *args):
@@ -76,7 +78,7 @@ def test_preload_and_serve_arguments(tmp_path, custom):
         assert cache == env.get("TRITON_CACHE_DIR", "unset")
         return argv
 
-    producer = launch("preload.sh", "--static")
+    producer = launch("preload.sh")
     flag = "--weight-cache-socket-dir"
     assert (flag in producer) == custom
     expected = {"fallback": False}
@@ -85,3 +87,6 @@ def test_preload_and_serve_arguments(tmp_path, custom):
         assert producer[producer.index(flag) + 1] == expected["socket_dir"]
     consumer = launch("serve.sh")
     assert json.loads(consumer[consumer.index("--model-loader-extra-config") + 1]) == expected
+    cp = launch("serve_pcp.sh")
+    assert cp[cp.index("--load-format") + 1] == "glm54_ipc"
+    assert json.loads(cp[cp.index("--model-loader-extra-config") + 1]) == expected

@@ -165,7 +165,8 @@ class TestOnlineGraph(unittest.TestCase):
 
     def test_admission(self):
         def check(**opts):
-            cfg = SimpleNamespace(additional_config={"glm54_decode": opts}, speculative_config=None)
+            cfg = SimpleNamespace(additional_config={"glm54_decode": opts}, speculative_config=None,
+                                  parallel_config=SimpleNamespace(prefill_context_parallel_size=1))
             return decode_profile(cfg)
 
         with patch.dict(os.environ, {}, clear=True):
@@ -397,7 +398,8 @@ class TestOnlineGraph(unittest.TestCase):
         from hcu_vllm_das.parallel import glm54_decode
 
         cfg = SimpleNamespace(
-            parallel_config=None, speculative_config=None, load_config=SimpleNamespace(load_format="ipc_cache"),
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+            speculative_config=None, load_config=SimpleNamespace(load_format="ipc_cache"),
             model_config=SimpleNamespace(max_model_len=2048),
             scheduler_config=SimpleNamespace(max_num_seqs=128),
             additional_config={"glm54_decode": {"profile": "fp8_flashmla", "cudagraph": True}},

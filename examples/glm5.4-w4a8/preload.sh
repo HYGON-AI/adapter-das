@@ -1,11 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
-case "$#:${1:-}" in
-    0:) ;;
-    1:--static) export GLM54_C4=1 ;;
-    *) echo "Usage: $0 [--static]" >&2; exit 2 ;;
-esac
+if (($#)); then echo "Usage: $0" >&2; exit 2; fi
 source "$(dirname "${BASH_SOURCE[0]}")/runtime.sh"
 umask 077
 set --

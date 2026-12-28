@@ -26,9 +26,12 @@ sha256sum adapter-das/hcu_adapter/features/glm54/*.py \
   vllm-plugin-das/adapter_extension/src/hcu_vllm_das/parallel/glm54*.py \
   "$base"/{serve_pcp.sh,runtime.sh,gate_*.py} "$PLACEMENT" "$RUN/pid" > "$GLM54_GATE/candidate.sha256"
 if [[ "${GLM54_PREFILL_53:-0}" == 1 || "${GLM54_CASE:-}" == c4_rr4.000_s42 ]]; then
+    docker exec "$CONTAINER" python3 -c 'from hcu_vllm_das.parallel.glm54_c4_lib import library_path; print(library_path())' > "$GLM54_GATE/c4.path"
+    docker exec "$CONTAINER" sha256sum "$(cat "$GLM54_GATE/c4.path")" |
+        cut -d' ' -f1 > "$GLM54_GATE/c4.sha256"
     sha256sum "$base"/{bench_prefill.py,fixed_inputs.py,prefill_53.json,qualify_pcp.sh} \
       vllm-plugin-das/adapter_extension/src/hcu_vllm_das/csrc/glm54_c4.hip \
-      "$RUN/glm54_c4.so" >> "$GLM54_GATE/candidate.sha256"
+      "$GLM54_GATE/c4.path" "$GLM54_GATE/c4.sha256" >> "$GLM54_GATE/candidate.sha256"
     if [[ "${GLM54_PREFILL_53:-0}" == 1 ]]; then
         test "$(sha256sum "$PLACEMENT" | cut -d' ' -f1)" = 0af5bebc99053a1b83e987d143707a567f1f92cc1cef784a70cc9b62a971adf9
         docker exec "$CONTAINER" cat "/proc/$(cat "$RUN/pid")/environ" | tr '\0' '\n' |

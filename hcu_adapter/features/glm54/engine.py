@@ -67,9 +67,10 @@ class GlmLoopForConditionalGeneration(nn.Module):
         super().__init__()
         cfg = vllm_config
         pc = cfg.parallel_config
-        self.decode_profile = decode_profile(cfg)
-        self.online_graph = (cfg.additional_config or {}).get("glm54_decode", {}).get("cudagraph", False)
-        if self.decode_profile and (cfg.model_config.max_model_len > 2048
+        self.native_dp = cfg.load_config.load_format == "glm54_dp_ipc"
+        self.decode_profile = decode_profile(cfg) or self.native_dp
+        self.online_graph = self.native_dp or (cfg.additional_config or {}).get("glm54_decode", {}).get("cudagraph", False)
+        if self.decode_profile and not self.native_dp and (cfg.model_config.max_model_len > 2048
                                     or cfg.scheduler_config.max_num_seqs > (128 if self.online_graph else 16)):
             raise ValueError("fp8_flashmla profile is validated for max length 2048 and up to 16 sequences (128 with graph)")
         self.pcp = os.getenv("GLM54_PCP") == "1"
@@ -83,7 +84,7 @@ class GlmLoopForConditionalGeneration(nn.Module):
         self.graph_libs = None
         if self.online_graph:
             from .runtime import graph_libraries
-            self.graph_libs = graph_libraries(cfg.scheduler_config.max_num_seqs)
+            self.graph_libs = graph_libraries(cfg.scheduler_config.max_num_seqs * (8 if self.native_dp else 1))
         self.decode_fp8 = self.decode_profile or os.getenv("GLM54_DECODE_FP8") == "1"
         if self.decode_fp8 and (self.pcp or not (
                 self.decode_profile or (os.getenv("HCU_ADAPTER_GLM54_PHASE_PARALLEL") == "1"
@@ -97,7 +98,14 @@ class GlmLoopForConditionalGeneration(nn.Module):
                   and cfg.model_config.max_model_len <= 2048)
         opts = {}
         group = get_tp_group()
-        if self.pcp:
+        if self.native_dp:
+            from vllm.distributed.parallel_state import get_dp_group
+            from .native_dp import check
+            self.dp_widths = check(cfg)
+            self.dp_limit = cfg.model_config.max_model_len
+            self.dp_head = None
+            group = get_dp_group()
+        elif self.pcp:
             from .pcp import check
             from vllm.distributed.parallel_state import get_pcp_group
             from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
@@ -139,13 +147,12 @@ class GlmLoopForConditionalGeneration(nn.Module):
         if self.online_graph:
             heads, width = 1, 160
         if tiered and os.getenv("GLM54_C4") == "1":
-            from hcu_vllm_das.parallel import glm54_c4
-
-            options = (cfg.additional_config or {}).get("glm54_prefill", {})
-            if not isinstance(options, dict) or options.keys() - {"c4_library"}:
-                raise ValueError("glm54_prefill accepts only the c4_library option")
-            if "c4_library" in options:
-                glm54_c4.configure_library(options["c4_library"])
+            from hcu_vllm_das.parallel import glm54_c4, glm54_c4_lib
+            if glm54_c4_lib.C4_ABI != 1:
+                raise RuntimeError("GLM54 requires the packaged C4 ABI 1")
+            if (cfg.additional_config or {}).get("glm54_prefill"):
+                raise ValueError("Use the packaged GLM54 C4 kernels without a library override")
+            glm54_c4.library()
             # Each cache slot backs a contiguous 612-byte packet. Index keys
             # use separate BF16 pages. Preserve the original number of slots.
             heads, width = 1, 160
@@ -171,6 +178,20 @@ class GlmLoopForConditionalGeneration(nn.Module):
         x = self.embed_input_ids(input_ids) if inputs_embeds is None else inputs_embeds
         ctx = get_forward_context()
         metadata = ctx.attn_metadata
+        if self.native_dp:
+            if self.dp_head is None:
+                # The memory probe also calls the sampler before KV binding.
+                from hcu_vllm_das.parallel.glm54_parallel import gather
+                self.dp_head = gather(self.text.head, self.text.tp)
+            if self.runner is None:
+                if not self.slots[0].kv_cache.numel():
+                    if metadata:
+                        raise RuntimeError("missing GLM54 DP KV binding")
+                    return torch.zeros_like(x)
+                from .native_dp import NativeDP
+                pages = [token_pages(s.kv_cache, self.block_size, True, True) for s in self.slots]
+                self.runner = NativeDP(self.text, pages, self.block_size, self.graph_libs, self.dp_widths, self.dp_limit)
+            return self.runner.forward(x, positions, ctx, self.slots[0].layer_name)
         if self.pcp:
             from .pcp import CURRENT
             from .pcp_forward import PCPForward
@@ -253,4 +274,6 @@ class GlmLoopForConditionalGeneration(nn.Module):
         return torch.cat(outputs)
 
     def compute_logits(self, hidden_states):
+        if self.native_dp:
+            return nn.functional.linear(hidden_states, self.dp_head).float()
         return self.text.logits(hidden_states)

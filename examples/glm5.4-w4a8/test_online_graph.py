@@ -397,7 +397,7 @@ class TestOnlineGraph(unittest.TestCase):
         from hcu_vllm_das.parallel import glm54_decode
 
         cfg = SimpleNamespace(
-            parallel_config=None, speculative_config=None,
+            parallel_config=None, speculative_config=None, load_config=SimpleNamespace(load_format="ipc_cache"),
             model_config=SimpleNamespace(max_model_len=2048),
             scheduler_config=SimpleNamespace(max_num_seqs=128),
             additional_config={"glm54_decode": {"profile": "fp8_flashmla", "cudagraph": True}},

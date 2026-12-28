@@ -14,7 +14,7 @@ For custom 256-slot maps, use the companion Plugin with bounded EP8 dispatch. Th
 
 Only full 16384-token suffixes at position 131072 with a shared physical prefix use the remapped attention path. Other requests use regular PCP attention.
 
-The matching 08 layout, local gfx938 EP8 group and HIP route symbol enable the optimized DeepEP schedule by default. The worker reports `GLM54_C4 EP policy ... reason=auto_08`. See the matrix section for the companion Plugin wave sizes. Indexed AllGather starts early and Radix Top-2048 is selected by default when its symbol is available.
+The matching 08 layout, local gfx938 EP8 group and HIP route symbol enable the optimized DeepEP schedule by default. The worker reports `GLM54_C4 EP policy ... reason=auto_08`. See the matrix section for the companion Plugin wave sizes. Indexed AllGather starts early and Radix Top-2048 is selected by default. The packaged C4 ABI requires both ordering and routing symbols.
 
 For a comparison, use `GLM54_C4_EP_SCHEDULE=0`, `GLM54_C4_EARLY_AG=0`, or `GLM54_C4_RADIX=0` as appropriate before starting a new worker. Use `GLM54_C4_TIMING=1` for device intervals. These overrides are optional.
 
@@ -25,9 +25,8 @@ mkdir "$RUN"
 base=adapter-das/examples/glm5.4-w4a8
 export GLM54_PREFILL_53=1
 export HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 NCCL_IB_DISABLE=1
-bash "$base/build_kernels.sh" "$RUN"
 HIP_VISIBLE_DEVICES="" python3 "$base/check_c4_layout.py"
-bash "$base/serve_pcp.sh" "$PWD/$RUN/glm54_c4.so" > "$RUN/serve.log" 2>&1 &
+bash "$base/serve_pcp.sh" > "$RUN/serve.log" 2>&1 &
 pid=$!
 echo "$pid" > "$RUN/pid"
 result=0
@@ -35,16 +34,8 @@ wait "$pid" || result=$?
 echo "$result" > "$RUN/exit"
 ```
 
-For normal C4 serving, run `bash "$base/build_kernels.sh"` once without an
-output argument, then start `bash "$base/serve_pcp.sh"` from the same
-working directory. The default is `./lib/glm54_c4.so`, relative to the launch
-directory. Rebuild the C4 library when the plugin or DTK changes. Serving only
-loads an existing artifact. If you manage the artifact separately, pass its
-path as the optional argument to
-`serve_pcp.sh` or use
-`--additional-config '{"glm54_prefill":{"c4_library":"/absolute/path/glm54_c4.so"}}'`
-with `vllm serve`. This config takes precedence over the legacy
-`GLM54_C4_LIB` environment variable, then the default relative path.
+The gfx938 Plugin wheel includes C4 ABI 1. Run `bash "$base/serve_pcp.sh"`
+after installing it. Startup checks the packaged library and required symbols.
 
 On the host, enter the shared workspace and set MODEL to the same container path. Configure the container, dataset and judge image as in [PCP.md](PCP.md) and wait for 8054 to be healthy.
 
@@ -66,7 +57,7 @@ Use the same 08 owner, placement and HIP library for the entire matrix. Set
 qualification. This mode requires C4 and enables the test-only prefix reset endpoint. The worker selects the DeepEP schedule
 from its validated layout and HIP library. For serving without the test endpoint,
 leave `GLM54_PREFILL_53` unset. Run `test_prefill_matrix.py`
-and `check_c4_layout.py` in the image first. Run `check_prefill_ep8.sh` on eight available gfx938 devices with the built `GLM54_C4_LIB` for the synthetic LT, restore, attention and DeepEP checks. Use the matching Plugin with the tuned 08 schedule and value BMM for this check.
+and `check_c4_layout.py` in the image first. Run `check_prefill_ep8.sh` on eight available gfx938 devices with the installed Plugin for the synthetic LT, restore, attention and DeepEP checks. Use the matching Plugin with the tuned 08 schedule and value BMM for this check.
 It compares the torch and Triton projections using the same sparse indices
 and checks the actual dispatch lengths and Combine configurations for both
 the original and tuned schedules. The three supported suffix
@@ -78,9 +69,7 @@ The two larger steps use replica affinity and a delayed shared expert.
 
 With the matching Plugin, sparse attention consumes the selected positions
 in ascending logical order. This removes reduction-order variation from
-atomic appends while preserving LightOp's boundary tie selection. Rebuild
-the C4 library with build_kernels.sh for the gfx938 ordering kernel. If the
-symbol is unavailable the Plugin uses torch.sort on the device. Different
+atomic appends while preserving LightOp's boundary tie selection. Different
 batches or kernels can still produce different floating-point results.
 
 For the six-case subset use the following host-side variables in place of

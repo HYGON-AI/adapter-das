@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 base=$(cd "$(dirname "$0")" && pwd)
-: "${GLM54_C4_LIB:?Set GLM54_C4_LIB to the built glm54_c4.so}"
-test -s "$GLM54_C4_LIB"
+python3 -c 'from hcu_vllm_das.parallel.glm54_c4_lib import library_path; print(library_path())'
 export GLM54_STATIC_MAP="${GLM54_STATIC_MAP:-$base/pcp_c4_08.json}"
 cmp "$GLM54_STATIC_MAP" "$base/pcp_c4_08.json"
 unset GLM54_MLS_LIB GLM54_MLS_COMPACT

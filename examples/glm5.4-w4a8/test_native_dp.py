@@ -1,0 +1,194 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU contracts for native DP8, run in the vLLM 0.33 environment."""
+import unittest
+from dataclasses import make_dataclass, replace
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+
+from hcu_adapter.features.glm54 import dp_sparse, native_dp
+from hcu_adapter.features.glm54.ipc_loader import GlmIpcLoader, producer_key
+from hcu_adapter.features.glm54.native_dp import LocalBucket, PromptLayout, prompt_batches, prompt_waves
+
+
+class NativeDPTest(unittest.TestCase):
+    def test_ipc_only(self):
+        for opts in (None, {}, {"fallback": False}):
+            loader = GlmIpcLoader(SimpleNamespace(model_loader_extra_config=opts))
+            self.assertFalse(loader.fallback)
+        with self.assertRaises(ValueError):
+            GlmIpcLoader(SimpleNamespace(model_loader_extra_config={"fallback": True}))
+
+    def test_producer_identity(self):
+        attrs = dict(tp_size=1, tp_rank=0, dp_size=8, dp_rank=0, pp_size=1, pp_rank=0,
+                     is_draft=False, model_arch="GlmLoopForConditionalGeneration",
+                     enable_expert_parallel=True, revision="keep", device_uuid="gpu")
+        key = make_dataclass("Key", attrs.keys(), frozen=True)(**attrs)
+        for rank in range(8):
+            self.assertEqual(producer_key(replace(key, dp_rank=rank), rank),
+                             replace(key, tp_rank=rank, tp_size=8, dp_size=1))
+        for field, value in dict(dp_size=1, dp_rank=1, tp_size=8, tp_rank=1, pp_size=2,
+                                 enable_expert_parallel=False, is_draft=True, model_arch="other").items():
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                producer_key(replace(key, **{field: value}), 0)
+
+    def test_private_padding_and_block_table(self):
+        bucket = object.__new__(LocalBucket)
+        bucket.runner = SimpleNamespace(block=4, limit=4096, sparse_dp=True)
+        bucket.width, bucket.capacity = 2, 16
+        bucket.rows = torch.empty(2, 2048, dtype=torch.long)
+        bucket.hidden = torch.empty(2, 1)
+        bucket.position = torch.empty(2, dtype=torch.long)
+        bucket.local_live = torch.empty(1, dtype=torch.int32)
+        bucket.padding = torch.arange(16, 32)
+        table = torch.tensor([[3, 1], [-1, -1]], dtype=torch.int32)
+        with patch.object(bucket, "_step", return_value=None):
+            bucket.forward(torch.ones(2, 1), torch.tensor([5, -1]), table, torch.tensor([5, -1]))
+        self.assertEqual(bucket.local_live.item(), 1)
+        self.assertEqual(bucket.write.tolist(), [5, 17])
+        self.assertEqual(bucket.rows[0, :6].tolist(), [12, 13, 14, 15, 4, 5])
+        self.assertTrue((bucket.rows[1] == 17).all())
+        self.assertTrue((bucket.window[1] == 17).all())
+        self.assertTrue((bucket.table[1] == 0).all())
+
+    def test_sparse_position_beyond_dense_bank(self):
+        bucket = object.__new__(LocalBucket)
+        bucket.runner = SimpleNamespace(block=16, limit=4096, sparse_dp=True)
+        bucket.width, bucket.capacity = 1, 4096
+        bucket.rows = torch.empty(1, 2048, dtype=torch.long)
+        bucket.hidden = torch.empty(1, 1)
+        bucket.position = torch.empty(1, dtype=torch.long)
+        bucket.local_live = torch.empty(1, dtype=torch.int32)
+        bucket.padding = torch.arange(4096, 4104)
+        table = torch.arange(256, dtype=torch.int32)[None]
+        with patch.object(bucket, "_step", return_value=None):
+            bucket.forward(torch.ones(1, 1), torch.tensor([2065]), table, torch.tensor([2065]))
+        self.assertEqual(bucket.rows[0, -1].item(), 2047)
+        self.assertEqual(bucket.window[0, -1].item(), 2065)
+        self.assertEqual(bucket.write.item(), 2065)
+
+    def test_mixed_cache_tail_and_idle_ranks(self):
+        groups = [[129, 16, 17], [1, 2], [], [], [2065], [], [32], []]
+        prefix, tail, decode = prompt_waves([[(n, 0) for n in group] for group in groups], 16)
+        self.assertEqual(prefix[0], [(0, 0, 128, 0), (2, 145, 161, 0)])
+        self.assertEqual(tail[0], [(1, 129, 145, 0)])
+        self.assertEqual(decode[0], [(0, 128, 129, 0), (2, 161, 162, 0)])
+        self.assertEqual(decode[4], [(0, 2064, 2065, 0)])
+        for rank, lengths in enumerate(groups):
+            indices = [i for wave in (prefix, tail, decode) for _, a, b, _ in wave[rank] for i in range(a, b)]
+            self.assertEqual(sorted(indices), list(range(sum(lengths))))
+
+    def test_absolute_tail_after_chunked_prefill(self):
+        # The same final block must be routed identically if another
+        # Decode takes one of the 512 available rows in the previous step.
+        for total in (513, 514, 2049, 2065, 4101):
+            boundary = (total - 1) // 16 * 16
+            for start in (boundary, boundary - 1, boundary - 15):
+                with self.subTest(total=total, start=start):
+                    group = [(1, 3), (total - start, start % 16)]
+                    groups = [[], [], group, [], [(15, 15)], [], [], []]
+                    plan = list(prompt_batches(groups, 16))
+                    segments = [(decode, a + start - 1, b + start - 1)
+                                for decode, rows in plan for i, a, b, _ in rows[2] if i == 1]
+                    self.assertEqual(segments[-1], (total - boundary == 1, boundary, total))
+                    if start < boundary:
+                        self.assertEqual(segments[0], (False, start, boundary))
+
+    def test_mixed_offsets_cover_each_row_once(self):
+        # Include a partially written final block and two idle ranks.
+        for offset in range(16):
+            groups = [[], [(2, offset), (17, 15)], [(1, 0)], [], [(513, 0)],
+                      [(511, offset)], [(1, 15), (34, 7)], [(16, offset)]]
+            plan = list(prompt_batches(groups, 16))
+            for rank, group in enumerate(groups):
+                start = 0
+                for i, (n, first) in enumerate(group):
+                    rows = [(decode, a, b) for decode, wave in plan
+                            for owner, a, b, _ in wave[rank] if owner == i]
+                    covered = [j for _, a, b in rows for j in range(a, b)]
+                    self.assertEqual(covered, list(range(start, start + n)))
+                    last = (first + n - 1) // 16
+                    tail = [j for j in range(n) if (first + j) // 16 == last]
+                    self.assertEqual(rows[-1], (len(tail) == 1, start + tail[0], start + n))
+                    start += n
+
+    def test_bounded_last_block_batches(self):
+        groups = [[(16, 0)] * 16, [(1, 0)], [], [], [], [], [], [(3, 0)]]
+        first, second, decode = list(prompt_batches(groups, 16))
+        self.assertFalse(first[0] or second[0])
+        self.assertTrue(decode[0])
+        self.assertEqual(len(first[1][0]), 8)
+        self.assertEqual(second[1][0][0], (8, 128, 144, 0))
+        self.assertEqual(first[1][7], [(0, 0, 3, 0)])
+        self.assertEqual(second[1][7], [])
+
+    def test_resumed_cp_lane(self):
+        groups = [[(511, 15)], [], [], [], [], [], [], []]
+        prefix, tail, _ = prompt_waves(groups, 16)
+        self.assertEqual(prefix[0], [(0, 0, 1, 15), (0, 1, 497, 0)])
+        self.assertEqual(tail[0], [(0, 497, 511, 0)])
+        plan = list(prompt_batches(groups, 16))
+        self.assertEqual([wave[0] for _, wave in plan], [[prefix[0][0]], [prefix[0][1]], tail[0]])
+        whole = PromptLayout([[(16, 0)]] + [[]] * 7, 0, "cpu")
+        last = PromptLayout([[(1, 15)]] + [[]] * 7, 0, "cpu")
+        torch.testing.assert_close(last.dest, whole.dest[-1:])
+
+    def test_ragged_prompt_reduction(self):
+        groups = [[], [9], [], [1, 2], [], [], [8, 2], []]
+        segments = [[(n, 0) for n in group] for group in groups]
+        plans = [PromptLayout(segments, rank, "cpu") for rank in range(8)]
+        plan = plans[0]
+        self.assertEqual(plan.width, 10)
+        self.assertEqual(plan.stride, 6)
+        self.assertEqual(len(plan.live), 22)
+        self.assertEqual(len(plan.dest.unique()), 22)
+        self.assertEqual(plan.dest[:9].tolist(), [0, 1, 6, 7, 12, 13, 18, 19, 24])
+        self.assertEqual(plan.live[9:12].tolist(), [30, 31, 32])
+        torch.testing.assert_close(torch.cat([p.owned for p in plans]), plan.dest)
+        self.assertEqual(plans[4].owned.numel(), 0)
+
+    def test_split_tile_keeps_causal_bank_shapes(self):
+        # Match the final two-query SDPA tile of a full 512-row step. The
+        # first call has no slot for row 511, so its future key must be masked.
+        runner = object.__new__(native_dp.NativeDP)
+        runner.graph_mla, runner.block = None, 16
+        page = torch.zeros(512, 576)
+        runner.kv_page = lambda slot: page
+        runner.project = lambda x, pair: x
+        layer = dict(knorm=torch.ones(512), qb=None, out=None)
+        calls = []
+
+        def attend(q, bank, pos, selected, window):
+            calls.append((len(q), len(bank), len(window), pos.tolist()))
+            if len(bank) > pos.max().item() + 1:
+                torch.testing.assert_close(bank[-1], bank[-2])
+                torch.testing.assert_close(window[-1], window[-2])
+            return q.flatten(1)
+
+        def run(start, end):
+            pos = torch.arange(start, end)
+            runner.parts = [(slice(0, len(pos)), torch.arange(end), 496 - 127)]
+            runner.write = pos
+            y = runner.attention(torch.zeros(len(pos), 64 * 256), torch.ones(len(pos), 576),
+                                 (), pos, layer, 54, None)
+            self.assertEqual(len(y), len(pos))
+            return calls[-1]
+
+        with patch.object(native_dp, "expand", lambda x, layer: x), \
+             patch.object(native_dp, "rotary", lambda x: x), \
+             patch.object(native_dp.ops, "attend", attend):
+            self.assertEqual(run(496, 511), (2, 512, 129, [510, 510]))
+            self.assertEqual(torch.count_nonzero(page[511]).item(), 0)
+            self.assertEqual(run(511, 512), (2, 512, 129, [511, 511]))
+            self.assertEqual(run(496, 512), (2, 512, 129, [510, 511]))
+
+    def test_swa_after_selected_history(self):
+        main = SimpleNamespace(data=torch.arange(4096).view(-1, 1).expand(-1, 576))
+        tail = SimpleNamespace(data=main.data + 5000)
+        ids = torch.arange(2048)[None].repeat(2, 1)
+        last = torch.stack([torch.arange(128), torch.arange(3968, 4096)])
+        out = dp_sparse.read(main, tail, ids, last, torch.tensor([1, 4095]))
+        self.assertEqual(out[0, :4, 0].tolist(), [0, 1, 5000, 5001])
+        self.assertEqual(out[1, 2047:2050, 0].tolist(), [2047, 8968, 8969])
+        self.assertEqual(out[1, -1, 0].item(), 9095)

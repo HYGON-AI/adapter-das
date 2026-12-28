@@ -6,11 +6,24 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from hcu_adapter import registry
+from hcu_adapter import hip_metadata, registry
+
+
+def _mock_devices(monkeypatch, hip, architectures):
+    torch = SimpleNamespace(
+        version=SimpleNamespace(hip=hip),
+        cuda=SimpleNamespace(device_count=lambda: len(architectures)),
+    )
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setattr(
+        hip_metadata, "device_properties",
+        lambda index: SimpleNamespace(gcnArchName=architectures[index]),
+    )
 
 
 @pytest.mark.parametrize("legacy_layout", [False, True])
-def test_numerics_binding_updates_cached_sglang_imports(monkeypatch, legacy_layout):
+@pytest.mark.parametrize("arch", ["gfx936", "gfx92a"])
+def test_numerics_binding_updates_cached_sglang_imports(monkeypatch, legacy_layout, arch):
     pytest.importorskip("triton")
     from hcu_adapter.bridges import sglang_diffusion_numerics as bridge
     from hcu_adapter.kernels import diffusion_numerics_triton as kernels
@@ -34,7 +47,7 @@ def test_numerics_binding_updates_cached_sglang_imports(monkeypatch, legacy_layo
             raise ModuleNotFoundError(path, name=path)
         return upstream
 
-    monkeypatch.setattr(bridge, "_has_supported_devices", lambda: True)
+    _mock_devices(monkeypatch, "test-hip", (arch,))
     monkeypatch.setattr(bridge, "import_module", resolve)
     for module in (upstream, consumer, rsqrt_consumer):
         monkeypatch.setitem(sys.modules, module.__name__, module)
@@ -54,28 +67,25 @@ def test_numerics_binding_updates_cached_sglang_imports(monkeypatch, legacy_layo
     "hip, architectures, expected",
     [
         ("test-hip", ("gfx936:sramecc+:xnack-", "gfx936"), True),
+        ("test-hip", ("gfx92a",), True),
+        ("test-hip", ("gfx92a:sramecc+:xnack-", "gfx92a"), True),
+        ("test-hip", ("gfx92a0",), False),
+        ("test-hip", ("gfx92a", "gfx936"), False),
+        ("test-hip", ("gfx92a", "gfx938"), False),
         ("test-hip", ("gfx938",), False),
         ("test-hip", ("gfx936", "gfx938"), False),
         ("test-hip", ("",), False),
         ("test-hip", (), False),
         (None, ("gfx936",), False),
+        (None, ("gfx92a",), False),
     ],
 )
-def test_numerics_install_requires_all_visible_devices_to_be_gfx936(
+def test_numerics_install_requires_one_supported_arch_across_visible_devices(
     monkeypatch, caplog, hip, architectures, expected
 ):
-    pytest.importorskip("triton")
-    import torch
-
     from hcu_adapter.bridges import sglang_diffusion_numerics as bridge
-    from hcu_adapter import hip_metadata
 
-    monkeypatch.setattr(torch.version, "hip", hip)
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: len(architectures))
-    monkeypatch.setattr(
-        hip_metadata, "device_properties",
-        lambda index: SimpleNamespace(gcnArchName=architectures[index]),
-    )
+    _mock_devices(monkeypatch, hip, architectures)
     calls = []
     monkeypatch.setattr(bridge, "_upstream_numerics", lambda: calls.append("resolve"))
     assert bridge.install() is False
@@ -83,6 +93,6 @@ def test_numerics_install_requires_all_visible_devices_to_be_gfx936(
     if hip and architectures and not expected:
         detected = ", ".join(arch or "unknown" for arch in architectures)
         assert f"detected: {detected}." in caplog.text
-        assert "requires gfx936" in caplog.text
+        assert "gfx936" in caplog.text and "gfx92a" in caplog.text
     else:
         assert not caplog.records

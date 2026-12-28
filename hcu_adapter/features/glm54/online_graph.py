@@ -33,6 +33,10 @@ def bucket_width(size):
     return next(w for w in (1, 2, 4, 8, 12, 16) if size <= 8 * w)
 
 
+class ReplayCounterError(RuntimeError):
+    """All ranks completed the counter vote and must retire this worker."""
+
+
 class OnlineDecodeGraph:
     """Single replay for all live Decode tokens, including mixed CP/DP steps."""
 
@@ -44,13 +48,14 @@ class OnlineDecodeGraph:
         self.runner = runner
         self.graphs = {}
         self.failed = False
+        self._can_close = True
         # vLLM 0.33 clears this weak registry before destroying process groups.
         # Keep collective teardown out of Python destructors.
         from vllm.compilation.cuda_graph import CUDAGraphWrapper
         CUDAGraphWrapper._all_instances.add(self)
 
     def clear_graphs(self):
-        if self.failed:
+        if not self._can_close:
             # An uncoordinated worker failure may have invalidated the device
             # or communicator. Leave those resources to process teardown.
             return
@@ -75,8 +80,14 @@ class OnlineDecodeGraph:
             # All workers completed the DP vote and can close in EP order.
             self.graphs.pop(width).close()
             raise
+        except ReplayCounterError:
+            # Refuse further replay. All ranks can still drain every cached
+            # width together in the normal vLLM shutdown callback.
+            self.failed = True
+            raise
         except Exception:
             self.failed = True
+            self._can_close = False
             raise
 
 
@@ -252,10 +263,19 @@ class DecodeBucket:
         self.calls += 1
         if size not in self.seen or self.calls % 64 == 0:
             self.seen.add(size)
-            actual = self.counter.item()
-            if actual != self.calls:
-                raise RuntimeError("online graph replay counter mismatch")
-            print(f"rank={r.rank} GLM54 online CUDAGraph replay={actual} live={size} "
+            # The scheduler supplies the same live size and call order on all
+            # workers. Vote only at these checkpoints, before any rank raises.
+            group = self.transport.group if self.transport is not None else r.dp
+            ranks = dist.get_world_size(group)
+            status = torch.where(self.counter == self.calls, ranks, dist.get_rank(group))
+            dist.all_reduce(status, op=dist.ReduceOp.MIN, group=group)
+            failed = status.item()
+            if failed != ranks:
+                raise ReplayCounterError(
+                    f"online graph replay counter mismatch on rank {failed} "
+                    f"width={self.width} expected={self.calls}"
+                )
+            print(f"rank={r.rank} GLM54 online CUDAGraph replay={self.calls} live={size} "
                   f"width={self.width} FlashMLA=106 swa=28", flush=True)
         return self.output[:size]
 

@@ -17,6 +17,7 @@ from hcu_adapter.features.glm54.engine import decode_profile, token_pages
 from hcu_adapter.features.glm54.online_graph import (
     DecodeBucket,
     OnlineDecodeGraph,
+    ReplayCounterError,
     bucket_width,
 )
 from hcu_adapter.features.glm54.phase import GraphVerificationError, PhaseRunner
@@ -60,7 +61,75 @@ def warmup_faults(rank, store):
         dist.destroy_process_group()
 
 
+def replay_faults(rank, store):
+    timeout = timedelta(seconds=15)
+    dist.init_process_group("gloo", init_method=store, world_size=2, rank=rank, timeout=timeout)
+    try:
+        ep = dist.new_group([0, 1], timeout=timeout)
+        for bad, step in ((None, 0), (0, 1), (1, 64)):
+            runner = PhaseRunner.__new__(PhaseRunner)
+            runner.rank, runner.dp = rank, dist.group.WORLD
+            runner.flashmla = True
+            runner.expert = SimpleNamespace(ll=None, e=33)
+            graph = OnlineDecodeGraph(runner)
+            releases = []
+            for width in (4, 2):
+                bucket = graph.graphs[width] = DecodeBucket.__new__(DecodeBucket)
+                bucket.runner = runner
+                bucket.width, bucket.calls, bucket.seen = width, 0, set()
+                bucket.stage, bucket.graph = Mock(), Mock()
+                bucket.transport = None
+                if width == 4:
+                    ipc = bucket.transport = Mock(group=ep)
+                    ipc.close.side_effect = lambda: dist.barrier(group=ep)
+                bucket.output = torch.ones(8 * width, 1)
+                bucket.counter = torch.zeros(1, dtype=torch.long)
+                bucket.graph.replay.side_effect = lambda b=bucket: b.counter.add_(1)
+                releases.append(bucket.graph.reset)
+
+            def run(size, graph=graph):
+                x = torch.ones(size, 1)
+                graph(x, None, None, x, range(size))
+
+            with (patch("torch.cuda.synchronize"),
+                  patch.object(dist, "all_reduce", wraps=dist.all_reduce) as vote):
+                try:
+                    for i in range(1, 65):
+                        if i == 32:
+                            run(16)
+                        if rank == bad and i == step:
+                            graph.graphs[4].counter.sub_(1)
+                        run(17)
+                except ReplayCounterError as exc:
+                    assert bad is not None and i == step and f"rank {bad}" in str(exc)
+                else:
+                    assert bad is None
+                assert graph.failed == (bad is not None)
+                # Two first-seen sizes plus the 64th width-4 call.
+                assert vote.call_count == (1 if step == 1 else 3)
+                if graph.failed:
+                    try:
+                        run(17)
+                    except RuntimeError as exc:
+                        assert "restart" in str(exc)
+                    else:
+                        raise AssertionError("replayed a failed graph")
+                graph.clear_graphs()
+                graph.clear_graphs()
+                ipc.close.assert_called_once()
+                for reset in releases:
+                    reset.assert_called_once()
+                assert not graph.graphs
+            dist.barrier(group=ep)
+    finally:
+        dist.destroy_process_group()
+
+
 class TestOnlineGraph(unittest.TestCase):
+    def test_replay_counter_vote(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, GLOO_SOCKET_IFNAME="lo"):
+            mp.spawn(replay_faults, args=((Path(root) / "store").as_uri(),), nprocs=2, join=True)
+
     def test_peer_warmup_failure(self):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, GLOO_SOCKET_IFNAME="lo"):
             mp.spawn(warmup_faults, args=((Path(root) / "store").as_uri(),), nprocs=2, join=True)

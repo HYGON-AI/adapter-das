@@ -18,34 +18,49 @@ from hcu_adapter.bridges import sglang_diffusion as diffusion
 def detection(monkeypatch):
     torch = SimpleNamespace(
         version=SimpleNamespace(hip='test-hip'),
-        cuda=SimpleNamespace(device_count=lambda: 2),
+        cuda=SimpleNamespace(
+            device_count=lambda: 2,
+            is_available=lambda: True,
+            is_initialized=lambda: True,
+            get_device_properties=lambda index: SimpleNamespace(gcnArchName='gfx936'),
+        ),
     )
     monkeypatch.setitem(sys.modules, 'torch', torch)
     monkeypatch.setattr(diffusion.hcu_env, 'resolve', lambda name: ('cuda', 'default'))
-    monkeypatch.setattr(diffusion.hcu_env, 'arch_name', lambda: 'gfx936')
     return torch
 
 
-def test_activation_requires_actual_supported_hip_identity(detection, monkeypatch, caplog):
+@pytest.mark.parametrize('arch', ['gfx936', 'gfx938', 'gfx92a', 'gfx92a:sramecc+:xnack-'])
+def test_activation_requires_actual_supported_hip_identity(detection, caplog, arch):
+    detection.cuda.get_device_properties = lambda index: SimpleNamespace(gcnArchName=arch)
     assert diffusion.platform_plugin() == diffusion._PLATFORM_CLASS
     assert not caplog.records
 
-    monkeypatch.setattr(diffusion.hcu_env, 'arch_name', lambda: 'gfx938')
-    assert diffusion.platform_plugin() == diffusion._PLATFORM_CLASS
-    assert not caplog.records
-
-    monkeypatch.setattr(diffusion.hcu_env, 'arch_name', lambda: 'gfx950')
-    assert diffusion.platform_plugin() is None
-    [(name, level, message)] = caplog.record_tuples
-    assert name == 'hcu.adapter' and level == logging.WARNING
-    assert 'requires gfx936' in message and 'detected: gfx950' in message
-    assert all(symbol in message for symbol in ('mul_rn_f32', 'div_rn_f32', 'rsqrt_approx_f32'))
-
-    caplog.clear()
-    monkeypatch.setattr(diffusion.hcu_env, 'arch_name', lambda: 'gfx936')
     detection.version.hip = None
     assert diffusion.platform_plugin() is None
     assert not caplog.records
+
+
+def test_gfx92a_activates_before_torch_device_initialization(detection, monkeypatch):
+    from hcu_adapter import hip_metadata
+
+    detection.cuda.is_initialized = lambda: False
+    detection.cuda.get_device_properties = Mock(side_effect=AssertionError('early torch probe'))
+    architecture = Mock(return_value='gfx92a')
+    monkeypatch.setattr(hip_metadata, 'architecture', architecture)
+    assert diffusion.platform_plugin() == diffusion._PLATFORM_CLASS
+    architecture.assert_called_once_with(0)
+    detection.cuda.get_device_properties.assert_not_called()
+
+
+@pytest.mark.parametrize('arch', ['gfx950', 'gfx92a0'])
+def test_unsupported_identity_does_not_activate(detection, caplog, arch):
+    detection.cuda.get_device_properties = lambda index: SimpleNamespace(gcnArchName=arch)
+    assert diffusion.platform_plugin() is None
+    [(name, level, message)] = caplog.record_tuples
+    assert name == 'hcu.adapter' and level == logging.WARNING
+    assert 'gfx936' in message and 'gfx92a' in message and f'detected: {arch}' in message
+    assert all(symbol in message for symbol in ('mul_rn_f32', 'div_rn_f32', 'rsqrt_approx_f32'))
 
 
 def test_hidden_devices_and_legacy_policy_do_not_activate(detection, monkeypatch):

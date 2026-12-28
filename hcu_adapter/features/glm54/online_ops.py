@@ -458,21 +458,30 @@ def expert_partial(expert, h, layer, project, local, transport, permutations):
     return partial, common
 
 
-def prompt_mlp(expert, h, layer, valid, project):
+def prompt_mlp(expert, h, layer, valid, project, layout=None):
     """Bound masked-GEMM scratch while keeping CP, routing and reduction intact."""
     from hcu_vllm_das.parallel.glm54_decode.moe import local_moe
 
     gathered = h.new_empty((8 * len(h), 6144))
     dist.all_gather_into_tensor(gathered, h.contiguous(), group=expert.group)
-    x = gathered[:valid]
+    x = gathered[:valid] if layout is None else gathered.index_select(0, layout.live)
     ids, weights = expert.route(x, layer)
     local = (ids - expert.e * expert.rank).int().contiguous()
-    partial = h.new_zeros((len(gathered), 6144), dtype=torch.float32)
+    rows_out = len(gathered) if layout is None else layout.stride * 8
+    partial = h.new_zeros((rows_out, 6144), dtype=torch.float32)
     for begin in range(0, valid, 512):
         rows = slice(begin, min(valid, begin + 512))
-        partial[rows].copy_(local_moe(x[rows], local[rows], weights[rows], layer["packed"]))
-    routed = torch.empty_like(h, dtype=torch.float32)
+        values = local_moe(x[rows], local[rows], weights[rows], layer["packed"])
+        if layout is None:
+            partial[rows].copy_(values)
+        else:
+            partial.index_copy_(0, layout.dest[rows], values)
+    routed = partial.new_empty((rows_out // 8, 6144))
     work = dist.reduce_scatter_tensor(routed, partial, group=expert.group, async_op=True)
     common = project(project(h, layer["gate_up"]), layer["down"], swiglu=True)
     work.wait()
+    if layout is not None:
+        from hcu_vllm_das.parallel.glm54_parallel import gather
+        routed = gather(routed, expert.group).index_select(0, layout.owned)
+        common = common[:len(routed)]
     return (common.float() + routed).bfloat16()

@@ -217,13 +217,10 @@ async def main(run,fixture):
     matrix = select_cases(matrix,only)
     if os.environ.get("GLM54_PREFILL_53") == "1":
         env = dict(line.split("=",1) for line in (run/"human"/"server_env.txt").read_text().splitlines())
-        argv = Path(f"/proc/{int((run/'pid').read_text())}/cmdline").read_bytes().decode().split("\0")
-        configured = {}
-        if "--additional-config" in argv:
-            configured = json.loads(argv[argv.index("--additional-config")+1]).get("glm54_prefill", {})
-        library = Path(configured.get("c4_library") or env.get("GLM54_C4_LIB") or "lib/glm54_c4.so")
-        if not library.is_absolute():
-            library = Path(f"/proc/{int((run/'pid').read_text())}/cwd").resolve() / library
+        from hcu_vllm_das.parallel.glm54_c4_lib import library_path
+        library = library_path()
+        loaded = {Path(name) for name in re.findall(
+            r"GLM54_C4 LIB source=package path=(.+)", (run/"serve.log").read_text())}
         if env.get("GLM54_STATIC_MAP"):
             placement = Path(env["GLM54_STATIC_MAP"])
         else:
@@ -234,7 +231,8 @@ async def main(run,fixture):
                 or env.get("GLM54_C4_EP_SCHEDULE", "auto") not in ("auto", "1")
                 or any(env.get("GLM54_C4_"+k, "1") != "1" for k in ("EARLY_AG", "RADIX"))
                 or env.get("GLM54_MLS_LIB") or env.get("GLM54_MLS_COMPACT")
-                or Path(library).resolve() != (run/"glm54_c4.so").resolve()
+                or loaded != {library} or library != Path((run/"human/c4.path").read_text().strip())
+                or sha(library) != (run/"human/c4.sha256").read_text().strip()
                 or sha(placement) != sha(Path(__file__).with_name("pcp_c4_08.json"))):
             raise ValueError("matrix requires the optimized 08 DeepEP consumer")
     prefix,suffix,meta=inputs(fixture)

@@ -17,9 +17,9 @@ else
 fi
 [[ "${MODEL:?set absolute model path}" = /* && -s "$MODEL/config.json" ]]
 export GLM54_STATIC_MAP="${GLM54_STATIC_MAP:-$base/../../pcp_c4_08.json}"
-export GLM54_C4_LIB="${GLM54_C4_LIB:-$base/../../lib/glm54_c4.so}"
+c4_lib=$(python3 -c 'from hcu_vllm_das.parallel.glm54_c4_lib import library_path; print(library_path())')
 decode_lib=$(python3 -c 'from hcu_adapter.features.glm54.runtime import decode_library; print(decode_library())')
-for file in "$GLM54_C4_LIB" "$decode_lib" "$GLM54_STATIC_MAP"; do
+for file in "$c4_lib" "$decode_lib" "$GLM54_STATIC_MAP"; do
     [[ "$file" = /* && -s "$file" ]]
 done
 unset GLM54_DFLASH2 GLM54_PCP GLM54_HOST_KV GLM54_TRACE_DIR
@@ -50,7 +50,7 @@ PY
 }
 check before
 sha256sum "$base/../devices.sh" "$base"/*.py "$base"/*.sh "$base"/*.json "$base/ep_ipc.hip" \
-    "$decode_lib" "$GLM54_C4_LIB" "$GLM54_STATIC_MAP" > source.sha256
+    "$decode_lib" "$c4_lib" "$GLM54_STATIC_MAP" > source.sha256
 for m in $widths; do
     aicc -DGLM54_EP_ROWS="$m" -std=c++17 -O3 -fno-fast-math -ffp-contract=off \
         -mcode-object-version=5 --offload-arch=gfx938 -fPIC -shared "$base/ep_ipc.hip" -o "ep$m.so"

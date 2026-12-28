@@ -142,7 +142,7 @@ class DecodeBucket:
 
     def _step(self):
         r = self.runner
-        length = self.position.to(torch.int32) + 1
+        length = (self.position.to(torch.int32) + 1).clamp_max(TOP_K)
         self.meta = []
         for n in (length, length + length.clamp_max(128)):
             schedules = []
@@ -153,10 +153,16 @@ class DecodeBucket:
         r.mla_calls = r.mla_windows = 0
         r.write = self.write
         r.read = self.rows
-        # The profile's max length is TOP_K, so every visible position is selected.
-        h = r.text(self.hidden, self.position, None, None, phase=r)
+        index_cache = r.index_cache if getattr(r, "sparse_dp", False) else None
+        h = r.text(self.hidden, self.position, None, index_cache, phase=r)
         if (r.mla_calls, r.mla_windows) != (106, 28):
             raise RuntimeError("incomplete online graph capture")
+        if getattr(r, "native_dp", False):
+            if r.sparse_dp:
+                torch._assert_async(self.kv.valid.all(), "dense KV exceeds E4M3 range")
+            else:
+                self.kv.commit_local(self.write)
+            return h
         self.kv.commit(r.dp, self.write)
         out = r.phase.collect(h)
         self.counter.add_(1)
@@ -179,11 +185,14 @@ class DecodeBucket:
         _ordered_sum[(out.numel() // 256,)](received, shared, out, out.numel())
         return out
 
+    def read_kv(self, main, window, slot):
+        return self.kv.read(main, window, self.rows, self.position, slot)
+
     def attention(self, q, packed, main, window, slot, cs):
         mla = self.runner.flashmla
         wk, wv = packed
         query, scales = prepare_query(q, wk, cs)
-        kv = self.kv.read(main, window, self.rows, self.position, slot)
+        kv = self.read_kv(main, window, slot)
         second = window is not None
         def attend(i):
             n, tile, splits = self.meta[int(second)][i]

@@ -23,7 +23,14 @@ class GlmLoopConfig(PreTrainedConfig):
 def register():
     from vllm import ModelRegistry
     if os.getenv("GLM54_PCP") == "1":
+        # The public PCP profile includes the packaged 08 path. Explicit
+        # reference settings in the qualification scripts take precedence.
+        os.environ.setdefault("GLM54_HOST_KV", "1")
+        os.environ.setdefault("GLM54_FP8_WIRE", "1")
+        os.environ.setdefault("GLM54_C4", "1")
         from .pcp import install
         install()
+    from .ipc_loader import install as install_dp
+    install_dp()
     AutoConfig.register("glm_loop", GlmLoopConfig, exist_ok=True)
     ModelRegistry.register_model("GlmLoopForConditionalGeneration", "hcu_adapter.features.glm54.engine:GlmLoopForConditionalGeneration")

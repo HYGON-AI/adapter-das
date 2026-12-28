@@ -72,6 +72,10 @@ class StepKV:
         )
         return out
 
+    def commit_local(self, slots):
+        torch._assert_async(self.valid.all(), "dense KV exceeds E4M3 range")
+        _scatter[(len(slots), 106)](self.pointers, slots, self.current)
+
     def commit(self, group, slots):
         torch._assert_async(self.valid.all(), "dense KV exceeds E4M3 range")
         payload = self.current.new_empty((len(slots), 106, 576))

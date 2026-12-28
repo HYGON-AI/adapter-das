@@ -90,14 +90,25 @@ MiniMax prefill 优化使用正式配置 `ops.vllm_minimax_prefill`：准入模�
 `GLM54_C4=1`。显式设置 `GLM54_STATIC_MAP` 时使用指定映射，生产者和消费者
 必须使用同一份布局。切换布局需要重建 preload。
 
-C4 HIP 库优先使用 `--additional-config` 下的 `glm54_prefill.c4_library`，
-其次兼容已有的 `GLM54_C4_LIB`，最后查找启动目录的
-`./lib/glm54_c4.so`，可通过在同一目录运行 `build_kernels.sh` 生成。库缺失时启动失败，并提示构建方法。启动阶段不调用编译器。
+C4 HIP 算子随 gfx938 Plugin 一起构建，启动时校验包内动态库的 ABI 和全部必要符号。无需单独编译或传入库路径。
+
+## GLM-5.4 原生并行服务
+
+启用 `HCU_ADAPTER_GLM54_W4A8=1`，用 `preload.sh --static` 预加载 08 权重。
+`glm54_pcp_ipc` 和 `glm54_dp_ipc` 都要求同机零拷贝，默认使用 vLLM 私有
+IPC 目录并禁用磁盘回退。自定义目录时，预加载与消费者需指向同一目录。
+
+- CP8EP8 设置 `GLM54_PCP=1`，默认启用 C4、Host KV 和 FP8 传输。
+- DP8EP8 使用 `--data-parallel-size 8 --enable-expert-parallel --load-format glm54_dp_ipc`。
+  每卡有独立的调度器、块表与前缀缓存。使用 vLLM V1 的 `FULL_DECODE_ONLY`
+  捕获整步图，每卡捕获档位为 1、2、4、8、12、16，至少预热一次。
+  建议同前缀请求路由至同一 DP rank。长上下文总长度包含输入和输出。
+  仅支持 BF16、单位 KV 缩放和 08 专家映射。
 
 ## GLM-5.4 FP8 Decode
 
 通过 vLLM 的 additional-config 设置 glm54_decode.profile 为 fp8_flashmla，
-启用已验证的 TP8+EP8、在线 DP8 FP8 KV 与 FlashMLA 配置。该配方使用
+启用单调度器 TP8+EP8 的内部阶段并行、FP8 KV 与 FlashMLA。该配方使用
 adapter 包内的 08 静态布局。Decode 内核随 gfx938 版 Plugin 构建并从包内加载，
 无需指定库路径。该配方及 ipc_cache 消费者默认禁止从磁盘重读权重。
 常规 preload 仍可读取权重。该配方使用缩放系数 1，

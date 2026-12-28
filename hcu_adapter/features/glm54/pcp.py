@@ -80,12 +80,12 @@ def install():
     if _installed:
         return
     from vllm.model_executor.model_loader import register_model_loader
-    from vllm.model_executor.model_loader.weight_cache.ipc_loader import IpcModelLoader
+    from .ipc_loader import GlmIpcLoader
     from vllm.distributed.parallel_state import get_pcp_group
     from hcu_adapter.bridges.vllm_model_runner import register_model_runner_factory
 
     @register_model_loader("glm54_pcp_ipc")
-    class GlmPcpLoader(IpcModelLoader):
+    class GlmPcpLoader(GlmIpcLoader):
         def _state_for_key(self, cache_key, *, is_reload=False):
             group = get_pcp_group()
             if (group.world_size != 8 or cache_key.tp_size != 1 or cache_key.dp_size != 1

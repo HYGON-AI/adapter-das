@@ -15,10 +15,19 @@ import sys
 import torch
 
 order = sys.argv[1]
-if torch.cuda.is_initialized() or "vllm._rocm_C" in sys.modules:
+if torch.cuda.is_initialized():
     raise RuntimeError("Expected a fresh worker before loading ROCm kernels")
 if order == "device-first":
     torch.cuda.init()
+
+# Check the dispatcher too: a shared library may register LLMM1 without
+# creating a Python module, including the stable library on v0.36.
+if (
+    "vllm._rocm_C" in sys.modules
+    or "vllm._C_stable_libtorch" in sys.modules
+    or hasattr(torch.ops._rocm_C, "LLMM1")
+):
+    raise RuntimeError("ROCm extension or LLMM1 already loaded before explicit import")
 
 import vllm._rocm_C
 
@@ -33,9 +42,15 @@ torch.cuda.init()
 
 # Small signed integers keep even partial sums exact in BF16 (<= 256).
 gen = torch.Generator().manual_seed(123)
-weight = torch.randint(-1, 2, (128, 512), generator=gen)
-x = torch.randint(-1, 2, (1, 512), generator=gen)
-x[:, 1::2] = 0
+# Exercise every input column. Each pair of rows uses complementary masks,
+# selecting exactly one weight from each adjacent pair per row.
+x = torch.randint(0, 2, (1, 512), generator=gen) * 2 - 1
+weight = torch.randint(0, 2, (128, 512), generator=gen) * 2 - 1
+mask = torch.randint(0, 2, (64, 256), generator=gen)
+weight[0::2, 0::2] *= mask
+weight[0::2, 1::2] *= 1 - mask
+weight[1::2, 0::2] *= 1 - mask
+weight[1::2, 1::2] *= mask
 reference = x.float() @ weight.float().T
 for dtype in (torch.float16, torch.bfloat16):
     out = torch.ops._rocm_C.LLMM1(

@@ -458,7 +458,7 @@ def expert_partial(expert, h, layer, project, local, transport, permutations):
     return partial, common
 
 
-def prompt_mlp(expert, h, layer, valid, project, layout=None):
+def prompt_mlp(expert, h, layer, valid, project, layout=None, *, skip_zero=False):
     """Bound masked-GEMM scratch while keeping CP, routing and reduction intact."""
     from hcu_vllm_das.parallel.glm54_decode.moe import local_moe
 
@@ -467,6 +467,10 @@ def prompt_mlp(expert, h, layer, valid, project, layout=None):
     x = gathered[:valid] if layout is None else gathered.index_select(0, layout.live)
     ids, weights = expert.route(x, layer)
     local = (ids - expert.e * expert.rank).int().contiguous()
+    if skip_zero:
+        # The IFB graph zeros padding before the bias-free MLP. Exclude these
+        # rows from pack8's atomic counts without changing collective shapes.
+        local.masked_fill_(x.abs().amax(dim=-1, keepdim=True) == 0, -1)
     rows_out = len(gathered) if layout is None else layout.stride * 8
     partial = h.new_zeros((rows_out, 6144), dtype=torch.float32)
     for begin in range(0, valid, 512):

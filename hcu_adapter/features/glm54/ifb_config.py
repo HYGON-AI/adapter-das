@@ -51,6 +51,9 @@ def draft_config(config):
 def configure(cfg, mode):
     if mode != "dp" or cfg.lora_config is not None:
         raise ValueError("GLM54 IFB requires DP8 EP8 without LoRA")
+    # UBatchWrapper constructs new forward contexts with no sliced segments.
+    if cfg.parallel_config.use_ubatching:
+        raise ValueError("GLM54 IFB does not support DBO or --ubatch-size > 1")
     # Index keys are addressed by physical slot outside the registered KV
     # tensors. A connector cannot restore them when moving the corresponding KV.
     if cfg.kv_transfer_config is not None or cfg.cache_config.kv_offloading_size is not None:

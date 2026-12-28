@@ -58,7 +58,7 @@ def attention(x: torch.Tensor, positions: torch.Tensor, selected: torch.Tensor,
     layer = ctx.no_compile_layers[name]
     state = layer.ifb
     if ctx.attn_metadata is None:
-        output.copy_(x)
+        output.zero_()
         if indices is not None:
             indices.fill_(-1)
         return
@@ -111,6 +111,8 @@ def attention(x: torch.Tensor, positions: torch.Tensor, selected: torch.Tensor,
         out = mixed_attention(ctx, q, pos, cs, state, selected, main,
                               source_table, tail, table)
         torch.add(x, project(out, w["out"]), out=output)
+        if len(x) >= 64:
+            output.masked_fill_(~live[:, None], 0)
         return
     wk, wv = w["absorbed_kb"]
     count = min(TOP_K, max(64, ((upper + 63) // 64) * 64))
@@ -134,7 +136,7 @@ def experts(x: torch.Tensor, name: str) -> torch.Tensor:
     dp = ctx.dp_metadata
     width = len(h) if dp is None else int(dp.num_tokens_across_dp_cpu.max())
     padded = F.pad(h, (0, 0, 0, width - len(h)))
-    y = prompt_mlp(state.expert, padded, w, 8 * width, project)
+    y = prompt_mlp(state.expert, padded, w, 8 * width, project, skip_zero=width >= 64)
     return x + y[:len(x)]
 
 

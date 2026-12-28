@@ -798,7 +798,7 @@ BACKEND_CATALOG = {
     },
     "diffusion_fp32_numerics": {
         "var": None,
-        "summary": "SGLang diffusion FP32 算术原语，仅在可见设备均为 gfx936 时启用",
+        "summary": "SGLang diffusion FP32 算术原语，可见 HIP 设备须全为 gfx936 或全为 gfx92a",
         "backends": {
             "triton": {
                 "status": "candidate",

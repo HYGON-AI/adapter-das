@@ -15,11 +15,11 @@ from hcu_adapter.kernels.diffusion_numerics_triton import (
 
 
 @pytest.fixture(autouse=True)
-def require_gfx936():
+def require_supported_device():
     if not torch.version.hip or not torch.cuda.is_available():
         pytest.skip("Requires a HIP device")
-    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx936":
-        pytest.skip("The diffusion numerics bridge targets gfx936")
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] not in ("gfx936", "gfx92a"):
+        pytest.skip("The diffusion numerics bridge targets gfx936 and gfx92a")
 
 
 @triton.jit

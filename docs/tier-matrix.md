@@ -637,7 +637,7 @@ SGLang Diffusion FA / FA2 后端
 
 ## diffusion_fp32_numerics
 
-SGLang diffusion FP32 算术原语，仅在可见设备均为 gfx936 时启用
+SGLang diffusion FP32 算术原语，可见 HIP 设备须全为 gfx936 或全为 gfx92a
 
 | 档位 | 状态 / 备注 |
 |---|---|

@@ -288,6 +288,12 @@ a full shifted seam has these two paths.
   Adapter keeps the BF16 collapse and applies the requested decoder norm
   once, with the existing scoped INT8 handoff.
 
+The Plugin queries `vllm_mhc.fuse_mhc_available()` after registration.
+The registered AITER provider must have automatic split-K, an active
+projection and an enabled TileLang pre operation. Otherwise the decoder
+keeps its separate RMSNorm and INT8 pair. Eligibility at startup does
+not imply that a particular input will use LightOP.
+
 A model entry, an Engram injection between post and pre, or a missing
 previous mix cannot use the full shifted interface. Unsupported inputs
 keep the existing split or delayed path. A call without a norm weight
@@ -297,7 +303,9 @@ separate attention RMS/INT8 pair active. Vendor execution errors and
 out-of-memory errors propagate.
 
 LightOP packs have a separate cache key from Triton packs. Both follow
-the same version, stream and weight-update rules. Projection and post
+the same version, stream and weight-update rules. If an installed packer
+fails during weight invalidation or refresh, the worker propagates the
+error and blocks graph replay until restart. Projection and post
 rounding differ across implementations, so qualify with numeric tolerances.
 
 Upgrade the Adapter and Plugin together and recapture graphs. Remove

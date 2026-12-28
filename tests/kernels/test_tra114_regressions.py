@@ -179,6 +179,46 @@ def test_packed_weight_capture_does_not_publish_pending_refresh(monkeypatch, mut
         assert torch.equal(packed, ref)
 
 
+@pytest.mark.parametrize("failure", [None, "invalidate", "refresh"])
+def test_packed_weight_update_guards_replay_without_eager_lookup(monkeypatch, failure):
+    """Keep a reference to the graph's buffer. An eager lookup would repair it."""
+    monkeypatch.setattr(vllm_mhc, "_publication", None)
+    monkeypatch.setattr(vllm_mhc, "_failure", None)
+    monkeypatch.setattr(boundary_mod, "_PACKED_FN_CACHE", {})
+    monkeypatch.setattr(boundary_mod, "_fn_matches_cache", lambda *_: True)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_: SimpleNamespace(cuda_stream=1))
+    monkeypatch.setattr(torch.cuda, "Event", lambda: SimpleNamespace(record=lambda _: None))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    fn = torch.ones(1)
+    phase = "warmup"
+
+    def prepare(weight):
+        if phase == failure:
+            raise ImportError("LightOP prepare failed")
+        return weight.bfloat16()
+
+    packed = boundary_mod._cached_weight(fn, prepare)
+
+    def update():
+        nonlocal phase
+        phase = "invalidate"
+        vllm_mhc.prepare_weight_mutation(None)
+        fn.data.fill_(2)
+        phase = "refresh"
+        vllm_mhc.finish_weight_mutation()
+
+    if failure is None:
+        update()
+        vllm_mhc.check_graph_providers()
+        assert packed.item() == 2
+    else:
+        with pytest.raises(ImportError, match="LightOP prepare failed"):
+            update()
+        assert packed.item() == 1
+        with pytest.raises(vllm_mhc.MhcCompatibilityError, match="packed weight update failed"):
+            vllm_mhc.check_graph_providers()
+
+
 def test_f002_worker_reload_and_finish_weight_update_refresh(monkeypatch):
     from hcu_adapter.bridges import vllm_worker
 
@@ -508,12 +548,7 @@ def test_inference_tensor_key_skips_version_lookup():
 @pytest.fixture
 def cpu_boundary(monkeypatch):
     """Run the boundary on CPU, replacing only the device launches and packing."""
-    def reject_probe(name):
-        raise AssertionError(f"unexpected vendor probe: {name}")
-
-    vendor = ModuleType("lightop.attention.mhc")
-    vendor.__getattr__ = reject_probe
-    monkeypatch.setitem(sys.modules, vendor.__name__, vendor)
+    monkeypatch.setattr(boundary_mod, "load_fuse_mhc", lambda: pytest.fail("unexpected vendor probe"))
 
     calls = []
 
@@ -825,9 +860,11 @@ def test_lightop_fuse_graph_uses_refreshed_weight_and_returns_quantization(monke
             actual = run()
         for step in range(2):
             if step:
+                vllm_mhc.prepare_weight_mutation(None)
                 fn.mul_(-.25)
                 x.neg_()
-                boundary_mod.refresh_packed_weights()
+                vllm_mhc.finish_weight_mutation()
+            vllm_mhc.check_graph_providers()
             graph.replay()
             assert boundary_mod._cached_weight(fn, prepare).data_ptr() == ptr
             z, y, p, q, c, codes, scales = fuse(

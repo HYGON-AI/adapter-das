@@ -15,9 +15,10 @@ import torch
 import triton
 import triton.language as tl
 
+from hcu_adapter.features.dsv41.mhc_policy import MEGA_MIN_ROWS
+
 _LOG = logging.getLogger("hcu.adapter")
 _PACKED_FN_CACHE = {}
-MEGA_MIN_ROWS = 64
 
 
 @cache

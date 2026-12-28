@@ -18,6 +18,7 @@ import pytest
 
 from hcu_adapter.bridges import vllm as host
 from hcu_adapter.bridges import vllm_mhc as module
+from hcu_adapter.features.dsv41.mhc_policy import MEGA_MIN_ROWS
 from hcu_adapter.infra import registry
 
 
@@ -284,7 +285,7 @@ def _mega_seams(s, monkeypatch):
     s.modules['hcu_adapter.kernels.mhc_aiter'] = SimpleNamespace(
         MhcAiterRuntime=lambda *args: aiter_runtime)
     monkeypatch.setitem(sys.modules, 'hcu_adapter.kernels.mhc_boundary_triton',
-                        SimpleNamespace(MEGA_MIN_ROWS=64, supported=lambda *args: False))
+                        SimpleNamespace(supported=lambda *args: False))
     fake = object()
     s.modules['hcu_adapter.kernels.mhc_fused_triton'] = SimpleNamespace(
         pre_mix_collapse=fake, pre_mix_collapse_meta=object())
@@ -343,6 +344,35 @@ def test_tilelang_pre_respects_device_before_publication(seams, monkeypatch, arc
         assert provider.tilelang_pre is not None
     else:
         assert active is provider
+
+
+@pytest.mark.parametrize("missing", [
+    None, "project", "tilelang_enabled", "tilelang_pre", "auto_split", "lightop",
+])
+def test_fuse_mhc_checks_published_provider_before_probing(seams, monkeypatch, missing):
+    _mega_seams(seams, monkeypatch)
+    monkeypatch.setenv("HCU_VLLM_MHC_MEGA", "0")
+    monkeypatch.setenv("HCU_VLLM_MHC_PRE_SPLIT_K", "1" if missing == "auto_split" else "auto")
+    provider = _OfflineProvider(
+        project=None if missing == "project" else object(), post=object(),
+        tilelang_enabled=missing != "tilelang_enabled",
+        tilelang_pre=None if missing == "tilelang_pre" else object(),
+    )
+    monkeypatch.setattr(seams.m, "_load_aiter_provider", lambda: provider)
+    probe = Mock(return_value=None if missing == "lightop" else (object(), object()))
+    boundary = sys.modules["hcu_adapter.kernels.mhc_boundary_triton"]
+    monkeypatch.setattr(boundary, "load_fuse_mhc", probe, raising=False)
+    assert not seams.m.fuse_mhc_available()
+    assert seams.m.install()
+    assert seams.m.fuse_mhc_available() is (missing is None)
+    assert probe.call_count == int(missing in (None, "lightop"))
+
+
+def test_weight_update_without_optional_boundary(seams, monkeypatch):
+    monkeypatch.setattr(seams.m, "import_module", Mock(side_effect=ImportError("no Triton")))
+    seams.m.prepare_weight_mutation(None)
+    seams.m.finish_weight_mutation()
+    seams.m.check_graph_providers()
 
 
 def _head_seams(s, monkeypatch, arch='gfx936', mode='aiter', tilelang=True):
@@ -499,7 +529,7 @@ def test_mega_route_fallback_and_health_at_both_entries(seams, monkeypatch, entr
     assert factor_inputs[0]['mega_requested'] is True
     assert factor_inputs[0]['mega_requires_pcp'] is False
     assert factor_inputs[0]['mega'] == {'source': 'vendor'}
-    assert len(factor_inputs[0]['sources']) == 7
+    assert len(factor_inputs[0]['sources']) == 8  # Includes the shared mHC routing policy.
     assert factor_inputs[0]['delayed_fusion_requested'] is True
     assert len(factor_inputs[0]['delayed_fusion_sources']) == 2
     assert aiter_runtime.pre_mix_collapse is ops.hcu_adapter_mhc_pre_mix_collapse
@@ -759,7 +789,6 @@ def test_delayed_wrapper_uses_dense_weight_not_optional_packed_cache(packed, rou
                   and n.name == "_declare_aiter")
     cls = next(n for n in parent.body if isinstance(n, ast.ClassDef)
                and n.name == "HcuMHCPreDelayedOp")
-    from hcu_adapter.kernels.mhc_boundary_triton import MEGA_MIN_ROWS
 
     captured, predicates, health_calls, post_calls = [], [], [], []
     result = (object(), object(), object(), object())
@@ -793,9 +822,7 @@ def test_delayed_wrapper_uses_dense_weight_not_optional_packed_cache(packed, rou
         mega=SimpleNamespace(supported=supported) if route.startswith("mega") else None,
         mega_provider=mega_provider, mega_requires_pcp=False,
         _check_dispatch_provider=health_calls.append,
-        split_k="auto" if route in ("boundary", "mega_boundary", "mega_boundary_large") else "1",
-        provider=SimpleNamespace(project=object(), tilelang_enabled=True,
-                                 tilelang_pre=object()),
+        boundary_ready=route in ("boundary", "mega_boundary", "mega_boundary_large"),
         boundary_supported=boundary_supported,
         runtime=SimpleNamespace(_norm=lambda layer, w, eps: layer),
         require_healthy=lambda: pytest.fail("forward must not resolve startup policy"),
@@ -851,7 +878,6 @@ def test_delayed_wrapper_full_seam_selects_mega_starting_at_64(
                   and n.name == "_declare_aiter")
     cls = next(n for n in parent.body if isinstance(n, ast.ClassDef)
                and n.name == "HcuMHCPreDelayedOp")
-    from hcu_adapter.kernels.mhc_boundary_triton import MEGA_MIN_ROWS
 
     calls = []
     out_layer = object()
@@ -898,9 +924,7 @@ def test_delayed_wrapper_full_seam_selects_mega_starting_at_64(
         mega_provider=object(),
         mega_requires_pcp=False,
         _check_dispatch_provider=lambda *_: None,
-        split_k="auto",
-        provider=SimpleNamespace(project=object(), tilelang_enabled=True,
-                                 tilelang_pre=object()),
+        boundary_ready=True,
         boundary_supported=lambda *args: True,
         runtime=SimpleNamespace(_norm=lambda layer, w, eps: (calls.append(("norm", (layer, w, eps))) or normed_layer)),
     )

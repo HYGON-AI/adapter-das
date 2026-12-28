@@ -112,18 +112,25 @@ def _setdefault(pairs):
     return applied
 
 
+def _indexer_defaults(cfg):
+    # GLM Loop's CP policy is resolved in the plugin. Do not turn a missing
+    # user choice into an explicit veto before SGLang has parsed its args.
+    field = cfg.get if isinstance(cfg, dict) else lambda name: getattr(cfg, name, None)
+    loop = field("model_type") in ("glm_loop", "glm_loop_text") or (
+        "GlmLoopForConditionalGeneration" in (field("architectures") or ())
+    )
+    if not (loop and hcu_plugin_active()):
+        yield "SGLANG_DSA_FUSE_TOPK", "0"
+    yield "SGLANG_DISABLE_DSA_INDEXER_FUSION", "1"
+
+
 def apply_model_env(model_config) -> list[str]:
     """setdefault the per-model envs; returns the lines that were applied
     (empty list = nothing to do / everything already explicit)."""
     hf = _hf_config_like(model_config)
     applied = []
     if _has_indexer(hf) and not (model_kind(hf) and hcu_plugin_active()):
-        applied += _setdefault(
-            (
-                ("SGLANG_DSA_FUSE_TOPK", "0"),
-                ("SGLANG_DISABLE_DSA_INDEXER_FUSION", "1"),
-            )
-        )
+        applied += _setdefault(_indexer_defaults(hf))
     if _is_fp16_gdn(model_config, hf):
         applied += _setdefault((("SGLANG_MAMBA_CONV_DTYPE", "float16"),))
     for line in applied:
@@ -173,12 +180,7 @@ def apply_from_argv(argv=None) -> list[str]:
     if any(any(sec.get(k) for k in _DSA_HINT_KEYS) for sec in sections) and not (
         model_kind(cfg) and hcu_plugin_active()
     ):
-        applied += _setdefault(
-            (
-                ("SGLANG_DSA_FUSE_TOPK", "0"),
-                ("SGLANG_DISABLE_DSA_INDEXER_FUSION", "1"),
-            )
-        )
+        applied += _setdefault(_indexer_defaults(cfg))
     for sec in sections:
         if not any(sec.get(k) for k in _GDN_HINT_KEYS):
             continue

@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
-// Native gfx938 (CDNA2 / BW1100) INT8 MFMA W8A8 GEMM kernels for Decode & Draft.
+// Native gfx938 (CDNA2) INT8 MFMA W8A8 GEMM kernels for Decode & Draft.
 // Accumulates exact INT32 products across K, rescales in FP32 with per-token SA,
 // per-channel SW, optional 1D bias (none/bf16/fp32), and converts via RNE to BF16.
 

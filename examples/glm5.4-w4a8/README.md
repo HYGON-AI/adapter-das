@@ -46,10 +46,12 @@ python3 -m pip install --no-build-isolation --no-deps -e packaging/hcu-adapter
 vllm serve "$MODEL" --served-model-name glm54 --host 127.0.0.1 \
   -dp 8 --enable-expert-parallel --api-server-count 1 --load-format glm54_ifb \
   --max-model-len 32K --max-num-seqs 8 --max-num-batched-tokens 256 \
-  --gpu-memory-utilization 0.8 --kv-cache-memory-bytes 4G \
+  --gpu-memory-utilization 0.8 \
   --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
   --reasoning-parser glm47 --enable-auto-tool-choice --tool-call-parser glm47
 ```
+
+IFB 默认每卡分配 8 GiB KV 缓存，可用 `--kv-cache-memory-bytes` 覆盖。
 
 每个 DP 调度器将新提示、在途生成和投机验证行一起送入主模型。106 个执行层各执行一次，层内根据请求选择注意力实现，随后共同执行 EP。混批使用分段图，统一解码使用整步图。IFB 暂不支持 DBO 和大于 1 的 `--ubatch-size`。Prefill 的前 128 个位置沿用 W8A8 投影和稠密注意力。后续位置在压缩 KV 上做 BF16 稀疏 FlashMLA。前缀命中不改变分界，短尾段也不会切换为 FP8 Decode。第二轮循环的 28 层只保留 128 个位置的滑窗，按逻辑位置将窗口和第一轮历史送入同一次注意力计算。DSA 索引在 KV 池之外按物理槽独立分配，暂不支持 KV offload 和跨实例 KV 传输。
 

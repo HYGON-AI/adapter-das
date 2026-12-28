@@ -42,7 +42,11 @@ class ServingDefaultsTest(unittest.TestCase):
         class Config:
             use_v2_model_runner = VllmConfig.use_v2_model_runner
             attention_config = SimpleNamespace(hisparse_config=None)
-            model_config = SimpleNamespace(max_model_len=147457)
+            model_config = SimpleNamespace(max_model_len=147457, enforce_eager=False)
+            cache_config = SimpleNamespace(kv_cache_memory_bytes=None)
+            scheduler_config = SimpleNamespace(async_scheduling=None, scheduler_cls=None, max_num_seqs=16)
+            compilation_config = SimpleNamespace(mode=None, cudagraph_mode=None,
+                                                 cudagraph_capture_sizes=None, max_cudagraph_capture_size=None)
             load_config = SimpleNamespace(load_format=loader)
             parallel_config = SimpleNamespace(
                 prefill_context_parallel_size=cp, data_parallel_size=dp,
@@ -61,6 +65,85 @@ class ServingDefaultsTest(unittest.TestCase):
                 self.assertEqual(os.environ["LIGHTOP_MQA_LOGITS_BETA"], "1")
                 self.assertNotIn("VLLM_ALLOW_LONG_MAX_MODEL_LEN", os.environ)
                 GlmServingConfig.verify_and_update_config(cfg)
+
+    def test_phase_defaults_and_graph_buckets(self):
+        from vllm.config import CompilationMode, CUDAGraphMode
+        from hcu_adapter.features.glm54.plugin import GlmServingConfig
+
+        with patch.dict(os.environ, {}, clear=True):
+            cfg = self.config(8, 1)
+            GlmServingConfig.verify_and_update_config(cfg)
+            self.assertTrue(cfg.model_config.enforce_eager)
+            self.assertIs(cfg.scheduler_config.async_scheduling, False)
+            self.assertTrue(cfg.scheduler_config.scheduler_cls.endswith(".PrefixScheduler"))
+            self.assertEqual(cfg.cache_config.kv_cache_memory_bytes, 12365332480)
+            self.assertEqual(os.environ["GPU_MAX_HW_QUEUES"], "8")
+            self.assertEqual(os.environ["VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS"], "3600")
+            self.assertNotIn("HIP_GRAPH_ACCUMULATE_DISPATCH", os.environ)
+        for width in (1, 2, 4, 8, 12, 16):
+            with patch.dict(os.environ, {}, clear=True):
+                cfg = self.config(1, 8)
+                cfg.scheduler_config.max_num_seqs = width
+                GlmServingConfig.verify_and_update_config(cfg)
+                self.assertIs(cfg.scheduler_config.async_scheduling, False)
+                self.assertIsNone(cfg.scheduler_config.scheduler_cls)
+                self.assertEqual(cfg.cache_config.kv_cache_memory_bytes, 11274289152)
+                self.assertEqual(os.environ["HIP_GRAPH_ACCUMULATE_DISPATCH"], "0")
+                self.assertEqual(os.environ["VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS"], "1800")
+                self.assertNotIn("GPU_MAX_HW_QUEUES", os.environ)
+                cc = cfg.compilation_config
+                self.assertEqual(cc.mode, CompilationMode.NONE)
+                self.assertEqual(cc.cudagraph_mode, CUDAGraphMode.FULL_DECODE_ONLY)
+                self.assertEqual(cc.cudagraph_capture_sizes, [n for n in (1, 2, 4, 8, 12, 16) if n <= width])
+
+    def test_keep_overrides_and_ifb_scheduling(self):
+        from vllm.config import CUDAGraphMode
+        from hcu_adapter.features.glm54.serving import configure_serving
+
+        with patch.dict(os.environ, {}, clear=True):
+            cfg = self.config(1, 8, "glm54_ifb")
+            configure_serving(cfg, pcp=False, ifb=True)
+            self.assertIsNone(cfg.scheduler_config.async_scheduling)
+            self.assertIsNone(cfg.compilation_config.cudagraph_mode)
+            self.assertIsNone(cfg.compilation_config.cudagraph_capture_sizes)
+            self.assertEqual(cfg.cache_config.kv_cache_memory_bytes, 8 << 30)
+            self.assertNotIn("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", os.environ)
+        for pcp, ifb in ((True, False), (False, False), (False, True)):
+            env = dict(VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS="600", GPU_MAX_HW_QUEUES="4",
+                       HIP_GRAPH_ACCUMULATE_DISPATCH="1")
+            with patch.dict(os.environ, env, clear=True):
+                cfg = self.config(8, 1) if pcp else self.config(1, 8)
+                cfg.cache_config.kv_cache_memory_bytes = 6 << 30
+                cfg.scheduler_config.scheduler_cls = "custom"
+                cfg.scheduler_config.async_scheduling = True
+                cfg.compilation_config.cudagraph_capture_sizes = [1, 4, 16]
+                cfg.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+                configure_serving(cfg, pcp=pcp, ifb=ifb)
+                self.assertEqual(dict(os.environ), env)
+                self.assertEqual(cfg.cache_config.kv_cache_memory_bytes, 6 << 30)
+                self.assertEqual(cfg.scheduler_config.scheduler_cls, "custom")
+                self.assertTrue(cfg.scheduler_config.async_scheduling)
+                self.assertEqual(cfg.compilation_config.cudagraph_capture_sizes, [1, 4, 16])
+                self.assertEqual(cfg.compilation_config.cudagraph_mode, CUDAGraphMode.NONE)
+
+    def test_c4_budget_is_step_local(self):
+        from hcu_adapter.features.glm54.pcp_scheduler import PrefixScheduler, Scheduler
+
+        obj = PrefixScheduler.__new__(PrefixScheduler)
+        obj.max_num_scheduled_tokens = 65536
+        with patch.object(Scheduler, "schedule", side_effect=lambda: obj.max_num_scheduled_tokens):
+            for length, expected in ((131072, 65536), (147456, 49152), (147455, 65536)):
+                obj.requests = {0: SimpleNamespace(num_prompt_tokens=length)}
+                self.assertEqual(obj.schedule(), expected)
+            obj.requests[1] = SimpleNamespace(num_prompt_tokens=147456)
+            self.assertEqual(obj.schedule(), 49152)
+            obj.max_num_scheduled_tokens = 32768
+            self.assertEqual(obj.schedule(), 32768)
+        obj.max_num_scheduled_tokens = 65536
+        with patch.object(Scheduler, "schedule", side_effect=RuntimeError("injected")):
+            with self.assertRaisesRegex(RuntimeError, "injected"):
+                obj.schedule()
+        self.assertEqual(obj.max_num_scheduled_tokens, 65536)
 
     def test_wrong_runner_and_explicit_lightop(self):
         from hcu_adapter.features.glm54.plugin import GlmServingConfig

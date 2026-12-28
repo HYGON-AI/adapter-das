@@ -17,6 +17,7 @@ from .pcp_forward import PCPForward
 from .online_graph import DecodeBucket
 from .online_ops import prompt_mlp
 from .phase import PhaseRunner, expand
+from .serving import DECODE_WIDTHS
 
 
 def check(cfg):
@@ -35,7 +36,7 @@ def check(cfg):
             and os.getenv("GLM54_MLA_KV_SCALE", "1") == "1"):
         raise ValueError("GLM54 DP requires DP8+EP8 BF16, <=16 sequences per worker and no draft")
     if (cc.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY or not widths
-            or not set(widths) <= {1, 2, 4, 8, 12, 16}
+            or not set(widths).issubset(DECODE_WIDTHS)
             or max(widths) != cfg.scheduler_config.max_num_seqs
             or cc.cudagraph_num_of_warmups < 1):
         raise ValueError("GLM54 DP requires FULL_DECODE_ONLY and warmed capture sizes from 1,2,4,8,12,16")

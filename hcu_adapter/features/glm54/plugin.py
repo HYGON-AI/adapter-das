@@ -8,6 +8,7 @@ from vllm.model_executor.models.config import MODELS_CONFIG_MAP, VerifyAndUpdate
 
 from . import ifb_config
 from .ipc_loader import serving_mode
+from .serving import configure_serving
 
 _ARCH = "GlmLoopForConditionalGeneration"
 
@@ -49,8 +50,6 @@ class GlmServingConfig(VerifyAndUpdateConfig):
             ifb_config.configure(config, mode)
             config.model_config._glm54_ifb = True
             ifb_chat.install()
-            # Spawned workers must see this before initializing HIP graphs.
-            os.environ.setdefault("HIP_GRAPH_ACCUMULATE_DISPATCH", "0")
         v2 = mode == "pcp"
         # The vLLM 0.33 runner switch is process-wide. The CLI starts one
         # service per process and its spawned workers inherit this choice.
@@ -58,6 +57,7 @@ class GlmServingConfig(VerifyAndUpdateConfig):
         if config.use_v2_model_runner != v2:
             raise ValueError(f"GLM54 {mode} requires Model Runner V{2 if v2 else 1}. "
                              "Unset VLLM_USE_V2_MODEL_RUNNER and restart the service.")
+        configure_serving(config, pcp=v2, ifb=config.load_config.load_format == ifb_config.FORMAT)
         os.environ.setdefault("LIGHTOP_MQA_LOGITS_BETA", "1")
 
 

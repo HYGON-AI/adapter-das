@@ -18,6 +18,7 @@ import pytest
 
 from hcu_adapter.bridges import vllm as host
 from hcu_adapter.bridges import vllm_mhc as module
+from hcu_adapter.features.dsv41.mhc_policy import MEGA_MIN_ROWS
 from hcu_adapter.infra import registry
 
 
@@ -345,6 +346,35 @@ def test_tilelang_pre_respects_device_before_publication(seams, monkeypatch, arc
         assert active is provider
 
 
+@pytest.mark.parametrize("missing", [
+    None, "project", "tilelang_enabled", "tilelang_pre", "auto_split", "lightop",
+])
+def test_fuse_mhc_checks_published_provider_before_probing(seams, monkeypatch, missing):
+    _mega_seams(seams, monkeypatch)
+    monkeypatch.setenv("HCU_VLLM_MHC_MEGA", "0")
+    monkeypatch.setenv("HCU_VLLM_MHC_PRE_SPLIT_K", "1" if missing == "auto_split" else "auto")
+    provider = _OfflineProvider(
+        project=None if missing == "project" else object(), post=object(),
+        tilelang_enabled=missing != "tilelang_enabled",
+        tilelang_pre=None if missing == "tilelang_pre" else object(),
+    )
+    monkeypatch.setattr(seams.m, "_load_aiter_provider", lambda: provider)
+    probe = Mock(return_value=None if missing == "lightop" else (object(), object()))
+    boundary = sys.modules["hcu_adapter.kernels.mhc_boundary_triton"]
+    monkeypatch.setattr(boundary, "load_fuse_mhc", probe, raising=False)
+    assert not seams.m.fuse_mhc_available()
+    assert seams.m.install()
+    assert seams.m.fuse_mhc_available() is (missing is None)
+    assert probe.call_count == int(missing in (None, "lightop"))
+
+
+def test_weight_update_without_optional_boundary(seams, monkeypatch):
+    monkeypatch.setattr(seams.m, "import_module", Mock(side_effect=ImportError("no Triton")))
+    seams.m.prepare_weight_mutation(None)
+    seams.m.finish_weight_mutation()
+    seams.m.check_graph_providers()
+
+
 def _head_seams(s, monkeypatch, arch='gfx936', mode='aiter', tilelang=True):
     _, ops = _mega_seams(s, monkeypatch)
     monkeypatch.setenv('HCU_VLLM_MHC_MEGA', '0')
@@ -499,7 +529,7 @@ def test_mega_route_fallback_and_health_at_both_entries(seams, monkeypatch, entr
     assert factor_inputs[0]['mega_requested'] is True
     assert factor_inputs[0]['mega_requires_pcp'] is False
     assert factor_inputs[0]['mega'] == {'source': 'vendor'}
-    assert len(factor_inputs[0]['sources']) == 7
+    assert len(factor_inputs[0]['sources']) == 8  # Includes the shared mHC routing policy.
     assert factor_inputs[0]['delayed_fusion_requested'] is True
     assert len(factor_inputs[0]['delayed_fusion_sources']) == 2
     assert aiter_runtime.pre_mix_collapse is ops.hcu_adapter_mhc_pre_mix_collapse
@@ -759,6 +789,7 @@ def test_delayed_wrapper_uses_dense_weight_not_optional_packed_cache(packed, rou
                   and n.name == "_declare_aiter")
     cls = next(n for n in parent.body if isinstance(n, ast.ClassDef)
                and n.name == "HcuMHCPreDelayedOp")
+
     captured, predicates, health_calls, post_calls = [], [], [], []
     result = (object(), object(), object(), object())
 
@@ -785,14 +816,13 @@ def test_delayed_wrapper_uses_dense_weight_not_optional_packed_cache(packed, rou
         torch=SimpleNamespace(ops=SimpleNamespace(vllm=SimpleNamespace(
             hcu_adapter_mhc_delayed=op, hcu_adapter_mhc_boundary=op,
             hcu_adapter_mhc_boundary_pre=op, hcu_adapter_mhc_mega_seam=op))),
+        MEGA_MIN_ROWS=MEGA_MIN_ROWS,
         _failure="latched provider failure" if latched else None,
         MhcCompatibilityError=module.MhcCompatibilityError,
         mega=SimpleNamespace(supported=supported) if route.startswith("mega") else None,
         mega_provider=mega_provider, mega_requires_pcp=False,
         _check_dispatch_provider=health_calls.append,
-        split_k="auto" if route in ("boundary", "mega_boundary", "mega_boundary_large") else "1",
-        provider=SimpleNamespace(project=object(), tilelang_enabled=True,
-                                 tilelang_pre=object()),
+        boundary_ready=route in ("boundary", "mega_boundary", "mega_boundary_large"),
         boundary_supported=boundary_supported,
         runtime=SimpleNamespace(_norm=lambda layer, w, eps: layer),
         require_healthy=lambda: pytest.fail("forward must not resolve startup policy"),
@@ -829,13 +859,17 @@ def test_delayed_wrapper_uses_dense_weight_not_optional_packed_cache(packed, rou
 
 
 @pytest.mark.parametrize("m,sublayer_out,expected_op", [
-    (64, None, "boundary_pre"),
-    (64, object(), "boundary"),
+    (63, None, "boundary_pre"),
+    (64, None, "boundary_pre"),  # No preceding post, so Mega cannot run.
+    (1, object(), "boundary"),
+    (63, object(), "boundary"),
+    (64, object(), "mega_norm"),
     (65, object(), "mega_norm"),
     (128, object(), "mega_norm"),
 ])
-def test_delayed_wrapper_norm_weight_routes_m_le_64_to_boundary_and_gt_64_to_mega(
-        m, sublayer_out, expected_op):
+@pytest.mark.parametrize("with_norm", [False, True])
+def test_delayed_wrapper_full_seam_selects_mega_starting_at_64(
+        m, sublayer_out, expected_op, with_norm):
     import ast
     from pathlib import Path
 
@@ -844,6 +878,7 @@ def test_delayed_wrapper_norm_weight_routes_m_le_64_to_boundary_and_gt_64_to_meg
                   and n.name == "_declare_aiter")
     cls = next(n for n in parent.body if isinstance(n, ast.ClassDef)
                and n.name == "HcuMHCPreDelayedOp")
+
     calls = []
     out_layer = object()
     normed_layer = object()
@@ -882,22 +917,21 @@ def test_delayed_wrapper_norm_weight_routes_m_le_64_to_boundary_and_gt_64_to_meg
                 hcu_adapter_mhc_mega_seam=make_op("mega"),
             )),
         ),
+        MEGA_MIN_ROWS=MEGA_MIN_ROWS,
         _failure=None,
         MhcCompatibilityError=module.MhcCompatibilityError,
         mega=SimpleNamespace(supported=lambda *args: args[6] is None and args[7] is not None),
         mega_provider=object(),
         mega_requires_pcp=False,
         _check_dispatch_provider=lambda *_: None,
-        split_k="auto",
-        provider=SimpleNamespace(project=object(), tilelang_enabled=True,
-                                 tilelang_pre=object()),
+        boundary_ready=True,
         boundary_supported=lambda *args: True,
         runtime=SimpleNamespace(_norm=lambda layer, w, eps: (calls.append(("norm", (layer, w, eps))) or normed_layer)),
     )
     exec(compile(ast.Module(body=[cls], type_ignores=[]), "<delayed-norm-wrapper>", "exec"),
          namespace)
     residual = FakeTensor((m, 4, 5120))
-    norm_weight = FakeTensor((5120,))
+    norm_weight = FakeTensor((5120,)) if with_norm else None
     dense_fn, scale, base, pre_mix, post_mix, comb_mix = (object() for _ in range(6))
 
     output = namespace["HcuMHCPreDelayedOp"]().forward_hip(
@@ -910,6 +944,9 @@ def test_delayed_wrapper_norm_weight_routes_m_le_64_to_boundary_and_gt_64_to_meg
         assert output == (residual, "p", "c", out_layer, "pre")
     elif expected_op == "boundary":
         assert [c[0] for c in calls] == ["boundary"]
+        assert output == ("upd", "p", "c", out_layer, "pre")
+    elif not with_norm:
+        assert [c[0] for c in calls] == ["mega"]
         assert output == ("upd", "p", "c", out_layer, "pre")
     else:
         assert [c[0] for c in calls] == ["mega", "norm"]

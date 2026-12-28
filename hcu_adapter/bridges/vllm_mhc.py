@@ -20,6 +20,7 @@ from pathlib import Path
 
 from packaging.version import Version
 
+from hcu_adapter.features.dsv41.mhc_policy import MEGA_MIN_ROWS, boundary_available
 from hcu_adapter.features.dsv41.pcp_defaults import supports_native_pcp_defaults
 from hcu_adapter.infra import hcu_env
 from hcu_adapter.infra import registry
@@ -120,7 +121,7 @@ def _default_mega_provider():
         return None
 
     # Compatible DeepGEMM builds enable Mega mHC globally by default (both
-    # Prefill and Decode); small-row batches (<= 64) still take the verified
+    # Prefill and Decode); small-row batches (< 64) still take the verified
     # split boundary fast-path in HcuMHCPreDelayedOp.forward_hip.
     return provider, False
 
@@ -146,7 +147,7 @@ def _mega_requires_pcp():
     return default is not None and default[1]
 
 
-def _refuse(reason, error=None):
+def _latch_failure(reason, error):
     global _failure
     # Publish before invoking exception formatting, including fork/reentry.
     if _failure is None:
@@ -156,7 +157,21 @@ def _refuse(reason, error=None):
                 _failure = f'{reason}: {type(error).__name__}: {error}'
             except BaseException:
                 pass
+
+
+def _refuse(reason, error=None):
+    _latch_failure(reason, error)
     raise MhcCompatibilityError(_failure) from error
+
+
+def fuse_mhc_available() -> bool:
+    """Whether this worker can delegate eligible normalized seams to LightOP."""
+    p = _publication
+    if (_failure is not None or p is None or p.pid != os.getpid()
+            or p.mode != 'aiter' or not boundary_available(p.provider, p.split_k)):
+        return False
+    from hcu_adapter.kernels.mhc_boundary_triton import load_fuse_mhc
+    return load_fuse_mhc() is not None
 
 
 def _check_publication(p):
@@ -214,19 +229,35 @@ def _check_dispatch_provider(provider) -> None:
 
 def check_graph_providers() -> None:
     """Check published providers before a Worker can replay captured work."""
+    if _failure is not None:
+        raise MhcCompatibilityError(_failure)
     publication = _publication
     if publication is not None:
         _check_dispatch_provider(publication.provider)
         _check_dispatch_provider(publication.mega_provider)
 
 
+def _update_boundary_weights(*, invalidate):
+    try:
+        boundary = import_module('hcu_adapter.kernels.mhc_boundary_triton')
+    except ImportError:
+        # A worker without the optional boundary has no packed buffers.
+        return
+    try:
+        if invalidate:
+            boundary.invalidate_packed_weights()
+        else:
+            boundary.refresh_packed_weights()
+    except BaseException as error:
+        # Graph replay bypasses eager cache lookups. A partially updated pack
+        # cannot be used even if the caller catches the weight loader error.
+        _latch_failure('mHC packed weight update failed; start a fresh process', error)
+        raise
+
+
 def prepare_weight_mutation(vllm_config):
     """Refresh live packed boundary weights in-place across weight-mutation prep."""
-    try:
-        from hcu_adapter.kernels.mhc_boundary_triton import invalidate_packed_weights
-        invalidate_packed_weights()
-    except ImportError:
-        pass
+    _update_boundary_weights(invalidate=True)
     publication = _publication
     if publication is None or publication.mega_runtime is None:
         return
@@ -241,11 +272,7 @@ def prepare_weight_mutation(vllm_config):
 
 def finish_weight_mutation(vllm_config=None):
     """Refresh live packed boundary weights in-place after weight mutation."""
-    try:
-        from hcu_adapter.kernels.mhc_boundary_triton import refresh_packed_weights
-        refresh_packed_weights()
-    except ImportError:
-        pass
+    _update_boundary_weights(invalidate=False)
 
 
 def _require_parameters(fn, names, defaults):
@@ -323,6 +350,7 @@ def _declare_aiter(mhc, kernels, ir, backend, provider, split_k, mega=None, *,
     runtime = backend.MhcAiterRuntime(provider, kernels, ir.ops.rms_norm,
         torch.ops.vllm.mhc_pre_mix_triton, torch.ops.vllm.hc_collapse_triton, split_k)
     from hcu_adapter.kernels.mhc_boundary_triton import supported as boundary_supported
+    boundary_ready = boundary_available(provider, split_k)
 
     def execute(function, *args):
         _check_dispatch_provider(provider)
@@ -479,10 +507,8 @@ def _declare_aiter(mhc, kernels, ir, backend, provider, split_k, mega=None, *,
                     hc_pre_eps, hc_post_mult_value, sinkhorn_repeat)
 
             use_mega = mega is not None and (not mega_requires_pcp or self._mega_enabled)
-            if (x is None and norm_weight is not None and split_k == 'auto'
-                    and provider.project is not None
-                    and provider.tilelang_enabled and provider.tilelang_pre is not None
-                    and 0 < residual.shape[0] <= 64
+            if (x is None and norm_weight is not None and boundary_ready
+                    and 0 < residual.shape[0] < MEGA_MIN_ROWS
                     and boundary_supported(residual, fn, hc_scale, hc_base, pre_mix,
                         sublayer_out, post_layer_mix, comb_res_mix, rms_eps, hc_pre_eps,
                         hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
@@ -496,19 +522,14 @@ def _declare_aiter(mhc, kernels, ir, backend, provider, split_k, mega=None, *,
                         sublayer_out, post_layer_mix, comb_res_mix, sinkhorn_repeat)
                     and (norm_weight is None
                          or self._norm_supported(residual, norm_weight, norm_eps))):
-                # The existing split boundary preserves native Torch BF16
-                # storage and folds collapse into its partial kernel. Mega
-                # computes a mandatory normalized y that this seam discards,
-                # then launches collapse again. Prefer the verified boundary
-                # in the runtime's generic small-row split range; larger or
-                # unsupported calls retain Mega (plus runtime._norm when normed).
-                if (norm_weight is None and split_k == 'auto'
-                        and provider.project is not None
-                        and provider.tilelang_enabled and provider.tilelang_pre is not None
+                # Without a norm weight, the small boundary must keep its
+                # unnormalized BF16 collapse. At 64 rows Mega takes priority
+                # for both normalized and unnormalized full shifted seams.
+                if (norm_weight is None and boundary_ready
                         and boundary_supported(residual, fn, hc_scale, hc_base, pre_mix,
                             sublayer_out, post_layer_mix, comb_res_mix, rms_eps, hc_pre_eps,
                             hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat)
-                        and 0 < residual.shape[0] <= 64):
+                        and 0 < residual.shape[0] < MEGA_MIN_ROWS):
                     _check_dispatch_provider(mega_provider)
                     return _call_boundary()
                 out = torch.ops.vllm.hcu_adapter_mhc_mega_seam(
@@ -521,13 +542,12 @@ def _declare_aiter(mhc, kernels, ir, backend, provider, split_k, mega=None, *,
                 return out
             if use_mega:
                 _check_dispatch_provider(mega_provider)
-            if (x is None and split_k == 'auto' and provider.project is not None
-                    and provider.tilelang_enabled and provider.tilelang_pre is not None
+            if (x is None and boundary_ready
                     and (boundary_supported(residual, fn, hc_scale, hc_base, pre_mix,
                             sublayer_out, post_layer_mix, comb_res_mix, rms_eps, hc_pre_eps,
                             hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat)
                          if norm_weight is None else
-                         (0 < residual.shape[0] <= 64
+                         (0 < residual.shape[0] <= MEGA_MIN_ROWS
                           and boundary_supported(residual, fn, hc_scale, hc_base, pre_mix,
                               sublayer_out, post_layer_mix, comb_res_mix, rms_eps, hc_pre_eps,
                               hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
@@ -746,7 +766,8 @@ def install() -> bool:
         if aiter_mode:
             source_dir = Path(__file__).parent.parent / 'kernels'
             files += (source_dir / 'mhc_aiter.py', source_dir / 'mhc_post_5120_triton.py',
-                      source_dir / 'mhc_boundary_triton.py')
+                      source_dir / 'mhc_boundary_triton.py',
+                      source_dir.parent / 'features' / 'dsv41' / 'mhc_policy.py')
         # Boundary operations are registered functions, not OOT classes.
         replacements = tuple(item[2] for item in declarations[:4 if aiter_mode else 2])
         if torch_post:

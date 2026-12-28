@@ -27,11 +27,13 @@ def check_inflight(base):
                        chat_template_kwargs={"enable_thinking": False})
         answer = ""
         finish = None
+        complete_stream = False
         with requests.post(base + "/v1/chat/completions", json=payload, stream=True, timeout=600,
                            headers={"X-Data-Parallel-Rank": "2"}) as response:
             response.raise_for_status()
             for line in response.iter_lines(chunk_size=1):
                 if line == b"data: [DONE]":
+                    complete_stream = True
                     break
                 if not line.startswith(b"data: "):
                     continue
@@ -42,7 +44,7 @@ def check_inflight(base):
                         started.set()
         if live:
             done.set()
-        if not answer.strip() or finish != "stop":
+        if not complete_stream or not answer.strip() or finish != "stop":
             raise AssertionError(f"Incomplete answer: {answer}")
         return answer.strip()
 
@@ -87,9 +89,15 @@ def check_chat(base, stream, tool):
         if "data: [DONE]" not in lines:
             raise AssertionError("Incomplete event stream")
         chunks = (json.loads(s[6:]) for s in lines if s.startswith("data: ") and s[6:] != "[DONE]")
-        parts = [choice["delta"] for chunk in chunks for choice in chunk["choices"]]
+        choices = [choice for chunk in chunks for choice in chunk["choices"]]
+        parts = [choice["delta"] for choice in choices]
     else:
-        parts = [response.json()["choices"][0]["message"]]
+        choices = response.json()["choices"]
+        parts = [choice["message"] for choice in choices]
+    expected = "tool_calls" if tool else "stop"
+    finishes = [c["finish_reason"] for c in choices if c.get("finish_reason") is not None]
+    if finishes != [expected] or choices[-1].get("finish_reason") != expected:
+        raise AssertionError(f"Expected {expected}, got {finishes}")
     if tool:
         calls = [c["function"] for p in parts for c in p.get("tool_calls") or [] if c.get("function")]
         name = "".join(c.get("name") or "" for c in calls)
@@ -99,7 +107,7 @@ def check_chat(base, stream, tool):
     else:
         answer = "".join(p.get("content") or "" for p in parts)
         reasoning = "".join(p.get("reasoning") or p.get("reasoning_content") or "" for p in parts)
-        if not reasoning.strip() or "45" not in answer or "<think>" in answer or "</think>" in answer:
+        if not reasoning.strip() or answer.strip() != "45":
             raise AssertionError("Expected separate reasoning and answer fields")
     print("OpenAI fields passed", "tool" if tool else "reasoning", "stream", stream)
 

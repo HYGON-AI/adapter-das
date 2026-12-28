@@ -21,29 +21,23 @@ class LogicalPage:
         return self.bank.index_select(0, physical).view(torch.float8_e4m3fn).bfloat16()
 
 
-def layout(ctx, meta, pos, slots, block):
-    """Read the ragged schedule once. Uniform graphs never copy lengths to host."""
+def layout(ctx, device, block):
+    """Keep every prompt fragment on its prompt path, including singleton tails."""
     if ctx.cudagraph_runtime_mode == CUDAGraphMode.FULL:
         return (), slice(None)
-    starts = meta.query_start_loc
-    info = torch.cat((starts.long(), pos.masked_fill(slots < 0, -1))).tolist()
-    starts, ends = info[:len(starts)], info[len(starts):]
+    # The V1 dummy run calls the model directly, without scheduled requests.
     prompts, decode = [], []
-    for i, j in zip(starts, starts[1:]):
-        if j <= i or i >= len(ends) or ends[i] < 0:
-            continue
-        j = min(j, len(ends))
-        if j - i <= 4 and ends[i] > 0:
-            decode.extend(range(i, j))
-            continue
-        waves = prompt_waves([[(j - i, ends[i] % block)]], block)
-        for wave in waves[:2]:
-            for _, a, b, offset in wave[0]:
-                start = ends[i + a]
-                prompts.append((slice(i + a, i + b), start, offset))
-        for _, a, b, _ in waves[2][0]:
-            decode.extend(range(i + a, i + b))
-    return prompts, torch.tensor(decode, device=pos.device, dtype=torch.long)
+    cursor = 0
+    for seg in ctx.additional_kwargs.get("glm54_segments", ()):
+        if seg.prompt:
+            waves = prompt_waves([[(seg.prompt, seg.start % block)]], block)
+            for wave in waves:
+                for _, a, b, offset in wave[0]:
+                    prompts.append((slice(cursor + a, cursor + b), seg.start + a, offset))
+        end = cursor + seg.prompt + seg.decode + seg.drafts
+        decode.extend(range(cursor + seg.prompt, end))
+        cursor = end
+    return prompts, torch.tensor(decode, device=device, dtype=torch.long)
 
 
 def schedules(pos):
@@ -84,11 +78,11 @@ def decode_attention(query, cs, w, pos, main, ids, tail, table, block, plan):
     return y.transpose(0, 1).reshape(len(query), -1)
 
 
-def mixed_attention(ctx, meta, slots, q, pos, cs, state, selected, main, src, tail, table):
+def mixed_attention(ctx, q, pos, cs, state, selected, main, src, tail, table):
     block, w = state.block, state.weights
     cache = ctx.additional_kwargs
     if "glm54_parts" not in cache:
-        cache["glm54_parts"] = layout(ctx, meta, pos, slots, block)
+        cache["glm54_parts"] = layout(ctx, pos.device, block)
     prompts, decode = cache["glm54_parts"]
     out = q.new_zeros((len(q), 64 * 256))
     if isinstance(decode, slice) or len(decode):

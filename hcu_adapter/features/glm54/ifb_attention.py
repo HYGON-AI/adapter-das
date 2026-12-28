@@ -108,7 +108,7 @@ def attention(x: torch.Tensor, positions: torch.Tensor, selected: torch.Tensor,
         selected = indices
     q = project(qr, w["qb"]).view(-1, 64, 256)
     if not name.startswith("draft."):
-        out = mixed_attention(ctx, meta, slots, q, pos, cs, state, selected, main,
+        out = mixed_attention(ctx, q, pos, cs, state, selected, main,
                               source_table, tail, table)
         torch.add(x, project(out, w["out"]), out=output)
         return

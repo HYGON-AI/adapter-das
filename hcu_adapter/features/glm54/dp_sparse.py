@@ -7,9 +7,10 @@ import triton.language as tl
 from .model import TOP_K
 
 
-@triton.jit
+# N changes on each chunk and draft step. It also sets the row stride.
+@triton.jit(do_not_specialize=["N"], do_not_specialize_on_alignment=["N"])
 def _scores(Query, Page, Weight, Table, Positions, Scores,
-            STRIDE: tl.constexpr, BLOCK: tl.constexpr, N: tl.constexpr, TILE: tl.constexpr):
+            STRIDE: tl.constexpr, BLOCK: tl.constexpr, N, TILE: tl.constexpr):
     row = tl.program_id(1)
     start = tl.program_id(0) * TILE
     pos = tl.load(Positions + row)

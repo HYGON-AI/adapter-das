@@ -51,6 +51,10 @@ def draft_config(config):
 def configure(cfg, mode):
     if mode != "dp" or cfg.lora_config is not None:
         raise ValueError("GLM54 IFB requires DP8 EP8 without LoRA")
+    # Index keys are addressed by physical slot outside the registered KV
+    # tensors. A connector cannot restore them when moving the corresponding KV.
+    if cfg.kv_transfer_config is not None or cfg.cache_config.kv_offloading_size is not None:
+        raise ValueError("GLM54 IFB cannot transfer or offload KV without its DSA index")
     check_spec(cfg.speculative_config)
     cc = cfg.compilation_config
     # Run the page-dependent attention boundary on live metadata. vLLM can

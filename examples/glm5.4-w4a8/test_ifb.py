@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU contracts for GLM54 mixed scheduling, cache translation and MTP."""
+import json
 import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import patch
@@ -70,9 +71,13 @@ class IFBPlanTest(unittest.TestCase):
     def test_config_scope(self):
         cc = NS(_attention_ops=["core"], splitting_ops=None, cudagraph_capture_sizes=None, max_cudagraph_capture_size=None)
         config = NS(lora_config=None, speculative_config=None, compilation_config=cc,
+                    kv_transfer_config=None, cache_config=NS(kv_offloading_size=None),
                     model_config=NS(enforce_eager=False), scheduler_config=NS(max_num_batched_tokens=64))
         with self.assertRaises(ValueError):
             cfg.configure(config, "pcp")
+        for change in (dict(kv_transfer_config=object()), dict(cache_config=NS(kv_offloading_size=1))):
+            with self.assertRaisesRegex(ValueError, "DSA index"):
+                cfg.configure(NS(**(vars(config) | change)), "dp")
         cfg.configure(config, "dp")
         self.assertEqual(cc.splitting_ops, ["core", cfg.SPLIT_OP])
         self.assertEqual(max(cc.cudagraph_capture_sizes), 64)
@@ -122,15 +127,71 @@ class IFBPagesTest(unittest.TestCase):
     def test_one_layer_schedule_preserves_global_row_order(self):
         from vllm.config import CUDAGraphMode
         from hcu_adapter.features.glm54.ifb_kernels import layout
-        ctx = NS(cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE)
-        meta = NS(query_start_loc=torch.tensor([0, 4, 21, 22, 38, 38]))
-        pos = torch.tensor([99, 100, 101, 102, *range(17), 126, *range(16), 0, 0])
-        slots = torch.tensor([*range(38), -1, -1])
-        prompts, decode = layout(ctx, meta, pos, slots, 16)
-        self.assertEqual(decode.tolist(), [0, 1, 2, 3, 20, 21])
-        self.assertEqual(prompts, [(slice(4, 20), 0, 0), (slice(22, 38), 0, 0)])
+        from hcu_adapter.features.glm54.ifb_runner import segments
+        batch = NS(req_ids=["v", "p", "d", "t"], num_computed_tokens_cpu=[99, 0, 126, 880],
+                   num_prompt_tokens=[99, 17, 120, 884])
+        parts = segments(batch, [4, 17, 1, 4], {"v": [1, 2, 3]})
+        self.assertEqual(parts[0], (99, 0, 1, 3))
+        ctx = NS(cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
+                 additional_kwargs={"glm54_segments": parts})
+        prompts, decode = layout(ctx, "cpu", 16)
+        self.assertEqual(decode.tolist(), [0, 1, 2, 3, 21])
+        self.assertEqual(prompts, [(slice(4, 20), 0, 0), (slice(20, 21), 16, 0),
+                                   (slice(22, 26), 880, 0)])
         ctx.cudagraph_runtime_mode = CUDAGraphMode.FULL
-        self.assertEqual(layout(ctx, None, None, None, 16), ((), slice(None)))
+        self.assertEqual(layout(ctx, "cpu", 16), ((), slice(None)))
+
+    def test_prompt_tails_before_and_after_graph_dispatch(self):
+        from vllm.config import CUDAGraphMode
+        from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+        from hcu_adapter.features.glm54.ifb_runner import IFBRunnerMixin, segments
+        from hcu_adapter.features.glm54.ifb_kernels import layout
+
+        class Runner(IFBRunnerMixin, GPUModelRunner):
+            pass
+
+        runner = Runner.__new__(Runner)
+        for step in (1, 4):
+            shape = dict(num_tokens=step, max_num_scheduled_tokens=step,
+                         uniform_decode_query_len=step, num_reqs=1)
+            batch = NS(req_ids=["r"], num_computed_tokens_cpu=[880], num_prompt_tokens=[880])
+            runner._segments = segments(batch, [step], {"r": [0] * (step - 1)})
+            self.assertTrue(runner._is_uniform_decode(**shape))
+            batch.num_prompt_tokens = [880 + step]
+            runner._segments = segments(batch, [step], {})
+            self.assertFalse(runner._is_uniform_decode(**shape))
+            self.assertTrue(runner._is_uniform_decode(**shape, force_uniform_decode=True))
+
+        for n in range(1, 6):
+            for start in (768, 879, 880, 880 + n - 1):
+                batch = NS(req_ids=["r"], num_computed_tokens_cpu=[start], num_prompt_tokens=[880 + n])
+                parts = segments(batch, [880 + n - start], {})
+                ctx = NS(cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
+                         additional_kwargs={"glm54_segments": parts})
+                prompts, decode = layout(ctx, "cpu", 16)
+                self.assertEqual(decode.numel(), 0)
+                seen = [(i, first + i - span.start) for span, first, _ in prompts
+                        for i in range(span.start, span.stop)]
+                self.assertEqual(seen, list(enumerate(range(start, 880 + n))))
+
+    def test_dynamic_dsa_length(self):
+        from hcu_adapter.features.glm54.dp_sparse import _scores
+        self.assertNotIn(_scores.arg_names.index("N"), _scores.constexprs)
+
+    def test_chat_rejects_partial_or_incorrect_answers(self):
+        from check_ifb import check_chat
+        for stream in (False, True):
+            for text, finish in (("145", "stop"), ("45", "length"), ("45", None), (" 45 ", "stop")):
+                msg = dict(reasoning="calculation", content=text)
+                obj = dict(choices=[dict(message=msg, delta=msg, finish_reason=finish)])
+                response = NS(raise_for_status=lambda: None, json=lambda: obj,
+                              text="data: " + json.dumps(obj) + "\n\ndata: [DONE]\n")
+                with patch("check_ifb.requests.post", return_value=response):
+                    if text.strip() == "45" and finish == "stop":
+                        check_chat("", stream, False)
+                    else:
+                        with self.assertRaises(AssertionError):
+                            check_chat("", stream, False)
 
     def test_logical_page_uses_bank_stride_and_block_order(self):
         from hcu_adapter.features.glm54.ifb_kernels import LogicalPage

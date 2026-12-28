@@ -64,7 +64,7 @@ class GlmServingConfig(VerifyAndUpdateConfig):
 @cache
 def register():
     from vllm import ModelRegistry
-    from . import ipc_loader, pcp
+    from . import ifb_runner, ipc_loader, pcp
 
     from vllm.config.speculative import SpeculativeConfig
 
@@ -79,6 +79,7 @@ def register():
     ModelRegistry.register_model(ifb_config.DRAFT_ARCH, "hcu_adapter.features.glm54.ifb_mtp:Glm54MTPModel")
     ipc_loader.install()
     pcp.install()
+    ifb_runner.install()
     AutoConfig.register("glm_loop", GlmLoopConfig, exist_ok=True)
     if MODELS_CONFIG_MAP.setdefault(_ARCH, GlmServingConfig) is not GlmServingConfig:
         raise RuntimeError("GLM54 model configuration already registered")

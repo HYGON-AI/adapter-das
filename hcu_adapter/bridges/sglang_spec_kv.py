@@ -1,16 +1,71 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""Spec-decode KV-loc safety (2026-10-17)
-
-Extracted verbatim from bridges/sglang.py install() under layout
-governance 2026-11-18; zero logic change. Section notes below as #
-comments (glue-numerics strips comments only).
-"""
+"""SGLang speculative decoding KV compatibility and allocation guards."""
 from __future__ import annotations
 
 import logging
+from functools import wraps
+
 import torch
-from hcu_adapter.infra import hcu_env
+
+from hcu_adapter.infra import hcu_env, post_import
+
+
+_AUX_MODULE = "sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state"
+
+
+def _install_mtp_kv_budget(module):
+    """Backport sgl-project/sglang#59892 for SGLang 1.0.0 private draft pools."""
+    from sglang.version import __version__
+
+    from hcu_adapter.infra import registry
+    from hcu_adapter.infra.kill_switch import op_disabled
+
+    original = getattr(module, "_resolve_eagle_aux_hidden_state", None)
+    if (
+        __version__.partition("+")[0] != "1.0.0"
+        or op_disabled("mtp_kv_budget")
+        or original is None
+        or getattr(original, "_hcu_mtp_kv_budget", False)
+        or not hasattr(module.SpecAuxHiddenStateConfig, "eagle_draft_num_layers")
+    ):
+        return
+
+    # The public resolver (including cached imports) looks this helper up by name.
+    @wraps(original)
+    def resolve(*, config, server_args, model_config, spec_algorithm, is_draft_worker):
+        original(
+            config=config,
+            server_args=server_args,
+            model_config=model_config,
+            spec_algorithm=spec_algorithm,
+            is_draft_worker=is_draft_worker,
+        )
+        if (
+            is_draft_worker
+            or not spec_algorithm.is_eagle()
+            or spec_algorithm.is_eagle3()
+            or config.eagle_draft_num_layers is not None
+            or config.draft_kv_num_layers is None
+            or model_config.num_nextn_predict_layers is not None
+            or module.get_spec().speculative_draft_model_path
+        ):
+            return
+
+        # Only the draft-mode rewrite knows the bundled head's depth and SWA split.
+        draft = config.draft_model_config
+        config.eagle_draft_num_layers = config.draft_kv_num_layers
+        if draft.is_hybrid_swa and not draft.is_compressed_kv_arch:
+            config.eagle_draft_swa_num_layers = len(draft.swa_attention_layer_ids)
+
+    resolve._hcu_mtp_kv_budget = True
+    registry.register(
+        "platform_detect", "spec-mtp-kv-budget",
+        target=f"{_AUX_MODULE}._resolve_eagle_aux_hidden_state",
+        mechanism=registry.MECH_REBIND,
+        detail="Budget private EAGLE KV from the bundled MTP draft configuration",
+    )
+    module._resolve_eagle_aux_hidden_state = resolve
 
 
 def _install_idle_verify_metadata(verify_type):
@@ -30,6 +85,9 @@ def _install_idle_verify_metadata(verify_type):
 
 
 def install(_he=None) -> None:
+    if torch.version.hip is not None:
+        post_import.on_module_loaded(_AUX_MODULE, _install_mtp_kv_budget)
+
     # 14. Spec-decode KV-loc safety (2026-10-17): stock v0.5.21's
     #     get_last_loc dispatcher routes is_cuda-semantics stacks to
     #     get_last_loc_triton -- the kernel whose own in-tree comment

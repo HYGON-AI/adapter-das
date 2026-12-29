@@ -11,9 +11,11 @@ import triton
 import triton.language as tl
 
 
+# Keep M dynamic in both launches so continuation lengths share compiled
+# kernels within a tile configuration. Only addressing and masks need M.
 @triton.jit
 def _quantize_grouped_wo_a(
-    X, Q, S, M: tl.constexpr, G: tl.constexpr, K: tl.constexpr,
+    X, Q, S, M, G: tl.constexpr, K: tl.constexpr,
     ROW_STRIDE: tl.constexpr, BLOCK: tl.constexpr,
 ):
     group, row = tl.program_id(0), tl.program_id(1)
@@ -34,7 +36,7 @@ def _quantize_grouped_wo_a(
 
 @triton.jit
 def _grouped_int8_wo_a_mm(
-    Q, S, W, WS, Y, M: tl.constexpr, G: tl.constexpr,
+    Q, S, W, WS, Y, M, G: tl.constexpr,
     N: tl.constexpr, K: tl.constexpr, WK: tl.constexpr, WN: tl.constexpr,
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
 ):

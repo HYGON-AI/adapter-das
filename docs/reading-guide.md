@@ -25,6 +25,7 @@
 | 迁移 vLLM 0.33 | docs/frameworks/vllm033.md（独立发布线、三仓定位、公开 attention/communicator 接口与验收边界） |
 | vLLM 官方 AR 的 HCU 兼容 / 快关 / 安装时序 | docs/frameworks/vllm032-allreduce.md（真实 runtime ABI → FP8 → AR → Plugin；registration 与 fusion pass、availability 与 selection 分开） |
 | 跑一个模型 | docs/cookbook.md（找配方）→ docs/models.md（看先例与坑）→ cookbook.md §4 平台约束 |
+| MiniMax-M3 加载后误入 NVML | [SM90 通信融合准入](minimax-m3-push-plane.md)（物理 HIP 能力守卫与验证边界） |
 | **新容器/新镜像首次部署** | docs/bootstrap.md（依赖重打+tvm-ffi 预热+自检，照做 ≤10min） |
 | 构建 wheel / 排查构建与依赖解析 | docs/build.md（双 dist 一次构建、打戳与互锁、`--no-stamp`、安装组合与常见问题） |
 | SGLang独立Rust Router构建补丁 | docs/sglang-router-patches.md（固定0.3.2源码、显式构建补丁、验证与回退；不随adapter wheel自动生效） |

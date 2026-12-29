@@ -668,6 +668,9 @@ def install():
 
         _install_ar_hw_truth(registry)
         post_import.on_module_loaded("sglang.srt.layers.engram", _install_engram_nvlink_guard)
+        from hcu_adapter.bridges.sglang_minimax_push_plane import install as _minimax_guard
+
+        post_import.on_module_loaded("sglang.srt.models.minimax_m3", _minimax_guard)
     LOG.info(
         "HCU adapter: platform semantics seam installed "
         "(sglang answers CUDA; hw layers stay HIP-truthful)"

@@ -155,6 +155,7 @@
   "tests/adapter/test_pcp_mode_admission.py",
   "tests/adapter/test_pcp_transfer_contract.py",
   "tests/adapter/test_platform_env.py",
+  "tests/adapter/test_sglang_minimax_push_plane.py",
   "tests/adapter/test_platform_seam_ar_hw_truth.py",
   "tests/adapter/test_platform_seam_stale_bindings.py",
   "tests/adapter/test_platform_version_gates.py",

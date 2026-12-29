@@ -45,6 +45,30 @@ class GlmServingConfig(VerifyAndUpdateConfig):
         if config.load_config.load_format not in ("glm54_ipc", ifb_config.FORMAT):
             return
         mode = serving_mode(config.parallel_config)
+        if ifb_config.hisparse(config):
+            if config.additional_config.get("glm54_hs_radix") and not (
+                    ifb_config.fast_hisparse(config) and config.additional_config.get("glm54_hs_wide")
+                    and config.scheduler_config.max_num_seqs == 8
+                    and getattr(config.speculative_config, "num_speculative_tokens", None) == 3):
+                raise ValueError("GLM54 radix profile requires wide HiSparse MTP3 and eight owners")
+            smoke = config.additional_config.get("glm54_real_prompt_smoke", False)
+            if smoke and (config.kv_transfer_config is not None or
+                          getattr(config.speculative_config, "rejection_sample_method", None) == "synthetic"):
+                raise ValueError("Real prompt smoke disallows synthetic speculation and KV transfer")
+            if ((not smoke and not ifb_config.fake_decode(config)) or config.load_config.load_format != "glm54_ipc"
+                    or config.speculative_config is None or config.model_config.max_model_len != 148480
+                    or config.cache_config.enable_prefix_caching
+                    or config.scheduler_config.max_num_seqs not in (4, 8)):
+                raise ValueError("GLM54 HiSparse needs 144K DecodeBench with MTP, 4 or 8 sequences and no APC")
+        if ifb_config.fake_decode(config):
+            if mode != "dp" or config.cache_config.kv_offloading_size is not None:
+                raise ValueError("Decode benchmarks require local DP8 EP8 KV")
+        elif getattr(getattr(config, "kv_transfer_config", None), "kv_connector", None) == "DecodeBenchConnector":
+            raise ValueError("GLM54 requires Glm54DecodeBenchConnector for packed KV and DSA")
+        if config.load_config.load_format == "glm54_ipc" and getattr(config, "speculative_config", None) is not None:
+            if mode != "dp" or config.parallel_config.use_ubatching:
+                raise ValueError("GLM54 IPC MTP needs DP8 EP8 without microbatching")
+            ifb_config.check_spec(config.speculative_config, config)
         if config.load_config.load_format == ifb_config.FORMAT:
             from . import ifb_chat
             ifb_config.configure(config, mode)

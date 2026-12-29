@@ -109,7 +109,10 @@ class GlmLoopForConditionalGeneration(nn.Module):
         self.graph_libs = None
         if self.online_graph:
             from .runtime import graph_libraries
-            self.graph_libs = graph_libraries(cfg.scheduler_config.max_num_seqs * (8 if self.native_dp else 1))
+            rows = cfg.scheduler_config.max_num_seqs
+            if self.native_dp and cfg.speculative_config is not None:
+                rows *= cfg.speculative_config.num_speculative_tokens + 1
+            self.graph_libs = graph_libraries(rows * (8 if self.native_dp else 1))
         self.decode_fp8 = self.decode_profile or os.getenv("GLM54_DECODE_FP8") == "1"
         if self.decode_fp8 and (self.pcp or not (
                 self.decode_profile or (os.getenv("HCU_ADAPTER_GLM54_PHASE_PARALLEL") == "1"
@@ -127,6 +130,15 @@ class GlmLoopForConditionalGeneration(nn.Module):
             from vllm.distributed.parallel_state import get_dp_group
             from .native_dp import check
             self.dp_widths = check(cfg)
+            self.mtp = spec is not None
+            from .ifb_config import fake_decode, hisparse, fast_hisparse
+            self.hs_fast = fast_hisparse(cfg)
+            self.hs_radix = bool((cfg.additional_config or {}).get("glm54_hs_radix", False))
+            self.hs_wide = bool((cfg.additional_config or {}).get("glm54_hs_wide", False))
+            self.hs_hip = bool((cfg.additional_config or {}).get("glm54_hs_hip", False))
+            self.hs_lock = bool((cfg.additional_config or {}).get("glm54_hs_lock", False))
+            self.hs_count = cfg.scheduler_config.max_num_seqs if hisparse(cfg) else 0
+            self.fake_decode = fake_decode(cfg)
             self.dp_limit = cfg.model_config.max_model_len
             self.dp_head = None
             group = get_dp_group()
@@ -185,8 +197,13 @@ class GlmLoopForConditionalGeneration(nn.Module):
             Attention(heads, width, 1 / 16,
                       num_kv_heads=heads, **opts,
                       cache_config=cfg.cache_config, prefix=f"model.layers.{i}.self_attn.attn")
-            for i in range(106)
+            for i in range(1 if self.native_dp and self.hs_count else 106)
         ])
+
+        if self.native_dp and self.hs_count:
+            # IPC publishes per-slot scale buffers under all 106 module names.
+            # Only the first slot registers a physical vLLM attention cache.
+            self.slots.extend(nn.Module() for _ in range(105))
 
     def load_weights(self, weights):
         # The core iterator would materialize all ranks' shards. The adapter
@@ -216,8 +233,30 @@ class GlmLoopForConditionalGeneration(nn.Module):
                         raise RuntimeError("missing GLM54 DP KV binding")
                     return torch.zeros_like(x)
                 from .native_dp import NativeDP
-                pages = [token_pages(s.kv_cache, self.block_size, True, True) for s in self.slots]
+                pages = [token_pages(s.kv_cache, self.block_size, True, True) for s in (self.slots[:1] if self.hs_count else self.slots)]
                 self.runner = NativeDP(self.text, pages, self.block_size, self.graph_libs, self.dp_widths, self.dp_limit)
+                self.runner.mtp = self.mtp
+                self.runner.bench = self.fake_decode or bool(self.hs_count)
+                self.runner.replayed = positions.new_zeros(max(32, max(self.dp_widths)) + 1, dtype=torch.long) if self.runner.bench else None
+                if self.fake_decode:
+                    self.slots[0].glm54_steps = self.runner.replayed
+                if self.hs_count:
+                    from .hs_cache import SparseStore
+                    self.runner.hs = SparseStore(self.runner, self.hs_count, real=not self.fake_decode,
+                                                 fast=self.hs_fast, lock=self.hs_lock,
+                                                 hip=self.hs_hip, wide=self.hs_wide,
+                                                 verify=max(self.dp_widths) // self.hs_count)
+                    self.runner.hs.radix = self.hs_radix
+                    if os.environ.get("GLM54_DSA10") == "1":
+                        from .hs_dsa10 import install as install_dsa10
+                        install_dsa10(self.runner)
+                    if self.hs_radix and self.hs_wide and self.hs_fast and max(self.dp_widths) == 32:
+                        from .hs_balance import install
+                        install(self.runner)
+                    self.slots[0].glm54_hs = self.runner.hs
+                elif self.runner.sparse_dp:
+                    for i, index in self.runner.index_pages.items():
+                        self.slots[i].glm54_index = index
             return self.runner.forward(x, positions, ctx, self.slots[0].layer_name)
         if self.pcp:
             from .pcp import CURRENT
@@ -305,5 +344,10 @@ class GlmLoopForConditionalGeneration(nn.Module):
         if self.ifb:
             return self.lm_head(hidden_states).float()
         if self.native_dp:
+            if self.hs_fast:
+                from .hs_fast import head
+                if hasattr(getattr(self, "lm_head", None), "project_words"):
+                    return self.lm_head.project_words(hidden_states)
+                return head(hidden_states, self.dp_head)
             return nn.functional.linear(hidden_states, self.dp_head).float()
         return self.text.logits(hidden_states)

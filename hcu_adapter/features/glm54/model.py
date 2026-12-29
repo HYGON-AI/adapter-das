@@ -294,6 +294,10 @@ class LoopText(nn.Module):
     def forward(self, x, pos, cache, index_cache=None, *, phase=None):
         angle = pos.float()[:, None, None] * self.inv
         cs = angle.cos().bfloat16(), angle.sin().bfloat16()
+        fused = getattr(phase, "hs_fused", False)
+        if fused:
+            from .hs_index import paired_history
+            from .hs_norm import graph_norm
         shared_indices, first = None, {}
         for slot in range(106):
             if slot in (26, 54):
@@ -302,12 +306,14 @@ class LoopText(nn.Module):
                 beta = F.linear(F.rms_norm(x, (HIDDEN,)), *gate).sigmoid()
             i = slot if slot < 54 else slot - 28
             layer = self.layers[i] if phase is None else phase.layers[i]
-            a = F.rms_norm(x, (HIDDEN,), layer["pre"], 1e-5)
+            a = (graph_norm(x, layer["pre"])[1] if fused else
+                 F.rms_norm(x, (HIDDEN,), layer["pre"], 1e-5))
             if phase is None:
                 qa = w8(a, layer["qa"])
             else:
                 qa, kv = phase.project(a, layer["qkv"]).split((2048, 576), -1)
-            q = F.rms_norm(qa, (2048,), layer["qnorm"], 1e-5)
+            q = (graph_norm(qa, layer["qnorm"])[1] if fused else
+                 F.rms_norm(qa, (2048,), layer["qnorm"], 1e-5))
             staged = None
             if 54 <= slot < 82:
                 selected = first.pop(i)
@@ -322,15 +328,21 @@ class LoopText(nn.Module):
                             extra["project"] = phase.project
                         if suffix is not None:
                             extra["features"] = phase.c4.index_features
-                        shared_indices = select_history(a, q, cs, pos, layer["index"], index_cache, slot, **extra)
+                        select_fn = paired_history if fused else select_history
+                        shared_indices = select_fn(a, q, cs, pos, layer["index"], index_cache, slot, **extra)
                 selected = shared_indices
                 if 26 <= slot < 54:
                     first[i] = selected
             if phase is not None:
                 kwargs = {} if staged is None else {"staged": staged}
-                x = x + phase.attention(q, kv, cs, pos, layer, slot, selected, **kwargs)
+                delta = phase.attention(q, kv, cs, pos, layer, slot, selected, **kwargs)
                 del staged, kwargs
-                h = F.rms_norm(x, (HIDDEN,), layer["post"], 1e-5)
+                if fused:
+                    x, h = graph_norm(x, layer["post"], delta)
+                else:
+                    x = x + delta
+                    h = F.rms_norm(x, (HIDDEN,), layer["post"], 1e-5)
+                del delta
                 x = x + phase.mlp(h, layer)
             else:
                 q = w8(q, layer["qb"]).view(-1, HEADS, 256)

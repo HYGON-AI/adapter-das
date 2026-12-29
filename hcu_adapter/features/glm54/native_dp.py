@@ -17,7 +17,9 @@ from .pcp_forward import PCPForward
 from .online_graph import DecodeBucket
 from .online_ops import prompt_mlp
 from .phase import PhaseRunner, expand
-from .serving import DECODE_WIDTHS
+from .serving import native_widths
+from .ifb_config import check_spec, hisparse
+from .ifb_pages import request_rows
 
 
 def check(cfg):
@@ -25,21 +27,25 @@ def check(cfg):
     pc = cfg.parallel_config
     cc = cfg.compilation_config
     widths = tuple(cc.cudagraph_capture_sizes or ())
+    check_spec(cfg.speculative_config, cfg)
+    mtp = cfg.speculative_config is not None
+    drafts = cfg.speculative_config.num_speculative_tokens if mtp else 3
+    allowed = native_widths(cfg.scheduler_config.max_num_seqs, mtp, hisparse(cfg), drafts)
     if not (pc.data_parallel_size == 8 and pc.enable_expert_parallel
             and pc.tensor_parallel_size == pc.pipeline_parallel_size == 1
             and pc.prefill_context_parallel_size == pc.decode_context_parallel_size == 1
-            and cfg.speculative_config is None and cfg.lora_config is None and not pc.enable_eplb
+            and cfg.lora_config is None and not pc.enable_eplb
             and cfg.model_config.dtype == torch.bfloat16
             and cfg.cache_config.cache_dtype in ("auto", "bfloat16")
             and cfg.scheduler_config.max_num_seqs <= 16
             and cfg.model_config.max_model_len <= config["text_config"]["max_position_embeddings"]
             and os.getenv("GLM54_MLA_KV_SCALE", "1") == "1"):
-        raise ValueError("GLM54 DP requires DP8+EP8 BF16, <=16 sequences per worker and no draft")
+        raise ValueError("GLM54 DP requires DP8+EP8 BF16, <=16 requests per worker")
     if (cc.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY or not widths
-            or not set(widths).issubset(DECODE_WIDTHS)
-            or max(widths) != cfg.scheduler_config.max_num_seqs
+            or not set(widths).issubset(allowed) or (hisparse(cfg) and set(widths) != set(allowed))
+            or max(widths) != cfg.scheduler_config.max_num_seqs * (drafts + 1 if mtp else 1)
             or cc.cudagraph_num_of_warmups < 1):
-        raise ValueError("GLM54 DP requires FULL_DECODE_ONLY and warmed capture sizes from 1,2,4,8,12,16")
+        raise ValueError("GLM54 DP requires FULL_DECODE_ONLY and matching warmed capture sizes")
     return widths
 
 
@@ -74,11 +80,18 @@ class LocalBucket(DecodeBucket):
             tail = tail.clamp_max(self.position[:, None])
             physical = self.table.gather(1, tail // block).long() * block + tail % block
             self.window = torch.where(live[:, None], physical, self.write[:, None])
+        if getattr(self.runner, "hs", None) is not None:
+            self.wave = self.runner.hs.begin(self.table, live, self.position)
+            out = self._step()
+            self.wave.finish()
+            return out
         return self._step()
 
     def read_kv(self, main, window, slot):
         if not self.runner.sparse_dp:
             return super().read_kv(main, window, slot)
+        if getattr(self.runner, "hs", None) is not None:
+            return self.wave.gather(slot, self.kv.current[:, slot], self.selected)
         page = self.runner.kv_page(slot)
         page.data.index_copy_(0, self.write, self.kv.current[:, slot])
         return dp_sparse.read(main, window, self.selected, self.window, self.position)
@@ -118,6 +131,11 @@ class PromptLayout:
         self.dest = torch.tensor(dest, device=device, dtype=torch.long)
         start = sum(counts[:rank])
         self.owned = self.dest[start:start + counts[rank]]
+
+
+def verification_owners(groups):
+    """Map each verification token to the originating request on its DP rank."""
+    return [[i for i, (size, _) in enumerate(group) for _ in range(size)] for group in groups]
 
 
 def prompt_waves(groups, block):
@@ -202,6 +220,7 @@ class NativeDP(PhaseRunner):
     def __init__(self, text, pages, block, libs, widths, limit):
         super().__init__(text, pages, block, decode_profile=True, online_graph=True, graph_libs=libs)
         self.widths = widths
+        self.hs = None
         self.limit = limit
         self.sparse_dp = limit > TOP_K
         self.prompt = LocalPrompt(self.pages)
@@ -211,10 +230,22 @@ class NativeDP(PhaseRunner):
                 for i, layer in enumerate(self.layers) if "index" in layer
             }
 
+    def kv_page(self, slot):
+        # HiSparse obtains keys from its frame store. The registered page supplies
+        # only the common FlashMLA descale and vLLM physical block namespace.
+        if self.hs is not None:
+            return self.pages[0]
+        return super().kv_page(slot)
+
     def index_cache(self, slot, key):
         if self.graph_mla is None and not self.parts:
             return None
         page = self.index_pages[slot]
+        if getattr(self.hs, "dsa10", False):
+            # The joint kernel packs K with Q. Preserve the page object's identity for lookup.
+            if self.graph_mla is None:
+                raise RuntimeError("DSA10 target cannot use the prompt cache")
+            return page, key
         page.index_copy_(0, self.write, key)
         if self.graph_mla is not None or any(len(read) > TOP_K for _, read, _ in self.parts):
             return page
@@ -224,15 +255,41 @@ class NativeDP(PhaseRunner):
         if self.graph_mla is None:
             return self.prompt.select(q, page, weights, pos)
         bucket = self.graph_mla
+        if self.hs is not None:
+            if self.hs.real:
+                from .ifb_pages import causal
+                return bucket.wave.lookup(page, causal(pos, TOP_K))
+            update = None
+            if getattr(self.hs, "dsa10", False):
+                page, key = page
+                update = (key.contiguous(), self.write)
+            ids = dp_sparse.select(q, page, weights, pos, bucket.table, self.block,
+                                   bucket.rows, self.limit, logical=True, packed_update=update,
+                                   owners=bucket.wave.owner if self.hs.fast else None,
+                                   radix=getattr(self.hs, "radix", False),
+                                   transpose=getattr(self.hs, "radix", False))
+            return bucket.wave.lookup(page, ids)
         return dp_sparse.select(q, page, weights, pos, bucket.table, self.block,
                                 bucket.rows, self.limit)
+
+    def _query_table(self, meta, slots):
+        if not self.mtp:
+            return meta.block_table
+        # Every verification row sees its owner's KV, with an independent
+        # causal bound in LocalBucket and the DSA score kernel.
+        return meta.block_table.index_select(0, request_rows(meta.query_start_loc, slots))
 
     def forward(self, x, positions, ctx, name):
         meta = ctx.attn_metadata[name] if ctx.attn_metadata else None
         slots = ctx.slot_mapping[name] if meta is not None else None
         buckets = self.online_graph.graphs
         if ctx.cudagraph_runtime_mode == CUDAGraphMode.FULL:
-            return buckets[len(x)].forward(x, positions, meta.block_table, slots)
+            if self.bench:
+                # A device-side counter survives capture and advances on replay.
+                self.replayed[len(x)].add_(1)
+            if self.hs is not None and len(x) == self.hs.full_width:
+                self.hs.full_count.add_((slots >= 0).all().long())
+            return self._run_bucket(buckets[len(x)], x, positions, self._query_table(meta, slots), slots)
 
         # Rank-local prompts can have different lengths. Idle workers must
         # participate in every EP collective even when they own no KV slots.
@@ -250,12 +307,54 @@ class NativeDP(PhaseRunner):
         matrix = ops.gather(sizes, self.dp).view(8, 16, 2).tolist()
         groups = [[(count, offset) for count, offset in row if count] for row in matrix]
         if not any(groups):
+            # V1 runs its sampler warmup with no attention metadata after
+            # capturing every decode bucket. Map USERPTR only at that point
+            # to keep registration out of IPC initialisation and JIT.
+            if (getattr(self, "hs", None) is not None and meta is None and
+                    set(self.widths) == set(buckets) and self.hs.main is None):
+                self.hs.register(self)
             if meta is not None and len(x) in self.widths:
                 if len(x) not in buckets:
-                    buckets[len(x)] = LocalBucket(self, len(x), x, positions)
-                return buckets[len(x)].forward(x, positions, meta.block_table, slots)
+                    width = len(x) if getattr(self.hs, "wide", False) else min(len(x), 16)
+                    buckets[len(x)] = LocalBucket(self, width, x, positions)
+                    if self.bench:
+                        ipc = buckets[len(x)].transport is not None
+                        print(f"GLM54 NativeDP rank={self.rank} width={len(x)} ipc={ipc} mtp={self.mtp}", flush=True)
+                return self._run_bucket(buckets[len(x)], x, positions, self._query_table(meta, slots), slots)
             return torch.zeros_like(x)
 
+        if getattr(self, "hs", None) is not None and self.hs.real:
+            # Short answer smoke only. Run the entire real prompt in causal
+            # tiles, with the same collectives (including idle peers) as decode.
+            if any(len(g) > 1 for g in groups):
+                raise ValueError("Use sequential requests for the real prompt smoke")
+            if n and ends[0] == 0:
+                if not self.hs.prefix <= n <= 128:
+                    raise ValueError("Expected 16..128 real prompt tokens")
+                first = meta.block_table[0, 0].item()
+                self.hs.bind(0, first, meta.block_table[0, :1].long(), self.block)
+                print(f"GLM54 real rank={self.rank} tokens={n} first={first}", flush=True)
+            result = torch.zeros_like(x)
+            owners = verification_owners(groups)
+            for start in range(0, max(map(len, owners)), 16):
+                ids = torch.arange(n, device=x.device)[start:start+16]
+                rows = [g[start:start+16] for g in owners]
+                output = self.single_step(x, positions, meta, slots, ids, rows)
+                result.index_copy_(0, ids, output)
+            self.replayed[0].add_(1)
+            return result
+
+        # Uneven first steps, shortened draft tails and idle ranks must
+        # issue a single common sequence of EP calls, even outside graphs.
+        if self.mtp and self.bench and max(sum(size for size, _ in g) for g in groups) <= max(self.widths):
+            owners = verification_owners(groups)
+            ids = torch.arange(n, device=x.device)
+            output = self.single_step(x, positions, meta, slots, ids, owners)
+            self.replayed[0].add_(1)
+            return F.pad(output, (0, 0, 0, len(x) - n))
+
+        if self.hs is not None:
+            raise RuntimeError("HiSparse requires a scheduled DecodeBench batch")
         if self.rank == 0 and "prompt" not in self.logged:
             self.logged.add("prompt")
             counts = [sum(count for count, _ in group) for group in groups]
@@ -265,7 +364,8 @@ class NativeDP(PhaseRunner):
             local = plan[self.rank]
             ids = positions.new_tensor([j for _, a, b, _ in local for j in range(a, b)], dtype=torch.long)
             if decode:
-                result = self.single_step(x, positions, meta, slots, ids, plan)
+                owners = [[i for i, _, _, _ in group] for group in plan]
+                result = self.single_step(x, positions, meta, slots, ids, owners)
             else:
                 self.parts = []
                 cursor = 0
@@ -293,24 +393,41 @@ class NativeDP(PhaseRunner):
             out.index_copy_(0, ids, result)
         return out
 
-    def single_step(self, x, positions, meta, slots, ids, plan):
+    @staticmethod
+    def _run_bucket(bucket, x, positions, table, slots):
+        if len(x) <= 16 or (len(x) == bucket.width and len(x) in (24, 32, 48) and getattr(bucket.runner.hs, "wide", False)):
+            return bucket.forward(x, positions, table, slots)
+        # Both waves are recorded in the same vLLM FULL graph. They execute in
+        # causal order, with a common EP schedule even when a DP rank is idle.
+        if len(x) != 32 or bucket.width != 16 or bucket.runner.hs is None:
+            raise ValueError("Invalid HiSparse verify width")
+        return torch.cat([bucket.forward(x[i:i+16], positions[i:i+16], table[i:i+16], slots[i:i+16])
+                          for i in (0, 16)])
+
+    def single_step(self, x, positions, meta, slots, ids, owners):
         # A one-token suffix after an APC hit goes through FlashMLA in a
         # uniform Decode graph. Use identical operations in a mixed batch.
-        width = min(w for w in self.widths if w >= max(map(len, plan)))
+        width = min(w for w in self.widths if w >= max(map(len, owners)))
         bucket = copy.copy(self.online_graph.graphs[width])
         bucket.runner = copy.copy(bucket.runner)
         bucket.runner.graph_mla = bucket
-        rows = positions.new_tensor([i for i, _, _, _ in plan[self.rank]], dtype=torch.long)
+        rows = positions.new_tensor(owners[self.rank], dtype=torch.long)
         pad = width - len(ids)
         if len(ids):
             table = F.pad(meta.block_table.index_select(0, rows), (0, 0, 0, pad))
             write = F.pad(slots.index_select(0, ids), (0, pad), value=-1)
         else:
-            table = positions.new_zeros((width, 1), dtype=torch.int32)
+            # The DSA kernels specialize on table.stride(0). An idle rank
+            # must reuse the stride compiled at graph warm-up, even in eager
+            # mixed batches. Every position and slot remains masked.
+            cols = 1
+            if getattr(getattr(self, "hs", None), "radix", False):
+                cols = (self.limit + self.block - 1) // self.block
+            table = positions.new_zeros((width, cols), dtype=torch.int32)
             write = positions.new_full((width,), -1)
         try:
-            return bucket.forward(F.pad(x[ids], (0, 0, 0, pad)), F.pad(positions[ids], (0, pad)),
-                                  table, write)[:len(ids)]
+            return NativeDP._run_bucket(bucket, F.pad(x[ids], (0, 0, 0, pad)),
+                                        F.pad(positions[ids], (0, pad)), table, write)[:len(ids)]
         finally:
             bucket.runner.graph_mla = None
 

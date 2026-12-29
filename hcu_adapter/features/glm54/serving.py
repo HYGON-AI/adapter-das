@@ -2,6 +2,8 @@
 """vLLM 0.33 defaults for the GLM-5.4 W4A8 eight-card IPC consumers."""
 import os
 
+from .ifb_config import hisparse
+
 from vllm.config import CompilationMode, CUDAGraphMode
 
 # An IPC consumer cannot size its KV cache from the local weight footprint.
@@ -11,6 +13,20 @@ _PCP_KV_BYTES = (131072 + 3 * 16384 + 2048) * 106 * 640
 _DECODE_KV_BYTES = 10752 << 20
 _IFB_KV_BYTES = 8 << 30
 DECODE_WIDTHS = (1, 2, 4, 8, 12, 16)
+
+
+def native_widths(requests, mtp, host=False, drafts=3):
+    # The graph bucket counts query rows, including the anchor token.
+    if mtp and drafts == 5 and host and requests == 8:
+        return [6, 12, 24, 48]
+    if mtp and drafts != 3:
+        raise ValueError("Unsupported GLM54 MTP depth or batch")
+    step = 4 if mtp else 1
+    if host and mtp and requests == 8:
+        return [4, 8, 12, 16, 32]
+    if mtp and requests > 4:
+        raise ValueError("GLM54 MTP3 supports at most four sequences per DP rank")
+    return [n for n in DECODE_WIDTHS if n % step == 0 and n <= requests * step]
 
 
 def configure_serving(cfg, *, pcp, ifb):
@@ -29,11 +45,16 @@ def configure_serving(cfg, *, pcp, ifb):
             if cc.cudagraph_mode is None:
                 cc.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
             if cc.cudagraph_capture_sizes is None and cc.max_cudagraph_capture_size is None:
-                cc.cudagraph_capture_sizes = [n for n in DECODE_WIDTHS if n <= sched.max_num_seqs]
+                cc.cudagraph_capture_sizes = native_widths(
+                    sched.max_num_seqs, getattr(cfg, "speculative_config", None) is not None, hisparse(cfg),
+                    getattr(getattr(cfg, "speculative_config", None), "num_speculative_tokens", 3))
         os.environ.setdefault("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "3600" if pcp else "1800")
 
     if cfg.cache_config.kv_cache_memory_bytes is None:
         budget = _PCP_KV_BYTES if pcp else _DECODE_KV_BYTES
+        if hisparse(cfg):
+            # One scheduler KV address space for the main model, one padded draft layer.
+            budget = sched.max_num_seqs * 150016 * 2 * 640
         cfg.cache_config.kv_cache_memory_bytes = _IFB_KV_BYTES if ifb else budget
     if pcp:
         os.environ.setdefault("GPU_MAX_HW_QUEUES", "8")

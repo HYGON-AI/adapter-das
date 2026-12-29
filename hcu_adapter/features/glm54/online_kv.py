@@ -144,7 +144,7 @@ def _quant_q(X, Peak, Out, Scale):
 def _absorb(X, W, O, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
             S: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
     # Retain head-major layout for the per-request scale calculation.
-    i = tl.arange(0, 16)
+    i = tl.program_id(2) * 16 + tl.arange(0, 16)
     j = tl.program_id(0) * BN + tl.arange(0, BN)
     h = tl.program_id(1)
     v = tl.full((16, BN), 0., tl.float32)
@@ -160,7 +160,7 @@ def prepare_query(q, wk, cs):
     m = len(q)
     if m >= 4:
         latent = q.new_empty((64, m, 512))
-        _absorb[(4, 64)](q, wk, latent, m, 512, 192, 256, 128, 32,
+        _absorb[(4, 64, triton.cdiv(m, 16))](q, wk, latent, m, 512, 192, 256, 128, 32,
                          num_warps=4, matrix_instr_nonkdim=16, enable_fp_fusion=False)
     else:
         latent = torch.bmm(q[:, :, :192].transpose(0, 1), wk)

@@ -28,14 +28,16 @@ def slot_plan(indexers):
     return result
 
 
-def check_spec(spec):
+def check_spec(spec, cfg=None):
     if spec is None:
         return
-    if (spec.method != "mtp" or spec.num_speculative_tokens != 3
+    wide = (cfg is not None and fast_hisparse(cfg) and cfg.additional_config.get("glm54_hs_wide")
+            and cfg.scheduler_config.max_num_seqs == 8 and cfg.load_config.load_format == "glm54_ipc")
+    if (spec.method != "mtp" or spec.num_speculative_tokens not in ((3, 5) if wide else (3,))
             or spec.draft_model_config is None
             or spec.draft_model_config.hf_config.architectures != [DRAFT_ARCH]
             or spec.draft_load_config is not None):
-        raise ValueError("GLM54 IFB requires the checkpoint's own MTP3 or no speculation")
+        raise ValueError("GLM54 requires its own MTP3, or MTP5 with 8 wide HiSparse owners")
 
 
 def draft_config(config):
@@ -46,6 +48,20 @@ def draft_config(config):
     draft.update(dict(model_type="deepseek_mtp", architectures=[DRAFT_ARCH],
                       num_hidden_layers=DRAFT, num_nextn_predict_layers=1, n_predict=1))
     return draft
+
+
+def hisparse(cfg):
+    return bool((getattr(cfg, "additional_config", None) or {}).get("glm54_hisparse", False))
+
+
+def fast_hisparse(cfg):
+    return hisparse(cfg) and bool(cfg.additional_config.get("glm54_hs_fast", False))
+
+
+def fake_decode(cfg):
+    transfer = getattr(cfg, "kv_transfer_config", None)
+    return (getattr(transfer, "kv_connector", None) == "Glm54DecodeBenchConnector"
+            and getattr(transfer, "kv_connector_module_path", None) == __package__ + ".decode_bench")
 
 
 def configure(cfg, mode):

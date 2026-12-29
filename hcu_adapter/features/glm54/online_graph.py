@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Online Decode on eight DP ranks using scheduler-owned KV slots."""
 import copy
+import os
 
 import torch
 import torch.distributed as dist
@@ -59,6 +60,10 @@ class OnlineDecodeGraph:
             # An uncoordinated worker failure may have invalidated the device
             # or communicator. Leave those resources to process teardown.
             return
+        hs = getattr(self.runner, "hs", None)
+        if hs is not None and self.graphs:
+            print(f"GLM54 HiSparse stats rank={self.runner.rank} graphs={self.runner.replayed.tolist()} "
+                  f"full{hs.full_width}={hs.full_count.item()} hits={hs.matches.tolist()}", flush=True)
         self.runner.release_prompt("prompt_graph")
         self.runner.release_prompt("prompt_wave")
         for width in sorted(self.graphs):
@@ -100,7 +105,7 @@ class DecodeBucket:
         self.width = width
         # DTK uses one Q scale per call. Independent streams preserve the
         # request-local scales, the batch order and the exact MLA algorithm.
-        lanes = {1: 1, 2: 1, 4: 1, 8: 4, 12: 4, 16: 4}[width]
+        lanes = {1: 1, 2: 1, 4: 1, 8: 4, 12: 4, 16: 4, 32: 4, 6: 2, 24: 4, 48: 4}[width]
         self.streams = [torch.cuda.Stream() for _ in range(lanes - 1)]
         r.phase = Phase(r.dp, False, 8 * width, r.rank)
         r.phase.decode = True
@@ -108,6 +113,23 @@ class DecodeBucket:
         r.use_hot = r.capture_draft = False
         r.graph_mla = self
         self.projection = Projection(r.rank)
+        self.hs_fast = getattr(getattr(r, "hs", None), "fast", False) and width in (16, 32, 48)
+        r.hs_fused = self.hs_fast and width in (32, 48) and getattr(r.hs, "wide", False)
+        self.projection.hs_tuned = r.hs_fused and getattr(r.hs, "radix", False)
+        if self.projection.hs_tuned:
+            print(f"GLM54 radix rank={r.rank} rows={width} expert=1321 shared={'early' if width == 32 else 'split'}", flush=True)
+        self.row_mla = None
+        if (r.hs_fused and getattr(r, "native_dp", False) and r.sparse_dp
+                and not r.hs.real and os.getenv("GLM54_HS_MLA_COMPACT") == "1"):
+            # Fake 144K history enforces pos >= PREFIX for all live rows.
+            # Invalid lanes read an all-zero KV bank in hs_cache._read.
+            from .hs_mla_compact import Batch
+            self.row_mla = (Batch(width, TOP_K), Batch(width, TOP_K + 128))
+        if r.hs_fused:
+            print(f"GLM54 tuned rank={r.rank} rows={width} compact={self.row_mla is not None} "
+                  f"hadamard=paired score=packed{width // 8} norm=fused real={r.hs.real}", flush=True)
+        if self.hs_fast:
+            print(f"GLM54 fast wave rank={r.rank} rows={width} joint={6 if width == 48 else 4} tile=64 wv=128 shared=aux", flush=True)
         r.verified = set()
         self.permutations = tie_order(x.device)
         self.transport = None
@@ -127,8 +149,19 @@ class DecodeBucket:
         self.seen = set()
         # Last operation so that an earlier scratch allocation cannot leak IPC.
         if width >= 4:
-            from .ep_ipc_bench import IpcTransport
-            self.transport = IpcTransport(r.graph_libs[width], r.expert.group, width)
+            if getattr(r, "hs", None) is not None:
+                from .hs_ep import SparseIPC as IpcTransport
+            else:
+                from .ep_ipc_bench import IpcTransport
+            if width == 32 and getattr(r, "hs", None) is not None:
+                if os.environ.get("GLM54_HS_OVER") == "1":
+                    from .hs_over import Mailbox as IpcTransport
+                    r.hs.over = True
+            if width in (6, 24, 32, 48):
+                from .hs_ep import WideArena
+                self.transport = IpcTransport(WideArena(width), r.expert.group, width)
+            else:
+                self.transport = IpcTransport(r.graph_libs[width], r.expert.group, width)
 
     def close(self):
         if self.graph is not None:
@@ -142,14 +175,15 @@ class DecodeBucket:
 
     def _step(self):
         r = self.runner
-        length = (self.position.to(torch.int32) + 1).clamp_max(TOP_K)
-        self.meta = []
-        for n in (length, length + length.clamp_max(128)):
-            schedules = []
-            for row in n.split(1):
-                tile, splits = r.flashmla.flash_mla.get_mla_decoding_metadata_dense_fp8(row, 64, 1)
-                schedules.append((row, tile, splits))
-            self.meta.append(schedules)
+        if self.row_mla is None:
+            length = (self.position.to(torch.int32) + 1).clamp_max(TOP_K)
+            self.meta = []
+            for n in (length, length + length.clamp_max(128)):
+                schedules = []
+                for row in n.split(1):
+                    tile, splits = r.flashmla.flash_mla.get_mla_decoding_metadata_dense_fp8(row, 64, 1)
+                    schedules.append((row, tile, splits))
+                self.meta.append(schedules)
         r.mla_calls = r.mla_windows = 0
         r.write = self.write
         r.read = self.rows
@@ -175,7 +209,10 @@ class DecodeBucket:
         if "packed" not in layer:
             return r.project(r.project(h, layer["gate_up"]), layer["down"], swiglu=True)
         partial, shared = expert_partial(
-            expert, h, layer, r.project, self.local_live, self.transport, self.permutations
+            expert, h, layer, r.project, self.local_live, self.transport, self.permutations,
+            shared_stream=self.streams[0] if self.hs_fast else None,
+            split_shared=self.projection.hs_tuned,
+            early_shared=self.projection.hs_tuned and len(h) == 32,
         )
         if shared is None:
             return partial
@@ -191,7 +228,12 @@ class DecodeBucket:
     def attention(self, q, packed, main, window, slot, cs):
         mla = self.runner.flashmla
         wk, wv = packed
-        query, scales = prepare_query(q, wk, cs)
+        if (self.row_mla is not None and self.width == 32
+                and getattr(self.runner.hs, "over", False)):
+            from .hs_query import query as fused_query
+            query, scales = fused_query(q, wk, cs)
+        else:
+            query, scales = prepare_query(q, wk, cs)
         kv = self.read_kv(main, window, slot)
         second = window is not None
         def attend(i):
@@ -201,7 +243,9 @@ class DecodeBucket:
             args = (q8, k8, self.blocks[:, :len(k8)], n, 512, tile, splits)
             return mla.attend(args, sq, main.descale)
 
-        if self.streams:
+        if self.row_mla is not None:
+            out = self.row_mla[int(second)](query, kv.view(torch.float8_e4m3fn), scales, main.descale)
+        elif self.streams:
             root = torch.cuda.current_stream()
             values = [None] * self.width
             for stream in self.streams:
@@ -215,7 +259,11 @@ class DecodeBucket:
                 root.wait_stream(stream)
         else:
             values = [attend(i) for i in range(self.width)]
-        out = values[0] if self.width == 1 else torch.cat(values)
+        if self.row_mla is None:
+            out = values[0] if self.width == 1 else torch.cat(values)
+        if self.hs_fast and not self.runner.verify:
+            from .hs_fast import wv_codes
+            return wv_codes(out, wv)
         y = q.new_empty((self.width, 64, 256))
         if self.width == 16:
             for src, dst in zip(out.chunk(2), y.chunk(2)):

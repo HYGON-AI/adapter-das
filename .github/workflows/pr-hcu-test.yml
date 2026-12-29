@@ -60,7 +60,7 @@ jobs:
       sglang_ref: ${{ steps.sglang_ref.outputs.ref }}
     steps:
       - name: Checkout base branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # 标签任务采用基线分支的镜像，手动任务读取所选 ref，独立于 pr-number 指定的合并提交。
           ref: ${{ github.event.pull_request.base.ref || github.ref }}
@@ -128,7 +128,7 @@ jobs:
       whl_model: ${{ steps.build.outputs.whl_model }}
     steps:
       - name: Checkout PR merge ref
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # 与 vllm-l15 验证 job 检出同一个提交：直接取 GitHub 的 PR test-merge ref，
           # 不在本 job 里现场 merge —— 否则 base/PR 一前进，本地 merge 的 tree 就和
@@ -220,7 +220,7 @@ jobs:
     steps:
       - name: Checkout PR merge ref
         id: checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # 与 vllm-l15 验证 job 检出同一个提交：直接取 GitHub 的 PR test-merge ref，
           # 不在本 job 里现场 merge —— 否则 base/PR 一前进，本地 merge 的 tree 就和
@@ -270,7 +270,7 @@ jobs:
       HCU_CACHE_SEED: /ci_public/adapter-das/cache/hcu_cache_seed.tgz
     steps:
       - name: Checkout PR merge ref
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # 与 vllm-l15 验证 job 检出同一个提交：直接取 GitHub 的 PR test-merge ref，
           # 不在本 job 里现场 merge —— 否则 base/PR 一前进，本地 merge 的 tree 就和
@@ -542,7 +542,7 @@ jobs:
       HCU_CACHE_SEED: /ci_public/adapter-das/cache/hcu_cache_seed.tgz
     steps:
       - name: Checkout PR merge ref
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # Test the exact commit staged by build, even if the PR moved.
           ref: ${{ needs.build.outputs.source_commit }}

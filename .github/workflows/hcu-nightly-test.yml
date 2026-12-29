@@ -151,7 +151,8 @@ jobs:
           # 不写进 .git/config
           export GIT_CONFIG_COUNT=1
           export GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader"
-          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 -w0)"
+          auth_b64=$(python3 -c 'import base64, os, sys; sys.stdout.write(base64.b64encode(("x-access-token:" + os.environ["CHECKOUT_TOKEN"]).encode()).decode())')
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth_b64"
           # 容器里 workspace 常以别的 uid 挂进来，git 操作会以 dubious ownership 失败
           git config --global --add safe.directory "$ws"
           cd "$ws"
@@ -525,7 +526,8 @@ jobs:
           # 不写进 .git/config
           export GIT_CONFIG_COUNT=1
           export GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader"
-          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 -w0)"
+          auth_b64=$(python3 -c 'import base64, os, sys; sys.stdout.write(base64.b64encode(("x-access-token:" + os.environ["CHECKOUT_TOKEN"]).encode()).decode())')
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth_b64"
           # 容器里 workspace 常以别的 uid 挂进来，git 操作会以 dubious ownership 失败
           git config --global --add safe.directory "$ws"
           cd "$ws"
@@ -674,7 +676,8 @@ jobs:
           # 不写进 .git/config
           export GIT_CONFIG_COUNT=1
           export GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader"
-          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 -w0)"
+          auth_b64=$(python3 -c 'import base64, os, sys; sys.stdout.write(base64.b64encode(("x-access-token:" + os.environ["CHECKOUT_TOKEN"]).encode()).decode())')
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth_b64"
           # 容器里 workspace 常以别的 uid 挂进来，git 操作会以 dubious ownership 失败
           git config --global --add safe.directory "$ws"
           cd "$ws"

@@ -43,7 +43,7 @@ jobs:
             echo "::error::Expected a timestamped base SGLang nightly image from 10.16.1.152:5000/hcu/base_env/sglang"
             exit 1
           fi
-          dtk_token="${BASH_REMATCH[1]}"
+          dtk_tag="${BASH_REMATCH[1]}"
           pypi_base="${PYPI_URL%/}"
           pypi_pattern='^(https?)://([a-zA-Z0-9.-]+)(:[0-9]+)?(/[^?#[:space:]]*)?$'
           if [[ ! "$pypi_base" =~ $pypi_pattern ]]; then
@@ -51,7 +51,7 @@ jobs:
             exit 1
           fi
           printf 'image=%s\npypi_index=%s/nightly/%s/+simple/\n' \
-            "$REQUESTED_IMAGE" "$pypi_base" "$dtk_token" >> "$GITHUB_OUTPUT"
+            "$REQUESTED_IMAGE" "$pypi_base" "$dtk_tag" >> "$GITHUB_OUTPUT"
           if [[ "${BASH_REMATCH[1]}" == http ]]; then
             printf 'pypi_trusted_host=%s\n' "${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
           fi

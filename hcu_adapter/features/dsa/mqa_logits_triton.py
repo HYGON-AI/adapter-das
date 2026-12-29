@@ -40,10 +40,11 @@ gfx938.py (SetKAndS-written pools in both layouts, fixed-emu cross-check).
 
 from __future__ import annotations
 
-import os
-
 import torch
+
 from hcu_adapter.infra import hcu_env
+
+from . import dsa_topk
 
 try:
     import triton
@@ -54,6 +55,29 @@ except Exception:  # pragma: no cover - container always has triton
 
 
 if tl is not None:
+
+    @triton.jit
+    def _weighted_heads(u, q_ptr, w_ptr, i, H: tl.constexpr, D: tl.constexpr, TT: tl.constexpr):
+        # Both layouts decode the same bytes, reduce D first, visit heads in
+        # order, then multiply by the per-group FP32 scale once at the caller.
+        d = tl.arange(0, D)
+        # e4m3fn decode: sign(1) exp(4,bias7) man(3). Subnormal e=0:
+        # m/8 * 2^-6. NaN payload (e=15,m=7 -> 480 here) is never produced
+        # by the quantizer.
+        sgn = (u >> 7) & 1
+        e = (u >> 3) & 15
+        m = u & 7
+        pw = tl.where(e == 0, -6, e - 7)
+        mant = tl.where(e == 0, m, m + 8).to(tl.float32) * 0.125
+        two = ((pw + 127) << 23).to(tl.float32, bitcast=True)  # 2^pw
+        kf = tl.where(sgn == 1, -(mant * two), mant * two)
+        acc = tl.zeros((TT,), tl.float32)
+        # Preserve the 1.0 ReLU before weighting in both layouts.
+        for h in range(H):
+            qv = tl.load(q_ptr + (i.to(tl.int64) * H + h) * D + d)
+            wh = tl.load(w_ptr + i * H + h)
+            acc += wh * tl.maximum(tl.sum(kf * qv[None, :], axis=1), 0.0)
+        return acc
 
     @triton.jit
     def _paged_mqa_logits_kernel(
@@ -81,7 +105,7 @@ if tl is not None:
         L = tl.load(lens_ptr + i)
         if p * PS + s0 >= L:
             return  # pages past this row's context: exit before any loads
-        page = tl.load(bt_ptr + i * BT_STRIDE + p)
+        page = tl.load(bt_ptr + i.to(tl.int64) * BT_STRIDE + p)
         slot = s0 + tl.arange(0, SLOT_TILE)
         d = tl.arange(0, D)
         if PRESHUFFLE:
@@ -101,21 +125,7 @@ if tl is not None:
             koff = slot[:, None] * D + d[None, :]
         base = page.to(tl.int64) * (PS * 132)
         u = tl.load(pool_ptr + base + koff).to(tl.int32)  # (SLOT_TILE, D)
-        # e4m3fn decode: sign(1) exp(4,bias7) man(3). Subnormal e=0:
-        # m/8 * 2^-6. NaN payload (e=15,m=7 -> 480 here) is never produced
-        # by the quantizer.
-        sgn = (u >> 7) & 1
-        e = (u >> 3) & 15
-        m = u & 7
-        pw = tl.where(e == 0, -6, e - 7)
-        mant = tl.where(e == 0, m, m + 8).to(tl.float32) * 0.125
-        two = ((pw + 127) << 23).to(tl.float32, bitcast=True)  # 2^pw
-        kf = tl.where(sgn == 1, -(mant * two), mant * two)
-        acc = tl.zeros((SLOT_TILE,), tl.float32)
-        for h in range(H):
-            qv = tl.load(q_ptr + (i * H + h) * D + d)
-            wh = tl.load(w_ptr + i * H + h)
-            acc += wh * tl.maximum(tl.sum(kf * qv[None, :], axis=1), 0.0)
+        acc = _weighted_heads(u, q_ptr, w_ptr, i, H, D, SLOT_TILE)
         # fp32 scales at the page tail (both writer arms agree on this)
         sfbase = page.to(tl.int64) * (PS * 33) + PS * 32
         sf = tl.load(sf_ptr + sfbase + slot)
@@ -180,7 +190,7 @@ def triton_paged_mqa_logits(
     # arm follows the ecosystem switch: interleave under the forced
     # preshuffle gate (GLM-5.3 kpool writer family / SetKAndS), row-major
     # in the legacy HCU_DSA_PRESHUFFLE=0 world (fused_store / kpool=1)
-    preshuffle = hcu_env.resolve("HCU_DSA_PRESHUFFLE")[0] != "0"
+    preshuffle = PS % 16 == 0 and hcu_env.enabled("HCU_DSA_PRESHUFFLE")
     grid = (N, ((T_all + PS - 1) // PS) * (PS // slot_tile))
     _paged_mqa_logits_kernel[grid](
         q_b,
@@ -190,7 +200,7 @@ def triton_paged_mqa_logits(
         bt,
         ctx,
         out,
-        T_all,
+        out_width,
         bt.stride(0),
         H=H,
         D=D,
@@ -247,18 +257,7 @@ if tl is not None:
         u = tl.load(
             k_ptr + t.to(tl.int64)[:, None] * D + d[None, :], mask=tmask[:, None], other=0
         ).to(tl.int32)
-        sgn = (u >> 7) & 1
-        e = (u >> 3) & 15
-        m = u & 7
-        pw = tl.where(e == 0, -6, e - 7)
-        mant = tl.where(e == 0, m, m + 8).to(tl.float32) * 0.125
-        two = ((pw + 127) << 23).to(tl.float32, bitcast=True)
-        kf = tl.where(sgn == 1, -(mant * two), mant * two)
-        acc = tl.zeros((TT,), tl.float32)
-        for h in range(H):
-            qv = tl.load(q_ptr + (i * H + h) * D + d)
-            wh = tl.load(w_ptr + i * H + h)
-            acc += wh * tl.maximum(tl.sum(kf * qv[None, :], axis=1), 0.0)
+        acc = _weighted_heads(u, q_ptr, w_ptr, i, H, D, TT)
         sf = tl.load(sf_ptr + t, mask=tmask, other=0.0)
         tl.store(
             out_ptr + i.to(tl.int64) * T + t,
@@ -346,6 +345,11 @@ def triton_paged_ps1_mqa_logits(
     the emu (torch decode is convention-correct by construction)."""
     from .dsa_mqa_logits_emu import _as_view, _fp8_view_dtype
 
+    # 1.0 passes KPool's 64-token pages through this AITER face.
+    if dsa_topk._ordered and preshuffle and kv_block_size == 64:
+        return triton_paged_mqa_logits(
+            q_fp8, kv_cache_fp8, weights, seq_lens, block_tables, max_context_len=max_seq_len
+        )
     if preshuffle or kv_block_size != 1:
         raise NotImplementedError(
             "ps1 triton arm is the legacy page_size=1 no-preshuffle pool only"
@@ -432,13 +436,14 @@ if tl is not None:
                  (rows[:, None] < N) & (cols[None, :] < T))
 
 
-def triton_ragged_mqa_logits(q_fp8, kv, kv_scales, weights, cu_starts, cu_ends):
+def triton_ragged_mqa_logits(q_fp8, kv, kv_scales, weights, cu_starts, cu_ends, *, clean_logits=True):
     """deep_gemm.fp8_mqa_logits face (ragged): out [N,T] fp32, -inf outside
     each row's [ks, ke). Same contract as mqa_logits_emu._ragged_fp8_mqa_logits
     (which stays the golden + the HCU_MQA_LOGITS_IMPL!=triton path)."""
     from .dsa_mqa_logits_emu import _as_view, _fp8_view_dtype
 
-    k_fp8, scale = kv, kv_scales
+    # The masked output also satisfies callers that allow unclean padding.
+    k_fp8 = kv
     if k_fp8.dtype in (torch.uint8, torch.int8):
         k_u8 = k_fp8.contiguous().view(torch.uint8)
     else:
@@ -458,13 +463,13 @@ def triton_ragged_mqa_logits(q_fp8, kv, kv_scales, weights, cu_starts, cu_ends):
         return out
     # Large prefill batches reuse K across query rows through BF16 MFMA.
     # Small decode batches retain the vector path to avoid padded matrix work.
-    if N >= 32 and D == 128:
+    if N >= 32 and D == 128 and not dsa_topk._ordered:
         _ragged_mqa_logits_matmul_kernel[(triton.cdiv(N, 32), triton.cdiv(T, 128))](
             q_b, w, k_u8, sf, ks, ke, out, N, T,
             H=H, D=D, BM=32, BN=128, num_warps=8,
         )
         return out
-    TT = 256
+    TT = 64 if dsa_topk._ordered else 256
     _ragged_mqa_logits_kernel[(N, triton.cdiv(T, TT))](
         q_b,
         w,

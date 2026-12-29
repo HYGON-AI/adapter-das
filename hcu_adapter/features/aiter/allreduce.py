@@ -29,6 +29,8 @@ class Policy:
     transport: str = "ipc"
     register_graph_buffers: bool = False
     small_message: str = "off"
+    # Independent of AITER's IPC staging and fused RMS/AR eligibility.
+    dispatch_bytes: int = 8 * MIB
 
 
 @dataclass(frozen=True)
@@ -69,7 +71,7 @@ def _flag(name):
 def requested_policy():
     # A kill veto is not an availability failure, even when required. Do not
     # parse irrelevant vendor options (or probe any architecture) while killed.
-    if kill_switch.op_disabled("aiter_ar"):
+    if not hcu_env.vllm_custom_ops_allowed() or kill_switch.op_disabled("aiter_ar"):
         return Policy(False)
     value = _value("HCU_AITER_AR").strip().lower()
     if value.startswith("refused") or value in ("0", "false", "off", "no", ""):
@@ -90,13 +92,15 @@ def requested_policy():
     small = _provider_value("AITER_AR_SMALL_MESSAGE").strip().lower()
     if small not in ("off", "ll", "ll128", "auto"):
         raise AllReduceCompatibilityError("invalid AITER_AR_SMALL_MESSAGE")
+    _, source = hcu_env.resolve("AITER_AR_MAX_SIZE_MB", host="vllm")
+    dispatch = min(size, 8) if source == "default" else size
     return Policy(True, size * MIB, max(128, 2 * size) * MIB, transport,
-                  _flag("AITER_AR_ENABLE_REG_CAPTURE"), small)
+                  _flag("AITER_AR_ENABLE_REG_CAPTURE"), small, dispatch * MIB)
 
 
 def effective_sources():
     """Read current resolution provenance; this does not activate anything."""
-    names = ("HCU_DISABLE_OPS", "HCU_AITER_AR", "VLLM_ROCM_USE_AITER_CUSTOM_AR",
+    names = ("VLLM_HCU_USE_CUSTOM_OPS", "HCU_DISABLE_OPS", "HCU_AITER_AR", "VLLM_ROCM_USE_AITER_CUSTOM_AR",
              "AITER_AR_MAX_SIZE_MB", "AITER_AR_TRANSPORT",
              "AITER_AR_ENABLE_REG_CAPTURE", "AITER_AR_SMALL_MESSAGE")
     return {name: hcu_env.resolve(name, host="vllm") for name in names}

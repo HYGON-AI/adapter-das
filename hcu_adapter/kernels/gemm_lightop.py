@@ -21,7 +21,7 @@ def bf16_gemm_nt(a, b, d, c=None):
         raise ValueError("Output shape does not match a @ b.T")
     if d.dtype not in (torch.bfloat16, torch.float32):
         raise TypeError("Output must be BF16 or FP32")
-    if c is not None and (c.shape != d.shape or c.device != d.device):
+    if c is not None and (c.shape not in (d.shape, (1, d.shape[1])) or c.device != d.device):
         raise ValueError("Accumulator must match output shape and device")
     result = lightop.gemm(a, b, out_dtype=torch.float32 if c is not None else d.dtype)
     if c is not None:

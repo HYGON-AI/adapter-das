@@ -27,11 +27,16 @@ def install() -> bool:
 
     try:
         linear = import_module('vllm.model_executor.kernels.linear')
-        pytorch = import_module('vllm.model_executor.kernels.linear.scaled_mm.pytorch')
-        triton = import_module('vllm.model_executor.kernels.linear.scaled_mm.triton')
+        # vLLM 0.36 exports the typed kernel and separates FP8 from INT8.
+        if hasattr(linear, 'TritonFp8LinearKernel'):
+            pytorch = import_module('vllm.model_executor.kernels.linear.fp8.pytorch')
+            kernel = linear.TritonFp8LinearKernel
+        else:
+            pytorch = import_module('vllm.model_executor.kernels.linear.scaled_mm.pytorch')
+            triton = import_module('vllm.model_executor.kernels.linear.scaled_mm.triton')
+            kernel = triton.TritonFP8ScaledMMLinearKernel
         platforms = import_module('vllm.platforms')
         register = linear.register_linear_kernel
-        kernel = triton.TritonFP8ScaledMMLinearKernel
         native_support = pytorch._supports_torch_fp8_scaled_mm
         platform = platforms.PlatformEnum.ROCM
     except (ImportError, AttributeError) as exc:
@@ -60,7 +65,7 @@ def install() -> bool:
     register(kernel, platform, kernel_type='fp8')
     registry.register(
         op='vllm_fp8_linear', impl='official-triton',
-        target='vllm.model_executor.kernels.linear.TritonFP8ScaledMMLinearKernel',
+        target='vllm.model_executor.kernels.linear.' + kernel.__name__,
         mechanism=registry.MECH_SEAM, source=__name__,
         detail=f'{detection.architecture}; official register_linear_kernel, last-priority fallback; no native predicate change',
     )

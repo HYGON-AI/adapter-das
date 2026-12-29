@@ -15,7 +15,7 @@ from pathlib import Path
 import sys
 import threading
 
-from ._hisparse_abi import SCHEMAS
+from ._hisparse_abi import CORE036_SCHEMAS, SCHEMAS
 
 _NAMES = tuple(schema.split('(', 1)[0] for schema in SCHEMAS)
 _LOCK = threading.Lock()
@@ -25,22 +25,29 @@ _FAILURE = None
 _LIBRARY = None
 
 
-def _packaged_library():
+def _packaged_library(module='sgl_kernel.hisparse_ops'):
     # PathFinder avoids executing sgl_kernel.__init__ and its vendor bootstrap.
     package = importlib.machinery.PathFinder.find_spec('sgl_kernel', sys.path)
     if package is None or not package.submodule_search_locations:
         raise RuntimeError('HiSparse native wheel is absent; build setup_hip.py first')
     spec = importlib.machinery.PathFinder.find_spec(
-        'sgl_kernel.hisparse_ops', package.submodule_search_locations)
+        module, package.submodule_search_locations)
     if spec is None or spec.origin is None:
         raise RuntimeError('HiSparse native library is absent; build setup_hip.py first')
     return str(Path(spec.origin).resolve())
 
 
-def _states(torch):
+def _core036():
+    from packaging.version import Version
+    version = Version(sys.modules['vllm'].__version__)
+    return version.release[:2] == (0, 36)
+
+
+def _states(torch, schemas=SCHEMAS, namespace='_C_cache_ops'):
     states = []
-    for name, expected in zip(_NAMES, SCHEMAS):
-        qualified = '_C_cache_ops::' + name
+    for expected in schemas:
+        name = expected.partition("(")[0]
+        qualified = namespace + '::' + name
         try:
             schema = torch._C._dispatch_find_schema_or_throw(qualified, '').schema()
         except RuntimeError:
@@ -48,7 +55,7 @@ def _states(torch):
             continue
         canonical = str(torch._C.parse_schema(qualified + expected[len(name):]))
         if str(schema) != canonical:
-            raise RuntimeError('HiSparse Core033 schema drift: ' + name)
+            raise RuntimeError('HiSparse Core schema drift: ' + name)
         if not torch._C._dispatch_has_kernel_for_dispatch_key(qualified, 'CUDA'):
             raise RuntimeError('HiSparse schema without HIP/CUDA implementation: ' + name)
         states.append(True)
@@ -67,7 +74,7 @@ def validate_hisparse_residency_capacity(device_index, device_buffer_size, max_u
 
 
 def ensure_hisparse_ops(library_path=None):
-    """Load the four missing Core033 native ops, or validate an existing set.
+    """Validate Core036 native ops, or load missing ops on legacy Core033.
 
     library_path is an explicit staged artifact for isolated build qualification;
     the no-argument plugin API discovers the paired native wheel. Loading is
@@ -96,9 +103,12 @@ def ensure_hisparse_ops(library_path=None):
             # Load Core first so a partial/incompatible native host fails before
             # a fragment can duplicate schemas. Does not select a GPU device.
             importlib.import_module('vllm._C')
-            states = _states(torch)
+            core_owned = _core036()
+            states = _states(torch, CORE036_SCHEMAS if core_owned else SCHEMAS)
             if any(states) and not all(states):
                 raise RuntimeError('Partial HiSparse Core registration; refusing mixed providers')
+            if core_owned and not all(states):
+                raise RuntimeError('Missing HiSparse Core036 ops; check the installed vLLM wheel')
             if not all(states):
                 path = _packaged_library() if library_path is None else str(Path(library_path).resolve())
                 if not Path(path).is_file():
@@ -115,3 +125,50 @@ def ensure_hisparse_ops(library_path=None):
         except Exception as exc:
             _FAILURE = exc
             raise
+
+
+def _private_resolve(*args, host_block_table, host_block_size, device_block_table,
+                     device_block_size, **kwargs):
+    """Translate the shared QSA subset only. Padding uses negative request IDs."""
+    import torch
+    torch.ops.hcu_hisparse.hisparse_resolve_residency(
+        *args, source_block_table=host_block_table, source_block_size=host_block_size,
+        resident_block_table=device_block_table, resident_block_size=device_block_size,
+        **kwargs)
+
+
+def _private_ops(torch):
+    # A distinct library and namespace prevent double registration with Core.
+    with _LOCK:
+        states = _states(torch, SCHEMAS, 'hcu_hisparse')
+        if not any(states):
+            torch.ops.load_library(_packaged_library('sgl_kernel.hisparse_private'))
+            states = _states(torch, SCHEMAS, 'hcu_hisparse')
+        if not all(states):
+            raise RuntimeError('Incomplete private HiSparse operator registration')
+    return torch.ops.hcu_hisparse
+
+
+def select_hisparse_resolver(device, capacity, topk, rows_per_request):
+    """Select once before capture. Core owns every geometry it can launch."""
+    ensure_hisparse_ops()
+    import torch
+    from vllm.v1.hisparse.runtime import (
+        ResolvedHiSparseConfig, _check_residency_shared_memory,
+    )
+
+    device = torch.device(device)
+    union = topk * rows_per_request
+    if topk <= 0 or rows_per_request <= 0 or not union <= capacity <= 32768:
+        raise ValueError('Invalid HiSparse residency geometry')
+    config = ResolvedHiSparseConfig(topk, capacity, union)
+    try:
+        _check_residency_shared_memory(device, config)
+    except ValueError as exc:
+        if 'shared memory per block' not in str(exc):
+            raise
+        ops = _private_ops(torch)
+        index = device.index if device.index is not None else torch.cuda.current_device()
+        ops.hcu_hisparse_validate_residency(index, capacity, union)
+        return _private_resolve
+    return torch.ops._C_cache_ops.hisparse_resolve_residency

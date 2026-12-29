@@ -419,6 +419,101 @@ def test_scheduler_device_selection_precedes_gpu_initializing_bridges(monkeypatc
     assert events == expected
 
 
+def _hinted_spawn_child(monkeypatch, parent=None, host="sglang"):
+    """A spawn child as multiprocessing starts it; the hint names its parent, or another one."""
+    from hcu_adapter.bridges import sglang_cpu_worker
+
+    monkeypatch.setenv(ACTIVE_HOST_ENV, host)
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "4,5")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5")
+    if parent is not None:
+        monkeypatch.setenv(
+            sglang_cpu_worker.HINT_ENV,
+            json.dumps({"parent_pid": parent, "role": "detokenizer"}),
+        )
+    monkeypatch.setattr(bootstrap.sys, "argv", [
+        "-c", "--multiprocessing-fork", "--parent_pid", str(os.getppid()), "--pipe_handle", "3"])
+
+
+def test_a_cpu_only_worker_hides_the_cards_before_the_hip_probe(monkeypatch, caplog):
+    from hcu_adapter.bridges import sglang_cpu_worker
+
+    events = _arm_install(monkeypatch)
+    _hinted_spawn_child(monkeypatch, parent=os.getppid())
+
+    def no_runtime():
+        pytest.fail("a CPU-only worker must import neither torch nor a bridge")
+
+    monkeypatch.setattr(bootstrap, "_is_hip", no_runtime)
+    with caplog.at_level(logging.INFO, logger="hcu.adapter"):
+        bootstrap.install()
+        bootstrap.install()
+
+    assert events == []
+    assert {name: os.environ[name] for name in sglang_cpu_worker.HIDDEN_ENV} == sglang_cpu_worker.HIDDEN_ENV
+    assert sglang_cpu_worker.HINT_ENV not in os.environ
+    assert bootstrap._installed_pid == os.getpid()
+    assert caplog.messages == [
+        "HCU adapter: CPU-only SGLang worker (detokenizer): cards hidden, bridges not installed"]
+
+
+@pytest.mark.parametrize("host", ["sglang", "vllm"])
+@pytest.mark.parametrize("parent", [None, "another"])
+def test_a_spawn_child_of_another_parent_or_host_gets_the_bridges(monkeypatch, host, parent):
+    from hcu_adapter.bridges import sglang_cpu_worker, sglang_spawn_device
+
+    events = _arm_install(monkeypatch, host=host)
+    _hinted_spawn_child(monkeypatch, parent=os.getppid() + 1 if parent else None, host=host)
+    monkeypatch.setattr(sglang_spawn_device, "select_inherited_device",
+                        lambda: events.append("select-device"))
+    bootstrap.install()
+
+    expected = ["select-device", "common", "sglang"] if host == "sglang" else ["common", "vllm"]
+    assert events == expected
+    assert (os.environ["HIP_VISIBLE_DEVICES"], os.environ["CUDA_VISIBLE_DEVICES"]) == ("4,5", "4,5")
+    # consumed and dropped by SGLang's host, left alone by another one
+    assert (sglang_cpu_worker.HINT_ENV in os.environ) == (host == "vllm" and parent is not None)
+
+
+def test_real_spawn_child_consumes_the_hint_before_torch(tmp_path):
+    """A worker started the way multiprocessing starts a spawned child: its sitecustomize hides the cards first."""
+    from hcu_adapter.bridges import sglang_cpu_worker
+
+    (tmp_path / "sitecustomize.py").write_text(
+        "from hcu_adapter.infra.bootstrap import install\ninstall()\n"
+    )
+    hidden = list(sglang_cpu_worker.HIDDEN_ENV)
+    for named_parent in (True, False):
+        environment = _child_environment(tmp_path)
+        environment.update({
+            ACTIVE_HOST_ENV: "sglang",
+            "HIP_VISIBLE_DEVICES": "4,5",
+            "CUDA_VISIBLE_DEVICES": "4,5",
+            sglang_cpu_worker.HINT_ENV: json.dumps({
+                "parent_pid": os.getpid() if named_parent else os.getpid() + 1,
+                "role": "detokenizer"}),
+        })
+        report = (
+            "import json, os, sys; print(json.dumps({"
+            "'hidden': [os.environ.get(name) for name in %r], "
+            "'torch': 'torch' in sys.modules, "
+            "'hint': os.environ.get(%r)}))" % (hidden, sglang_cpu_worker.HINT_ENV)
+        )
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", report, "--multiprocessing-fork",
+             "--parent_pid", str(os.getpid()), "--pipe_handle", "3"],
+            capture_output=True, text=True, env=environment, cwd=tmp_path, timeout=120,
+        )
+        assert result.returncode == 0, result.stderr
+        seen = json.loads(result.stdout)
+        if named_parent:
+            # cards hidden, the hint consumed, and torch never imported
+            assert seen == {"hidden": ["-1", "-1"], "torch": False, "hint": None}
+        else:
+            # the stock path: cards kept and the HIP probe ran
+            assert seen == {"hidden": ["4,5", "4,5"], "torch": True, "hint": None}
+
+
 def test_device_selection_failure_does_not_enter_gpu_initializing_bridges(monkeypatch):
     from hcu_adapter.bridges import sglang_spawn_device
 

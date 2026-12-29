@@ -38,6 +38,8 @@ UI both render from it. status:
     production  default, fully gated
     validated   passed all gates, opt-in (or per-wheel auto rule)
     candidate   wired, awaiting its gate matrix
+    experimental  opt-in, outside the gate matrix -- selectable, never
+                  auto-picked
     broken      once shipped, now convicted of corruption -- selecting
                 raises at config load (env override still possible for
                 A/B triage)
@@ -52,8 +54,9 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 from pathlib import Path
+
+from ..ops.deepinfer_catalog import BACKEND_CATALOG as _DEEPINFER_CATALOG
 
 
 class HcuConfigError(RuntimeError):
@@ -66,6 +69,26 @@ class HcuConfigError(RuntimeError):
 # backends   selectable backend -> {status, note}
 
 BACKEND_CATALOG = {
+    "sglang_qwen3_parsers": {
+        "var": None,
+        "summary": "Qwen3 non-streaming tool parsing on SGLang 1.0.0 and 1.0.1",
+        "backends": {
+            "qwen3-compat": {
+                "status": "candidate",
+                "note": "Keep tool examples in reasoning",
+            },
+        },
+    },
+    "sglang_qwen4_parsers": {
+        "var": None,
+        "summary": "Qwen4 reasoning and tool parsing on legacy SGLang",
+        "backends": {
+            "qwen4-compat": {
+                "status": "candidate",
+                "note": "Qwen4 auto and delimiter retention",
+            },
+        },
+    },
     "small_copy": {
         "var": None,
         "summary": "Upstream batched buffer copy with dynamic tuple arguments",
@@ -234,7 +257,7 @@ BACKEND_CATALOG = {
     "qsa_mqa": {
         "var": None, "summary": "QSA indexer MQA on HCU",
         "backends": {
-            "boltops": {"status": "candidate", "note": "gfx936 BF16 QSA indexer with four 128-wide query heads; ragged prefill and paged decode. HCU_DISABLE_OPS=qsa_mqa selects the Torch reference."},
+            "boltops": {"status": "candidate", "note": "gfx936/gfx938 BF16 QSA, 4x128 heads. Supports ragged prefill and paged decode. HCU_DISABLE_OPS=qsa_mqa selects the Torch reference."},
             "torch": {"status": "candidate", "note": "Official Torch reference for unsupported geometry or disabled BoltOPs; in-tree HIP TileLang remains disabled."},
         },
     },
@@ -260,6 +283,13 @@ BACKEND_CATALOG = {
             "aiter": {"status": "candidate", "note": "Default HCU AITER Opus page64 provider on gfx936/gfx938; page-stride capable AITER builds accept pitched page64 caches on gfx938; older builds or unavailable APIs use the existing Triton provider. FP32 owned zero-masked output; explicit emu/triton overrides supported."},
             "emu": {"status": "candidate", "note": "Explicit HCU page64/D128 next_n=1 provider; FP32 logits and folded Q scales. CPU and gfx938 eager/Graph contracts covered; serving/wheel/throughput gates pending. Startup kill switch refuses, never selects CUDA."},
             "triton": {"status": "candidate", "note": "Opt-in existing official vLLM Triton page64/D128 H32/H64 launcher; zero-masked independent FP32 output. Explicit ops config; Torch fallback for CPU/unsupported strides or heads. HCU model and changing-input Graph gates required."},
+        },
+    },
+    "vllm_aiter_ep_ipc": {
+        "var": None,
+        "summary": "vLLM 0.33 HCU AITER EP4 masks and raw IPC admission",
+        "backends": {
+            "native": {"status": "candidate", "note": "gfx938 EP4 via das_hcu_aiter_ep4. Strict IPC is optional. Device requalification pending."},
         },
     },
     "vllm_sparse_indexer": {
@@ -295,6 +325,21 @@ BACKEND_CATALOG = {
             "triton": {"status": "candidate", "note": "Default in the admitted MiniMax path: fused cache/Q/local-pages, stream-owned scratch, metadata reuse, device scale guard and dynamic selector; full model quality remains separate"},
             "stock": {"status": "candidate", "note": "Explicit startup comparison: preserve unfused prefill and original static selector"},
         },
+    },
+    "vllm_tokenizer_aliases": {
+        "var": None,
+        "summary": "Preserve upstream tokenizer selection for the Hygon DeepSeek 70B W8A8 mirror",
+        "backends": {
+            "upstream-checkpoint-aliases": {
+                "status": "candidate",
+                "note": "Transformers 5.16.1 to 5.20.x checkpoint allowlist and config-reader provenance; AutoTokenizer, Core and checkpoint unchanged; full model gates pending",
+            },
+        },
+    },
+    "vllm_minimax_m3_sparse_decode": {
+        "var": None, "summary": "M3 HCU one-stage sparse decode launch",
+        "backends": {"native-one-stage": {"status": "candidate",
+            "note": "Core math retained; exact AST; GPU numeric/Graph/model gates pending."}},
     },
     "vllm_minimax_qknorm_abi": {
         "var": None,
@@ -362,11 +407,52 @@ BACKEND_CATALOG = {
             "triton": {"status": "candidate", "note": "Legacy byte-addressed Triton path retained in kvcacheio_triton.py"},
         },
     },
+    "dsa_short_topk": {
+        "var": "HCU_DSA_ORDERED_SHORT_TOPK",
+        "vars": {"ordered": {"HCU_DSA_ORDERED_SHORT_TOPK": "1"}},
+        "summary": "Deterministic KPool indexing and logical-order DSA selection",
+        "backends": {
+            "ordered": {"status": "candidate",
+                        "note": "Earlier ties, logical output order"},
+        },
+    },
+    "dsa_kpool_topk": {
+        "var": "HCU_DSA_ORDERED_SHORT_TOPK",
+        "vars": {"ordered": {"HCU_DSA_ORDERED_SHORT_TOPK": "1"}},
+        "summary": "Deterministic KPool group selection and token mapping",
+        "backends": {
+            "ordered": {"status": "candidate", "note": "IEEE-754 bit order, then position"},
+        },
+    },
+    "mhc_pre": {
+        "var": "HCU_TILELANG_MHC",
+        "vars": {"wave64": {"HCU_TILELANG_MHC": "1"}},
+        "summary": "SGLang TileLang mHC pre with fixed split-K",
+        "backends": {
+            "wave64": {"status": "candidate", "note": "TileLang or fixed paths on HIP"},
+        },
+    },
+    "mhc_post": {
+        "var": "HCU_TILELANG_MHC",
+        "vars": {"wave64": {"HCU_TILELANG_MHC": "1"}},
+        "summary": "SGLang TileLang mHC post",
+        "backends": {
+            "wave64": {"status": "candidate", "note": "TileLang or fixed paths on HIP"},
+        },
+    },
+    "hc_split_sinkhorn": {
+        "var": "HCU_TILELANG_MHC",
+        "vars": {"wave64": {"HCU_TILELANG_MHC": "1"}},
+        "summary": "SGLang TileLang mHC split and Sinkhorn",
+        "backends": {
+            "wave64": {"status": "candidate", "note": "TileLang or fixed paths on HIP"},
+        },
+    },
     "sglang_mla_sparse": {
         "var": None,
         "summary": "SGLang BF16 NoPE sparse MLA interface",
         "backends": {
-            "emu": {"status": "candidate", "note": "Default Torch compatibility implementation"},
+            "emu": {"status": "candidate", "note": "Explicit Torch compatibility implementation"},
             "dtk": {"status": "candidate", "note": "Opt-in H1-64 D512 topk2048-2112 native FlashMLA; unsupported shapes retain emulation; full model validation pending"},
         },
     },
@@ -745,6 +831,21 @@ BACKEND_CATALOG = {
                     "note": "退回手敲 env（triage）"},
         },
     },
+    "sglang_cpu_worker": {
+        "var": "HCU_SGLANG_CPU_WORKER_ISOLATION",
+        "summary": "SGLang 纯 CPU 服务进程离卡（detokenizer worker / router、"
+                   "scheduler 已预拉起的 DP controller、文本模型的 HTTP tokenizer "
+                   "worker）",
+        "backends": {
+            "off": {"status": "production",
+                    "note": "默认；不补丁。DTK 2610 发版镜像实测这些进程只打开 "
+                            "/dev/kfd、不挂卡（无显存、无计算队列）"},
+            "on": {"status": "validated",
+                   "note": "spawn 时父进程发一次性环境提示，子进程 sitecustomize "
+                           "在导入 torch 前把 HIP/CUDA 可见性都置 -1 且不装桥；"
+                           "多模态模型的 HTTP worker 不隔离"},
+        },
+    },
     "kv_pool_strides": {
         "var": None,
         "summary": "KV 池 stride 张量构造（行为还原：torch2.11 不能从 "
@@ -781,12 +882,10 @@ BACKEND_CATALOG = {
     },
     "triton_pdl": {
         "var": None,
-        "summary": "triton 编译期 PDL 指令剥离（行为还原：gfx936 无 "
-                   "griddepcontrol）",
+        "summary": "在缺少 griddepcontrol 的 HCU 上关闭 Triton PDL",
         "backends": {
             "strip": {"status": "production",
-                      "note": "make_amdgcn 输出剔除 griddepcontrol.* 两行，"
-                              "语义=PDL 关"},
+                      "note": "前端将 grid_dependency_* 降为空操作，make_amdgcn 后端剔除 griddepcontrol 指令"},
         },
     },
     "triton_libdevice": {
@@ -805,6 +904,16 @@ BACKEND_CATALOG = {
             "triton": {
                 "status": "candidate",
                 "note": "gfx936 上实测乘法与精确除法逐位对拍，倒平方根最大误差 1 ULP。",
+            },
+        },
+    },
+    "diffusion_bf16_gemm": {
+        "var": None,
+        "summary": "SGLang Diffusion DTK BF16 线性投影",
+        "backends": {
+            "dtk": {
+                "status": "candidate",
+                "note": "gfx936 显式 opt-in，BF16 输入输出及 FP32 累加。快关恢复 Torch。",
             },
         },
     },
@@ -928,6 +1037,8 @@ BACKEND_CATALOG = {
         "var": "HCU_LINEAR_ATTN_GDN_VERIFY",
         "summary": "SGLang GDN MTP target verification",
         "backends": {
+            "aiter_hip": {"status": "experimental",
+                          "note": "Opt-in packed H8/HV24, H16/HV32 or H16/HV48 BF16 draft4 on gfx936/gfx938"},
             "auto": {"status": "production",
                      "note": "default policy: qualified DTK2610 stack, BF16 packed "
                              "H8/HV24, FP32 state/snapshots, gfx936/gfx938, no fixed batch ceiling, draft4 -> AITER; "
@@ -950,7 +1061,7 @@ BACKEND_CATALOG = {
             "aiter": {"status": "validated",
                       "note": "DTK aiter_moe; blockwise->ASM tuned csv, "
                               "channelwise->moe_c; rel 0.02-0.04 gate "
-                              "PASS (validation-host-18 gfx938); unlisted shapes "
+                              "PASS (validation-host-18 gfx938); gfx938 Qwen4 FP8 ASM gap fill; other misses "
                               "auto-fallback to triton; swiglu_limit overrides gemm1_clamp_limit at the vendor boundary"},
         },
     },
@@ -1093,8 +1204,6 @@ BACKEND_CATALOG = {
     },
 }
 
-from ..ops.deepinfer_catalog import BACKEND_CATALOG as _DEEPINFER_CATALOG
-
 for _op, _providers in _DEEPINFER_CATALOG.items():
     if _op in BACKEND_CATALOG:
         raise RuntimeError("Duplicate catalog operator: " + _op)
@@ -1145,8 +1254,19 @@ def _validate(doc, path):
     if "runtime" in doc:
         raise HcuConfigError("Move DeepInfer runtime settings into hosts.deepinfer")
     hosts = doc.get("hosts", {})
-    if not isinstance(hosts, dict) or set(hosts) - {"deepinfer"}:
-        raise HcuConfigError("Only hosts.deepinfer runtime settings are currently supported")
+    if not isinstance(hosts, dict) or set(hosts) - {"deepinfer", "sglang"}:
+        raise HcuConfigError("Only hosts.deepinfer and hosts.sglang are supported")
+    if "sglang" in hosts:
+        from .glm53_launch import LAUNCH_KEYS
+
+        options = hosts["sglang"]
+        if not isinstance(options, dict) or set(options) != {"env"}:
+            raise HcuConfigError("Expected hosts.sglang.env")
+        env = options["env"]
+        if not isinstance(env, dict) or set(env) - LAUNCH_KEYS:
+            raise HcuConfigError("Unknown SGLang launch environment setting")
+        if any(not isinstance(v, (str, int)) or isinstance(v, bool) for v in env.values()):
+            raise HcuConfigError("hosts.sglang.env values must be strings or integers")
     if "deepinfer" in hosts:
         options = hosts["deepinfer"]
         allowed = {"artifacts", "physical_device_count", "allow_cuda_graph", "tilelang_backend", "grouped_gemm_backend"}

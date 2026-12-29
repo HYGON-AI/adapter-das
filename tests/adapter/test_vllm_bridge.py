@@ -33,6 +33,7 @@ def _stub_runtime_owners(monkeypatch, calls=None, *, preserve=()):
     for name, action, label in (
         ('vllm_fp8', 'install', 'fp8'),
         ('vllm_scaled_mm', 'install', 'scaled-mm'),
+        ('vllm_cutedsl_router', 'install', 'cutedsl-router'),
         ('vllm_input_quant_lightop', 'install', 'input-fp8'),
         ('vllm_input_quant_int8_lightop', 'install', 'input-int8'),
         ('vllm_allreduce', 'prepare_runtime', 'allreduce'),
@@ -44,6 +45,7 @@ def _stub_runtime_owners(monkeypatch, calls=None, *, preserve=()):
         ('vllm_flashmla_decode', 'install', 'decode'),
         ('vllm_pcp', 'install', 'pcp'),
         ('vllm_minimax_abi', 'install', 'minimax-abi'),
+        ('vllm_minimax_sparse', 'install', 'minimax-sparse'),
     ):
         if name in preserve:
             continue
@@ -73,6 +75,9 @@ def _stub_runtime_owners(monkeypatch, calls=None, *, preserve=()):
         "0.33.0+dtk2610",
         "0.33.1",
         "0.33.99+vendor.7",
+        "0.36.0",
+        "0.36.0+dtk2610.torch2130",
+        "0.36.1rc1",
     ),
 )
 def test_vllm_release_gate_accepts_supported_patch_lines(version):
@@ -86,6 +91,9 @@ def test_vllm_release_gate_accepts_supported_patch_lines(version):
         "not-a-version",
         "1!0.32.0",
         "1!0.33.0",
+        "1!0.36.0",
+        "0.35.0",
+        "0.37.0",
         "0.3.0",
         "0.31.99",
         "0.34.0rc1",
@@ -344,8 +352,8 @@ def test_runtime_plugin_runs_guards_then_extensions_once_and_keeps_reports(
         "runtime-abi",
         "fp8",
         "scaled-mm",
-        *(["input-fp8", "input-int8"] if version == "0.33.0" else []),
-        "allreduce", "mhc", "indexer", "sparse-flashmla", "prefill", "decode", "pcp", "minimax-abi",
+        *(["cutedsl-router", "input-fp8", "input-int8"] if version == "0.33.0" else []),
+        "allreduce", "mhc", "indexer", "sparse-flashmla", "prefill", "decode", "pcp", "minimax-abi", "minimax-sparse",
         "adapter-version",
         ("extensions", "0.1.0", version),
     ]
@@ -440,6 +448,7 @@ def test_hcu_platform_defaults_to_triton_and_routes_flash_to_plugin(
     registry = ModuleType("vllm.v1.attention.backends.registry")
     registry.AttentionBackendEnum = SimpleNamespace(
         FLASH_ATTN="FLASH_ATTN",
+        FLASHMLA="FLASHMLA",
         FLASHMLA_SPARSE="FLASHMLA_SPARSE",
         TRITON_ATTN="TRITON_ATTN",
     )
@@ -479,6 +488,45 @@ def test_hcu_platform_defaults_to_triton_and_routes_flash_to_plugin(
         selector,
         32,
     )
+    native = "vllm.v1.attention.backends.triton_attn.TritonAttentionBackend"
+    with monkeypatch.context() as local:
+        local.setattr(RocmPlatform, "get_attn_backend_cls", classmethod(lambda *args: native))
+        e5m2 = SimpleNamespace(kv_cache_dtype="fp8_e5m2")
+        for requested in (None, "TRITON_ATTN"):
+            assert platform.get_attn_backend_cls(requested, e5m2, 32) == (
+                "hcu_adapter.bridges.vllm_triton_e5m2.HcuTritonAttentionBackend"
+            )
+        for dtype in ("auto", "bfloat16", "fp8_e4m3"):
+            config = SimpleNamespace(kv_cache_dtype=dtype)
+            assert platform.get_attn_backend_cls(None, config, 32) == native
+        local.setattr(RocmPlatform, "get_attn_backend_cls", classmethod(lambda *args: "foreign"))
+        assert platform.get_attn_backend_cls(None, e5m2, 32) == "foreign"
+
+    # Core caches this class by selector fields. No run config is installed
+    # here. Scheduling, graph mode and the master switch belong to the builder.
+    with monkeypatch.context() as local:
+        native_mla = "vllm.v1.attention.backends.mla.triton_mla.TritonMLABackend"
+        local.setattr(RocmPlatform, "get_attn_backend_cls", classmethod(lambda *args: native_mla))
+        local.setattr(bridge, "_installed_vllm_version", lambda: "0.36.0")
+        fields = dict(use_mla=True, use_dcp=True, use_pcp=False, use_sparse=False)
+
+        def select(**overrides):
+            cfg = SimpleNamespace(**(fields | overrides))
+            return platform.get_attn_backend_cls("TRITON_MLA", cfg, 16)
+
+        for enabled in ("0", "1"):
+            local.setenv("VLLM_HCU_USE_CUSTOM_OPS", enabled)
+            assert select() == "hcu_adapter.bridges.vllm_dcp_mtp.HcuTritonMLABackend"
+        assert select(use_dcp=False) == native_mla
+        assert select(use_pcp=True) == native_mla
+        assert select(use_mla=False) == native_mla
+        assert select(use_sparse=True) == native_mla
+        local.setattr(bridge, "_installed_vllm_version", lambda: "0.33.0")
+        assert select() == native_mla
+        local.setattr(bridge, "_installed_vllm_version", lambda: "0.36.0")
+        local.setattr(RocmPlatform, "get_attn_backend_cls", classmethod(lambda *args: "foreign"))
+        assert select() == "foreign"
+
     mla_selector = SimpleNamespace(
         use_mla=True,
         use_sparse=False,
@@ -545,6 +593,7 @@ def test_hcu_platform_rejects_invalid_flash_plugin_configuration(monkeypatch):
     registry = ModuleType("vllm.v1.attention.backends.registry")
     registry.AttentionBackendEnum = SimpleNamespace(
         FLASH_ATTN="FLASH_ATTN",
+        FLASHMLA="FLASHMLA",
         FLASHMLA_SPARSE="FLASHMLA_SPARSE",
         TRITON_ATTN="TRITON_ATTN",
     )

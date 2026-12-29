@@ -43,7 +43,7 @@ def test_other_backend_keeps_requested_dtype(monkeypatch, backend):
     assert cfg.cache_config.cache_dtype == 'fp8_e4m3'
 
 
-@pytest.mark.parametrize('dtype', ['auto', 'bfloat16', 'fp8_e5m2', 'fp8_ds_mla', 'nvfp4_ds_mla'])
+@pytest.mark.parametrize('dtype', ['auto', 'bfloat16', 'fp8_ds_mla', 'nvfp4_ds_mla'])
 def test_other_dtype_keeps_its_contract(monkeypatch, dtype):
     monkeypatch.setattr(bridge, 'require_available', lambda: pytest.fail('unchanged dtype'))
     cfg = config(dtype=dtype)
@@ -65,3 +65,18 @@ def test_partial_config_does_not_import_core(monkeypatch):
     monkeypatch.setattr(bridge, 'require_available', lambda: pytest.fail('partial config'))
     bridge.configure_cache_dtype(NS())
     bridge.configure_cache_dtype(NS(attention_config=NS(backend=None)))
+
+
+def test_explicit_sparse_e5m2_refuses_instead_of_changing_precision(monkeypatch):
+    monkeypatch.setattr(bridge, 'require_available', lambda: pytest.fail('provider probed'))
+    cfg = config(dtype='fp8_e5m2')
+    with pytest.raises(ValueError, match='FLASHMLA_SPARSE.*fp8_e5m2'):
+        bridge.configure_cache_dtype(cfg)
+    assert cfg.cache_config.cache_dtype == 'fp8_e5m2'
+
+
+def test_ordinary_mla_preserves_explicit_e5m2(monkeypatch):
+    monkeypatch.setattr(bridge, 'require_available', lambda: pytest.fail('provider probed'))
+    cfg = config(backend='FLASHMLA', dtype='fp8_e5m2')
+    bridge.configure_cache_dtype(cfg)
+    assert cfg.cache_config.cache_dtype == 'fp8_e5m2'

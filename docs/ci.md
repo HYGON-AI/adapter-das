@@ -1,5 +1,9 @@
 # CI 分层设计（MR 快速自动测试）
 
+vLLM 的独立 L1.5 上游精选与 L2 `vllm serve` 模型入口见
+[vLLM CI 分层](frameworks/vllm-ci-gates.md)。两层归 Adapter 管理，与 SGLang
+分别记录精确结果；observe、收集成功和 CPU 控制器通过不代表设备验收。
+
 > 触发矩阵、post-merge、HCU 资源规则和 SGLang 升级流程见
 > [ci-execution-plan.md](ci-execution-plan.md)。本文保留当前已经落地的门禁、
 > 工具入口和历史实测账，不把规划中的能力当作已接入能力。
@@ -49,7 +53,7 @@ L1.5 v2/代表矩阵的下列 HCU 计数是**拆分前兼容快照的历史证�
 | 层 | 内容 | 环境 | 耗时 | 触发 |
 |---|---|---|---|---|
 | **L0 结构门禁** | `ci/l0_gate.py`：全仓 py 语法、.sh LF-only（CRLF 曾静默毁 bash）、密钥扫描、REGISTRY↔docs/env-vars.md↔BACKEND_CATALOG 交叉一致、sitecustomize 引用完整性、example yaml 键合法性、宿主 `sglang.kernels.ops.<域>.<模块>` 深度 import 必带档位注记（`ops-import-depth`：仅包面可走 catalog 分档；2026-11-12 起两种等价写法同查——`import …<域>.<模块>` 直查，`from …<域> import <模块>` 在与域同名或仓内深度 import 证明为模块体时查，同名包面再导出（quantization.per_token_group_quant）豁免）、治理三规则（`glue-numerics`=sitecustomize 无 triton 数学 / `text-patch`=源码补丁必在 TEXT_PATCH_ALLOWLIST / `registry-ops`=register 的 op 必须 catalog；`cpu-contracts`=每个 `tests/**/test_*.py` 在 `tests/manifests/cpu_contracts.json` 里恰好分类一次，未分类即红，2026-12-01 起）；软警告=裸读 os.environ/CRLF py | 任何机器，零依赖 | <5s | 每次 push / MR（托管平台 CI 云端） |
-| **L1 GPU 数值门禁** | `ci/l1_gpu_gate.sh`：L0 + pytest（test_ops_cpu / kernels / adapter；kernels 段默认不含 `tests/kernels/hisparse`——它需要单独构建并安装的 HiSparse native 库，门禁与 CI 都不构建，#159 起在通用镜像上是 104 个 setup error，归独立 lane，见 `docs/frameworks/vllm033-hisparse.md`「Reproduce the isolated native lane」，`L1_KERNELS_HISPARSE=1` 才并入；**PR lane 只跑受影响测试**（2026-12-01）：`.github/workflows/pr-hcu-test.yml` 用 `python3 -m tools.l1_affected select --base origin/<目标分支>`（`tools/l1_affected.py`）算出改动可达的 `tests/kernels`+`tests/adapter` 文件，经 `L1_AFFECTED_FILE` 交给门，kernels 段不再跑全量；判定 FULL（动了 `sitecustomize.py` 及其启动期导入、包 `__init__`、native/JIT 源、`csrc/`、`ci/`、`tools/`、`packaging/`、`conftest.py`、manifest，或选集为空）时与 nightly 一致，`workflow_dispatch` 勾 `full-kernels` 可强制全量；nightly 不设该变量，始终全量，见下文「PR lane 的受影响选集与并行」）+ 精选 tools 门禁（config 目录、fa3-emu CP 形状、rope 三路一致、aiter-MoE 分发、deepgemm contiguous triton）+ vendor wheel 探针（WARN 级）。门内统一 `export HCU_ADAPTER_HOST=sglang`：pytest 与工具的命令行没有启动线索，bootstrap 不再按已安装的包推断宿主（2026-11-30）；l0 / cpu / vendor 等需裸跑的段自行覆盖 `none` | HCU 容器，1 卡，自动挑空闲（VRAM<5%） | 5-15min | 容器侧手动/定时执行，结果回帖 MR（自动化触发器随托管平台重接） |
+| **L1 GPU 数值门禁** | `ci/l1_gpu_gate.sh`：L0 + pytest（test_ops_cpu / kernels / adapter；kernels 段默认不含 `tests/kernels/hisparse`——它需要单独构建并安装的 HiSparse native 库，门禁与 CI 都不构建，#159 起在通用镜像上是 104 个 setup error，归独立 lane，见 `docs/frameworks/vllm033-hisparse.md`「Reproduce the isolated native lane」，`L1_KERNELS_HISPARSE=1` 才并入；**PR lane 只跑受影响测试**（2026-12-01）：`.github/workflows/pr-hcu-test.yml` 用 `python3 -m tools.l1_affected select --base origin/<目标分支>`（`tools/l1_affected.py`）算出改动可达的 `tests/kernels`+`tests/adapter` 文件，经 `L1_AFFECTED_FILE` 交给门，kernels 段不再跑全量；判定 FULL（动了 `sitecustomize.py` 及其启动期导入、包 `__init__`、native/JIT 源、`csrc/`、`ci/`、`tools/`、`packaging/`、`conftest.py`、manifest，或选集为空）时与 nightly 一致，`workflow_dispatch` 勾 `full-kernels` 可强制全量；nightly 不设该变量，始终全量，见下文「PR lane 的受影响选集与并行」）+ 精选 tools 门禁（config 目录、fa3-emu CP 形状、rope 三路一致、aiter-MoE 分发、deepgemm contiguous triton）+ vendor wheel 探针（WARN 级）+ hip_graph_leak 平台泄漏守卫（WARN 级，真实失败但不挡合并，明细在 `/tmp/l1_hip_graph_leak.log`）。门内统一 `export HCU_ADAPTER_HOST=sglang`：pytest 与工具的命令行没有启动线索，bootstrap 不再按已安装的包推断宿主（2026-11-30）；l0 / cpu / vendor 等需裸跑的段自行覆盖 `none` | HCU 容器，1 卡，自动挑空闲（VRAM<5%） | 5-15min | 容器侧手动/定时执行，结果回帖 MR（自动化触发器随托管平台重接） |
 | **L1.5 上游单测精选（已落地 l15_upstream 段）** | sglang 官方 `test/registered/attention/unittests` 的 dsa+kda+dense+mla 四目录（`-k "not tilelang"`）：**88 绿/2 排除/101 合法 skip（fa4/flashinfer/trtllm 平台性）/208 子用例，暖缓存 ~1min、冷缓存 ~35min**。首役战果（2026-10-17）：五修打通——shfl `__shfl_*_sync`→非 sync（dpsk_v4_topk 编译复活）、`get_mla_metadata` 新 API、`flash_mla_with_kvcache` 输出秩随输入、flashinfer `_grouped_size` ABSENT+deny 组合、`attn_backend_gate`（fa4/flashinfer 构造期 ImportError→kit 优雅 skip）。mla 加餐（2026-10-18）：首跑 8 失败同根——flashmla 后端 unified 模式的 extend 路径整体委托 flashinfer 父类（`forward_extend`→`super()`），flashinfer 桩 `__getattr__` 记 FAIL；修法=桩内 `_hcu_stub_raise`（unittest 栈帧→SkipTest，serving 栈保持 NotImplementedError），8 失败→25 合法 skip、26 绿全保（flash_mla 移植面获正面检验）。**判定：MTP/fp8-KV/DSA 内核面全绿 → serving 层病在 srt 状态机**。**环境铁律**：容器两份 sglang（pip dist-packages vs `/sglang-v0521` 源码树，serving 与 JIT include 均指后者）；pytest 必须显式 `PYTHONPATH=/sglang-v0521/python:$ROOT`（缺一静默测错树/adapter 不加载）+ `-e HCU_DEEPGEMM_BRIDGE=1`；**多线放大版（R-17 三绑定铁律）**：rel/v0.5.22 线的一切门禁须在 `/sglang-v0522` 树+对应容器跑——`ci/l1_gpu_gate.sh` 已支持 `--up-tree <path>`/`HCU_UP_TREE` 显式指树（指定不存在即 loud fail 不静默落回自动探测），错树假绿=双线模型第一杀手；JIT 内核首编 ~5min/颗（ninja 编译非挂死）。tilelang 两用例=DTK 0.1.12+dtk2604 warp 划分 bug（threads=384→6 warp 不整除，编译期 InternalError），平台已知红待 DTK 修 | HCU 容器，1 卡 | 暖 ~2min / 冷 ~35min | 与 L1 同车（`ci/l1_gpu_gate.sh` l15_upstream 段自动发现上游树，无树则 SKIP） |
 | **L1.5b 上游机制目录（l15_mech 段，R-14 批 A）** | unittests 六机制目录 gdn/hybrid_linear/mamba/swa/lightning/dsv4（旧树无目录自动 SKIP），env 契约同 l15_upstream（`PYTHONPATH=/sglang-v0521/python:$ROOT` + `HCU_DEEPGEMM_BRIDGE=1` + `-k "not tilelang"`），另加 `-rs` 列 skip 理由。**known-fail 预算绊线**：段判绿按计数不按 pytest rc=1——`passed≥90 且 failed≤42`（基线 38/99 的 ±10%）才 PASS，越线/超时(124)即红进 FAILS，防"登记失败"膨胀成"回归自由"；账本见下节。首跑 826s（dsv4 JIT 败三连不缓存，每跑重付编译尝试） | HCU 容器，1 卡 | 暖 ~5-14min | 与 L1 同车（`ci/l1_gpu_gate.sh`） |
 | **L1.5 v2 manifest 影子段（已落地，默认 observe）** | `tests/manifests/l15_v0522.json` 固化 Attention/Mechanism selector 与 Batch 1–4 候选；`tools/l15_manifest.py` 提供 validate/inventory/collect/verify/run，并按同名 pytest 模块确定性拆分进程、用插件 JSON 合并精确 nodeid 结果。分类快照包含 3292 个精确 nodeid：**3182 contract-green、106 platform-skip、4 diagnostic-known-fail，0 unobserved**。Normalization 修复后 RMSNorm **2033/2033**、fused-add RMSNorm **560/560**、后端 parity **14/14**；Sampling scalar 兼容基线 **54/54**（平局精确-k 的补充验证见 PR #27）；Attention 为 88 passed/13 platform skip，KV store 316/316（2026-11-19 起移出 CI 选择集：该组直测上游 JIT 算子 store_cache，上游 AMD CI 自持；手工复跑：`pytest <up>/test/registered/kernels/ops/kvcache/test_store_cache.py`），RoPE 2/2。4 个 diagnostic 为 DSv4 数值、两项 CuTeDSL 工具链路径和 GDN 长链；MLA FP8 `fp8e4b8` 因目标架构不支持且生产使用 `fp8e4nv`，归入 platform-skip。结果以紧凑格式写入 `l15_v0522_classified.json`（10 个 source group 保存精确 nodeid，skip/fail 等差异放入稀疏 `test_overrides`）与仅含计数的 classification report；工具读取时展开成原有逐 nodeid 语义。`contract-green` 仍不等于 kernel route 覆盖，`core-green` 须另补 route evidence。当前 CI 默认收集 `current,batch-1,batch-2,batch-3,batch-4`，manifest 路径保持 observe，不替代旧目录门。 | HCU 容器，1 卡执行；双卡通信另见 L1.5-comm | 依 source group/冷 JIT 而定 | 与 L1 同车，默认非阻塞 |
@@ -78,6 +82,16 @@ L1.5 v2/代表矩阵的下列 HCU 计数是**拆分前兼容快照的历史证�
 本轮完整矩阵原始报告、逐 case outcomes 和源码归档保存在仓库外，证据包
 SHA256 为 `558624986541b8436dd960f49aa01c3ce17f5f8d63bd599bff038061438118bd`。
 社区固定 commit 为 `baa9befa381511cd4d56f83980951e5a45fffc6d`。
+
+每个 SGLang 发布版有一份绑定清单：`tests/manifests/l15_v0522.json` 是矩阵默认，
+`l15_v0523.json`、`l15_v100.json` 与 `l15_v101.json` 分别绑定 v0.5.23、v1.0.0 和 v1.0.1（v0.5.22 的 exact
+nodeid 快照与它共用同一绑定）。对非默认版本的源码树运行就绪门时，用
+`L15_UPSTREAM_MANIFEST=tests/manifests/<清单>` 指定绑定，例如
+`L15_UPSTREAM_MANIFEST=tests/manifests/l15_v101.json bash ci/l15_readiness_gate.sh /path/to/sglang`；
+`ci/l16_model_readiness_gate.sh` 与 `ci/l1_gpu_gate.sh` 的五家族段读取同一变量，
+`tools.l15_upgrade_check` 对应 `--upstream-manifest`。绑定哈希取发布 tag 的 git blob
+字节（LF）：2026-11-20 起 v0.5.22 清单曾被 autocrlf 检出的 CRLF 哈希覆盖，Linux
+源码树一律 binding mismatch；现已恢复，并由 `tests/adapter/test_l15_bindings.py` 钉死。
 L1.6 候选 `bb3e4f3` 的五类 dummy 与一个真实 checkpoint 共 12 个 eager/graph
 任务全部通过；真实权重的 8 个资产字节绑定和源码审计通过。该轮 L1.6 证据包
 SHA256 为 `18e165fb9e0cb623da3dbb39bb7a0547a13bc341a4ceedac9cbb79e22c4fa901`。
@@ -503,8 +517,20 @@ gfx936/20261016 镜像 + dtk26.04.1 的 HSA 栈上无法完整跑完（楔死非
   版本，装不上只损失速度，门自己降级）；W4-3 的 4 worker 铺开由此真正生效。镜像里没有它
   时门打 `L1: WARN pytest-xdist absent` 并串行跑。实测（同一车、同一卡型，全量 kernels）：
   串行 689s（run 46594291936）→ 4 worker 474.6s（run 46628739189）。
-- **node**：PR 车道门前也装 node（与 nightly 同款），否则
+- **node**：PR 车道与 nightly 的 L1.5 门前都跑 `ci/install_node.sh`，否则
   `test_paged_mqa_aiter_dispatch.py::test_ui_export_load_provider_round_trip` 三条恒红。
+  到 nodejs.org 的出口时快时慢（同一个 30 MiB 包，有 28 秒的 run，也有 5 分钟一个字节
+  不出的 run），所以包只下一次：钉版本的 tarball 按官方 SHA-256 校验后放到车道共用的
+  `/ci_public/adapter-das/cache/node/`，之后的 run 直接拷贝；下载带断点续传，PR 车道该
+  步骤上限 15 分钟。2026-12-04 的 `47281360878`、`47285763114` 就死在原来的 5 分钟上限上，
+  没跑到测试。
+- **运行时依赖**：PR L1 与 nightly 的 L1.5、L2 作业装完 wheel 后跑 `tools/ci_runtime_deps.py`
+  （`tests/adapter/test_ci_runtime_deps.py` 钉住）。上游换到新 tag 后，基线镜像可能缺它新声明的
+  依赖：上游 v1.0.1 起 `sglang.srt.utils.common` import `meteorjson`，2026-12-19 的 nightly
+  `50525379004` 上游树一上 PYTHONPATH 就倒——L1.5 kernels 段 133 个 error，L2 三个模型全部
+  起不来，被测的东西一行没跑。只装根 `pyproject.toml` 里 `sglang-runtime` extra 缺的包；已装的
+  按 `pip freeze` 钉成约束，版本不动。新依赖先进这个 extra（根与 `packaging/hcu-adapter/` 的
+  两个 pyproject 同笔），镜像重打带上之后这一步自然无事可做。
 - **全量在哪**：nightly 每晚全量；PR 需要全量用 `workflow_dispatch` 勾 `full-kernels`。
 
 ### FP8 Linear graph 捕获超时（2026-11-12）
@@ -573,6 +599,8 @@ when stream is capturing`）并阻塞；在实际捕获 stream 预热后，原�
 - **裸读 os.environ 是软警告不是硬门禁**：存量 27 处（多为 debug 旋钮），
   硬门禁会让存量全红；新增行为级读取请走 `hcu_env.resolve`，逐步清零。
 - **vendor wheel 探针 WARN 级**：坏 wheel 是环境事实不是 MR 回归，不应挡合并。
+- **hip_graph_leak WARN 级**：DTK 26.10 HIP Graph host heap 泄漏是环境事实不是 MR 回归；
+  用例真实失败但门只打 `L1: hip_graph_leak WARN`，明细在 `/tmp/l1_hip_graph_leak.log`（随 l1-logs artifact 上传）。
 - **watcher 不用 webhook**：容器无公网入口，轮询 API v5 是唯一通路；90s
   间隔对"分钟级反馈"足够。
 - **令牌纪律**：远端访问令牌环境变量或 `~/.hcu_ci_token`（600），CI 的

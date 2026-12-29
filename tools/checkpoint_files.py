@@ -3,6 +3,8 @@
 
 """Streaming byte fingerprints for the files used by local HF checkpoints."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
@@ -54,29 +56,44 @@ def _files(model):
     return files
 
 
-def fingerprint(model):
+def _hash_asset(item):
+    name, path = item
+    before = _identity(path.stat())
+    digest = _digest(path)
+    if before != _identity(path.stat()):
+        raise ValueError(f"checkpoint asset changed while hashing: {name}")
+    return name, before, digest
+
+
+def fingerprint(model, *, workers=1):
     """Hash actual bytes, rejecting in-flight changes and incomplete indices."""
+    if type(workers) is not int or workers < 1:
+        raise ValueError("workers must be a positive integer")
     files = _files(model)
+    ordered = sorted(files.items())
     result, stamps = {}, {}
-    for name, path in sorted(files.items()):
-        before = path.stat()
-        digest = _digest(path)
-        after = path.stat()
-        if _identity(before) != _identity(after):
-            raise ValueError(f"checkpoint asset changed while hashing: {name}")
-        stamps[name] = _identity(after)
-        result[name] = digest
-    if set(_files(model)) != set(files):
-        raise ValueError("checkpoint asset inventory changed while hashing")
-    if any(_identity(path.stat()) != stamps[name] for name, path in files.items()):
-        raise ValueError("checkpoint asset changed while hashing other files")
-    # Metadata may have coarse timestamps or be cached on a shared filesystem.
-    # Confirm bytes too: earlier assets can change while later shards are read,
-    # without producing any observable stat difference.
-    if any(_digest(path) != result[name] for name, path in sorted(files.items())):
-        raise ValueError("checkpoint asset bytes changed while hashing other files")
+    # Parallelize across shards only. Both passes visit all bytes, and the
+    # inventory and metadata checks between passes remain a global barrier.
+    pool = ThreadPoolExecutor(min(workers, len(files))) if workers > 1 else nullcontext()
+    with pool as executor:
+        apply = executor.map if executor else map
+        for name, stamp, digest in apply(_hash_asset, ordered):
+            stamps[name] = stamp
+            result[name] = digest
+        if set(_files(model)) != set(files):
+            raise ValueError("checkpoint asset inventory changed while hashing")
+        if any(_identity(path.stat()) != stamps[name] for name, path in files.items()):
+            raise ValueError("checkpoint asset changed while hashing other files")
+        # Coarse or cached timestamps cannot reliably detect changed bytes.
+        for name, stamp, digest in apply(_hash_asset, ordered):
+            if digest != result[name]:
+                raise ValueError("checkpoint asset bytes changed while hashing other files")
+            if stamp != stamps[name]:
+                raise ValueError("checkpoint asset changed during byte confirmation")
     if set(_files(model)) != set(files):
         raise ValueError("checkpoint asset inventory changed during byte confirmation")
+    if any(_identity(path.stat()) != stamps[name] for name, path in files.items()):
+        raise ValueError("checkpoint asset changed during byte confirmation")
     return result
 
 

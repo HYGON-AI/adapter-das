@@ -133,7 +133,9 @@ def _try_lightop_fused_add(input, residual, weight, eps, gemma):
         _LIGHTOP_FUSED_ADD is None
         or not input.is_cuda
         or input.dtype not in (torch.bfloat16, torch.float16)
-        or not (input.is_contiguous() and residual.is_contiguous())
+        or residual.dtype != input.dtype or weight.dtype != input.dtype
+        or residual.device != input.device or weight.device != input.device
+        or not (input.is_contiguous() and residual.is_contiguous() and weight.is_contiguous())
         or input.shape != residual.shape
         or weight.dim() != 1
         or weight.shape[0] != input.shape[-1]
@@ -432,8 +434,11 @@ def _do_fused_add(
         # documented contract) -- no vendor CALL happens before it
         capable = (
             input.dtype in (torch.bfloat16, torch.float16)
-            and input.is_contiguous() and residual.is_contiguous()
-            and input.shape == residual.shape and weight.dim() == 1)
+            and input.dtype == residual.dtype == weight.dtype
+            and input.device == residual.device == weight.device
+            and input.is_contiguous() and residual.is_contiguous() and weight.is_contiguous()
+            and input.shape == residual.shape and weight.shape == (input.shape[-1],)
+        )
         if not capable:
             if _explicit:
                 raise RuntimeError(
@@ -457,7 +462,9 @@ def _do_fused_add(
             and input.dtype in (torch.bfloat16, torch.float16, torch.float32)
             and input.is_contiguous()
             and residual.is_contiguous()
-            and input.shape == residual.shape):
+            and input.shape == residual.shape
+            and input.device == residual.device == weight.device
+            and weight.shape == (input.shape[-1],)):
         raise RuntimeError(
             "fused_add_rmsnorm: triton tier cannot serve this call "
             "(triton=%s dtype=%s contiguous=%s/%s same-shape=%s); "
@@ -474,7 +481,7 @@ def _do_fused_add(
     _fused_add_rmsnorm_kernel[(x_2d.shape[0],)](
         x_2d,
         res_2d,
-        weight,
+        weight.contiguous(),
         x_2d.stride(0),
         n,
         eps,

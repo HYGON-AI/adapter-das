@@ -115,14 +115,16 @@ def test_fused_add_native_preserves_unrounded_variance(gemma, dtype):
 
 
 @requires_gpu
-@pytest.mark.parametrize("backend", ["torch", "triton"])
 @pytest.mark.parametrize("gemma", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("width", [128, 12289])
-def test_fused_add_variance_fresh_input_graph(backend, gemma, dtype, width, monkeypatch):
+def test_fused_add_variance_fresh_input_graph(gemma, dtype, width, monkeypatch):
+    # torch left the runtime ladder under governance 3b-9 (an explicit request
+    # now raises, see test_fused_add_torch_tier_retired_from_runtime); the
+    # fresh-input contract covers the triton tier.
     import sgl_kernel.layernorm as ln
 
-    monkeypatch.setenv("HCU_FUSED_ADD_RMS_IMPL", backend)
+    monkeypatch.setenv("HCU_FUSED_ADD_RMS_IMPL", "triton")
     monkeypatch.setattr(ln, "_FUSED_ADD_IMPL", None)
     monkeypatch.setattr(ln, "_LIGHTOP_FUSED_ADD", None)
     fn = ln.gemma_fused_add_rmsnorm if gemma else ln.fused_add_rmsnorm
@@ -135,7 +137,7 @@ def test_fused_add_variance_fresh_input_graph(backend, gemma, dtype, width, monk
     with torch.cuda.stream(stream):
         fn(x, residual, weight)
     torch.cuda.current_stream().wait_stream(stream)
-    assert ln._FUSED_ADD_IMPL == backend
+    assert ln._FUSED_ADD_IMPL == "triton"
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         fn(x, residual, weight)

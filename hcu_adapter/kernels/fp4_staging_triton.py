@@ -80,7 +80,7 @@ def _stage_fp4_live_pages(Cache, Table, Lengths, Pages, OutTable,
 def _supported_device(index):
     props = torch.cuda.get_device_properties(index)
     return (getattr(props, 'gcnArchName', '').split(':')[0] == 'gfx938'
-            and props.multi_processor_count == 64)
+            and props.multi_processor_count in (64, 72))
 
 
 def supports_staging_device(device):
@@ -122,9 +122,10 @@ def stage_decode_pages(cache, table, lengths, pages, out_table, *, live_only=Fal
             kernel = _stage_fp4_live_pages
         else:
             grid, kernel = (pages.shape[0], pages.shape[1]), _stage_fp4_pages
-        kernel[grid](
-            cache, table, lengths, pages, out_table,
-            cache.stride(0), table.stride(0), table.stride(1),
-            pages.stride(0), pages.stride(1), out_table.stride(0), out_table.stride(1),
-            cache.shape[1], pages.shape[1], 8192, num_warps=4)
+        with torch.cuda.device(cache.device):
+            kernel[grid](
+                cache, table, lengths, pages, out_table,
+                cache.stride(0), table.stride(0), table.stride(1),
+                pages.stride(0), pages.stride(1), out_table.stride(0), out_table.stride(1),
+                cache.shape[1], pages.shape[1], 8192, num_warps=4)
     return True

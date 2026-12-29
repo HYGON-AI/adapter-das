@@ -22,15 +22,26 @@ def caches(pages=5, page=32, rows=4, width=128, device='cpu'):
             # Use the target's real writer for native tests. Identity RoPE and
             # no query norm keep this a finite KV packing fixture, not a model.
             from vllm import _custom_ops  # noqa: F401; registers the native op
-            kv = kv.reshape(-1, 512).to(device)
+            source = kv.reshape(-1, 512)
             cache = torch.zeros((pages, page, 584), dtype=torch.uint8, device=device)
             positions = torch.arange(pages * page, device=device, dtype=torch.int64)
             cos_sin = torch.zeros((pages * page, 64), device=device)
             cos_sin[:, :32] = 1
             torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
                 torch.zeros((pages * page, 64, 512), dtype=torch.bfloat16, device=device),
-                kv, cache.view(pages, -1), positions, positions, cos_sin,
+                source.to(device), cache.view(pages, -1), positions, positions, cos_sin,
                 64, 1e-6, page, False, False)
+            # Decode and its reference both consume this cache. Check the
+            # writer independently against the untouched CPU input first.
+            actual = unpack_cache(cache)
+            assert torch.isfinite(actual).all()
+            assert actual.abs().amax(dim=-1).gt(0).all(), "empty KV row after native insert"
+            nope = source[:, :448].float().reshape(-1, 7, 64)
+            amax = nope.abs().amax(dim=-1, keepdim=True).clamp_min(1e-4)
+            scale = torch.exp2(torch.ceil(torch.log2(amax / 448.0)))
+            expected = (nope / scale).to(torch.float8_e4m3fn).float() * scale
+            torch.testing.assert_close(actual[:, :448], expected.flatten(1), rtol=0, atol=0)
+            torch.testing.assert_close(actual[:, 448:], source[:, 448:].float(), rtol=0, atol=0)
             return cache
         # CPU recorder tests need valid storage, not a vendor quantizer. A
         # fixed scale of 1 is legal for these small finite inputs. Core stores
@@ -273,6 +284,22 @@ def test_unsupported_falls_back_before_any_write(admitted, change):
         assert torch.equal(a['output'], before)
 
 
+@pytest.mark.parametrize('field', ['swa_k_cache', 'kv_cache', 'inv_rope_positions',
+                                   'inv_rope_cos_sin_cache', 'data', 'scales'])
+def test_packed_decode_declines_negative_views_before_provider(admitted, field):
+    a = arguments(mxfp8=True)
+    if field in ('data', 'scales'):
+        data, scales = a['output_mxfp8']
+        a['output_mxfp8'] = ((torch._neg_view(data), scales) if field == 'data'
+                             else (data, torch._neg_view(scales)))
+    else:
+        a[field] = torch._neg_view(a[field])
+    record = Recorder(4, 64, 64)
+    assert kernel.try_decode(**a, provider=record, metadata_factory=factory,
+                             epilogue=epilogue) is None
+    assert record.calls == [] and epilogue.calls == []
+
+
 def test_swa_only_skips_the_extra_cache(admitted):
     a = arguments(swa_only=True)
     record = Recorder(a['q'].shape[0], 64, 64)
@@ -296,6 +323,117 @@ def test_real_cpu_input_is_not_admitted():
                              metadata_factory=factory, epilogue=epilogue) is None
 
 
+@pytest.mark.parametrize('versionless', [False, True])
+@pytest.mark.parametrize('hoist', [False, True])
+@pytest.mark.parametrize('swa_only', [False, True])
+def test_inplace_selector_updates_within_one_forward(admitted, monkeypatch, versionless, hoist, swa_only):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    import vllm.forward_context as context
+
+    ctx = SimpleNamespace()
+    monkeypatch.setattr(context, 'is_forward_context_available', lambda: True)
+    monkeypatch.setattr(context, 'get_forward_context', lambda: ctx)
+    monkeypatch.setenv('HCU_DISABLE_OPS', '' if hoist else 'vllm_mla_step_hoist')
+    a = arguments(rows=1, heads=64, width=8, swa_only=swa_only)
+    scope = torch.inference_mode if versionless else nullcontext
+    with scope():
+        a['swa_indices'] = torch.tensor([[1, 2]], dtype=torch.int32)
+        a['swa_lens'] = torch.tensor([2], dtype=torch.int32)
+        if not swa_only:
+            a['topk_indices'] = torch.tensor([[3, 4]], dtype=torch.int32)
+            a['topk_lens'] = torch.tensor([2], dtype=torch.int32)
+        record = Recorder(1, 64, 64)
+        for mutate in (False, False, True):
+            if mutate:
+                a['swa_indices'][0, 0] = 7
+                a['swa_lens'].fill_(1)
+                if not swa_only:
+                    a['topk_indices'][0, 0] = 9
+                    a['topk_lens'].fill_(1)
+            assert kernel.try_decode(**a, provider=record, metadata_factory=factory,
+                                     epilogue=epilogue) == 0
+    assert record.calls[0]['indices'][0, 0, :2].tolist() == [1, 2]
+    assert record.calls[0]['topk_length'].tolist() == [2]
+    assert record.calls[2]['indices'][0, 0, :2].tolist() == [7, -1]
+    assert record.calls[2]['topk_length'].tolist() == [1]
+    reused = record.calls[0]['indices'] is record.calls[1]['indices']
+    assert reused == (hoist and not versionless)
+    if not swa_only:
+        assert record.calls[2]['extra_indices_in_kvcache'][0, 0, :2].tolist() == [9, -1]
+        assert record.calls[2]['extra_topk_length'].tolist() == [1]
+
+
+@pytest.mark.parametrize('heads', [64, 128])
+def test_decode_writeback_honors_negative_views_and_empty_rows(heads, monkeypatch):
+    from hcu_adapter.kernels import mla_decode_io_triton as io
+
+    if (not torch.cuda.is_available() or torch.version.hip is None
+            or torch.cuda.get_device_properties(0).gcnArchName.split(':')[0] != 'gfx938'):
+        pytest.skip('requires gfx938 mask/copy kernel')
+    a = arguments(rows=3, heads=heads)
+    a = {k: v.cuda() if isinstance(v, torch.Tensor) else v for k, v in a.items()}
+    # One SWA-only row, one extra-only row and one empty row.
+    a['swa_lens'].copy_(torch.tensor([1, 0, 0], device='cuda'))
+    a['topk_lens'].copy_(torch.tensor([0, 1, 0], device='cuda'))
+    source = torch.full_like(a['q'], .5)
+    backing = a['output']
+    expected = source.clone()
+    expected[2].zero_()
+    calls = []
+    raw_copy = io.try_mask_copy
+
+    def track(*args):
+        calls.append(raw_copy(*args))
+        return calls[-1]
+
+    def decode(value):
+        def provider(**kwargs):
+            return value.unsqueeze(1), None
+
+        assert kernel.try_decode(**a, provider=provider, metadata_factory=factory,
+                                 epilogue=epilogue) == 0
+
+    monkeypatch.setattr(io, 'try_mask_copy', track)
+    decode(source)
+    assert calls == [True]
+    assert torch.equal(backing, expected)
+
+    # Even with an identity RoPE, both raw writeback paths must decline this
+    # contiguous view. The fallback applies the logical sign exactly once.
+    a['inv_rope_positions'] = torch.zeros(3, device='cuda', dtype=torch.int64)
+    a['inv_rope_cos_sin_cache'] = torch.zeros(1, 64, device='cuda')
+    a['inv_rope_cos_sin_cache'][:, :32] = 1
+    a['output'] = torch._neg_view(backing)
+    decode(source)
+    assert torch.equal(a['output'], expected)
+    assert torch.equal(backing, -expected)
+    assert calls[-1] is False
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        decode(source)
+    for value in (-.75, .25):
+        source.fill_(value)
+        backing.fill_(7.)
+        graph.replay()
+        expected[:2].fill_(value)
+        assert torch.equal(a['output'], expected)
+
+    a['output'] = backing
+    decode(torch._neg_view(source))
+    assert torch.equal(backing, -expected)
+    assert calls[-1] is False
+
+    # The lengths also enter the Triton kernel as raw pointers.
+    lengths = torch.ones(3, device='cuda', dtype=torch.int32)
+    negative = torch._neg_view(lengths)
+    backing.fill_(7.)
+    assert not raw_copy(source, backing, negative, None)
+    assert not raw_copy(source, backing, lengths, negative)
+    assert (backing == 7.).all()
+
+
 @pytest.fixture
 def native_provider():
     if not torch.cuda.is_available() or torch.version.hip is None:
@@ -306,23 +444,48 @@ def native_provider():
     return flash_mla_with_kvcache, get_mla_metadata
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="known-baseline (2026-11-19): vllm _C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert "
-           "registers but writes NOTHING on this stack (probed: cache nonzero bytes 0/93440), so the "
-           "fixture cache is all zeros and both reference and output are zeros -> cosine 0/0, not an "
-           "adapter read-path issue (triton and emu readers agree). Ledger: docs/tier-disposition.md.",
-)
+@pytest.mark.parametrize('heads', [64, 128])
+def test_graph_builds_selectors_after_eager_warmup_in_same_forward(
+        native_provider, heads, monkeypatch):
+    from vllm.forward_context import ForwardContext, override_forward_context
+
+    monkeypatch.delenv('HCU_DISABLE_OPS', raising=False)
+    provider, meta = native_provider
+    # Move the finite, independently packed fixture to HCU. This exercises
+    # the native reader without depending on the installed KV writer.
+    a = arguments(rows=8, heads=heads)
+    a = {k: v.cuda() if isinstance(v, torch.Tensor) else v for k, v in a.items()}
+    slots = a['swa_k_cache'].shape[0] * a['swa_k_cache'].shape[1]
+
+    def run():
+        assert kernel.try_decode(**a, provider=provider, metadata_factory=meta,
+                                 epilogue=epilogue) == 0
+
+    ctx = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+    with override_forward_context(ctx):
+        run()
+        assert ctx._hcu_mla_decode_step_cache['sel']
+        graphs = [torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()]
+        for graph in graphs:
+            with torch.cuda.graph(graph):
+                run()
+        for step, graph in enumerate(graphs * 2, start=1):
+            a['swa_indices'].add_(step).remainder_(slots)
+            a['topk_lens'].add_(1)
+            a['output'].fill_(7.)
+            graph.replay()
+            assert_decode_numerics(a)
+
+
 @pytest.mark.parametrize('heads', [64, 128])
 def test_native_decode_graph_fresh_plans(native_provider, heads):
     provider, meta = native_provider
     rows, width = 8, 128
-    a = arguments(rows=rows, heads=heads, device='cuda')
-    swa, extra = caches(rows=rows, width=width, device='cuda')
-    a['swa_k_cache'], a['kv_cache'] = swa, extra
+    a = arguments(rows=rows, heads=heads, width=width, device='cuda')
+    swa = a['swa_k_cache']
     slots = swa.shape[0] * swa.shape[1]
-    a['swa_indices'], a['swa_lens'] = selectors(rows, width, slots, 'cuda')
-    a['topk_indices'], a['topk_lens'] = selectors(rows, width, extra.shape[0] * extra.shape[1], 'cuda')
+    # The two sets must not alias when replay changes just one of them.
+    a['topk_indices'], a['topk_lens'] = selectors(rows, width, slots, 'cuda')
     a['q'] = torch.randn(rows, heads, 512, device='cuda').bfloat16() * .2
     a['output'] = torch.zeros_like(a['q'])
     from vllm.v1.attention.ops.rocm_aiter_mla_sparse import rocm_inverse_rope_mxfp8_rows
@@ -333,11 +496,50 @@ def test_native_decode_graph_fresh_plans(native_provider, heads):
     with torch.cuda.graph(graph):
         assert kernel.try_decode(**a, provider=provider, metadata_factory=meta,
                                  epilogue=rocm_inverse_rope_mxfp8_rows) == 0
+    a['output'].fill_(float('nan'))
     graph.replay()
     assert_decode_numerics(a)
     for step in range(3):
         a['q'].add_(.03)
         a['swa_indices'].add_(step + 1).remainder_(slots)
         a['topk_lens'].add_(1)
+        a['output'].fill_(float('nan'))
+        graph.replay()
+        assert_decode_numerics(a)
+
+
+@pytest.mark.parametrize('heads', [64, 128])
+def test_native_decode_logical_views_match_materialized_inputs(native_provider, heads):
+    from hcu_adapter.kernels.mla_decode_io_triton import native_query_and_sink
+
+    provider, meta = native_provider
+    a = arguments(rows=4, heads=heads)
+    a = {k: v.cuda() if isinstance(v, torch.Tensor) else v for k, v in a.items()}
+    a['swa_lens'][-1] = a['topk_lens'][-1] = 0
+    q, sink = native_query_and_sink(a['q'], a['attn_sink'], heads)
+    if torch.cuda.get_device_properties(0).gcnArchName.split(':')[0] == 'gfx938':
+        assert q.data_ptr() == a['q'].data_ptr()
+        assert sink.data_ptr() == a['attn_sink'].data_ptr()
+
+    def run():
+        assert kernel.try_decode(**a, provider=provider, metadata_factory=meta,
+                                 epilogue=epilogue) == 0
+
+    run()
+    assert_decode_numerics(a)
+    expected = a['output'].clone()
+    for key in ('q', 'attn_sink', 'swa_indices', 'swa_lens', 'topk_indices', 'topk_lens'):
+        a[key] = torch._neg_view(-a[key])
+    a['output'] = torch._neg_view(torch.full_like(expected, 7.))
+    run()
+    assert torch.equal(a['output'], expected)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for step in (1, 2):
+        a['q'].add_(.125)
+        a['attn_sink'].sub_(.25)
+        a['swa_indices'].add_(step)
+        a['topk_lens'][:-1].add_(1)
         graph.replay()
         assert_decode_numerics(a)

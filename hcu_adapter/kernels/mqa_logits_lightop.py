@@ -116,11 +116,17 @@ def fp8_fp4_sparse_mqa_logits(q, kv, weights, metadata, num_max_sparse_blocks,
     return output
 
 
+def _packed_paged_native_supported(device):
+    arch = torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0]
+    return arch != "gfx936"
+
+
 def fp8_fp4_paged_mqa_logits(q, fused_kv_cache, weights, context_lens, block_table,
                              schedule_meta, max_context_len, indices=None, *, output_dtype=torch.bfloat16):
     if (_packed(q) and q[0].ndim == 4 and q[0].shape[1] == 1
             and fused_kv_cache.shape[1:] == (64, 1, 68)
-            and max_context_len > 0 and indices is not None):
+            and max_context_len > 0 and indices is not None
+            and _packed_paged_native_supported(q[0].device)):
         from .packed_indexer_triton import paged_dense
 
         result = paged_dense(q, fused_kv_cache, weights, context_lens,

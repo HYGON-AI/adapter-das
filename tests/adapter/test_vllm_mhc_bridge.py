@@ -10,7 +10,9 @@ import importlib
 import json
 import os
 import sys
+from dataclasses import dataclass
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -215,11 +217,40 @@ def test_mega_rejects_unsupported_startup_before_import(seams, monkeypatch, mode
 def test_mega_default_is_scoped_and_can_be_disabled(seams, monkeypatch, mode, arch, deepgemm, expected):
     m = seams.m
     monkeypatch.setenv('HCU_VLLM_MHC_IMPL', mode)
-    monkeypatch.setattr(host, '_installed_vllm_version', lambda: '0.33.0+dtk2610.torch2130.2611101131.g7364da')
     monkeypatch.setattr(host, 'detect_hcu', lambda: host.HcuDetection(True, arch, 'test'))
-    monkeypatch.setattr(m.metadata, 'version', lambda _: (
-        '2.1.0+dtk2610.torch2130.2611122142.g793351' if deepgemm else '2.1.0'))
+    monkeypatch.setattr(m.metadata, 'version', lambda _: '2.1.0+dtk2610.torch2130.2611122142.g793351')
+
+    def load():
+        assert mode == 'aiter' and arch == 'gfx938'
+        if not deepgemm:
+            raise AttributeError('mega_mhc_prepare_fn unavailable')
+        return object()
+
+    seams.modules['hcu_adapter.kernels.mhc_mega'] = SimpleNamespace(load_provider=load)
     assert m.selected_mega() is expected
+    assert not m._mega_requires_pcp()
+    monkeypatch.setenv('HCU_VLLM_MHC_MEGA', '0')
+    assert not m.selected_mega()
+
+
+@pytest.mark.parametrize('vllm_version', ['0.33.0+compatible', '0.33.0+dtk2610.torch2130.2612070000.gabcdef'])
+@pytest.mark.parametrize('version', ['2.1.0+dtk2610.torch2130.2611252006.g5a7dc6',
+                                    '2.2.0+later-build', None])
+def test_compatible_deepgemm_defaults_to_global_mega(seams, monkeypatch, vllm_version, version):
+    m = seams.m
+    monkeypatch.setenv('HCU_VLLM_MHC_IMPL', 'aiter')
+    monkeypatch.setattr(host, '_installed_vllm_version', lambda: vllm_version)
+    monkeypatch.setattr(host, 'detect_hcu', lambda: host.HcuDetection(True, 'gfx938', 'test'))
+    def installed_version(name):
+        if version is None:
+            raise m.metadata.PackageNotFoundError(name)
+        return version
+    monkeypatch.setattr(m.metadata, 'version', installed_version)
+    seams.modules['hcu_adapter.kernels.mhc_mega'] = SimpleNamespace(load_provider=object)
+    assert m.selected_mega()
+    assert not m._mega_requires_pcp()
+    monkeypatch.setenv('HCU_VLLM_MHC_MEGA', '1')
+    assert m.selected_mega() and not m._mega_requires_pcp()
     monkeypatch.setenv('HCU_VLLM_MHC_MEGA', '0')
     assert not m.selected_mega()
 
@@ -266,15 +297,209 @@ def _mega_seams(s, monkeypatch):
     return aiter_runtime, ops
 
 
+@dataclass(frozen=True)
+class _OfflineProvider:
+    """Keep the publication fixture independent of Torch and vendor imports."""
+    tilelang_enabled: bool
+    tilelang_pre: object
+    post: object
+    project: object
+    tilelang_module: object = None
+    tilelang_source_digest: str = ''
+    available = True
+
+    @property
+    def stage2_ready(self):
+        return not self.tilelang_enabled or self.tilelang_pre is not None
+
+    def fingerprint(self):
+        return {'tilelang_pre': self.tilelang_pre is not None}
+
+    def require_healthy(self):
+        pass
+
+
+@pytest.mark.parametrize('arch,enabled,ready', [
+    ('gfx936', True, False), ('gfx938', True, True), ('gfx936', False, True),
+])
+def test_tilelang_pre_respects_device_before_publication(seams, monkeypatch, arch, enabled, ready):
+    runtime, _ = _mega_seams(seams, monkeypatch)
+    monkeypatch.setenv('HCU_VLLM_MHC_MEGA', '0')
+    monkeypatch.setattr(host, 'detect_hcu', lambda: host.HcuDetection(True, arch, 'test'))
+    provider = _OfflineProvider(project=object(), post=object(), tilelang_enabled=enabled,
+                                tilelang_pre=object() if enabled else None)
+    monkeypatch.setattr(seams.m, '_load_aiter_provider', lambda: provider)
+    assert seams.m.install()
+    assert runtime.architecture == arch
+    active = seams.m._publication.provider
+    assert active.tilelang_enabled is enabled
+    assert active.stage2_ready is ready
+    assert active.post is provider.post
+    assert active.fingerprint()['tilelang_pre'] is (enabled and ready)
+    if not ready:
+        assert active.tilelang_pre is None
+        assert active.tilelang_module is None
+        assert active.tilelang_source_digest == 'unsupported-gfx936'
+        assert provider.tilelang_pre is not None
+    else:
+        assert active is provider
+
+
+def _head_seams(s, monkeypatch, arch='gfx936', mode='aiter', tilelang=True):
+    _, ops = _mega_seams(s, monkeypatch)
+    monkeypatch.setenv('HCU_VLLM_MHC_MEGA', '0')
+    monkeypatch.setenv('HCU_VLLM_MHC_IMPL', mode)
+    monkeypatch.setattr(host, 'detect_hcu', lambda: host.HcuDetection(True, arch, 'test'))
+
+    class Head(s.mhc.MHCPostOp):
+        def forward_hip(self, hidden_states, hc_fn, hc_scale, hc_base, rms_norm_eps, hc_eps):
+            raise AssertionError('unexpected TileLang call')
+
+    s.mhc.HCHeadOp = Head
+    s.mhc.HAS_TILELANG_MHC = tilelang
+    ops.hc_head_triton = Mock()
+    return Head, ops
+
+
+def test_v036_gfx936_default_delayed_uses_core_native(seams, monkeypatch):
+    s = seams
+    _head_seams(s, monkeypatch, mode='torch')
+    _clean_mode_environment(monkeypatch)
+    monkeypatch.setattr(host, '_installed_vllm_version', lambda: '0.36.0+dtk2610')
+    cls = s.mhc.MHCPreDelayedOp
+    result = tuple(object() for _ in range(5))
+    record = Mock(return_value=result)
+
+    def forward_native(self, residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
+                       hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
+                       pre_mix=None, x=None, norm_weight=None, norm_eps=1e-6,
+                       sublayer_out=None, post_layer_mix=None, comb_res_mix=None,
+                       fn_packed=None):
+        return record(residual, fn, pre_mix, x, norm_weight, norm_eps, sublayer_out,
+                      post_layer_mix, comb_res_mix, fn_packed)
+
+    def forward_hip(self, *args, **kwargs):
+        pytest.fail('gfx936 delayed pre entered the incompatible TileLang kernel')
+
+    forward_hip.__signature__ = s.m.inspect.signature(forward_native)
+    monkeypatch.setattr(cls, 'forward_hip', forward_hip)
+    monkeypatch.setattr(cls, 'forward_native', forward_native, raising=False)
+    assert s.m.install()
+    op = cls()
+    args = ('residual', 'fn', 'scale', 'base', 1e-6, 1e-5, 1e-5, 2., 20)
+    assert op.forward_hip(*args, x='input') is result
+    record.assert_called_once_with('residual', 'fn', None, 'input', None, 1e-6,
+                                   None, None, None, None)
+    assert op.forward_hip(*args, pre_mix='carry', norm_weight='weight', norm_eps=1e-5,
+                          sublayer_out='out', post_layer_mix='post', comb_res_mix='comb',
+                          fn_packed='packed') is result
+    record.assert_called_with('residual', 'fn', 'carry', None, 'weight', 1e-5,
+                              'out', 'post', 'comb', 'packed')
+    s.m.require_healthy()
+
+
+def test_v036_gfx936_delayed_native_abi_checked_before_publication(seams, monkeypatch):
+    _head_seams(seams, monkeypatch, mode='torch')
+    monkeypatch.setattr(host, '_installed_vllm_version', lambda: '0.36.0')
+    monkeypatch.setattr(seams.mhc.MHCPreDelayedOp, 'forward_native',
+                        lambda self, residual: None, raising=False)
+    with pytest.raises(module.MhcCompatibilityError, match='ABI changed'):
+        seams.m.install()
+    assert not seams.calls and not seams.selection
+
+
+@pytest.mark.parametrize('arch,mode,tilelang,version', [
+    ('gfx938', 'torch', True, '0.36.0'),
+    ('gfx936', 'stock', True, '0.36.0'),
+    ('gfx936', 'torch', False, '0.36.0'),
+    ('gfx936', 'torch', True, '0.33.0'),
+])
+def test_delayed_native_is_scoped_to_affected_core(seams, monkeypatch, arch, mode, tilelang, version):
+    _head_seams(seams, monkeypatch, arch, mode, tilelang)
+    monkeypatch.setattr(host, '_installed_vllm_version', lambda: version)
+    assert seams.m.install() is (mode != 'stock')
+    assert seams.mhc.MHCPreDelayedOp not in seams.selection
+
+
+@pytest.mark.parametrize('mode', ['torch', 'aiter'])
+def test_gfx936_head_uses_core_triton_and_preserves_outer_shape(seams, monkeypatch, mode):
+    s = seams
+    head, ops = _head_seams(s, monkeypatch, mode=mode)
+    s.m.torch.bfloat16 = object()
+    x = Mock(shape=(2, 3, 4, 4096), device='hcu')
+    flat = x.view.return_value
+    flat.shape = (6, 4, 4096)
+    assert s.m.install()
+    assert s.mhc.HAS_TILELANG_MHC
+    assert s.mhc.MHCPostOp in s.selection
+    assert head in s.selection
+    result = head().forward_hip(x, 'fn', 'scale', 'base', 1e-6, 1e-5)
+    x.view.assert_called_once_with(-1, 4, 4096)
+    x.new_empty.assert_called_once_with((6, 4096), dtype=s.m.torch.bfloat16)
+    out = x.new_empty.return_value
+    ops.hc_head_triton.assert_called_once_with(flat, 'fn', 'scale', 'base', out, 4096, 1e-6, 1e-5, 4)
+    out.view.assert_called_once_with(2, 3, 4096)
+    assert result is out.view.return_value
+    s.m.require_healthy()
+    del s.selection[head]
+    with pytest.raises(s.m.MhcCompatibilityError, match='constructor selection changed'):
+        s.m.require_healthy()
+
+
+@pytest.mark.parametrize('arch,mode,tilelang', [
+    ('gfx938', 'aiter', True), ('gfx936', 'stock', True), ('gfx936', 'torch', False),
+])
+def test_head_preserves_other_routes(seams, monkeypatch, arch, mode, tilelang):
+    head, ops = _head_seams(seams, monkeypatch, arch, mode, tilelang)
+    del ops.hc_head_triton
+    assert seams.m.install() is (mode != 'stock')
+    assert head not in seams.selection
+
+
+@pytest.mark.parametrize('failure', ['missing', 'abi', 'owner'])
+def test_head_checks_before_publication(seams, monkeypatch, failure):
+    head, ops = _head_seams(seams, monkeypatch)
+    if failure == 'missing':
+        del ops.hc_head_triton
+    elif failure == 'abi':
+        head.forward_hip = lambda self: None
+    else:
+        seams.selection[head] = type('ExistingHead', (head,), {})
+    with pytest.raises(seams.m.MhcCompatibilityError):
+        seams.m.install()
+    assert not seams.calls and not seams.records and not seams.envs.environment_variables
+
+
 def test_mega_default_keeps_delayed_fusion_without_vendor_import(seams, monkeypatch):
     s = seams
     aiter_runtime, ops = _mega_seams(s, monkeypatch)
+    monkeypatch.setenv('HCU_VLLM_MHC_MEGA', '0')
     monkeypatch.setenv('HCU_VLLM_MHC_DELAYED_FUSION', '1')
     assert s.m.install()
     # An accidental Mega import would fail against the fixture's closed module map.
     assert s.m._publication.mega_provider is None
     assert not hasattr(ops, 'hcu_adapter_mhc_mega_seam')
     assert aiter_runtime.pre_mix_collapse is ops.hcu_adapter_mhc_pre_mix_collapse
+
+
+@pytest.mark.parametrize('error', [ImportError('no Mega mHC'), RuntimeError('Mega mHC ABI changed')])
+def test_mega_default_keeps_serving_when_deepgemm_probe_fails(seams, monkeypatch, caplog, error):
+    s = seams
+    _, ops = _mega_seams(s, monkeypatch)
+    calls = []
+
+    def load():
+        calls.append('load')
+        raise error
+
+    s.modules['hcu_adapter.kernels.mhc_mega'] = SimpleNamespace(load_provider=load)
+    with caplog.at_level('INFO', logger='hcu.adapter'):
+        assert s.m.install()
+        s.m.require_healthy()
+    assert s.m._publication.mega_provider is None
+    assert not hasattr(ops, 'hcu_adapter_mhc_mega_seam')
+    assert calls == ['load']
+    assert str(error) in caplog.text
 
 
 def test_mega_provider_missing_refuses_before_publication(seams, monkeypatch):
@@ -293,10 +518,18 @@ def test_mega_provider_missing_refuses_before_publication(seams, monkeypatch):
 
 
 @pytest.mark.parametrize('entry', ['fallback', 'mega', 'opaque'])
-def test_mega_route_fallback_and_health_at_both_entries(seams, monkeypatch, entry):
+@pytest.mark.parametrize('via_default', [False, True])
+def test_mega_route_fallback_and_health_at_both_entries(seams, monkeypatch, entry, via_default):
     s = seams
     aiter_runtime, ops = _mega_seams(s, monkeypatch)
-    monkeypatch.setenv('HCU_VLLM_MHC_MEGA', '1')
+    if via_default:
+        monkeypatch.setattr(s.m.metadata, 'version', lambda _: '2.2.0+new-build')
+        active = SimpleNamespace(width=1)
+        monkeypatch.setitem(sys.modules, 'vllm.config',
+                            SimpleNamespace(get_current_vllm_config_or_none=lambda: active))
+        monkeypatch.setattr(s.m, 'supports_native_pcp_defaults', lambda cfg: cfg.width in (4, 8))
+    else:
+        monkeypatch.setenv('HCU_VLLM_MHC_MEGA', '1')
     monkeypatch.setenv('HCU_VLLM_MHC_DELAYED_FUSION', '1')
     events = []
     health_checks = []
@@ -305,8 +538,12 @@ def test_mega_route_fallback_and_health_at_both_entries(seams, monkeypatch, entr
     mega_runtime = SimpleNamespace(supported=lambda *args: args[5] is None,
         seam=lambda *args: events.append('mega') or ('updated', 'post', 'comb', 'layer', 'next'),
         seam_meta=object())
+    loads = []
+    def load():
+        loads.append('load')
+        return provider
     s.modules['hcu_adapter.kernels.mhc_mega'] = SimpleNamespace(
-        load_provider=lambda: provider, MhcMegaRuntime=lambda *args: mega_runtime)
+        load_provider=load, MhcMegaRuntime=lambda *args: mega_runtime)
     aiter_runtime.delayed = lambda *args: events.append('delayed') or ('post', 'comb', 'layer', 'next')
     def maybe_post(*args):
         events.append('post')
@@ -320,6 +557,7 @@ def test_mega_route_fallback_and_health_at_both_entries(seams, monkeypatch, entr
     assert s.m.install()
     assert s.m._publication.mega_provider is provider
     assert factor_inputs[0]['mega_requested'] is True
+    assert factor_inputs[0]['mega_requires_pcp'] is False
     assert factor_inputs[0]['mega'] == {'source': 'vendor'}
     assert len(factor_inputs[0]['sources']) == 7
     assert factor_inputs[0]['delayed_fusion_requested'] is True
@@ -328,6 +566,7 @@ def test_mega_route_fallback_and_health_at_both_entries(seams, monkeypatch, entr
     factor = s.envs.environment_variables[s.m.COMPILE_FACTOR]()
     assert factor.startswith('aiter:') and s.m.install()
     assert s.envs.environment_variables[s.m.COMPILE_FACTOR]() == factor
+    assert loads == ['load']
     delayed = s.mhc.MHCPreDelayedOp().forward_hip
     args = ('residual', 'fn', 'scale', 'base', 1e-6, 1e-6, 1e-6, 2.0, 20, 'pre_mix')
     kwargs = dict(sublayer_out='sublayer', post_layer_mix='p', comb_res_mix='c')
@@ -605,15 +844,17 @@ def test_delayed_wrapper_uses_dense_weight_not_optional_packed_cache(packed, rou
         mhc=SimpleNamespace(MHCPreDelayedOp=Base),
         torch=SimpleNamespace(ops=SimpleNamespace(vllm=SimpleNamespace(
             hcu_adapter_mhc_delayed=op, hcu_adapter_mhc_boundary=op,
-            hcu_adapter_mhc_mega_seam=op))),
+            hcu_adapter_mhc_boundary_pre=op, hcu_adapter_mhc_mega_seam=op))),
         _failure="latched provider failure" if latched else None,
         MhcCompatibilityError=module.MhcCompatibilityError,
         mega=SimpleNamespace(supported=supported) if route.startswith("mega") else None,
-        mega_provider=mega_provider, _check_dispatch_provider=health_calls.append,
+        mega_provider=mega_provider, mega_requires_pcp=False,
+        _check_dispatch_provider=health_calls.append,
         split_k="auto" if route in ("boundary", "mega_boundary", "mega_boundary_large") else "1",
         provider=SimpleNamespace(project=object(), tilelang_enabled=True,
                                  tilelang_pre=object()),
         boundary_supported=boundary_supported,
+        runtime=SimpleNamespace(_norm=lambda layer, w, eps: layer),
         require_healthy=lambda: pytest.fail("forward must not resolve startup policy"),
     )
     exec(compile(ast.Module(body=[cls], type_ignores=[]), "<delayed-wrapper>", "exec"),
@@ -634,13 +875,188 @@ def test_delayed_wrapper_uses_dense_weight_not_optional_packed_cache(packed, rou
         assert not captured and not predicates and not post_calls and not health_calls
         return
     output = invoke()
+    mega_direct = route in ("mega", "mega_boundary_large")
     fast_path = route in ("boundary", "mega", "mega_boundary", "mega_boundary_large")
-    assert output == (result if fast_path else (residual, *result))
+    assert output == (result if mega_direct else (residual, *result))
     assert len(captured) == 1
     assert captured[0][0] is residual
-    assert captured[0][4 if route in ("boundary", "mega_boundary") else 1] is dense_fn
+    assert captured[0][1] is dense_fn
     assert post_calls == ([] if fast_path else [residual])
     assert health_calls == ([mega_provider] if route in ("mega_fallback", "mega_boundary") else [])
     for args in captured + predicates:
         if packed is not None:
             assert all(value is not packed for value in args)
+
+
+@pytest.mark.parametrize("m,sublayer_out,expected_op", [
+    (64, None, "boundary_pre"),
+    (64, object(), "boundary"),
+    (65, object(), "mega_norm"),
+    (128, object(), "mega_norm"),
+])
+def test_delayed_wrapper_norm_weight_routes_m_le_64_to_boundary_and_gt_64_to_mega(
+        m, sublayer_out, expected_op):
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse(Path(module.__file__).read_text())
+    parent = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                  and n.name == "_declare_aiter")
+    cls = next(n for n in parent.body if isinstance(n, ast.ClassDef)
+               and n.name == "HcuMHCPreDelayedOp")
+    calls = []
+    out_layer = object()
+    normed_layer = object()
+
+    class FakeTensor:
+        def __init__(self, shape):
+            self.shape = shape
+            self.is_cuda = True
+            self.device = "cuda:0"
+            self.dtype = "bf16"
+            self.ndim = len(shape)
+
+        def is_contiguous(self):
+            return True
+
+    def make_op(tag):
+        def _op(*args):
+            calls.append((tag, args))
+            if tag == "boundary_pre":
+                return ("p", "c", out_layer, "pre")
+            return ("upd", "p", "c", out_layer, "pre")
+        return _op
+
+    class Base:
+        def _maybe_post(self, residual, sub_out, post_mix, comb_mix):
+            return residual
+
+    namespace = dict(
+        mhc=SimpleNamespace(MHCPreDelayedOp=Base),
+        torch=SimpleNamespace(
+            Tensor=FakeTensor,
+            ops=SimpleNamespace(vllm=SimpleNamespace(
+                hcu_adapter_mhc_delayed=make_op("delayed"),
+                hcu_adapter_mhc_boundary=make_op("boundary"),
+                hcu_adapter_mhc_boundary_pre=make_op("boundary_pre"),
+                hcu_adapter_mhc_mega_seam=make_op("mega"),
+            )),
+        ),
+        _failure=None,
+        MhcCompatibilityError=module.MhcCompatibilityError,
+        mega=SimpleNamespace(supported=lambda *args: args[6] is None and args[7] is not None),
+        mega_provider=object(),
+        mega_requires_pcp=False,
+        _check_dispatch_provider=lambda *_: None,
+        split_k="auto",
+        provider=SimpleNamespace(project=object(), tilelang_enabled=True,
+                                 tilelang_pre=object()),
+        boundary_supported=lambda *args: True,
+        runtime=SimpleNamespace(_norm=lambda layer, w, eps: (calls.append(("norm", (layer, w, eps))) or normed_layer)),
+    )
+    exec(compile(ast.Module(body=[cls], type_ignores=[]), "<delayed-norm-wrapper>", "exec"),
+         namespace)
+    residual = FakeTensor((m, 4, 5120))
+    norm_weight = FakeTensor((5120,))
+    dense_fn, scale, base, pre_mix, post_mix, comb_mix = (object() for _ in range(6))
+
+    output = namespace["HcuMHCPreDelayedOp"]().forward_hip(
+        residual, dense_fn, scale, base, 1e-20, 1e-6, 1e-6, 2.0, 20,
+        pre_mix=pre_mix, norm_weight=norm_weight, norm_eps=1e-6,
+        sublayer_out=sublayer_out, post_layer_mix=post_mix, comb_res_mix=comb_mix,
+    )
+    if expected_op == "boundary_pre":
+        assert [c[0] for c in calls] == ["boundary_pre"]
+        assert output == (residual, "p", "c", out_layer, "pre")
+    elif expected_op == "boundary":
+        assert [c[0] for c in calls] == ["boundary"]
+        assert output == ("upd", "p", "c", out_layer, "pre")
+    else:
+        assert [c[0] for c in calls] == ["mega", "norm"]
+        assert output == ("upd", "p", "c", normed_layer, "pre")
+
+
+def test_gfx936_avoids_unsupported_tilelang_bf16_conversion():
+    from hcu_adapter.kernels.mhc_aiter import MhcAiterProvider
+
+    provider = MhcAiterProvider(tilelang_enabled=True, tilelang_pre=object(),
+                                big_fuse=object(), post=object())
+    selected = module._provider_for_arch(provider, "gfx936")
+    assert selected.tilelang_enabled and not selected.stage2_ready
+    assert selected.post is provider.post
+    assert module._provider_for_arch(provider, "gfx938") is provider
+    legacy = MhcAiterProvider(big_fuse=object())
+    assert module._provider_for_arch(legacy, "gfx936") is legacy
+
+
+@pytest.mark.parametrize("outer", [(0,), (1,), (3,), (2, 3)])
+def test_triton_head_keeps_outer_shape_and_abi(monkeypatch, outer):
+    import torch
+
+    x = torch.randn(*outer, 4, 16, dtype=torch.bfloat16)
+    fn = torch.randn(4, 64)
+    scale, base = torch.ones(1), torch.zeros(4)
+
+    def head(flat, weight, s, b, out, width, rms_eps, hc_eps, mult):
+        assert flat.shape == (x.numel() // 64, 4, 16)
+        assert weight is fn and s is scale and b is base
+        assert (width, rms_eps, hc_eps, mult) == (16, 1e-6, 1e-5, 4)
+        out.copy_(flat[:, 0])
+
+    monkeypatch.setattr(torch.ops.vllm, "hc_head_triton", head, raising=False)
+    op = module._triton_head(SimpleNamespace(HCHeadOp=object))()
+    result = op.forward_hip(x, fn, scale, base, 1e-6, 1e-5)
+    torch.testing.assert_close(result, x[..., 0, :])
+
+
+def test_gfx936_torch_post_uses_native_residual():
+    from types import SimpleNamespace
+    from hcu_adapter.bridges import vllm_mhc
+
+    args = tuple(object() for _ in range(4))
+    op = vllm_mhc._torch_post(SimpleNamespace(MHCPostOp=object),
+                              SimpleNamespace(mhc_post_torch=lambda *values: values))()
+    assert op.forward_hip(*args) == args
+
+
+@pytest.mark.parametrize("tilelang_version,expected", [
+    ("0.1.15+dtk2610.torch2130.2612251929.gef9249", "aiter"),
+    ("0.1.15+dtk2610.torch2130", "aiter"),
+    ("0.1.15+dtk2604.torch2130", "stock"),
+    ("0.1.15", "stock"),
+    ("0.1.16+dtk2610.torch2130", "stock"),
+    (None, "stock"),
+])
+def test_v036_gfx938_delayed_mhc_tilelang_compatibility(monkeypatch, tilelang_version, expected):
+    _clean_mode_environment(monkeypatch)
+    monkeypatch.setattr(host, "detect_hcu", lambda: host.HcuDetection(True, "gfx938", "test"))
+    monkeypatch.setattr(host, "_installed_vllm_version", lambda: "0.36.0+dtk2610.torch2130")
+
+    def version(package):
+        assert package == "tilelang"
+        if tilelang_version is None:
+            raise module.metadata.PackageNotFoundError(package)
+        return tilelang_version
+
+    monkeypatch.setattr(module.metadata, "version", version)
+    assert module.selected_mode() == expected
+    for explicit in ("stock", "torch", "aiter"):
+        monkeypatch.setenv("HCU_VLLM_MHC_IMPL", explicit)
+        assert module.selected_mode() == explicit
+    monkeypatch.delenv("HCU_VLLM_MHC_IMPL")
+    monkeypatch.setenv("HCU_DISABLE_OPS", "vllm_mhc")
+    assert module.selected_mode() == "stock"
+
+
+@pytest.mark.parametrize("arch,expected", [
+    ("gfx936", "torch"), ("gfx938", "stock"), ("gfx928", "stock"),
+    ("gfx92a", "stock"), ("gfx946", "stock"),
+])
+def test_v036_mhc_default_respects_target(monkeypatch, arch, expected):
+    _clean_mode_environment(monkeypatch)
+    monkeypatch.setattr(host, "detect_hcu", lambda: host.HcuDetection(True, arch, "test"))
+    monkeypatch.setattr(host, "_installed_vllm_version", lambda: "0.36.0+dtk2610")
+    monkeypatch.setattr(module.metadata, "version", lambda package: "0.1.16")
+    assert module.selected_mode() == expected
+    monkeypatch.setenv("HCU_DISABLE_OPS", "vllm_mhc")
+    assert module.selected_mode() == "stock"

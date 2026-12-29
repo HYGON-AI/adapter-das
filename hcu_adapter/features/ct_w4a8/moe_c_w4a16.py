@@ -45,7 +45,7 @@ via the tree's ``silu_and_mul_clamp`` op -- NOT aiter's ``"situ"``
 
 Guards (anything unmet -> next arm in the chain, log-once)
 ----------------------------------------------------------
-* ``HCU_W4A16_MOE_IMPL=moe_c`` explicitly set (auto keeps the incumbent);
+* ``HCU_W4A16_MOE_IMPL=moe_c`` or the cookbook Marlin flag without an override;
 * int4-w4a16 face, bf16 activations, no zero-points, not no_combine, not
   apply_router_weight_on_input, activation silu-family;
 * group size g (= K//scale.shape[-1]) with g % 32 == 0 and K % 32 == 0;
@@ -84,7 +84,9 @@ _ZEROS: dict = {}
 def _mode() -> str:
     from hcu_adapter.infra import hcu_env
 
-    v, _src = hcu_env.resolve("HCU_W4A16_MOE_IMPL")
+    v, source = hcu_env.resolve("HCU_W4A16_MOE_IMPL")
+    if source == "default" and os.getenv("SGLANG_USE_MARLIN_W4A16_MOE") == "1":
+        return "moe_c"
     return (v or "auto").strip().lower()
 
 
@@ -101,6 +103,17 @@ def _tile(name: str, dflt: int) -> int:
         return int(v) if v else dflt
     except ValueError:
         return dflt
+
+
+def _gemm_modes(runtime, rows, experts):
+    # DTK's channel-mode ABI encodes the stage, routing layout and tile.
+    # Profile 101 leaves SiLU to this bridge (including any clamp).
+    if hasattr(runtime, "w4a16_spec"):
+        family = int(rows >= 64 * experts)
+        bm = 64 if family else 16
+        return (bm, runtime.encode_channel_mode(1, 1, family, bm, 101),
+                runtime.encode_channel_mode(2, 1, family, bm, 101))
+    return _tile("BAM", 16), _tile("M1", 4), _tile("M2", 2)
 
 
 def pad_intermediate(I: int) -> int:
@@ -134,7 +147,7 @@ def route_ok(
     return True, ""
 
 
-def _prep(w1, w2, w1_scale, w2_scale):
+def _prep(w1, w2, w1_scale, w2_scale, runtime):
     """One-time per-tensor prep: group-32 bf16 shuffled scales (+ w2 K-pad).
 
     Returns (s1_shuffled, s2_shuffled, w2_effective, z1, z2). Channel or
@@ -145,6 +158,10 @@ def _prep(w1, w2, w1_scale, w2_scale):
     if cached is not None:
         return cached
     from aiter.ops.shuffle import w4a16_marlin_scale
+
+    tiled = hasattr(runtime, "w4a16_spec")
+    if tiled:
+        from aiter.ops.shuffle import w4a16_marlin_weight_1, w4a16_marlin_weight_2
 
     K = w1.shape[2] * 2
     I = w1.shape[1] // 2
@@ -190,10 +207,13 @@ def _prep(w1, w2, w1_scale, w2_scale):
                                       device=w1.device)
     z1, z2 = _ZEROS[zk1], _ZEROS[zk2]
     out = (s1, s2, w2e, z1, z2)
-    try:
-        setattr(w1, _CACHE_ATTR, out)
-    except Exception:
-        pass
+    setattr(w1, _CACHE_ATTR, out)
+    if tiled:
+        # Channel-mode kernels consume N-tile-major weights. Keep the original
+        # tensor identity and shape; a second model-sized copy cannot fit.
+        with torch.no_grad():
+            w1.copy_(w4a16_marlin_weight_1(w1).view(torch.uint8).view_as(w1))
+            w2e.copy_(w4a16_marlin_weight_2(w2e).view(torch.uint8).view_as(w2e))
     return out
 
 
@@ -208,8 +228,10 @@ def _buffers(rows, N1, IP, H, device):
     a2 = torch.zeros(rows, IP, dtype=torch.bfloat16, device=device)
     c3 = torch.empty(rows, H, dtype=torch.bfloat16, device=device)
     act = torch.empty(rows, N1 // 2, dtype=torch.bfloat16, device=device)
-    _BUFS[key] = (c1, a2, c3, act)
-    return _BUFS[key]
+    buffers = (c1, a2, c3, act)
+    if rows <= 1024:
+        _BUFS[key] = buffers
+    return buffers
 
 
 def _clamp_silu(x2d, out, limit):
@@ -259,7 +281,7 @@ def try_moec_w4a16(
         return None
 
     import aiter  # noqa: F401  (kernel attr access below)
-    from aiter.fused_moe_c import moe_align_block_size
+    import aiter.fused_moe_c as runtime
 
     topk_weights, topk_ids, _ = topk_output
     E, N1, _ = w1.shape
@@ -284,14 +306,10 @@ def try_moec_w4a16(
     if limit is None:
         limit = getattr(mrc, "swiglu_limit", None)
 
-    s1, s2, w2e, z1, z2 = _prep(w1, w2, kwargs["w1_scale"], kwargs["w2_scale"])
-    IP = w2e.shape[2] * 2
     M = hidden_states.shape[0]
     topk = topk_ids.shape[-1]
     rows = M * topk
-    bam = _tile("BAM", 16)
-    m1 = _tile("M1", 4)
-    m2 = _tile("M2", 2)
+    bam, m1, m2 = _gemm_modes(runtime, rows, E)
 
     ti = topk_ids.reshape(-1).to(torch.int32)
     if not torch.cuda.is_current_stream_capturing():
@@ -303,7 +321,10 @@ def try_moec_w4a16(
     ti = ti.contiguous().view(M, topk)
     tw = topk_weights.reshape(-1).to(torch.float32).contiguous()
 
-    sorted_ids, expert_ids, npost = moe_align_block_size(ti, bam, E, None)
+    s1, s2, w2e, z1, z2 = _prep(w1, w2, kwargs["w1_scale"], kwargs["w2_scale"], runtime)
+    IP = w2e.shape[2] * 2
+
+    sorted_ids, expert_ids, npost = runtime.moe_align_block_size(ti, bam, E, None)
     c1, a2, c3, act_buf = _buffers(rows, N1, IP, H, hidden_states.device)
 
     aiter.moe_c_moe_gemm_marlin_w4a16(
@@ -318,12 +339,13 @@ def try_moec_w4a16(
     rs = getattr(mrc, "routed_scaling_factor", None)
     if rs is not None and float(rs) != 1.0:
         out = out * float(rs)
-    if len(_engaged_log) < 3 or (E, N1, H, K) not in _engaged_log:
-        _engaged_log.add((E, N1, H, K))
-        LOG.debug(
-            "HCU moe_c w4a16: ENGAGED E=%d N1=%d H=%d K=%d topk=%d IP=%d "
+    key = (E, N1, H, K, M == 1, M >= 8192, torch.cuda.is_current_stream_capturing())
+    if key not in _engaged_log:
+        _engaged_log.add(key)
+        LOG.info(
+            "HCU moe_c w4a16: Marlin GEMM1+2 capture=%s E=%d N1=%d H=%d K=%d topk=%d IP=%d "
             "M=%d limit=%r modes=(%d,%d) bam=%d",
-            E, N1, H, K, topk, IP, M, limit, m1, m2, bam)
+            key[-1], E, N1, H, K, topk, IP, M, limit, m1, m2, bam)
     if bool(getattr(mrc, "inplace", False)):
         hidden_states.copy_(out)
         return hidden_states
@@ -369,6 +391,8 @@ def install():
                 moe_runner_config=moe_runner_config, **kwargs)
             if out is not None:
                 return out
+            if committed:
+                raise RuntimeError("Marlin weights already converted; cannot use stock layout")
         except Exception:
             # re-read: _prep may have committed (and swapped w2) inside
             # this very call -- a stale pre-call snapshot would fall back

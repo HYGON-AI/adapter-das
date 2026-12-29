@@ -54,12 +54,21 @@ class ExtensionSpec:
     capabilities: frozenset[str]
     activate: Callable[[ExtensionContext], None]
     check_health: Callable[[], None] | None = None
+    # Entry-point names to omit only when this provider is explicitly selected.
+    optional_alternatives: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "capabilities", frozenset(self.capabilities))
+        if isinstance(self.optional_alternatives, str):
+            raise TypeError("optional_alternatives must be a collection of entry-point names")
+        names = frozenset(self.optional_alternatives)
+        if any(not isinstance(name, str) or not name.strip() for name in names):
+            raise TypeError("optional alternatives must be non-empty entry-point names")
+        object.__setattr__(self, "optional_alternatives", names)
 
 
 class ExtensionStatus(str, Enum):
+    SKIPPED = "skipped"
     ACTIVE = "active"
     FAILED = "failed"
 
@@ -266,6 +275,7 @@ def activate_extensions(
                     capabilities,
                     spec.activate,
                     spec.check_health,
+                    spec.optional_alternatives,
                 ),
             )
         )
@@ -310,10 +320,33 @@ def activate_extensions(
         else:
             unambiguous_specs.append((point, spec))
 
+    # Decide before publishing any owner. Priority alone cannot resolve
+    # mutually exclusive providers that both register the same model.
+    requested = {
+        point.name: spec for point, spec in unambiguous_specs
+        if point.name in context.requested_extensions
+        or spec.capabilities & context.requested_capabilities
+    }
+    omitted = {
+        name for spec in requested.values() for name in spec.optional_alternatives
+    }
+    explicit_conflicts = omitted.intersection(requested)
+    if explicit_conflicts:
+        raise RequiredExtensionError(
+            f"conflicting explicit extension requests: {sorted(explicit_conflicts)}",
+            _ordered_reports(reports),
+        )
+
     for point, spec in sorted(
         unambiguous_specs,
         key=lambda item: (-item[1].priority, item[1].name),
     ):
+        if point.name in omitted:
+            reports.append(ExtensionReport(
+                point.name, spec.name, ExtensionStatus.SKIPPED, spec.capabilities,
+                "an explicitly requested alternative takes precedence",
+            ))
+            continue
         try:
             spec.activate(context)
         except Exception as exc:

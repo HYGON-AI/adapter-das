@@ -14,7 +14,7 @@ SGLang、vLLM、DeepInfer 的模型扩展遵循相同边界：兼容上游已有
 | TileKernels / TileLang norm、RoPE、量化、mHC、采样 | adapter | 实现固定上游入口；不重新选择模型各层的精度 |
 | MQA/MLA、稀疏索引、top-k、KV 读写 | adapter | 保留 DeepInfer 原有语义；不强制与 SGLang/vLLM 共享缓存布局 |
 | position、block table、sequence length、draft/verify metadata | adapter | 实现上游已有 factory，包括同一接口内的 Triton 实现 |
-| DeepEP / CP、Engram GPU 表 | adapter | 对接通信库；未覆盖模式显式报错 |
+| DeepEP / CP、Engram GPU／主机表 | adapter | 对接通信库；未覆盖模式显式报错 |
 | channel-FP8 checkpoint 加载及 dense/grouped/masked GEMM 新方案 | plugin | 不随此 PR 导入 |
 | SGLang 数值边界、原生 KV 页及新增 bounded replay 策略 | plugin | 不随此 PR 导入 |
 | 新方案下的 normal prefill / low-latency decode 编排、DSpark 模型绑定 | plugin | 不随此 PR 导入；上游已有 draft/verify 算子兼容仍属于 adapter |
@@ -42,7 +42,7 @@ stride、mask、输出及缓存语义一致时才能复用别的宿主的 provid
 - 当前 dispatch 产生的 handle 可供 combine 使用；拒绝把旧 handle 再送入 dispatch。
   参照版本的模型主路径并未使用这种 cached dispatch，不能据此称模型缺少该功能。
 - 非默认 `num_sms` 等参数受桥的契约限制；这不是底层 DeepEP 不支持调优配置的结论。
-- Engram 支持 GPU 表，CPU RDMA 表未接入；batch-invariant 模式显式拒绝。
+- Engram 支持 GPU 表；关闭 GPU 存储时接受主机表，fetch 结果回到 GPU。Graph Engram 仍要求 GPU 表。batch-invariant 模式显式拒绝。
 - 部分接口仅覆盖参照模型使用的 shape/dtype；catalog 中 candidate 不等于全部功能已验证。
 - 原生扩展需在配套 Linux/DTK/PyTorch 环境构建，本仓不分发二进制或权重。
 

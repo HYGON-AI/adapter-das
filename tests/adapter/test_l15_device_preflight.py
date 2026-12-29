@@ -3,6 +3,7 @@
 import json
 import contextlib
 import io
+import os
 import sys
 from types import SimpleNamespace
 
@@ -46,6 +47,50 @@ def test_preflight_rejects_missing_or_unusable_tp_device(tmp_path, monkeypatch, 
 def test_preflight_invalid_count_fails_before_touching_devices(tmp_path, count):
     with pytest.raises(ValueError, match="positive integer"):
         runtime.preflight(tmp_path, tmp_path, tmp_path / "missing.json", device_count=count)
+
+
+@pytest.mark.parametrize(("layout", "origin"), [
+    ("plain", "tree"), ("linked", "target"), ("linked", "foreign")])
+def test_preflight_binds_the_origins_to_the_checkout_or_its_ci_links(
+    tmp_path, monkeypatch, layout, origin
+):
+    """The nightly jobs link the checkout's packages to the installed files before the gates run."""
+    up = tmp_path / "upstream"
+    adapter, installed, foreign = tmp_path / "adapter", tmp_path / "installed", tmp_path / "foreign"
+    adapter.mkdir()
+    manifest = tmp_path / "bindings.json"
+    manifest.write_text(json.dumps({"upstream": {"binding_files": {}}}))
+    monkeypatch.setattr(runtime, "audit_source", lambda *args: {"passed": True})
+    monkeypatch.setattr(runtime, "git_stamp", lambda *args: {"commit": "fixed"})
+    homes = {"tree": adapter, "target": installed, "foreign": foreign}
+    for name in ("sgl_kernel", "hcu_adapter"):
+        for home in (installed, foreign):
+            (home / name).mkdir(parents=True)
+            (home / name / "__init__.py").write_text("")
+        if layout == "linked":
+            try:
+                os.symlink(installed / name, adapter / name)
+            except (OSError, NotImplementedError) as exc:
+                pytest.skip(f"this host does not create symbolic links: {exc}")
+
+    def probe(argv, **kwargs):
+        assert argv[-1] == "1"
+        evidence = {
+            "device_count": 1, "devices": [{"index": 0}],
+            "origins": {"sglang": str(up / "python/sglang/__init__.py"),
+                        **{name: str(homes[origin] / name / "__init__.py")
+                           for name in ("sgl_kernel", "hcu_adapter")}},
+        }
+        return SimpleNamespace(returncode=0, stderr="",
+                               stdout="L15_RUNTIME " + json.dumps(evidence))
+
+    monkeypatch.setattr(runtime.subprocess, "run", probe)
+    if origin == "foreign":
+        # a package imported from neither the checkout nor the target of its link
+        with pytest.raises(ValueError, match="not in the subpath"):
+            runtime.preflight(up, adapter, manifest)
+    else:
+        assert runtime.preflight(up, adapter, manifest)["device_count"] == 1
 
 
 @pytest.mark.parametrize("host", ["adapter", "adapter+plugin"])

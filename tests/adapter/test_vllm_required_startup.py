@@ -38,7 +38,12 @@ def startup(monkeypatch):
     from hcu_adapter.infra import kill_switch
     monkeypatch.setattr(kill_switch, "log_state", lambda: None)
     from hcu_adapter.bridges import vllm_minimax_abi
+    # Keep the M3 sparse op policy in its dedicated provider tests.
+    from hcu_adapter.bridges import vllm_minimax_sparse
+    monkeypatch.setattr(vllm_minimax_sparse, "install", lambda: False)
     monkeypatch.setattr(vllm_minimax_abi, "install", lambda: False)
+    from hcu_adapter.bridges import vllm_tokenizer_aliases
+    monkeypatch.setattr(vllm_tokenizer_aliases, "install", lambda: False)
     from hcu_adapter.bridges import vllm_fp8
     monkeypatch.setattr(vllm_fp8, "install", lambda: False)
     # Required-policy CPU fixtures isolate startup admission. Scaled-MM provider
@@ -46,6 +51,11 @@ def startup(monkeypatch):
     # backend/runtime tests; do not initialize a GPU from this policy test.
     from hcu_adapter.bridges import vllm_scaled_mm
     monkeypatch.setattr(vllm_scaled_mm, "install", lambda: False)
+    # The DeepGEMM and DeepEP installers have separate policy/ABI tests.
+    # Keep vendor imports and their switch resolution out of this fixture.
+    from hcu_adapter.bridges import vllm_deep_ep, vllm_deep_gemm
+    monkeypatch.setattr(vllm_deep_ep, "install", lambda: False)
+    monkeypatch.setattr(vllm_deep_gemm, "install", lambda: False)
     # These tests exercise required-policy plumbing, not V4.1 bridge policy.
     # Dense/sparse FlashMLA and PCP have dedicated admission/health tests;
     # keep this fixture from publishing real backends or reading their policy
@@ -126,6 +136,15 @@ def test_conflicting_required_capability_latches_without_either_activation(start
     assert contexts == []
     assert len(bridge.extension_reports()) == 2
     assert all(r.status is extensions.ExtensionStatus.FAILED for r in bridge.extension_reports())
+
+
+def test_invalid_master_latches_before_runtime_checks(startup, monkeypatch):
+    _, checks = startup
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', 'auto')
+    with pytest.raises(bridge.LatchedVllmRuntimeError, match='VLLM_HCU_USE_CUSTOM_OPS'):
+        bridge.hcu_runtime_plugin()
+    assert not checks
+    assert not bridge.extension_reports()
 
 
 @pytest.mark.parametrize("raw", (",", "attention,", "a,,b", "two words"))
@@ -270,9 +289,13 @@ def test_real_vllm_bootstrap_common_logs_once_then_actual_runtime_preserves_poli
     names = ("HCU_ADAPTER_VLLM_REQUIRED_EXTENSIONS", "HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES")
     # Only registered requirements participate; unrelated auto rules and the
     # topology/JIT providers must not touch hardware in this CPU contract.
-    # The default all-empty line below concerns this controlled subset only;
-    # other real registry entries (for example HOST) may still be logged.
-    monkeypatch.setattr(hcu_env, "REGISTRY", {key: hcu_env.REGISTRY[key] for key in names})
+    # Enable the real logging policy explicitly while keeping unrelated
+    # registry entries outside this controlled CPU contract.
+    monkeypatch.setattr(hcu_env, "REGISTRY",
+                        {key: hcu_env.REGISTRY[key] for key in (
+                            *names, "HCU_ADAPTER_LOG", "VLLM_HCU_USE_CUSTOM_OPS")})
+    monkeypatch.setenv("HCU_ADAPTER_LOG", "1")
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     monkeypatch.setattr(hcu_config, "lookup", lambda name: None)
     monkeypatch.setattr(hcu_config, "summary_line", lambda: "")
     monkeypatch.setattr(nccl_topo_guard, "install", lambda: order.append("topology-double"))
@@ -295,7 +318,7 @@ def test_real_vllm_bootstrap_common_logs_once_then_actual_runtime_preserves_poli
     observer = Order()
     logger.addHandler(observer)
     try:
-        with caplog.at_level(logging.WARNING, logger="hcu.adapter"):
+        with caplog.at_level(logging.INFO, logger="hcu.adapter"):
             bootstrap.install()
             bootstrap.install()
             for attempt in range(2):
@@ -312,11 +335,12 @@ def test_real_vllm_bootstrap_common_logs_once_then_actual_runtime_preserves_poli
     assert len(summaries) == 1
     assert order == ["actual-summary", "topology-double", "warmup-double"]
     if mode == "default":
-        assert summaries == ["HCU adapter env: all defaults (no explicit HCU_* vars)"]
+        assert summaries == ["HCU adapter env: HCU_ADAPTER_LOG=1(explicit) VLLM_HCU_USE_CUSTOM_OPS=1(default)"]
     else:
         for name in names:
             assert name + "=" in summaries[0]
-        assert summaries[0].count("(explicit)") == 2
+        assert "HCU_ADAPTER_LOG=1(explicit)" in summaries[0]
+        assert summaries[0].count("(explicit)") == 3
     assert "host=vllm source=explicit" in caplog.text
     assert checks == ([] if mode == "malformed" else ["version"])
     assert len(contexts) == (0 if mode == "malformed" else 1)

@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "served_model_names": {"w4": "hy41-w4", "w8": "hy41-w8"},
+  "draft_width": 7,
+  "generation": {
+    "max_tokens": 14336,
+    "temperature": 0.9,
+    "top_p": 1,
+    "seed": 0,
+    "batch_size": 32,
+    "timeout": 3600,
+    "retries": 0,
+    "enable_thinking": true,
+    "reasoning_effort": "high"
+  }
+}

@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -15,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CHILD = r'''
 import json, os, runpy, sys, types
 from pathlib import Path
-root, legacy, mode, scenario = map(str, sys.argv[1:])
+root, legacy, mode, scenario, version = map(str, sys.argv[1:])
 root, legacy = Path(root), Path(legacy)
 for name in ('HIP_VISIBLE_DEVICES', 'CUDA_VISIBLE_DEVICES',
              'ROCR_VISIBLE_DEVICES', 'GPU_DEVICE_ORDINAL'):
@@ -114,7 +115,7 @@ else:
         'nvcc': ['-O2', '-std=c++17', '-DUSE_ROCM=1']}
     assert hisparse['py_limited_api'] is False
     assert setup['name'] == 'sgl-kernel'
-    assert setup['version'] == '0.0.1+dtk2610.torch2130'
+    assert setup['version'] == version
     assert setup['cmdclass'] == {'build_ext': 'recorded-build-extension'}
     assert '--hisparse-only' not in sys.argv
     assert os.environ['PYTORCH_ROCM_ARCH'] == 'gfx938'
@@ -129,12 +130,19 @@ else:
     if scenario == 'cached_loader_name':
         assert sys.modules['_das_hisparse_build'] is loader_cache
     print(json.dumps({'ok': True, 'extensions': expected, 'origins': origins,
+                      'version': setup['version'],
                       'cached_package_preserved': scenario != 'clean',
                       'real_torch_imported': False, 'actual_build': False}))
 '''
 
 
-def _run(tmp_path, mode, scenario):
+def _pinned_kernel_version(checkout):
+    """Public kernel version the checkout pins: a release line sets it when it is cut."""
+    src = (checkout / 'sgl_kernel/version.py').read_text(encoding='utf-8')
+    return re.search(r'^__version__ = "(.+?)"$', src, re.M).group(1).split('+', 1)[0]
+
+
+def _run(tmp_path, mode, scenario, kernel_version=None):
     build = tmp_path / 'checkout with spaces'
     for name in ('setup_hip.py', 'hcu_adapter/kernels/hisparse_cpp.py',
                  'packaging/hcu-adapter/_pin.py', 'sgl_kernel/version.py',
@@ -142,6 +150,9 @@ def _run(tmp_path, mode, scenario):
         dest = build / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, dest)
+    if kernel_version is not None:
+        (build / 'sgl_kernel/version.py').write_text(
+            '__version__ = "%s"\n' % kernel_version, encoding='utf-8')
     helper = build / 'hcu_adapter/kernels/hisparse_cpp.py'
     if scenario == 'missing_checkout_helper':
         helper.unlink()
@@ -172,7 +183,8 @@ def _run(tmp_path, mode, scenario):
         env[name] = '-1'
     # An unrelated cwd is intentional: __file__, not cwd/sys.path, is authority.
     p = subprocess.run([sys.executable, '-I', '-S', '-B', '-c', CHILD,
-                        str(build), str(legacy), mode, scenario],
+                        str(build), str(legacy), mode, scenario,
+                        _pinned_kernel_version(build) + '+dtk2610.torch2130'],
                        cwd=tmp_path, env=env, capture_output=True, text=True,
                        timeout=30)
     assert p.returncode == 0, p.stdout + p.stderr
@@ -184,6 +196,14 @@ def _run(tmp_path, mode, scenario):
 def test_setup_uses_checkout_helper_without_rebinding_cached_package(tmp_path, mode, scenario):
     result = _run(tmp_path, mode, scenario)
     assert result['ok'], result
+
+
+@pytest.mark.parametrize('mode', ['allops', 'isolated'])
+def test_wheel_version_follows_the_checkout_pin(tmp_path, mode):
+    # A release line pins the kernel version of its paired upstream tree when it is
+    # cut, so the wheel version is read from the checkout, never a fixed baseline.
+    result = _run(tmp_path, mode, 'clean', kernel_version='7.5.3+hcu.9')
+    assert result['version'] == '7.5.3+dtk2610.torch2130', result
 
 
 @pytest.mark.parametrize('mode', ['allops', 'isolated'])

@@ -1,8 +1,59 @@
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 import torch
 
 
 requires_hcu = pytest.mark.skipif(not torch.cuda.is_available(), reason="HCU required")
+
+
+def check_mqa_route(monkeypatch, mqa, name):
+    from hcu_adapter.kernels import qsa_mqa_boltops
+
+    # The vendor route is mandatory wherever the kernel admits the device
+    # (gfx936 and gfx938); everywhere else the Torch reference must be used.
+    if qsa_mqa_boltops._supported_device(torch.cuda.current_device()):
+        monkeypatch.setattr(mqa, name, lambda *_a, **_k: pytest.fail("vendor route used Torch reference"))
+        return None
+    monkeypatch.setattr(qsa_mqa_boltops, "_kernels", lambda: pytest.fail("unexpected vendor lookup"))
+    fallback = Mock(wraps=getattr(mqa, name))
+    monkeypatch.setattr(mqa, name, fallback)
+    return fallback
+
+
+@pytest.mark.parametrize(
+    "arch,expected",
+    [("gfx936", True), ("gfx938", True), ("gfx938:sramecc+:xnack-", True), ("gfx942", False)],
+)
+def test_qsa_mqa_supported_device(monkeypatch, arch, expected):
+    from hcu_adapter.kernels import qsa_mqa_boltops
+
+    props = SimpleNamespace(gcnArchName=arch)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
+    # A unique cache key keeps mocked properties separate from real devices.
+    assert qsa_mqa_boltops._supported_device(object()) is expected
+
+
+@pytest.mark.parametrize("heads", [1, 2])
+def test_qsa_mqa_local_head_mismatch_keeps_reference(monkeypatch, heads):
+    from hcu_adapter.kernels import qsa_mqa_boltops as mqa
+
+    monkeypatch.setattr(mqa, "op_disabled", lambda name: False)
+    monkeypatch.setattr(mqa, "_supported_device", lambda device: True)
+    monkeypatch.setattr(mqa, "_kernels", lambda: pytest.fail("unexpected BoltOPs lookup"))
+
+    def tensor(*shape):
+        return SimpleNamespace(is_cuda=True, device=0, dtype=torch.bfloat16, ndim=len(shape), shape=shape)
+
+    def reference(*args, **kwargs):
+        return args, kwargs
+
+    q = tensor(1, heads, 128)
+    prefill = (q, tensor(64, 1, 128), object(), object(), 0.5)
+    decode = (q, tensor(1, 64, 1, 128), object(), object(), 64, 0.5)
+    assert mqa.prefill(reference, *prefill) == (prefill, {})
+    assert mqa.decode(reference, *decode, min_scored_len=8) == (decode, {"min_scored_len": 8})
 
 
 def assert_logits(actual, expected):
@@ -28,8 +79,10 @@ def test_public_qsa_prefill_vendor_matches_ragged_reference(rows, keys, monkeypa
     starts = torch.arange(rows, device="cuda", dtype=torch.int32) % 11
     ends = (starts + 1 + torch.arange(rows, device="cuda") * 79).clamp_max(keys).int()
     expected = mqa.torch_qsa_mqa_prefill(q, k, starts, ends, 7.25)
-    monkeypatch.setattr(mqa, "torch_qsa_mqa_prefill", lambda *_a, **_k: pytest.fail("vendor route used Torch reference"))
+    fallback = check_mqa_route(monkeypatch, mqa, "torch_qsa_mqa_prefill")
     actual = qsa_indexer.qsa_mqa_prefill(q, k, starts, ends, 7.25)
+    if fallback is not None:
+        fallback.assert_called_once()
     assert_logits(actual, expected)
 
 
@@ -48,10 +101,12 @@ def test_public_qsa_decode_vendor_graph_uses_live_data(batch, length, monkeypatc
     lengths = torch.linspace(1, length, batch, device="cuda").int()
     lengths[-1] = length
     reference = mqa.torch_qsa_mqa_decode
-    monkeypatch.setattr(mqa, "torch_qsa_mqa_decode", lambda *_a, **_k: pytest.fail("vendor route used Torch reference"))
+    fallback = check_mqa_route(monkeypatch, mqa, "torch_qsa_mqa_decode")
     call = lambda: qsa_indexer.qsa_mqa_decode(q, k, table, lengths, length, 9.75, min_scored_len=512)
     for _ in range(3):
         call()
+    if fallback is not None:
+        assert fallback.call_count == 3
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         output = call()

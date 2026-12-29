@@ -13,7 +13,7 @@ import json
 import multiprocessing as mp
 import os
 from pathlib import Path
-import sys
+import time
 
 from hcu_adapter.infra.extensions import ExtensionCommitError, ExtensionSpec
 
@@ -195,10 +195,14 @@ def run(spawn):
         child.start()
         writer.close()
         try:
+            # Keep the 90 + 10 second budget. A child reporting early can
+            # spend the unused time tearing down imported native libraries.
+            deadline = time.monotonic() + 100
             assert reader.poll(90), "CPU spawn child failed to report"
             result = reader.recv()
-            child.join(10)
-            assert child.exitcode == 0
+            child.join(max(0, deadline - time.monotonic()))
+            assert child.exitcode is not None, "CPU spawn child timed out after reporting"
+            assert child.exitcode == 0, f"CPU spawn child exitcode={child.exitcode}"
             result.update(start_method=context.get_start_method(), child_exit=child.exitcode)
         finally:
             if child.is_alive():

@@ -103,8 +103,15 @@ def install():
         return
 
     from sglang.kernels.ops.attention import cutedsl_gdn_mtp_ring as cute
-    # 替代档: 本文件 triton fallback（cute dsl 档不可用时）
-    from sglang.kernels.ops.attention.fla import fused_sigmoid_gating_recurrent as fla
+    # 替代档: 本文件 triton fallback（cute dsl 档不可用时；v1.0.0 移至 attention.linear）
+    try:
+        from sglang.kernels.ops.attention.linear import (  # 替代档: triton fallback
+            fused_sigmoid_gating_recurrent as fla,
+        )
+    except ImportError:
+        from sglang.kernels.ops.attention.fla import (  # 替代档: triton fallback
+            fused_sigmoid_gating_recurrent as fla,
+        )
 
     original = cute.gated_delta_rule_mtp
     if getattr(original, "_hcu_triton_fallback", False):

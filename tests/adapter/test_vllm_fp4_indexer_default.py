@@ -63,6 +63,30 @@ def isolated(monkeypatch):
     publish(reports())
 
 
+@pytest.mark.parametrize("master, requested, disabled, effective", [
+    ("0", "native", "", "stock"),
+    ("0", "stock", "", "stock"),
+    ("1", "native", "", "native"),
+    ("1", "stock", "", "stock"),
+    ("1", "native", "vllm_sparse_indexer", "stock"),
+])
+def test_fp4_admission_matches_effective_c4_owner(monkeypatch, master, requested, disabled, effective):
+    from hcu_adapter.bridges import vllm_sparse_indexer
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+    monkeypatch.setenv("HCU_VLLM_SPARSE_INDEXER_IMPL", requested)
+    monkeypatch.setenv("HCU_DISABLE_OPS", disabled)
+    monkeypatch.setenv("HCU_VLLM_FP4_INDEXER_IMPL", "lightop")
+    monkeypatch.setenv("HCU_VLLM_FP4_PACKER_IMPL", "triton")
+    assert vllm_sparse_indexer.selected_mode() == effective
+    cfg = config(dtype="mxfp4")
+    if effective == "native":
+        with pytest.raises(fp4_indexer.Fp4AdmissionError, match="C4 Adapter OOT"):
+            fp4_indexer.validate_config(cfg)
+    else:
+        assert fp4_indexer.validate_config(cfg).page_records == 64
+
+
 @pytest.mark.parametrize("model_type", ["deepseek_v41", "deepseek_v41_text"])
 def test_auto_resolves_once_after_provider_health(model_type, caplog):
     cfg = config(model_type=model_type)
@@ -240,16 +264,17 @@ def test_real_platform_passes_effective_dtype_to_core(monkeypatch):
 
 
 def test_real_attention_config_hash_and_serialization_use_effective_dtype():
+    from vllm.config.utils import hash_config
     core = pytest.importorskip("vllm.config")
     from pydantic import TypeAdapter
 
     cfg = config()
     cfg.attention_config = core.AttentionConfig()
-    original_hash = cfg.attention_config.compute_hash()
+    original_hash = hash_config(cfg.attention_config)
     bridge._configure_indexer_kv_dtype(cfg)
-    assert cfg.attention_config.compute_hash() != original_hash
-    assert cfg.attention_config.compute_hash() == core.AttentionConfig(
-        indexer_kv_dtype="mxfp4").compute_hash()
+    assert hash_config(cfg.attention_config) != original_hash
+    assert hash_config(cfg.attention_config) == hash_config(core.AttentionConfig(
+        indexer_kv_dtype="mxfp4"))
     serializer = TypeAdapter(core.AttentionConfig)
     restored = serializer.validate_json(serializer.dump_json(cfg.attention_config))
     assert restored.indexer_kv_dtype == "mxfp4"

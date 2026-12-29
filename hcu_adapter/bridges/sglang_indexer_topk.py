@@ -21,6 +21,8 @@ def install(_he=None) -> None:
         import hcu_adapter.features.dsa.dsa_topk as _dsa_topk
 
         _dsa_topk.install()
+        if hcu_env.enabled("HCU_DSA_ORDERED_SHORT_TOPK"):
+            _dsa_topk.install_ordered_short_kpool()
         if hcu_env.enabled("HCU_DUMP_TOPK"):
             _tpk = {"n": 0}
 

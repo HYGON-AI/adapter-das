@@ -1,0 +1,353 @@
+{
+  "schema_version": 1,
+  "version": "0.36.0",
+  "commit": "770a0d5eab903ce8c34f7fd24334cb190dabae94",
+  "files": {
+    "pyproject.toml": "d348f8f58dd916676e5f263c62a1e270238ce36489b7d82210de3c3ed221802f",
+    "tests/conftest.py": "28cf3b56e2cd21523a4f37f6b38e94161bcab4c3e3e904af0399fbc93e5fa0f4",
+    "tests/kernels/attention/conftest.py": "d4a82c6446f9dcdcc80a10ff52c38a2a9ee02c53ab5b3721c42f9ec57486c35f",
+    "tests/kernels/attention/test_cache.py": "b3521781936fc3ff80c8be9e707a08cb91d30ea5e8c651f3e0993ae9f5717d98",
+    "tests/kernels/conftest.py": "a6ba16fb9272f4c2996476ec71aa914c427bd8b6d167ac18e643ed0398ae6673",
+    "tests/kernels/core/test_activation.py": "c1028b168f5ecab5fb49e6d82cfe9377836c55e15a4b6b15adade5ad4c85dec1",
+    "tests/kernels/core/test_layernorm.py": "13e87255cc2ee2ce693f3f3befcba0f3ef4890686bb1da03fa09e2459b293eec",
+    "tests/kernels/core/test_rotary_embedding.py": "8aa49c72d3232586f7f5329c99279e4d1d6ea9d2b20de6b3632bea97d7e0e995",
+    "tests/kernels/mamba/test_causal_conv1d.py": "4ff47229495c1a8eb68ab8bc59f3f0077131a6a7627930367e552d79570d6189",
+    "tests/kernels/moe/conftest.py": "2e0a2dc5a4aeca78c48be7c9a379aee3eacaf0fe74d92fd867159484b1c18935",
+    "tests/kernels/moe/test_moe_align_block_size.py": "5206f812107216cc64b821710108414232625155741f9a411ddb5b363949399f",
+    "tests/kernels/quantization/test_awq_triton.py": "243ed8658149d36326d7f78bc53fba8932983a4487641a2991b412bb47b62555",
+    "tests/kernels/quantization/test_fp8_quant_group.py": "c5b6903c2b074f6417f3773a8e73b4a9aa28fde54244b492e5115167d17def1f",
+    "tests/model_executor/model_loader/test_weight_cache.py": "e3cd9c3da1132b339492ad390b673f30a7c3771e13fcbfca37b1d89ed013ffac",
+    "tests/utils_/test_numa_utils.py": "9e7fcc8cb211d8db5e6fd5babab7ed956f9dc899854f431788ae93757a112d70",
+    "tests/v1/worker/test_extensible_kv_cache.py": "1b760d7acbddb830893aaa81e6d7f94009b6ab8d28d3921c02915a18260e7b0c",
+    "tests/v1/spec_decode/test_synthetic_rejection_sampler_utils.py": "521a7c071eeb3cd4acc5a4d9ec1777f53f0f0fcaa47b7adc7fffb96919e05e53",
+    "tests/v1/kv_connector/unit/test_decode_bench_connector.py": "68722e6a6a29a5d50361b61e0668c8596781bd994fd25e274c33c981730be533",
+    "tests/v1/kv_connector/unit/utils.py": "6277fb0e439ed0fa0bc9ffa58524950afa951a8d6ae1eb7b8bdc33483f064f67",
+    "tests/v1/kv_connector/unit/offloading_connector/utils.py": "bdcb6621f2c1af17679e8ed7186ac086b4cbafb23ce197a6460c288637ce177d",
+    "tests/models/step5/test_amd_csa_indexer_scores.py": "d9f5d61636b66330bd8b8a873cd9aaf1b35529fbc30645bf5a3551d1358192ab",
+    "tests/models/step5/test_amd_csa_metadata.py": "01dba25eb096f5f391e389bfafde0857b3de5419bcd9b1261716830bcfa24546",
+    "tests/models/step5/test_amd_csa_paged.py": "cda9d2a12dc359ed4fbbfb5a89ad463823f8ffa4e734238a355ed01f88a0e7ad",
+    "tests/models/step5/test_amd_csa_warmup.py": "77d002565c95dfcd4536739e124840d9cf02d4469213236a5f1beabfcbe9a059",
+    "tests/models/step5/test_csa_tail_ring_block_size.py": "95b8cbf8cbabbb95e2b3958b677d73c8b1505d58227618a04617e275dba1ef8c",
+    "tests/models/step5/test_strided_summary_cache.py": "d0391476df382eb2033de0e62a51763413c658f5730aa53d732a9f5397eb9bad",
+    "tests/models/step5/test_warmup_dispatch.py": "d8c93a12faef7ab473b2cb03670743a16b748db7f4d620362fca987d394bb90b",
+    "tests/v1/attention/utils.py": "a7e1c0ec4704601e3c2ecceb0e29f6641222a9c11a7ad30e09129b9d3aa2bd69"
+  },
+  "cases": [
+    {
+      "id": "activation",
+      "nodeids": [
+        "tests/kernels/core/test_activation.py::test_act_and_mul[cuda:0-0-dtype0-512-7-silu_and_mul]",
+        "tests/kernels/core/test_activation.py::test_act_and_mul[cuda:0-0-dtype0-512-83-silu_and_mul]",
+        "tests/kernels/core/test_activation.py::test_act_and_mul[cuda:0-0-dtype1-512-7-silu_and_mul]",
+        "tests/kernels/core/test_activation.py::test_act_and_mul[cuda:0-0-dtype1-512-83-silu_and_mul]"
+      ],
+      "timeout": 600,
+      "mode": "observe"
+    },
+    {
+      "id": "rmsnorm",
+      "nodeids": [
+        "tests/kernels/core/test_layernorm.py::test_rms_norm[False-cuda:0-0-dtype0-False-768-7]",
+        "tests/kernels/core/test_layernorm.py::test_rms_norm[True-cuda:0-0-dtype0-False-768-7]",
+        "tests/kernels/core/test_layernorm.py::test_rms_norm[False-cuda:0-0-dtype0-True-768-7]",
+        "tests/kernels/core/test_layernorm.py::test_rms_norm[True-cuda:0-0-dtype0-True-768-7]",
+        "tests/kernels/core/test_layernorm.py::test_rms_norm[False-cuda:0-0-dtype1-False-768-7]",
+        "tests/kernels/core/test_layernorm.py::test_rms_norm[True-cuda:0-0-dtype1-False-768-7]",
+        "tests/kernels/core/test_layernorm.py::test_rms_norm[False-cuda:0-0-dtype1-True-768-7]",
+        "tests/kernels/core/test_layernorm.py::test_rms_norm[True-cuda:0-0-dtype1-True-768-7]"
+      ],
+      "timeout": 600,
+      "mode": "observe"
+    },
+    {
+      "id": "rope",
+      "nodeids": [
+        "tests/kernels/core/test_rotary_embedding.py::test_rotary_embedding_opcheck[dtype0-True-True-11-32-32-False-11-cuda]",
+        "tests/kernels/core/test_rotary_embedding.py::test_rotary_embedding_opcheck[dtype0-True-True-11-32-32-True-11-cuda]",
+        "tests/kernels/core/test_rotary_embedding.py::test_rotary_embedding_opcheck[dtype1-True-True-11-32-32-False-11-cuda]",
+        "tests/kernels/core/test_rotary_embedding.py::test_rotary_embedding_opcheck[dtype1-True-True-11-32-32-True-11-cuda]"
+      ],
+      "timeout": 600,
+      "mode": "observe"
+    },
+    {
+      "id": "kv-cache",
+      "nodeids": [
+        "tests/kernels/attention/test_cache.py::test_reshape_and_cache[auto-cuda:0-0-dtype0-1024-8-64-8-42]",
+        "tests/kernels/attention/test_cache.py::test_reshape_and_cache[fp8-cuda:0-0-dtype0-1024-8-64-8-42]",
+        "tests/kernels/attention/test_cache.py::test_reshape_and_cache_flash[cuda-tensor-NHD-auto-cuda:0-0-dtype0-1024-8-64-8-42]",
+        "tests/kernels/attention/test_cache.py::test_reshape_and_cache_flash[cuda-tensor-NHD-fp8-cuda:0-0-dtype0-1024-8-64-8-42]"
+      ],
+      "timeout": 600,
+      "mode": "observe"
+    },
+    {
+      "id": "dense-hnd",
+      "nodeids": [
+        "tests/kernels/attention/test_cache.py::test_reshape_and_cache_flash[cuda-tensor-HND-auto-cuda:0-0-dtype0-1024-8-64-8-42]",
+        "tests/kernels/attention/test_cache.py::test_reshape_and_cache_flash[cuda-tensor-HND-fp8-cuda:0-0-dtype0-1024-8-64-8-42]",
+        "tests/kernels/attention/test_cache.py::test_reshape_and_cache_flash[cuda-tensor-HND-auto-cuda:0-0-dtype0-1024-16-80-8-42]",
+        "tests/kernels/attention/test_cache.py::test_reshape_and_cache_flash[cuda-tensor-HND-fp8-cuda:0-0-dtype0-1024-16-80-8-42]"
+      ],
+      "timeout": 600,
+      "mode": "observe",
+      "check_fallback": true
+    },
+    {
+      "id": "mla-gather",
+      "nodeids": [
+        "tests/kernels/attention/test_cache.py::test_gather_and_maybe_dequant_cache_mla_large_uneven_sequences[cuda:0-False-auto]",
+        "tests/kernels/attention/test_cache.py::test_gather_and_maybe_dequant_cache_mla_large_uneven_sequences[cuda:0-False-fp8]",
+        "tests/kernels/attention/test_cache.py::test_gather_and_maybe_dequant_cache_mla_large_uneven_sequences[cuda:0-True-auto]",
+        "tests/kernels/attention/test_cache.py::test_gather_and_maybe_dequant_cache_mla_large_uneven_sequences[cuda:0-True-fp8]",
+        "tests/kernels/attention/test_cache.py::test_cp_gather_cache_mla_with_seq_starts[cuda:0-True-auto]",
+        "tests/kernels/attention/test_cache.py::test_cp_gather_cache_mla_with_seq_starts[cuda:0-True-fp8]"
+      ],
+      "timeout": 600,
+      "mode": "observe",
+      "check_fallback": true
+    },
+    {
+      "id": "moe-routing",
+      "nodeids": [
+        "tests/kernels/moe/test_moe_align_block_size.py::test_moe_align_scatter_masks_invalid_routes[False-32-8]",
+        "tests/kernels/moe/test_moe_align_block_size.py::test_moe_align_scatter_masks_invalid_routes[False-256-1024]",
+        "tests/kernels/moe/test_moe_align_block_size.py::test_moe_align_scatter_masks_invalid_routes[True-32-8]",
+        "tests/kernels/moe/test_moe_align_block_size.py::test_moe_align_scatter_masks_invalid_routes[True-256-1024]",
+        "tests/kernels/moe/test_moe_align_block_size.py::test_moe_align_block_size_with_expert_map[True-64-8-2-16]",
+        "tests/kernels/moe/test_moe_align_block_size.py::test_moe_align_block_size_with_expert_map[False-64-8-2-16]"
+      ],
+      "timeout": 600,
+      "mode": "observe",
+      "check_fallback": true
+    },
+    {
+      "id": "quantization-fp8",
+      "nodeids": [
+        "tests/kernels/quantization/test_fp8_quant_group.py::test_quantfp8_group_functionality[True-42-128-2048-128]",
+        "tests/kernels/quantization/test_fp8_quant_group.py::test_quantfp8_group_functionality[True-42-8-513-64]",
+        "tests/kernels/quantization/test_fp8_quant_group.py::test_quantfp8_group_functionality[False-42-128-2048-128]",
+        "tests/kernels/quantization/test_fp8_quant_group.py::test_quantfp8_group_functionality[False-42-8-513-64]",
+        "tests/kernels/quantization/test_fp8_quant_group.py::test_quantfp8_group_multidimensional[True-42]",
+        "tests/kernels/quantization/test_fp8_quant_group.py::test_quantfp8_group_multidimensional[False-42]"
+      ],
+      "timeout": 600,
+      "mode": "observe",
+      "check_fallback": true
+    },
+    {
+      "id": "mamba-state",
+      "nodeids": [
+        "tests/kernels/mamba/test_causal_conv1d.py::test_causal_conv1d_update_with_batch_gather[3-True-2064-4-1-True-True-itype1]",
+        "tests/kernels/mamba/test_causal_conv1d.py::test_causal_conv1d_update_with_batch_gather[3-True-2064-4-3-True-True-itype1]",
+        "tests/kernels/mamba/test_causal_conv1d.py::test_causal_conv1d_update_with_batch_gather[3-False-2064-4-1-True-True-itype1]",
+        "tests/kernels/mamba/test_causal_conv1d.py::test_causal_conv1d_update_with_batch_gather[3-False-2064-4-3-True-True-itype1]",
+        "tests/kernels/mamba/test_causal_conv1d.py::test_causal_conv1d_varlen[4-True-64-249-4-True-True-itype0]",
+        "tests/kernels/mamba/test_causal_conv1d.py::test_causal_conv1d_varlen[4-False-64-249-4-True-True-itype0]"
+      ],
+      "timeout": 600,
+      "mode": "observe",
+      "check_fallback": true
+    },
+    {
+      "id": "extensible-kv",
+      "nodeids": [
+        "tests/v1/worker/test_extensible_kv_cache.py::test_measure_kv_cache_bytes",
+        "tests/v1/worker/test_extensible_kv_cache.py::test_sizing_step_measures_torch_reserve_growth",
+        "tests/v1/worker/test_extensible_kv_cache.py::test_transient_peak_excludes_compilation",
+        "tests/v1/worker/test_extensible_kv_cache.py::test_measured_sizing_caps_torch_memory",
+        "tests/v1/worker/test_extensible_kv_cache.py::test_measured_sizing_warns_when_utilization_withholds_memory[0.9-80-True]",
+        "tests/v1/worker/test_extensible_kv_cache.py::test_measured_sizing_warns_when_utilization_withholds_memory[0.75-80-True]",
+        "tests/v1/worker/test_extensible_kv_cache.py::test_measured_sizing_warns_when_utilization_withholds_memory[None-80-False]",
+        "tests/v1/worker/test_extensible_kv_cache.py::test_measured_sizing_warns_when_utilization_withholds_memory[0.5-80-False]",
+        "tests/v1/worker/test_extensible_kv_cache.py::test_measured_sizing_warns_when_utilization_withholds_memory[0.9-50-False]",
+        "tests/v1/worker/test_extensible_kv_cache.py::test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu",
+        "tests/v1/worker/test_extensible_kv_cache.py::test_freeing_the_cache_lifts_the_torch_memory_cap"
+      ],
+      "timeout": 600,
+      "mode": "observe"
+    },
+    {
+      "id": "preload-daemon",
+      "nodeids": [
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_places_tp_and_dp_ranks_on_local_gpus[placement0-expected0]",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_places_tp_and_dp_ranks_on_local_gpus[placement1-expected1]",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_places_tp_and_dp_ranks_on_local_gpus[placement2-expected2]",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_places_tp_and_dp_ranks_on_local_gpus[placement3-expected3]",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_places_tp_and_dp_ranks_on_local_gpus[placement4-expected4]",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_places_tp_and_dp_ranks_on_local_gpus[placement5-expected5]",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_places_tp_and_dp_ranks_on_local_gpus[placement6-expected6]",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_places_tp_and_dp_ranks_on_local_gpus[placement7-expected7]",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_places_tp_and_dp_ranks_on_local_gpus[placement8-expected8]",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_rejects_unmappable_parallelism[placement0-evenly divide]",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_rejects_unmappable_parallelism[placement1-evenly divide]",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_rejects_unmappable_parallelism[placement2-exceeds]",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_keys_dense_dp_ranks_like_the_engine",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_sets_its_rank_like_engine_workers",
+        "tests/model_executor/model_loader/test_weight_cache.py::test_daemon_capture_releases_registered_model_layers"
+      ],
+      "timeout": 600,
+      "mode": "observe"
+    },
+    {
+      "id": "numa-binding",
+      "nodeids": [
+        "tests/utils_/test_numa_utils.py::test_get_numactl_args_with_node_binding",
+        "tests/utils_/test_numa_utils.py::test_get_numactl_args_with_cpu_binding",
+        "tests/utils_/test_numa_utils.py::test_get_numactl_args_engine_core_baseline_single_node_shard",
+        "tests/utils_/test_numa_utils.py::test_get_numactl_args_engine_core_baseline_spans_shard_numa_nodes",
+        "tests/utils_/test_numa_utils.py::test_get_numactl_args_engine_core_baseline_multi_node_within_dp_spans_locals",
+        "tests/utils_/test_numa_utils.py::test_get_numactl_args_user_cpus_override_pct",
+        "tests/utils_/test_numa_utils.py::test_get_numactl_args_uses_dp_offset[1-1]",
+        "tests/utils_/test_numa_utils.py::test_get_numactl_args_uses_dp_offset[2-1]",
+        "tests/utils_/test_numa_utils.py::test_get_numactl_args_uses_dp_offset[2-2]"
+      ],
+      "timeout": 600,
+      "mode": "observe"
+    },
+    {
+      "id": "awq-triton",
+      "nodeids": [
+        "tests/kernels/quantization/test_awq_triton.py::test_dequantize[64-64-128]",
+        "tests/kernels/quantization/test_awq_triton.py::test_dequantize[128-16-128]",
+        "tests/kernels/quantization/test_awq_triton.py::test_dequantize[128-32-256]",
+        "tests/kernels/quantization/test_awq_triton.py::test_gemm[1-128-16-128-1]",
+        "tests/kernels/quantization/test_awq_triton.py::test_gemm[1-128-32-128-32]",
+        "tests/kernels/quantization/test_awq_triton.py::test_gemm[8-128-16-128-2]",
+        "tests/kernels/quantization/test_awq_triton.py::test_gemm[8-128-24-128-17]"
+      ],
+      "timeout": 600,
+      "mode": "observe",
+      "check_fallback": true
+    },
+    {
+      "id": "synthetic-acceptance",
+      "nodeids": [
+        "tests/v1/spec_decode/test_synthetic_rejection_sampler_utils.py::test_unconditional_to_conditional_rates_basic",
+        "tests/v1/spec_decode/test_synthetic_rejection_sampler_utils.py::test_unconditional_to_conditional_rates_handles_zero",
+        "tests/v1/spec_decode/test_synthetic_rejection_sampler_utils.py::test_unconditional_to_conditional_rates_all_ones",
+        "tests/v1/spec_decode/test_synthetic_rejection_sampler_utils.py::test_acceptance_length_to_rates[2.6-3-expected0]",
+        "tests/v1/spec_decode/test_synthetic_rejection_sampler_utils.py::test_acceptance_length_to_rates[1.0-3-expected1]",
+        "tests/v1/spec_decode/test_synthetic_rejection_sampler_utils.py::test_acceptance_length_to_rates[4.0-3-expected2]",
+        "tests/v1/spec_decode/test_synthetic_rejection_sampler_utils.py::test_acceptance_length_to_rates[2.0-3-expected3]",
+        "tests/v1/spec_decode/test_synthetic_rejection_sampler_utils.py::test_acceptance_length_to_rates[3.5-4-expected4]",
+        "tests/v1/spec_decode/test_synthetic_rejection_sampler_utils.py::test_resolve_length_produces_minvariance_schedule"
+      ],
+      "timeout": 900,
+      "mode": "blocking"
+    },
+    {
+      "id": "decode-bench-fill",
+      "nodeids": [
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_basic",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_prefill_bench_connector_schedules_uncached_prompt_suffix[48-32-False]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_prefill_bench_connector_schedules_uncached_prompt_suffix[48-32-True]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_prefill_bench_connector_schedules_uncached_prompt_suffix[49-33-False]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_prefill_bench_connector_schedules_uncached_prompt_suffix[16-0-False]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_prefill_bench_connector_schedules_uncached_prompt_suffix[8-0-False]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_prefill_bench_connector_rejects_invalid_config[extra_config0-False-positive integer]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_prefill_bench_connector_rejects_invalid_config[extra_config1-False-positive integer]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_prefill_bench_connector_rejects_invalid_config[extra_config2-False-positive integer]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_prefill_bench_connector_rejects_invalid_config[extra_config3-False-positive integer]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_prefill_bench_connector_rejects_invalid_config[extra_config4-True---no-enable-prefix-caching]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_prefill_bench_connector_refills_preempted_request",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_prefix_hit_fills_only_suffix_blocks",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_fills_each_hma_group",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_zero_fills_circular_buffer_groups",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_selects_external_blocks_per_group",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_skips_non_transfer_groups",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_selects_unaligned_external_block",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_skips_null_padding",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_uses_per_group_dcp_block_sizes",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_no_refill",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_single_token",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_two_tokens",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_large_context",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_multiple_requests",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_partial_block",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_concurrent_requests",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_fills_fp8_caches[0.0-fp8-spec_dtype0-1-fp8_dtype0]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_fills_fp8_caches[0.0-fp8_e5m2-spec_dtype1-1-fp8_dtype1]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_fills_fp8_caches[0.0-auto-spec_dtype2-0-fp8_dtype2]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_fills_fp8_caches[0.1-fp8-spec_dtype0-1-fp8_dtype0]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_fills_fp8_caches[0.1-fp8_e5m2-spec_dtype1-1-fp8_dtype1]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_fills_fp8_caches[0.1-auto-spec_dtype2-0-fp8_dtype2]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_zero_fills_packed_uint8_caches",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_startup_fill_fills_registered_caches[0.0]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_startup_fill_fills_registered_caches[0.1]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_startup_fill_encodes_fp8_caches[0.0]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_startup_fill_encodes_fp8_caches[0.1]",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_startup_fill_keeps_zeroed_groups_per_request",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_startup_fill_skips_per_step_fill",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_startup_fill_keeps_circular_buffer_zero_fill",
+        "tests/v1/kv_connector/unit/test_decode_bench_connector.py::test_decode_bench_connector_hybrid_model_near_full_pool"
+      ],
+      "timeout": 900,
+      "mode": "blocking"
+    },
+    {
+      "id": "step5-csa",
+      "nodeids": [
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[1-1-1-4]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[1-1-1-8]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[1-1-1-16]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[1-1-2-4]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[1-1-2-8]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[1-1-2-16]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[3-31-1-4]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[3-31-1-8]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[3-31-1-16]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[3-31-2-4]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[3-31-2-8]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[3-31-2-16]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[11-700-1-4]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[11-700-1-8]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[11-700-1-16]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[11-700-2-4]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[11-700-2-8]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[11-700-2-16]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[4-4100-1-4]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[4-4100-1-8]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[4-4100-1-16]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[4-4100-2-4]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[4-4100-2-8]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[4-4100-2-16]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[2-16384-1-4]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[2-16384-1-8]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[2-16384-1-16]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[2-16384-2-4]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[2-16384-2-8]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_match_float64_on_scrambled_pages[2-16384-2-16]",
+        "tests/models/step5/test_amd_csa_indexer_scores.py::test_scores_exact_on_every_fp8_byte_pair",
+        "tests/models/step5/test_amd_csa_metadata.py::test_builder_positions_fallback",
+        "tests/models/step5/test_amd_csa_metadata.py::test_builder_plans_prefill_only_for_decode_or_mtp_verify",
+        "tests/models/step5/test_amd_csa_paged.py::test_select_regions_breaks_ties_by_region_id",
+        "tests/models/step5/test_amd_csa_paged.py::test_sparse_attention_paged[6-None]",
+        "tests/models/step5/test_amd_csa_paged.py::test_sparse_attention_paged[6-kv_dtype1]",
+        "tests/models/step5/test_amd_csa_paged.py::test_sparse_attention_paged[512-None]",
+        "tests/models/step5/test_amd_csa_paged.py::test_sparse_attention_paged[512-kv_dtype1]",
+        "tests/models/step5/test_amd_csa_paged.py::test_sparse_decode_attention[None]",
+        "tests/models/step5/test_amd_csa_paged.py::test_sparse_decode_attention[kv_dtype1]",
+        "tests/models/step5/test_amd_csa_paged.py::test_summaries_on_coarse_summary_blocks",
+        "tests/models/step5/test_amd_csa_paged.py::test_decode_selects_and_attends_over_summaries[tp1_decode_bf16_kv]",
+        "tests/models/step5/test_amd_csa_paged.py::test_decode_selects_and_attends_over_summaries[tp8_verify_fp8_kv]",
+        "tests/models/step5/test_amd_csa_warmup.py::test_step5_warmup_dispatches_rocm_csa_topk",
+        "tests/models/step5/test_strided_summary_cache.py::test_summary_updates_match_on_strided_blocks",
+        "tests/models/step5/test_strided_summary_cache.py::test_summary_reads_match_on_strided_blocks",
+        "tests/models/step5/test_csa_tail_ring_block_size.py::test_block_size_fits_tail_ring[fp8-tp8]",
+        "tests/models/step5/test_csa_tail_ring_block_size.py::test_block_size_fits_tail_ring[fp8-tp2]",
+        "tests/models/step5/test_csa_tail_ring_block_size.py::test_block_size_fits_tail_ring[fp8-tp1]",
+        "tests/models/step5/test_csa_tail_ring_block_size.py::test_block_size_fits_tail_ring[bf16-tp8]",
+        "tests/models/step5/test_csa_tail_ring_block_size.py::test_block_size_fits_tail_ring[fp8-tp8-mtp6]",
+        "tests/models/step5/test_csa_tail_ring_block_size.py::test_block_size_fits_tail_ring[fp8-tp8-padded]",
+        "tests/models/step5/test_warmup_dispatch.py::test_skips_other_models",
+        "tests/models/step5/test_warmup_dispatch.py::test_scores_prefill_only_after_warmup_step[True]",
+        "tests/models/step5/test_warmup_dispatch.py::test_scores_prefill_only_after_warmup_step[False]",
+        "tests/models/step5/test_warmup_dispatch.py::test_no_dsa_adapter_is_a_noop[None]",
+        "tests/models/step5/test_warmup_dispatch.py::test_no_dsa_adapter_is_a_noop[impl1]"
+      ],
+      "timeout": 900,
+      "mode": "blocking"
+    }
+  ]
+}

@@ -44,7 +44,7 @@ namespace {
 constexpr int kThreadsPerGroup = 16;
 constexpr float kV2AbsmaxFloor = 1e-10f;
 
-// Wave-size NOTE (DCU is a wave64 platform; CUDA's warp is 32): the
+// Wave-size NOTE (HCU is a wave64 platform; CUDA's warp is 32): the
 // group reduction below uses __shfl_xor with offsets 8/4/2/1 — offsets
 // that only flip bits 0..3, so the shuffle partner always lies within
 // the SAME 16-lane group regardless of whether __shfl_xor's implicit

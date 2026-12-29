@@ -3,9 +3,9 @@
 
 """Sparse FlashMLA forward for the DSA backends.
 
-`dsa_backend._forward_flashmla_sparse` (decode/extend sparse attention over
-the indexer's top-k selectors) and the DSV4 backend both import
-``flash_mla_sparse_fwd`` from this package. The default Torch implementation supplies the API surface;
+This local entry returns (output, lse, None) for Triton and Torch. SGLang
+1.0 imports its own interface, bound by the mla_kv bridge to the same Triton
+implementation with (output, max_logits, lse) statistics.
 ops.sglang_mla_sparse=dtk selects the supported native SGLang DTK path:
 
 Contract (flashmla v3 sparse):
@@ -56,7 +56,8 @@ def flash_mla_sparse_fwd(
         raise ValueError(f"flash_mla_sparse (HCU emu): q must be (s_q, H, d), got {q.shape}")
     from hcu_adapter.infra import hcu_config
 
-    if hcu_config.load()["ops"].get("sglang_mla_sparse", "emu") == "dtk":
+    backend = hcu_config.load()["ops"].get("sglang_mla_sparse")
+    if backend == "dtk":
         from hcu_adapter.kernels.sglang_flashmla_dtk import (
             sparse_fwd,
             supports_sparse,
@@ -64,6 +65,12 @@ def flash_mla_sparse_fwd(
 
         if supports_sparse(q, kv, indices, d_v, attn_sink, topk_length):
             return sparse_fwd(q, kv, indices, sm_scale, d_v, topk_length)
+    elif backend is None:
+        from .dsa_sparse_mla_triton import try_sparse
+
+        result = try_sparse(q, kv, indices, sm_scale, d_v, attn_sink, topk_length)
+        if result is not None:
+            return result[0], result[1], None
     s_q, heads, d_qk = q.shape
     kv_flat = kv.reshape(-1, kv.shape[-2], kv.shape[-1])  # [T_kv, h_kv, d_qk]
     if kv_flat.shape[1] != 1:
@@ -76,6 +83,11 @@ def flash_mla_sparse_fwd(
             torch.empty(0, heads, dtype=torch.float32, device=q.device),
             None,
         )
+    if not kv_flat.shape[0] or not indices.numel():
+        lse = q.new_full((s_q, heads), -torch.inf, dtype=torch.float32)
+        if attn_sink is not None:
+            lse.copy_(attn_sink.reshape(1, heads))
+        return q.new_zeros((s_q, heads, d_v)), lse, None
     idx_all = indices.reshape(s_q, -1)
     topk = idx_all.shape[1]
     tl_all = topk_length.reshape(-1) if topk_length is not None else None
@@ -94,21 +106,23 @@ def flash_mla_sparse_fwd(
     for s in range(0, s_q, rows):
         e = min(s + rows, s_q)
         idx = idx_all[s:e].to(torch.int64)  # [r, topk]
-        valid = idx >= 0
+        valid = (idx >= 0) & (idx < kv_flat.shape[0])
         if tl_all is not None:
             # rows with fewer valid selectors mask the tail as well
             valid &= ar < tl_all[s:e].reshape(-1, 1).to(torch.int64)
         # gather: [r, topk, d_qk] - per-query selected keys/values
-        k = kv0[idx.clamp_min(0)].to(torch.float32)
+        k = kv0[idx.clamp(0, kv_flat.shape[0] - 1)].float().masked_fill_(~valid[..., None], 0)
         scores = torch.einsum("thd,tkd->thk", q[s:e].to(torch.float32), k) * sm_scale
         scores = scores.masked_fill(~valid[:, None, :], float("-inf"))
         real_lse = torch.logsumexp(scores, dim=-1)  # [r, heads]
-        probs = torch.softmax(scores, dim=-1)  # [r, heads, topk]
+        empty = torch.isneginf(real_lse)
+        probs = torch.softmax(scores.masked_fill(empty[..., None], 0), dim=-1)  # [r, heads, topk]
         if sink is not None:
             lse_c = torch.logaddexp(real_lse, sink)
-            probs = probs * torch.exp(real_lse - lse_c).unsqueeze(-1)
+            probs = probs * torch.exp(real_lse - lse_c.masked_fill(empty, 0)).unsqueeze(-1)
         else:
             lse_c = real_lse
+        probs.masked_fill_(empty[..., None], 0)
         o[s:e] = torch.einsum("thk,tkd->thd", probs, k[..., :d_v]).to(q.dtype)
         lse[s:e] = lse_c
     return o, lse, None

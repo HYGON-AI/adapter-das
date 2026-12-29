@@ -15,13 +15,68 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  triage:
+    name: Triage (draft / behind base)
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.decide.outputs.skip }}
+    steps:
+      # pull_request events default to the test-merge ref; pin the PR head for
+      # the ancestry check. Draft PRs need no checkout at all.
+      - uses: actions/checkout@v4
+        if: github.event.pull_request.draft != true
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: decide
+        # Untrusted branch names must reach the shell only via env, never via
+        # ${{ }} text interpolation (expression expansion happens before bash
+        # parsing, so a crafted base branch name could inject commands).
+        env:
+          EVENT_ACTION: ${{ github.event.action }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Label-driven runs are explicit requests: never gate them.
+          if [ "$EVENT_ACTION" = "labeled" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Drafts wait for "Ready for review".
+          if [ "$IS_DRAFT" = "true" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Runs outside a pull request (push to main, manual dispatch) always run.
+          if [ -z "$PR_NUMBER" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A head that does not contain the base tip (conflicted or behind)
+          # cannot be merged yet; run when the update/resolve push lands.
+          # fetch-depth: 0 already fetched every branch, so no in-script fetch
+          # is needed and the checkout can drop its credentials. If the base
+          # ref is unexpectedly absent, run CI rather than silently skipping.
+          if ! git rev-parse -q --verify "refs/remotes/origin/$BASE_REF" >/dev/null; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          elif git merge-base --is-ancestor "refs/remotes/origin/$BASE_REF" "$HEAD_SHA"; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
   cpu:
     name: Structure and CPU contracts
     # Common contracts accompany either host label; unrelated labels do not
     # restart this job or cancel its automatic run.
+    needs: triage
     if: >-
-      github.event.action != 'labeled' ||
-      contains(fromJSON('["sglang", "vllm", "ci-sglang", "ci-vllm", "ci-hcu", "ci-all"]'), github.event.label.name)
+      needs.triage.outputs.skip != 'true' &&
+      (github.event.action != 'labeled' ||
+       contains(fromJSON('["sglang", "vllm", "ci-sglang", "ci-vllm", "ci-hcu", "ci-all"]'), github.event.label.name))
     runs-on: ubuntu-latest
     # 150 个文件各起一个解释器、4 路并行：托管 runner 实测 2.5 分钟，留出十倍余量
     timeout-minutes: 30
@@ -40,6 +95,10 @@ jobs:
         run: python -m pip install tomli
       - name: Structural checks
         run: python ci/l0_gate.py
+      - name: Check host C++ compiler
+        # The registered-span regressions compile CPU C++ with ASan/UBSan.
+        # A missing toolchain must fail this job instead of skipping the cases.
+        run: c++ --version
       - name: Install CPU test dependencies
         # safetensors / transformers / compressed-tensors: pure-python reference packages three
         # cpu-listed files import (test_slimquant_shim, test_l15_checkpoint_reference,
@@ -64,10 +123,45 @@ jobs:
         # One interpreter per file: in a shared session the files leak sys.meta_path finders and
         # patched modules into each other.
         run: python -m tools.cpu_contracts run --junit cpu-results.xml
+      - name: Record skipped cases and the tested source tree
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          python -m tools.cpu_contracts skips --junit cpu-results.xml --out cpu-skips.json
+          git show -s --format='checkout=%H%ntree=%T' HEAD > cpu-checkout.txt
+          printf 'head=%s\n' "$PR_HEAD" >> cpu-checkout.txt
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: adapter-cpu-results
-          path: cpu-results.xml
+          path: |
+            cpu-results.xml
+            cpu-skips.json
+            cpu-checkout.txt
           if-no-files-found: ignore
+
+  tokenizer-aliases:
+    name: Mirrored checkpoint tokenizer contracts
+    needs: triage
+    if: >-
+      needs.triage.outputs.skip != 'true' &&
+      (github.event.action != 'labeled' ||
+       contains(fromJSON('["sglang", "vllm", "ci-sglang", "ci-vllm", "ci-hcu", "ci-all"]'), github.event.label.name))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      HCU_ADAPTER_HOST: none
+      HIP_VISIBLE_DEVICES: ""
+      CUDA_VISIBLE_DEVICES: ""
+      ROCR_VISIBLE_DEVICES: ""
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install tokenizer test dependencies
+        run: python -m pip install pytest packaging pyyaml "transformers==5.20.2" "tokenizers==0.23.3"
+      - name: Preserve upstream tokenizer routing for mirrors
+        run: python -m pytest -q tests/adapter/test_tokenizer_alias_bridge.py

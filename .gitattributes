@@ -1,0 +1,4 @@
+# Bash and the version line parsed by packaging/build.sh must survive
+# Windows checkouts and git archive with core.autocrlf=true.
+*.sh text eol=lf
+sgl_kernel/version.py text eol=lf

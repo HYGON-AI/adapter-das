@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "defaults": {
+    "tp": 2,
+    "mtp": 3,
+    "expected_dtype": "bfloat16",
+    "max_model_len": 16384,
+    "max_num_seqs": 64,
+    "verify_prefix_cache": true,
+    "reasoning_parser": "qwen3",
+    "chat_max_tokens": 8192,
+    "model_sampling": true,
+    "tool_probe": {
+      "parser": "qwen3_coder",
+      "start_token": "<tool_call>",
+      "temperature": 1,
+      "top_p": 0.95,
+      "top_k": 20,
+      "presence_penalty": 1.5,
+      "seed": 0,
+      "max_tokens": 8192
+    }
+  },
+  "models": [
+    {"id": "q38-27b-bf16", "path": "Qwen3.8-27B"},
+    {"id": "q38-27b-prefix", "path": "Qwen3.8-27B", "prefix_match_unit": 64, "enable_mamba_shared_prefix_checkpoint": true, "explicit_only": true},
+    {"id": "q38-27b-int8", "path": "Qwen3.8-27B-Channel-INT8-w8a8", "explicit_only": true},
+    {"id": "q38-27b-fp8", "path": "Qwen3.8-27B-Channel-FP8", "explicit_only": true},
+    {"id": "q38-next-int8", "path": "Qwen3.8-Flash-Next-Channel-INT8-w8a8", "tp": 4, "enable_expert_parallel": true, "explicit_only": true},
+    {
+      "id": "q4-ple-w4a8",
+      "path": "Qwen4-35B-A3B-w4a8-GPTQ-compressed-tensors-ple-mtp",
+      "enable_expert_parallel": true,
+      "explicit_only": true,
+      "trust_remote_code": true,
+      "reasoning_parser": "qwen4",
+      "tool_probe": {"parser": "qwen4", "start_token": "<tool_call>", "temperature": 1, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5, "seed": 0, "max_tokens": 8192}
+    },
+    {
+      "id": "q4-ple-w8a8",
+      "path": "Qwen4-35B-A3B-w8a8-compressed-tensors-ple-mtp",
+      "enable_expert_parallel": true,
+      "explicit_only": true,
+      "trust_remote_code": true,
+      "reasoning_parser": "qwen4",
+      "tool_probe": {"parser": "qwen4", "start_token": "<tool_call>", "temperature": 1, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5, "seed": 0, "max_tokens": 8192}
+    }
+  ]
+}

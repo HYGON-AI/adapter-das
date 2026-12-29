@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 """FP4 cache admission before any model/cache allocation. No framework imports."""
+from hcu_adapter.bridges.vllm_capabilities import uses_gpu_model_runner
+
 from dataclasses import dataclass
 
 from hcu_adapter.infra import hcu_env
@@ -125,8 +127,8 @@ def validate_config(cfg, *, block_size=None):
     if pcp not in (1, 4, 8):
         errors.append('PCP1 or constrained PCP4/PCP8 required')
     if pcp in (4, 8):
-        from hcu_adapter.kernels.pcp_fork import selected_mode
-        if selected_mode() != 'native':
+        from hcu_adapter.kernels.pcp_fork import mode_for_config
+        if mode_for_config(cfg) != 'native':
             errors.append(f'FP4 PCP{pcp} requires HCU_VLLM_PCP_IMPL=native')
         if cfg.kv_transfer_config is not None:
             from hcu_adapter.kernels.pcp_fork import validate_kv_transfer_config, PcpAttentionError
@@ -158,7 +160,7 @@ def validate_config(cfg, *, block_size=None):
     # on request and must be validated before it is treated as supported.
     if cfg.lora_config is not None:
         errors.append('LoRA unsupported')
-    if not cfg.use_v2_model_runner or not (
+    if not uses_gpu_model_runner(cfg) or not (
             cfg.model_config.enforce_eager or _graph_capture_allowed(cfg)):
         errors.append('eager MRV2, PIECEWISE breakable Graph, or PCP1 FULL Graph required')
     # JIT warmup is NOT rejected here: `register_warmup()` only queues a compile
@@ -175,7 +177,7 @@ def validate_config(cfg, *, block_size=None):
     if spec is not None and (spec.method != 'dspark' or spec.num_speculative_tokens != 5
                              or spec.enable_adaptive_verification):
         errors.append('only nonadaptive DSpark(5) or no speculation supported')
-    if hcu_env.resolve('HCU_VLLM_SPARSE_INDEXER_IMPL', host='vllm')[0] != 'stock':
+    if hcu_env.vllm_sparse_indexer_mode() != 'stock':
         errors.append('C4 Adapter OOT and V41 FP4 cannot own SparseAttnIndexer together')
     if (op_disabled('vllm_fp4_packer')
             or hcu_env.resolve('HCU_VLLM_FP4_PACKER_IMPL', host='vllm')[0] != 'triton'):

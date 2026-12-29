@@ -374,3 +374,838 @@ def test_cache_dtype_abi_wrong_default_refused_before_rebind(setup, monkeypatch)
         bridge.install()
     assert target.rocm_sparse_attn_prefill is changed
     assert registry.get(bridge.OP) is None
+
+
+@pytest.mark.parametrize("query_len,expected_lengths", [(1, [66, 11]), (4, [63, 64, 65, 66, 8, 9, 10, 11])])
+def test_dense_e5m2_flattens_mtp_as_single_query_rows(query_len, expected_lengths):
+    import torch
+
+    from hcu_adapter.kernels.vllm_dense_flashmla_dtk import expand_decode_rows
+
+    block_table = torch.tensor([[10, 11], [20, 21]], dtype=torch.int32)
+    seq_lens = torch.tensor([66, 11], dtype=torch.int32)
+    blocks, lengths = expand_decode_rows(block_table, seq_lens, query_len)
+    assert lengths.tolist() == expected_lengths
+    assert blocks.tolist() == [[10, 11]] * query_len + [[20, 21]] * query_len
+    assert lengths.dtype == seq_lens.dtype
+    assert blocks.is_contiguous()
+
+
+@pytest.mark.parametrize('kv_block_size,manager_width,kernel_width', [(64, 66, 66), (256, 17, 68)])
+def test_dense_flashmla_full_graph_copies_core_block_table(
+    monkeypatch, kv_block_size, manager_width, kernel_width,
+):
+    import torch
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+    from vllm.v1.worker.utils import AttentionGroup
+
+    from hcu_adapter.kernels import vllm_dense_flashmla_dtk as dense
+
+    def init_mla_base(builder, kv_cache_spec, layer_names, vllm_config, device, metadata_cls):
+        builder.compilation_config = vllm_config.compilation_config
+
+    def schedule(lengths, *_):
+        return lengths.new_zeros((1, 8)), lengths.new_zeros(lengths.numel() + 1)
+
+    monkeypatch.setattr(dense.MLACommonMetadataBuilder, '__init__', init_mla_base)
+    monkeypatch.setattr(dense, 'get_mla_decoding_metadata_dense_fp8', schedule)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=4097, get_num_attention_heads=lambda _: 16),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=1, max_num_seqs=1),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL),
+    )
+    group = AttentionGroup(
+        backend=dense.HcuDenseFlashMLABackend,
+        layer_names=['attn'],
+        kv_cache_spec=MLAAttentionSpec(
+            block_size=kv_block_size, num_kv_heads=1, head_size=576, dtype=torch.uint8,
+        ),
+        kv_cache_group_id=0,
+    )
+    group.create_metadata_builders(
+        config, torch.device('cpu'), kernel_block_size=64,
+        kv_cache_group=SimpleNamespace(max_num_blocks_per_req=lambda _: manager_width),
+    )
+    builder = group.get_metadata_builder()
+    manager_table = torch.arange(manager_width, dtype=torch.int32).unsqueeze(0)
+    block_table = group.map_to_kernel_block_table(manager_table)
+    assert block_table.shape == (1, kernel_width)
+    seq_lens = torch.tensor([4097], dtype=torch.int32)
+    query_starts = torch.tensor([0, 1], dtype=torch.int32)
+
+    first = builder._build_decode(
+        block_table, seq_lens, 4097, query_starts, query_starts, 1, 1, None,
+    )
+    assert torch.equal(first.block_table, block_table)
+    assert first.block_table.data_ptr() != block_table.data_ptr()
+    manager_table.add_(1)
+    block_table = group.map_to_kernel_block_table(manager_table)
+    second = builder._build_decode(
+        block_table, seq_lens, 4097, query_starts, query_starts, 1, 1, None,
+    )
+    assert second.block_table.data_ptr() == first.block_table.data_ptr()
+    assert torch.equal(second.block_table, block_table)
+
+
+@pytest.fixture
+def make_dense_flashmla_impl(monkeypatch):
+    from vllm.model_executor.layers.attention import mla_attention
+
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+    )
+    monkeypatch.setattr(mla_attention, 'get_current_vllm_config', lambda: config)
+
+    def make(impl_cls, kv_cache_dtype):
+        return impl_cls(
+            num_heads=16, head_size=576, scale=0.125, num_kv_heads=1,
+            alibi_slopes=None, sliding_window=None, kv_cache_dtype=kv_cache_dtype,
+            logits_soft_cap=None, attn_type='decoder', kv_sharing_target_layer_name=None,
+            q_lora_rank=1536, kv_lora_rank=512, qk_nope_head_dim=128,
+            qk_rope_head_dim=64, qk_head_dim=192, v_head_dim=128, kv_b_proj=None,
+        )
+
+    return make
+
+
+@pytest.fixture
+def dense_e5m2_impl(make_dense_flashmla_impl):
+    from hcu_adapter.kernels.vllm_dense_flashmla_dtk import DenseE5M2Impl
+
+    return make_dense_flashmla_impl(DenseE5M2Impl, 'fp8_e5m2')
+
+
+@pytest.mark.parametrize(
+    'architecture,cache_dtype,use_sparse,registered',
+    [
+        ('gfx938', 'fp8_e4m3', False, True),
+        ('gfx936', 'fp8_e5m2', False, True),
+        ('gfx936', 'auto', False, True),
+        ('gfx936', 'bfloat16', False, True),
+        ('gfx936', 'auto', True, False),
+        ('gfx938', 'auto', False, True),
+        ('gfx938', 'bfloat16', False, True),
+        ('gfx936', 'fp8_e4m3', False, False),
+        ('gfx938', 'fp8_e5m2', False, False),
+        ('gfx938', 'fp8_e4m3', True, False),
+    ],
+)
+def test_dense_flashmla_registration_is_arch_dtype_scoped(
+    monkeypatch, architecture, cache_dtype, use_sparse, registered,
+):
+    from vllm.platforms.rocm import RocmPlatform
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    from hcu_adapter.kernels import vllm_dense_flashmla_dtk as dense
+
+    calls = []
+    monkeypatch.setattr(host, 'require_runtime_healthy', lambda: None)
+    monkeypatch.setattr(host, 'HcuPlatform', None, raising=False)
+    monkeypatch.setattr(host, 'detect_hcu', lambda: SimpleNamespace(architecture=architecture))
+    monkeypatch.setattr(dense, 'register_backend', lambda dtype='fp8_e5m2': calls.append(dtype))
+    monkeypatch.setattr(RocmPlatform, 'get_attn_backend_cls', classmethod(lambda *args: 'stock'))
+    config = SimpleNamespace(use_mla=True, use_sparse=use_sparse, kv_cache_dtype=cache_dtype)
+
+    assert host._hcu_platform_class().get_attn_backend_cls(
+        AttentionBackendEnum.FLASHMLA, config,
+    ) == 'stock'
+    assert calls == ([cache_dtype] if registered else [])
+
+
+@pytest.mark.parametrize('arch,dtype,sparse,request_backend,expected', [
+    ('gfx936', 'auto', False, None, 'TRITON_MLA'),
+    ('gfx936', 'auto', False, 'FLASHMLA', 'TRITON_MLA'),
+    ('gfx938', 'fp8_e4m3', False, 'FLASHMLA', 'TRITON_MLA'),
+    ('gfx936', 'fp8_e5m2', False, 'FLASHMLA', 'FLASHMLA'),
+    ('gfx936', 'auto', True, None, None),
+    ('gfx936', 'auto', False, 'ROCM_AITER_MLA', 'ROCM_AITER_MLA'),
+])
+def test_master_off_dense_selection(monkeypatch, arch, dtype, sparse, request_backend, expected):
+    from vllm.model_executor.layers.attention import mla_attention
+    from vllm.platforms.rocm import RocmPlatform
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from hcu_adapter.kernels import vllm_dense_flashmla_dtk as dense
+
+    calls = []
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '0')
+    monkeypatch.setattr(host, 'require_runtime_healthy', lambda: None)
+    monkeypatch.setattr(host, 'HcuPlatform', None, raising=False)
+    monkeypatch.setattr(host, 'detect_hcu', lambda: SimpleNamespace(architecture=arch))
+    monkeypatch.setattr(dense, 'register_backend', calls.append)
+    monkeypatch.setattr(mla_attention, '_get_kv_b_proj_input_dtype',
+                        mla_attention._get_kv_b_proj_input_dtype)
+    monkeypatch.setattr(AttentionBackendEnum, 'is_overridden', lambda self: False)
+    monkeypatch.setattr(RocmPlatform, 'get_attn_backend_cls', classmethod(lambda cls, backend, *_: backend))
+    config = SimpleNamespace(use_mla=True, use_sparse=sparse, kv_cache_dtype=dtype)
+    platform = host._hcu_platform_class()
+    selected = request_backend and AttentionBackendEnum[request_backend]
+    assert platform.get_attn_backend_cls(selected, config) is (expected and AttentionBackendEnum[expected])
+    assert calls == ([dtype] if dtype == 'fp8_e5m2' else [])
+    if request_backend == 'FLASHMLA' and dtype != 'fp8_e5m2':
+        monkeypatch.setattr(AttentionBackendEnum, 'is_overridden', lambda self: True)
+        assert platform.get_attn_backend_cls(selected, config) is selected
+        assert not calls
+
+
+@pytest.mark.parametrize('arch,dtype', [
+    ('gfx936', 'auto'), ('gfx936', 'bfloat16'), ('gfx938', 'fp8_e4m3'),
+])
+@pytest.mark.parametrize('automatic', [False, True])
+def test_master_off_keeps_w8a8_prefix_input_without_dtk(monkeypatch, arch, dtype, automatic):
+    from enum import Enum, auto
+    import sys
+    import torch
+
+    class Backend(Enum):
+        FLASHMLA = auto()
+        TRITON_MLA = auto()
+        FLASH_ATTN = auto()
+        FLASHMLA_SPARSE = auto()
+
+        def is_overridden(self):
+            return self in overrides
+
+    class Rocm:
+        @classmethod
+        def get_attn_backend_cls(cls, backend, *_):
+            return backend
+
+    class W8A8:
+        pass
+
+    def stock(proj, use_fp8_prefill):
+        return proj.weight.dtype
+
+    overrides = set()
+    mla = SimpleNamespace(_get_kv_b_proj_input_dtype=stock)
+    ct = 'vllm.model_executor.layers.quantization.compressed_tensors.schemes'
+    for name, module in {
+        'vllm.platforms.rocm': SimpleNamespace(RocmPlatform=Rocm),
+        'vllm.v1.attention.backends.registry': SimpleNamespace(AttentionBackendEnum=Backend),
+        'vllm.model_executor.layers.attention': SimpleNamespace(mla_attention=mla),
+        ct + '.compressed_tensors_w8a8_int8': SimpleNamespace(CompressedTensorsW8A8Int8=W8A8),
+        'flash_mla': None,
+        'hcu_adapter.kernels.vllm_dense_flashmla_dtk': None,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '0')
+    monkeypatch.setitem(host.__dict__, 'HcuPlatform', None)
+    monkeypatch.setattr(host, 'require_runtime_healthy', lambda: None)
+    monkeypatch.setattr(host, 'detect_hcu', lambda: SimpleNamespace(architecture=arch))
+    platform = host._hcu_platform_class()
+    cfg = SimpleNamespace(use_mla=True, use_sparse=False, kv_cache_dtype=dtype)
+    requested = None if automatic else Backend.FLASHMLA
+    overrides.add(Backend.TRITON_MLA)
+    assert platform.get_attn_backend_cls(requested, cfg) is Backend.TRITON_MLA
+    assert mla._get_kv_b_proj_input_dtype is stock
+    overrides.clear()
+    if not automatic:
+        overrides.add(Backend.FLASHMLA)
+        assert platform.get_attn_backend_cls(requested, cfg) is requested
+        assert mla._get_kv_b_proj_input_dtype is stock
+        overrides.clear()
+    assert platform.get_attn_backend_cls(requested, cfg) is Backend.TRITON_MLA
+    select_dtype = mla._get_kv_b_proj_input_dtype
+    workspace = torch.tensor([.25, -.75, 1.75, -1.25], dtype=torch.bfloat16)
+    proj = SimpleNamespace(scheme=W8A8(), params_dtype=workspace.dtype,
+                           weight=torch.empty(1, dtype=torch.int8))
+    # MLACommonImpl casts the prefix before the linear layer quantizes it.
+    inputs = workspace.to(select_dtype(proj, False))
+    assert inputs.dtype == workspace.dtype and torch.equal(inputs, workspace)
+    proj.scheme = object()
+    assert select_dtype(proj, False) == torch.int8
+    proj.weight = workspace
+    assert select_dtype(proj, False) == workspace.dtype
+    assert platform.get_attn_backend_cls(requested, cfg) is Backend.TRITON_MLA
+    assert mla._get_kv_b_proj_input_dtype is select_dtype
+    assert select_dtype.__wrapped__ is stock
+
+
+def test_dense_e4m3_flashmla_native_query_and_cache_contract(
+    monkeypatch, make_dense_flashmla_impl,
+):
+    import torch
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers.attention import mla_attention
+    from vllm.v1.attention.backends import registry as vllm_registry
+
+    from hcu_adapter.kernels import vllm_dense_flashmla_dtk as dense
+
+    stock_gather = ops.gather_and_maybe_dequant_cache
+    stock_proj_dtype = mla_attention._get_kv_b_proj_input_dtype
+    monkeypatch.setattr(vllm_registry, '_ATTN_OVERRIDES', {})
+    monkeypatch.setattr(mla_attention, '_get_kv_b_proj_input_dtype', stock_proj_dtype)
+    monkeypatch.setattr(ops, 'gather_and_maybe_dequant_cache', stock_gather)
+    dense.register_backend('fp8_e4m3')
+
+    backend = vllm_registry.AttentionBackendEnum.FLASHMLA.get_class()
+    assert backend is dense.HcuDenseE4M3FlashMLABackend
+    assert backend.supported_kv_cache_dtypes == ['fp8_e4m3']
+    assert ops.gather_and_maybe_dequant_cache is stock_gather
+    assert mla_attention._get_kv_b_proj_input_dtype.__wrapped__ is stock_proj_dtype
+    impl = make_dense_flashmla_impl(backend.get_impl_cls(), 'fp8_e4m3')
+    assert impl.supports_quant_query_input
+    q = torch.zeros((2, 16, 576), dtype=torch.float8_e4m3fn)
+    cache = torch.zeros((1, 64, 576), dtype=torch.uint8)
+    layer = SimpleNamespace(_q_scale=torch.tensor(0.125), _k_scale=torch.tensor(0.5))
+    decode = SimpleNamespace(
+        block_table=torch.zeros((2, 1), dtype=torch.int32),
+        seq_lens=torch.tensor([28, 29], dtype=torch.int32),
+        tile_scheduler_metadata=object(), num_splits=object(),
+    )
+    captured = {}
+
+    def native(**kwargs):
+        captured.update(kwargs)
+        return torch.zeros((2, 1, 16, 512)), torch.zeros((2, 16, 1))
+
+    monkeypatch.setattr(dense, 'flash_mla_with_kvcache_fp8', native)
+    out, lse = impl.forward_mqa(q, cache, SimpleNamespace(decode=decode), layer)
+    assert out.shape == (2, 16, 512) and lse.shape == (2, 16)
+    assert captured['q'].shape == (2, 1, 16, 576)
+    assert captured['q'].dtype == captured['k_cache'].dtype == torch.float8_e4m3fn
+    assert captured['k_cache'].data_ptr() == cache.data_ptr()
+    assert captured['cache_seqlens'] is decode.seq_lens
+    assert captured['causal'] is True
+    assert captured['descale_q'].shape == captured['descale_k'].shape == (1,)
+    assert captured['descale_q'].item() == 0.125
+    assert captured['descale_k'].item() == 0.5
+
+    writes = []
+    monkeypatch.setattr(ops, 'concat_and_cache_mla', lambda *a, **kw: writes.append(kw))
+    impl.do_kv_cache_update(
+        torch.empty(2, 512), torch.empty(2, 1, 64), cache, torch.arange(2),
+        'fp8_e4m3', layer._k_scale,
+    )
+    assert writes == [{'kv_cache_dtype': 'fp8_e4m3', 'scale': layer._k_scale, 'skip_scale': False}]
+
+
+def test_dense_e5m2_keeps_queries_unquantized(dense_e5m2_impl):
+    assert dense_e5m2_impl.supports_quant_query_input is False
+
+
+def test_dense_flashmla_context_parallel_capabilities():
+    from hcu_adapter.kernels import vllm_dense_flashmla_dtk as dense
+
+    bf16 = dense.HcuDenseBF16FlashMLABackend
+    assert bf16.supports_pcp() and bf16.supports_dcp()
+    assert bf16.get_impl_cls().can_return_lse_for_decode
+    assert bf16.get_impl_cls().lse_base_on_e
+    for fp8 in (dense.HcuDenseFlashMLABackend, dense.HcuDenseE4M3FlashMLABackend):
+        assert not fp8.supports_pcp()
+        assert not fp8.supports_dcp()
+
+
+@pytest.mark.parametrize('query_len', [1, 4])
+def test_dense_bf16_flashmla_uses_native_causal_decode(
+    monkeypatch, make_dense_flashmla_impl, query_len,
+):
+    import torch
+    from vllm.v1.attention.backends import registry as vllm_registry
+
+    from hcu_adapter.kernels import vllm_dense_flashmla_dtk as dense
+
+    monkeypatch.setattr(vllm_registry, '_ATTN_OVERRIDES', {})
+    dense.register_backend('auto')
+    backend = vllm_registry.AttentionBackendEnum.FLASHMLA.get_class()
+    assert backend is dense.HcuDenseBF16FlashMLABackend
+    assert backend.supported_kv_cache_dtypes == ['auto', 'bfloat16']
+    impl = make_dense_flashmla_impl(backend.get_impl_cls(), 'auto')
+    q_nope = torch.zeros((2 * query_len, 16, 512), dtype=torch.bfloat16)
+    q_rope = torch.zeros((2 * query_len, 16, 64), dtype=torch.bfloat16)
+    cache = torch.zeros((1, 64, 576), dtype=torch.bfloat16)
+    blocks = torch.zeros((2, 1), dtype=torch.int32)
+    lengths = torch.tensor([31, 47], dtype=torch.int32)
+    scheduler_metadata = object()
+    monkeypatch.setattr(dense, 'get_mla_metadata', lambda: (scheduler_metadata, None))
+    builder_cls = backend.get_builder_cls()
+    builder = object.__new__(builder_cls)
+    starts = torch.arange(3, dtype=torch.int32) * query_len
+    totals = torch.tensor([61, 94], dtype=torch.int32)
+    decode = builder._build_decode(blocks, lengths, 47, starts, starts, 2 * query_len,
+                                   query_len, totals)
+    assert decode.dcp_tot_seq_lens is totals
+    assert decode.seq_lens is lengths
+
+    calls = []
+    # Distinguish batch, head and query order even for a strided vendor view.
+    native_lse = torch.arange(2 * 16 * query_len * 2, dtype=torch.float32)
+    native_lse = native_lse.view(2, 16, -1)[:, :, ::2]
+
+    def vendor(**kwargs):
+        calls.append(kwargs)
+        return torch.zeros((2, query_len, 16, 512)), native_lse
+
+    monkeypatch.setattr(dense, 'flash_mla_with_kvcache', vendor)
+    out, lse = impl.forward_mqa(
+        (q_nope, q_rope), cache, SimpleNamespace(decode=decode, num_decodes=2), None,
+    )
+    assert out.shape == (2 * query_len, 16, 512)
+    assert lse.shape == (2 * query_len, 16)
+    assert lse.is_contiguous()
+    for batch in range(2):
+        for token in range(query_len):
+            torch.testing.assert_close(lse[batch * query_len + token], native_lse[batch, :, token])
+    assert len(calls) == 1
+    call = calls[0]
+    assert call['q'].shape == (2, query_len, 16, 576)
+    assert call['q'].dtype == call['k_cache'].dtype == torch.bfloat16
+    assert call['k_cache'].data_ptr() == cache.data_ptr()
+    assert call['block_table'] is blocks and call['cache_seqlens'] is lengths
+    assert call['tile_scheduler_metadata'] is scheduler_metadata
+    assert call['causal'] is True and call['is_fp8_kvcache'] is False
+
+
+def test_dense_bf16_flashmla_splits_expanded_dcp_rows(monkeypatch, make_dense_flashmla_impl):
+    import torch
+
+    from hcu_adapter.bridges.vllm_dcp_mtp import _verification_rows
+    from hcu_adapter.kernels import vllm_dense_flashmla_dtk as dense
+
+    # Scheduler allocation precedes DCP expansion: 128 MTP3 requests and one
+    # single-token request become 513 rows, not 129.
+    starts = torch.arange(130, dtype=torch.int32) * 4
+    starts[-1] = 513
+    blocks = (torch.arange(129, dtype=torch.int32) % 7).view(-1, 1)
+    lengths = torch.arange(129, dtype=torch.int32) % 61 + 4
+    schedulers = []
+
+    def schedule():
+        schedulers.append(object())
+        return schedulers[-1], None
+
+    monkeypatch.setattr(dense, 'get_mla_metadata', schedule)
+    builder = object.__new__(dense.DenseBF16MetadataBuilder)
+    decode = builder._build_decode(blocks, lengths, 64, starts, starts, 513, 4, lengths * 2)
+    assert len(schedulers) == 2
+    assert decode.scheduler_metadata is schedulers[0]
+    assert decode.extra_schedulers == (schedulers[1],)
+    metadata = dense.MLACommonMetadata(
+        num_reqs=129, max_query_len=4, max_seq_len=128, num_actual_tokens=513,
+        query_start_loc=starts, slot_mapping=torch.arange(513), num_decodes=129,
+        num_decode_tokens=513, num_prefills=0, decode=decode,
+    )
+    metadata = _verification_rows(metadata, world_size=2, rank=0, interleave=1)
+    assert metadata.num_decodes == 513
+    q = torch.randn((513, 16, 576), generator=torch.Generator().manual_seed(5)).bfloat16()
+    cache = torch.zeros((7, 64, 576), dtype=torch.bfloat16)
+    calls = []
+
+    def vendor(**kwargs):
+        part = len(calls) % 2
+        rows = slice(0, 512) if part == 0 else slice(512, 513)
+        assert kwargs['tile_scheduler_metadata'] is schedulers[part]
+        assert kwargs['k_cache'].data_ptr() == cache.data_ptr()
+        assert torch.equal(kwargs['q'], q[rows].unsqueeze(1))
+        assert torch.equal(kwargs['block_table'], metadata.decode.block_table[rows])
+        assert torch.equal(kwargs['cache_seqlens'], metadata.decode.seq_lens[rows])
+        calls.append(kwargs['q'].size(0))
+        return kwargs['q'][..., :512], kwargs['q'][..., -1].float().transpose(1, 2)
+
+    monkeypatch.setattr(dense, 'flash_mla_with_kvcache', vendor)
+    for _ in range(2):  # Distinct layers must reuse both first-layer schedules.
+        impl = make_dense_flashmla_impl(dense.DenseBF16Impl, 'auto')
+        out, lse = impl.forward_mqa(q, cache, metadata, None)
+        assert torch.equal(out, q[..., :512])
+        assert lse.is_contiguous() and torch.equal(lse, q[..., -1].float())
+    assert calls == [512, 1, 512, 1]
+    assert len(schedulers) == 2
+
+
+def _flashmla_device(*architectures):
+    import torch
+
+    if not torch.cuda.is_available() or not torch.version.hip:
+        pytest.skip('requires DTK ROCm')
+    device = torch.device('cuda')
+    if torch.cuda.get_device_properties(device).gcnArchName.split(':')[0] not in architectures:
+        pytest.skip(f"requires FlashMLA on {' or '.join(architectures)}")
+    return device
+
+
+@pytest.fixture
+def gfx936_device():
+    return _flashmla_device('gfx936')
+
+
+@pytest.fixture
+def bf16_flashmla_device():
+    return _flashmla_device('gfx936', 'gfx938')
+
+
+@pytest.mark.parametrize('query_len', [1, 4])
+def test_dense_bf16_flashmla_graph_reads_live_kv(
+    bf16_flashmla_device, make_dense_flashmla_impl, query_len,
+):
+    import torch
+
+    from hcu_adapter.kernels import vllm_dense_flashmla_dtk as dense
+
+    device = bf16_flashmla_device
+    rng = torch.Generator(device=device).manual_seed(17)
+    q = torch.randn((2 * query_len, 16, 576), device=device, generator=rng).bfloat16()
+    cache = torch.randn((32, 64, 576), device=device, generator=rng).bfloat16()
+    blocks = torch.arange(32, device=device, dtype=torch.int32).view(2, 16)
+    seq_lens = torch.tensor([257, 1024], device=device, dtype=torch.int32)
+    starts = torch.arange(3, dtype=torch.int32) * query_len
+    builder = object.__new__(dense.DenseBF16MetadataBuilder)
+    impl = make_dense_flashmla_impl(dense.DenseBF16Impl, 'auto')
+
+    def build():
+        decode = builder._build_decode(blocks, seq_lens, 1024, starts, starts,
+                                       2 * query_len, query_len, None)
+        return SimpleNamespace(decode=decode, num_decodes=2)
+
+    def check_reference(out, lse):
+        outputs = []
+        log_sums = []
+        for request, length in enumerate(seq_lens.tolist()):
+            k = cache[blocks[request].long()].flatten(0, 1)[:length].float()
+            for column in range(query_len):
+                stop = length - query_len + column + 1
+                logits = (q[request * query_len + column].float() @ k[:stop].T) * impl.scale
+                outputs.append(logits.softmax(dim=-1) @ k[:stop, :512])
+                log_sums.append(logits.logsumexp(dim=-1))
+        torch.testing.assert_close(out.float(), torch.stack(outputs), atol=0.025, rtol=0.025)
+        assert lse.is_contiguous()
+        torch.testing.assert_close(lse, torch.stack(log_sums), atol=0.002, rtol=0.001)
+
+    eager, eager_lse = impl.forward_mqa(q, cache, build(), None)
+    check_reference(eager, eager_lse)
+    graph = torch.cuda.CUDAGraph()
+    metadata = build()
+    with torch.cuda.graph(graph):
+        replay, replay_lse = impl.forward_mqa(q, cache, metadata, None)
+    graph.replay()
+    torch.testing.assert_close(replay, eager)
+    torch.testing.assert_close(replay_lse, eager_lse)
+
+    q.copy_(q.roll(1, dims=-1))
+    blocks.copy_(blocks.flip(1))
+    seq_lens.copy_(torch.tensor([67, 521], device=device, dtype=torch.int32))
+    graph.replay()
+    eager, eager_lse = impl.forward_mqa(q, cache, build(), None)
+    torch.testing.assert_close(replay, eager)
+    torch.testing.assert_close(replay_lse, eager_lse)
+    check_reference(replay, replay_lse)
+
+
+def test_dense_bf16_flashmla_split_graph_reads_live_rows(
+    bf16_flashmla_device, make_dense_flashmla_impl,
+):
+    import torch
+
+    from hcu_adapter.kernels import vllm_dense_flashmla_dtk as dense
+
+    device = bf16_flashmla_device
+    rng = torch.Generator(device=device).manual_seed(71)
+    rows = torch.arange(1024, dtype=torch.int32, device=device)
+    q = (torch.randn((1024, 16, 576), device=device, generator=rng) * 0.25).bfloat16()
+    cache = torch.randn((13, 64, 576), device=device, generator=rng).bfloat16()
+    blocks = (rows % 13).view(-1, 1)
+    lengths = rows % 31 + 1
+    starts = torch.arange(1025, dtype=torch.int32)
+    starts_device = starts.to(device)
+    builder = object.__new__(dense.DenseBF16MetadataBuilder)
+    impl = make_dense_flashmla_impl(dense.DenseBF16Impl, 'auto')
+
+    def build():
+        decode = builder._build_decode(blocks, lengths, 31, starts, starts_device,
+                                       1024, 1, None)
+        assert len(decode.extra_schedulers) == 1
+        assert decode.scheduler_metadata is not decode.extra_schedulers[0]
+        return SimpleNamespace(decode=decode, num_decodes=1024)
+
+    def check_reference(out, lse):
+        keys = cache[blocks[:, 0].long(), :31].float()
+        scores = torch.bmm(q.float(), keys.transpose(1, 2)) * impl.scale
+        padding = torch.arange(31, device=device)[None, :] >= lengths[:, None]
+        scores.masked_fill_(padding[:, None, :], -torch.inf)
+        expected = torch.bmm(scores.softmax(-1), keys[..., :512])
+        torch.testing.assert_close(out.float(), expected, atol=0.025, rtol=0.025)
+        assert lse.is_contiguous()
+        torch.testing.assert_close(lse, scores.logsumexp(-1), atol=0.002, rtol=0.001)
+
+    eager = impl.forward_mqa(q, cache, build(), None)
+    check_reference(*eager)
+    graph = torch.cuda.CUDAGraph()
+    metadata = build()
+    with torch.cuda.graph(graph):
+        replay = impl.forward_mqa(q, cache, metadata, None)
+    graph.replay()
+    torch.testing.assert_close(replay, eager)
+
+    q.copy_(q.roll(1, dims=0))
+    blocks.copy_(blocks.flip(0))
+    lengths.copy_(lengths.roll(9))
+    graph.replay()
+    torch.testing.assert_close(replay, impl.forward_mqa(q, cache, build(), None))
+    check_reference(*replay)
+
+
+@pytest.mark.parametrize(
+    'requests,expected_launches',
+    [(1024, [2048, 2048]), (513, [2048, 4]), (256, [1024])],
+    ids=['4096-rows', '2052-rows', '1024-rows'],
+)
+def test_dense_fp8_flashmla_mtp_graph_refreshes_split_rows(
+    monkeypatch, make_dense_flashmla_impl, requests, expected_launches,
+):
+    """Exercise a full MTP3 batch, a short final slice and the single-call path."""
+    import torch
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    from hcu_adapter.kernels import vllm_dense_flashmla_dtk as dense
+
+    device = _flashmla_device('gfx936', 'gfx938')
+    e4m3 = torch.cuda.get_device_properties(device).gcnArchName.split(':')[0] == 'gfx938'
+    dtype = 'fp8_e4m3' if e4m3 else 'fp8_e5m2'
+    cache_dtype = torch.float8_e4m3fn if e4m3 else torch.float8_e5m2
+    query_dtype = cache_dtype if e4m3 else torch.bfloat16
+    backend = dense.HcuDenseE4M3FlashMLABackend if e4m3 else dense.HcuDenseFlashMLABackend
+    native_name = 'flash_mla_with_kvcache_fp8' if e4m3 else 'flash_mla_with_kvcache_quantization'
+    native = getattr(dense, native_name)
+    schedule = dense.get_mla_decoding_metadata_dense_fp8
+    launches = []
+
+    def checked_schedule(lengths, *args, **kwargs):
+        assert 0 < lengths.size(0) < 4096
+        return schedule(lengths, *args, **kwargs)
+
+    def checked_decode(**kwargs):
+        count = kwargs['q'].size(0)
+        assert 0 < count < 4096
+        assert kwargs['q'].dtype == query_dtype
+        assert kwargs['k_cache'].data_ptr() == cache.data_ptr()
+        assert kwargs['block_table'].size(0) == kwargs['cache_seqlens'].size(0) == count
+        launches.append(count)
+        return native(**kwargs)
+
+    # Wrap the actual DTK calls, including the builder's initial capacity probe.
+    monkeypatch.setattr(dense, 'get_mla_decoding_metadata_dense_fp8', checked_schedule)
+    monkeypatch.setattr(dense, native_name, checked_decode)
+    layer = SimpleNamespace(
+        q_lora_rank=1536, kv_lora_rank=512, qk_nope_head_dim=128, qk_rope_head_dim=64,
+        v_head_dim=128, prefill_backend=SimpleNamespace(clone=SimpleNamespace),
+        _q_scale=torch.ones(1, device=device), _k_scale=torch.ones(1, device=device),
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=128, dtype=torch.bfloat16,
+                                     get_num_attention_heads=lambda _: 16),
+        cache_config=SimpleNamespace(block_size=64, cache_dtype=dtype),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1,
+                                        prefill_context_parallel_size=1, cp_kv_cache_interleave_size=1),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192, max_num_seqs=1024),
+        speculative_config=SimpleNamespace(method='mtp', num_speculative_tokens=3,
+                                           max_num_new_slots_for_drafting=0),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+                                            static_forward_context={'attn': layer}),
+    )
+    spec = MLAAttentionSpec(block_size=64, num_kv_heads=1, head_size=576, dtype=torch.uint8)
+    builder = backend.get_builder_cls()(spec, ['attn'], config, device, block_table_width=2)
+    impl = make_dense_flashmla_impl(backend.get_impl_cls(), dtype)
+    rng = torch.Generator(device=device).manual_seed(97)
+    cache = (torch.randn((17, 64, 576), device=device, generator=rng) * 0.2).to(cache_dtype)
+    query = torch.empty((requests * 4, 16, 576), dtype=query_dtype, device=device)
+    starts = torch.arange(requests + 1, dtype=torch.int32) * 4
+    starts_device = starts.to(device)
+    ids = torch.arange(requests, dtype=torch.int32, device=device)
+
+    def refresh(turn):
+        query.copy_(torch.randn(query.shape, device=device, generator=rng) * 0.2)
+        blocks = torch.stack((ids + turn, ids + 5 + turn), dim=1) % cache.size(0)
+        # Alternate which side of the 2048-row boundary needs a second page.
+        lengths = (ids + turn * 7) % 51 + 10 + ((ids // 512 + turn) % 2) * 64
+        decode = builder._build_decode(blocks, lengths, 128, starts, starts_device,
+                                       requests * 4, 4, None)
+        return SimpleNamespace(decode=decode, num_decodes=requests), blocks, lengths
+
+    def run(metadata):
+        launches.clear()
+        result = impl.forward_mqa(query, cache, metadata, layer)
+        assert launches == expected_launches
+        return result
+
+    metadata, _, _ = refresh(0)
+    eager = run(metadata)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replay = run(metadata)
+    graph.replay()
+    torch.testing.assert_close(replay, eager)
+    for turn in (1, 2):
+        metadata, blocks, lengths = refresh(turn)
+        graph.replay()
+        torch.testing.assert_close(replay, run(metadata))
+        out, lse = replay
+        # Reconstruct each causal prefix from the original request-level table.
+        keys = cache.float()[blocks.long()].flatten(1, 2)
+        scores = torch.bmm(query.float().view(requests, 4 * 16, 576), keys.transpose(1, 2))
+        scores = (scores * impl.scale).view(requests, 4, 16, 128)
+        ends = lengths[:, None] - torch.arange(3, -1, -1, device=device)
+        scores.masked_fill_(torch.arange(128, device=device) >= ends[:, :, None, None], -torch.inf)
+        expected = torch.bmm(scores.softmax(-1).flatten(1, 2), keys[..., :512])
+        torch.testing.assert_close(out.float(), expected.view(-1, 16, 512), rtol=0.04, atol=0.01)
+        torch.testing.assert_close(lse.float(), scores.logsumexp(-1).view(-1, 16), rtol=0.001, atol=0.002)
+
+
+def test_dense_e5m2_bf16_mtp_graph_matches_reference(gfx936_device, dense_e5m2_impl):
+    import torch
+
+    from hcu_adapter.kernels.vllm_dense_flashmla_dtk import (
+        expand_decode_rows,
+        get_mla_decoding_metadata_dense_fp8,
+    )
+
+    device = gfx936_device
+    impl = dense_e5m2_impl
+    torch.manual_seed(37)
+    table = torch.tensor([[0, 1]], dtype=torch.int32, device=device)
+    lengths = torch.tensor([68], dtype=torch.int32, device=device)
+    blocks, lengths = expand_decode_rows(table, lengths, 4)
+    tile, splits = get_mla_decoding_metadata_dense_fp8(lengths, 16, 1)
+    metadata = SimpleNamespace(decode=SimpleNamespace(
+        block_table=blocks, seq_lens=lengths, tile_scheduler_metadata=tile,
+        num_splits=splits,
+    ))
+    cache = (torch.randn((2, 64, 576), device=device) * 0.2).to(torch.float8_e5m2)
+    layer = SimpleNamespace(_k_scale=torch.ones(1, device=device))
+    query = torch.randn((4, 16, 576), device=device, dtype=torch.bfloat16) * 0.2
+    query_parts = query.split((512, 64), dim=-1)
+    out, lse = impl.forward_mqa(query_parts, cache, metadata, layer)
+
+    kv = cache.float().view(-1, 576)
+    reference = []
+    for q, length in zip(query, lengths.tolist(), strict=True):
+        logits = (q.float() @ kv[:length].T) * impl.scale
+        reference.append(logits.softmax(dim=-1) @ kv[:length, :512])
+    torch.testing.assert_close(out, torch.stack(reference).to(out.dtype), rtol=0.04, atol=0.001)
+
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out_graph, lse_graph = impl.forward_mqa(query_parts, cache, metadata, layer)
+    graph.replay()
+    torch.testing.assert_close(out_graph, out, rtol=0, atol=0)
+    torch.testing.assert_close(lse_graph, lse, rtol=0, atol=0)
+
+
+def test_dense_e5m2_prefix_runs_w8a8_projection(gfx936_device, dense_e5m2_impl, monkeypatch):
+    import torch
+    from compressed_tensors.quantization import QuantizationStrategy
+    from vllm import _custom_ops
+    from vllm.model_executor import parameter
+    from vllm.model_executor.layers.attention import mla_attention
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import (
+        CompressedTensorsW8A8Int8,
+    )
+
+    from hcu_adapter.kernels.vllm_dense_flashmla_dtk import (
+        wrap_dense_prefix_gather,
+        wrap_w8a8_prefill_proj_dtype,
+    )
+
+    device = gfx936_device
+    impl = dense_e5m2_impl
+    proj = torch.nn.Module()
+    proj.params_dtype = torch.bfloat16
+    proj.scheme = CompressedTensorsW8A8Int8(QuantizationStrategy.CHANNEL, False, True)
+    monkeypatch.setattr(parameter, 'get_tensor_model_parallel_rank', lambda: 0)
+    monkeypatch.setattr(parameter, 'get_tensor_model_parallel_world_size', lambda: 1)
+    with torch.device(device):
+        proj.scheme.create_weights(proj, [16 * 256], 512, proj.params_dtype, lambda *_: None)
+    with torch.no_grad():
+        proj.weight.random_(-8, 8)
+        proj.weight_scale.fill_(0.01)
+    proj.scheme.process_weights_after_loading(proj)
+    proj.forward = lambda x: (proj.scheme.apply_weights(proj, x, None), None)
+    impl.kv_b_proj = proj
+
+    dtype_hook = wrap_w8a8_prefill_proj_dtype(mla_attention._get_kv_b_proj_input_dtype)
+    assert dtype_hook(SimpleNamespace(weight=proj.weight), False) == torch.int8
+    monkeypatch.setattr(mla_attention, '_get_kv_b_proj_input_dtype', dtype_hook)
+    monkeypatch.setattr(
+        _custom_ops, 'gather_and_maybe_dequant_cache',
+        wrap_dense_prefix_gather(_custom_ops.gather_and_maybe_dequant_cache),
+    )
+    q = torch.zeros((1, 16, 192), dtype=torch.bfloat16, device=device)
+    cache = torch.randn((2, 64, 576), device=device).to(torch.float8_e5m2)
+    scale = torch.ones(1, device=device)
+    chunk = SimpleNamespace(
+        num_context_tokens=2, request_slice=slice(0, 1), token_slice=slice(0, 1),
+        cu_seq_lens=torch.tensor([0, 2], dtype=torch.int32, device=device),
+        token_to_seq=torch.zeros(2, dtype=torch.int32, device=device),
+        starts=torch.tensor([63], dtype=torch.int32, device=device),
+    )
+    prefill = SimpleNamespace(
+        q_data_type=q.dtype,
+        block_table=torch.tensor([[0, 1]], dtype=torch.int32, device=device),
+        chunked_context=SimpleNamespace(
+            chunks=[chunk], empty_token_slices=[],
+            workspace=torch.empty((2, 576), dtype=q.dtype, device=device),
+        ),
+        prefill_backend=SimpleNamespace(
+            run_prefill_context_chunk=lambda **kwargs: (kwargs['v'], None),
+        ),
+    )
+    actual, _ = impl._compute_prefill_context(q, cache, SimpleNamespace(prefill=prefill), scale)
+    activation = torch.stack((cache[0, 63].float(), cache[1, 0].float()))[:, :512]
+    expected = proj(activation.to(q.dtype))[0].view(2, 16, 256)[..., 128:]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_dense_e5m2_cache_graph_updates_and_reads_prefix(gfx936_device):
+    import torch
+
+    device = gfx936_device
+
+    from hcu_adapter.kernels.vllm_dense_e5m2_cache_triton import (
+        gather_dense_e5m2,
+        store_dense_e5m2,
+    )
+
+    torch.manual_seed(39)
+    nope = torch.randn((4, 1024), device=device, dtype=torch.bfloat16)[:, ::2]
+    rope = torch.randn((4, 1, 128), device=device, dtype=torch.bfloat16)[:, :, ::2]
+    nope[0, 0] = 40000
+    cache = torch.zeros((3, 64, 584), device=device, dtype=torch.uint8)[..., :576]
+    output = torch.empty((3, 584), device=device, dtype=torch.bfloat16)[:, :576]
+    slots = torch.tensor([63, -1, 64, 128], device=device, dtype=torch.int64)
+    scale = torch.tensor([0.25], device=device)
+    pages = torch.tensor([[0, 1], [2, 0]], device=device, dtype=torch.int32)
+    cu_lens = torch.tensor([0, 2, 3], device=device, dtype=torch.int32)
+    token_to_seq = torch.tensor([0, 0, 1], device=device, dtype=torch.int32)
+    starts = torch.tensor([63, 0], device=device, dtype=torch.int32)
+
+    def cache_io():
+        store_dense_e5m2(nope, rope, cache, slots, scale)
+        gather_dense_e5m2(cache, output, pages, cu_lens, token_to_seq, 3, scale, starts)
+
+    def check():
+        reference = torch.zeros_like(cache)
+        for index, slot in enumerate(slots.tolist()):
+            if slot >= 0:
+                row = torch.cat((nope[index], rope[index, 0])).float() / scale
+                reference[slot // 64, slot % 64] = (
+                    row.clamp(-57344, 57344).to(torch.float8_e5m2).view(torch.uint8)
+                )
+        assert torch.equal(cache, reference)
+        ref_fp8 = reference.view(torch.float8_e5m2)
+        values = torch.stack(
+            (ref_fp8[0, 63].float(), ref_fp8[1, 0].float(), ref_fp8[2, 0].float())
+        )
+        torch.testing.assert_close(output, (values * scale).to(output.dtype), rtol=0, atol=0)
+
+    cache_io()
+    check()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        cache_io()
+    slots[1] = 65
+    scale.fill_(0.5)
+    graph.replay()
+    check()

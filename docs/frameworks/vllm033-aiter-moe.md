@@ -17,11 +17,32 @@ Admission additionally requires the installed vendor's
 `aiter.fused_moe_router.feasible_layouts(FusedMoeProblem(...))` to include `raw`
 for the actual architecture, dtype, activation and local expert geometry.
 The Adapter retains BF16/FP16, gated SiLU/GELU, ordinary TP partitions with
-supported dimensions, no extra padding, expert bias, LoRA, EP/EPLB/DP/PCP,
+supported dimensions, no extra padding, expert bias, LoRA, EPLB/DP/PCP,
 router-weight-on-input or fused shared experts. Unsupported explicit selection
 fails before conversion; automatic selection retains official fallback. Separate
-ordinary shared experts remain with the official runner. Preprocessed runtime
-weights are refused because their format provenance is not yet qualified.
+ordinary shared experts remain with the official runner. The gfx938 EP4 exception admits
+top-8 routing with (experts, hidden, intermediate) of (128, 4096, 1536) or
+(256, 3072, 1024). It requires Core mask generation or a registered
+das_hcu_aiter_ep4 method. Without either, explicit AITER reports the
+missing expert_mask and auto continues backend selection. Only the
+paired method admits preprocessed weights for the validated EP4 shapes.
+
+On gfx936 the EP profiles are exact tuples. Attention may still use TP2 or
+TP8; TP/DP/PCP/SP inside the expert group must all be one. Require explicit
+AITER, BF16 gated SiLU, equal expert partitions, no EPLB and
+`allgather_reducescatter`. Core supplies placement and appends the final
+sentinel. Only the vendor sees a mask without that sentinel.
+
+| EP | Global experts | Local experts | Hidden | Intermediate | Top-k |
+|---:|---:|---:|---:|---:|---:|
+| 2 | 128 | 64 | 2048 | 768 | 8 |
+| 2 | 256 | 128 | 2048 | 512 | 8 |
+| 8 | 256 | 32 | 3072 | 1536 | 8 |
+| 8 | 256 | 32 | 3072 | 1024 | 8 |
+| 8 | 128 | 16 | 4096 | 1536 | 8 |
+| 8 | 512 | 64 | 2560 | 640 | 10 |
+
+See [strict preload](vllm033-strict-preload.md) for IPC activation.
 
 Weights remain canonical raw across postprocessing. Official shuffle(16,16) and
 vendor asm_shuffle are distinct permutations; relabeling one as the other is

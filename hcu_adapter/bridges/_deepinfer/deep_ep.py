@@ -3,7 +3,7 @@
 
 """Explicitly bridge the installed HCU DeepEP without replacing its package."""
 
-from ...infra import hcu_env
+from . import hcu_env
 from hcu_adapter.infra import registry
 
 
@@ -30,6 +30,8 @@ def install(allow_cuda_graph=False):
             return
         raise RuntimeError("An existing deep_ep.EPBuffer provider is already installed")
     deepep_compat.EPBuffer.vendor_type = deep_ep.Buffer
+    # Upstream EngramRuntime.initialize() releases its own references after write().
+    deepep_compat.EngramBuffer.retain_gpu_storage = True
     deep_ep.EPBuffer = ep_type
     deep_ep.EPHandle = deepep_compat.EPHandle
     deep_ep.EngramBuffer = engram_type

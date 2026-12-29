@@ -9,6 +9,14 @@ gfx936 64 GiB 单卡、BF16 TE/DiT、原生 VAE 精度、2048×2048、6 步的
 文生图与参考图编辑已通过。最终配方、性能对照及画质限制统一见
 [DTK26.10 部署第8节](image-dtk2610.md#8-minimax-h3-image-的原生-diffusion-平台候选)。
 
+### MiniMax-H3-Image BF16 GEMM provider
+
+`hcu_adapter.kernels.diffusion_bf16_gemm_dtk.try_linear` 将连续 BF16 线性投影交给
+DTK `rocblas_gemm_ex`，使用 FP32 累加、BF16 输出。仅准入单张 gfx936 上已核对的
+`5.2.0.cbf066ce4-dirty` 构建和 eager 推理。调用方提供已验证的 solution index，并在
+返回 `None` 时保留 PyTorch 路径。模型范围、矩阵调度和启用开关由 Plugin 管理。
+`HCU_DISABLE_OPS=diffusion_bf16_gemm` 可直接回退。
+
 ## 2026-10-30 SGLang 原生 sparse MLA 候选
 
 `kernels/sglang_flashmla_dtk.py` 对接同名 BF16 sparse attention 接口，通过 `ops.sglang_mla_sparse: dtk` 选择；默认仍为兼容实现。对索引尾部和全空行先保留有效掩码，再给原生内核提供安全占位，返回时恢复空行零输出；只修改索引副本，避免原生排序影响调用方。H64/D512/top-k 2048 的 1/6/12 行（真实 query heads 4/32 补齐）变输入探针 Graph 与 eager 一致，输出相对 RMSE 约 0.2%；正式 adapter 导出入口复验通过；整模型验证待完成。额外的 packed E4M3 LightOp gather 融合留在 plugin；没有复用其他框架的 attention 实现。
@@ -275,7 +283,7 @@ Channel FP8 需要配套 plugin 显式传入 `quant_group_size=0`。上述组合
 
 官方 v0.5.22 `baa9befa381511cd4d56f83980951e5a45fffc6d`，adapter 基线 `8bed438`，组合 plugin 基线 `fa592b5`；增量实现来自 DAS PR #586 `35719b4` 与 compact/local-INT8/MM patch。plugin 实现与配置见 `sglang-plugin-das` 仓的 `docs/hcu-sglang-development.md`、`docs/configuration.md`；逐文件来源与原始测量保存在任务交付证据中。
 
-adapter 负责 `mapped_host_view=dtk`、`qsa_scatter=triton`、HIP QSA prep 的官方 eager fallback、gfx936 QSA prefill LDS 护栏，以及 `qsa_mqa=boltops`。MQA 仅对 gfx936/BF16/4×128 query heads 使用 vendor，缺库或超出几何时保留 Torch 有效基线；vendor 执行错误直接传播。`HCU_DISABLE_OPS=qsa_mqa` 回退 Torch。catalog 条目保留 candidate，不将单一模型结果外推为 production。
+adapter 负责 `mapped_host_view=dtk`、`qsa_scatter=triton`、HIP QSA prep 的官方 eager fallback、gfx936 QSA prefill LDS 护栏，以及 `qsa_mqa=boltops`。MQA 仅在 gfx936 或 gfx938 上对 BF16、每卡 4×128 query heads 使用 vendor，分片后本地 query 头数不为 4、缺库或其他形状不匹配时，Prefill 和 Decode 均沿用 Torch 实现；vendor 执行错误直接传播。`HCU_DISABLE_OPS=qsa_mqa` 回退 Torch。catalog 条目保留 candidate，不将单一模型结果外推为 production。
 
 算子验收包含 mapped-host INT8/BF16/FP8 变 ID Graph、QSA reserved-slot/变索引 scatter、fresh/chunk prefill 数学，以及 MQA ragged、零长度重新激活、分页 decode 变输入 Graph 与快关。测试位于 `tests/kernels/test_mapped_host_hip.py`、`test_qsa_scatter_triton.py`、`test_qsa_prefill.py` 和 `tests/vendor/test_qsa_mqa.py`。
 

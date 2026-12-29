@@ -46,6 +46,19 @@ def test_non_hy4_retains_original_rocm_path(monkeypatch):
     assert calls == [(layer, *args)]
 
 
+def test_v4_c4_routes_before_native_gfx938_rejection(monkeypatch):
+    from hcu_adapter.features.dsa import deepseek_v4_indexer
+
+    base, layer = make_layer()
+    layer._hcu_dsv4_c4 = True
+    calls = []
+    monkeypatch.setattr(deepseek_v4_indexer, 'forward',
+        lambda *args: calls.append(args) or 'v4-c4')
+    arguments = tuple(object() for _ in range(4))
+    assert base.forward_hip(layer, *arguments) == 'v4-c4'
+    assert calls == [(layer, *arguments)]
+
+
 def test_native_constructor_marks_hy4_without_enabling_v41(monkeypatch):
     from hcu_adapter.features.dsa import hy4_sparse_indexer as owner
     calls = []
@@ -203,3 +216,49 @@ def test_partition_registration_preserves_other_compile_modes(monkeypatch, parti
     monkeypatch.setattr(owner, '_state', (os.getpid(), None, None, None, None))
     owner.prepare(NS(compilation_config=compilation))
     assert compilation.splitting_ops == expected
+
+
+def test_paged_accepts_legacy_fixed_normal_layout_provider():
+    from hcu_adapter.features.dsa.hy4_sparse_indexer import make_paged
+    calls = []
+    def provider(q, cache, weights, lengths, table, max_len):
+        calls.append((q, cache, weights, lengths, table, max_len))
+        return 'legacy'
+    query, weights = NS(shape=(2, 2, 32, 128)), NS(shape=(4, 32))
+    function = make_paged(provider)
+    assert function((query, None), 'kv', weights, 'lengths', 'table', None, 128) == 'legacy'
+    assert calls == [(query, 'kv', weights, 'lengths', 'table', 128)]
+
+
+def test_paged_overrides_optional_layout_with_normal():
+    from hcu_adapter.features.dsa.hy4_sparse_indexer import make_paged
+    calls = []
+    def provider(q, cache, weights, lengths, table, max_len, *, cache_layout='SHUFFLE'):
+        calls.append(cache_layout)
+        return 'modern'
+    query, weights = NS(shape=(2, 2, 32, 128)), NS(shape=(4, 32))
+    assert make_paged(provider)((query, None), 'kv', weights, 'lengths', 'table', None, 128) == 'modern'
+    assert calls == ['NORMAL']
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_indexer_v036_decode_and_prefill_score_dtype(dtype):
+    from hcu_adapter.features.dsa.hy4_sparse_indexer import make_paged, make_prefill
+
+    scores = torch.tensor([[1.0, 0.312, -0.24]])
+    query = torch.ones(1, 1, 4, dtype=torch.float8_e4m3fn)
+    weights = torch.ones(1, 1)
+    paged = make_paged(lambda *args: scores)
+    decode = paged((query, None), None, weights, None, None, None, 3, logits_dtype=dtype)
+    torch.testing.assert_close(decode, scores.to(dtype))
+    keys = torch.ones(3, 4, dtype=query.dtype)
+
+    def compact(source, output, starts, ends, offset):
+        output[offset:].copy_(source)
+
+    prefill = make_prefill(lambda *args: scores, compact, 256)
+    result = prefill((query, None), (keys, torch.ones(3)), weights,
+                     torch.tensor([0]), torch.tensor([3]), 3, logits_dtype=dtype)
+    torch.testing.assert_close(result, scores.to(dtype))
+    with pytest.raises(ValueError, match="logits dtype"):
+        paged((query, None), None, weights, None, None, None, 3, logits_dtype=torch.int8)

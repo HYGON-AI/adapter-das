@@ -65,6 +65,8 @@ def _gather_kernel():
         s_out_ptr,
         pages_ptr,
         cu_ptr,
+        output_rows,
+        pool_pages,
         page_size: tl.constexpr,
         d: tl.constexpr,
         s_bytes: tl.constexpr,
@@ -80,13 +82,16 @@ def _gather_kernel():
 
         start = tl.load(cu_ptr + b).to(tl.int64)
         end = tl.load(cu_ptr + b + 1).to(tl.int64)
-        if tok >= end - start:
+        if (start < 0) | (end > output_rows) | (tok >= end - start):
             return
 
         page_idx = tok // page_size
         if page_idx >= pages_per_req:
             return
         page = tl.load(pages_ptr + b * pages_per_req + page_idx).to(tl.int64)
+        # Never form an out-of-bounds source address, even for malformed
+        # padding. Page zero is the reserved dummy page.
+        page = tl.where((page >= 0) & (page < pool_pages), page, 0)
         slot = tok % page_size
         page_base = page * page_bytes
 
@@ -170,19 +175,23 @@ def cp_gather_indexer_k_quant_cache_triton(
             f"page_indices batch {pages.shape[0]} != cu_seq_lens requests {n_req}"
         )
     pages_per_req = int(pages.shape[1])
+    rows = int(k_out.shape[0])
+    if (
+        pages.ndim != 2 or cu.ndim != 1 or scale_out.shape[0] < rows
+        or not k_out.is_contiguous() or not scale_out.is_contiguous()
+        or buf.numel() % page_bytes or buf.numel() == 0
+    ):
+        raise ValueError("Invalid paged Index-K source or output geometry")
+    # Both bounds are tensor metadata. A caller's max_seq_len hint may be
+    # stale or smaller than the actual span. The kernel guards each request.
+    max_seq_len = min(rows, pages_per_req * page_size)
     lens = cu[1:] - cu[:n_req]
-    span = int(lens.max().item()) if lens.numel() else 0
-    if int(cu[-1]) > int(k_out.shape[0]):
-        raise ValueError(
-            f"cu_seq_lens total {int(cu[-1])} > k_out rows {int(k_out.shape[0])}"
-        )
-    # cu_seq_lens is authoritative (max_seq_len is only an allocation upper
-    # bound in some callers): grid over the real span so every dst row is
-    # written, and let the kernel re-guard per request.
-    if span <= 0:
-        return
-    max_seq_len = span
-
+    ok = ((cu[:1] == 0) & (cu[-1:] <= rows)
+          & ((lens >= 0) & (lens <= max_seq_len)).all())
+    if cu.is_cuda:
+        torch._assert_async(ok, "Invalid Index-K cumulative lengths")
+    elif not bool(ok):
+        raise ValueError("Invalid Index-K cumulative lengths")
     grid = (n_req, int(max_seq_len), (d + 127) // 128)
     _gather_kernel()[grid](
         buf,
@@ -190,6 +199,8 @@ def cp_gather_indexer_k_quant_cache_triton(
         scale_out.view(torch.uint8),
         pages,
         cu,
+        rows,
+        buf.numel() // page_bytes,
         page_size=page_size,
         d=d,
         s_bytes=s_bytes,

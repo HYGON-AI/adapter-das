@@ -119,9 +119,9 @@ def _require_release(raw_version: str | None) -> None:
         version = Version(raw_version) if raw_version is not None else None
     except (InvalidVersion, TypeError):
         version = None
-    if version is None or version.epoch != 0 or version.release[:2] != (0, 33):
+    if version is None or version.epoch != 0 or version.release[:2] not in ((0, 33), (0, 36)):
         raise Dsv41ActivationError(
-            f"DSV4.1 routing requires vLLM >=0.33.0,<0.34.0; got {raw_version!r}"
+            f"DSV4.1 routing requires vLLM 0.33.x or 0.36.x; got {raw_version!r}"
         )
 
 

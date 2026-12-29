@@ -3,6 +3,9 @@
 双 dist（governance §7.4）：`sgl-kernel` 纯影子内核 + `hcu-adapter` 适配层。
 一次构建出两张 wheel，同戳互锁；构建期定版，上传环节不再改写版本号。
 
+SGLang独立Rust Router的显式源码准备/构建补丁见[Router补丁说明](sglang-router-patches.md)。
+它不包含在这两张wheel中，不由adapter安装或启动自动应用。
+
 ## 1. 前置条件
 
 - DTK 容器：`hipcc` 在 PATH（`source /opt/dtk/env.sh`），且装有 HIP 版
@@ -117,8 +120,9 @@ pip install "$(ls -t dist/hcu_adapter-*.whl | head -1)[sglang-runtime,sglang-dif
 - 三个 extra 的分工：`sglang-runtime` 官方 sglang 运行时、`sglang-diffusion`
   扩散入口、`hcu-runtime` DTK vendor 栈（aiter/flash_attn/deep_ep/nixl/vllm 等）。
 - `hcu-runtime` 另有三个可独立安装的子 extra：`hcu-runtime-kernels`
-  （aiter/flash_attn/deepgemm 等内核）、`hcu-runtime-serve`（vllm/tilelang/
-  lmcache/mooncake/nixl）、`hcu-runtime-aux`（torchvision/torchaudio）。
+  （aiter/flash_attn/deepgemm/sageattention-das 等内核）、`hcu-runtime-serve`
+  （vllm/tilelang/lmcache/mooncake/nixl/mori）、`hcu-runtime-aux`
+  （torchvision/torchaudio）。
   `hcu-runtime` 通过自引用这三个子 extra 组合，包清单只在子 extra 维护一处
   （L0 校验组合关系）。镜像构建按子 extra 分 `RUN` 层、最后补装
   `hcu-runtime` 收尾，可避免单个 docker layer 超过仓库上限；torch/triton 是
@@ -159,6 +163,10 @@ python3 -c "import zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); print(z.read([n 
 
 ## 8. CI
 
+主线 vLLM 镜像标签、Core 和 Plugin 版本统一取自 `ci/line_card.json`
+的 `targets.vllm.version`。
+SGLang 镜像继续读取 `ci/line_version`。开发分支和 MR 均以 `main` 为基线。
+
 main 线的 nightly 由
 [.github/workflows/nightly-wheel.yml](../.github/workflows/nightly-wheel.yml)
 在 push 时构建两张同标签 wheel 并一次性上传 nightly 归档（L0 结构门禁已在 MR
@@ -169,6 +177,10 @@ main 线的 nightly 由
 各自承担：main 分支 push 上传 0.0.x；发版线（sglang 0.1.x / vllm 0.2.x）在
 各自分支 push 时上传对应线路的包。镜像侧
 [nightly-image.yml](../.github/workflows/nightly-image.yml) 同样从触发分支构建
-（`workflow_dispatch` 的 ref 即分支）：main 的 Dockerfile 钉 `0.0.1`（主线），
-发版分支自带只含本线路镜像的 workflow 副本，Dockerfile 钉线路具体版本（如
-`0.1.0`）。手动触发 wheel 构建只保留 artifact，不做上传后版本改写。
+（`workflow_dispatch` 的 ref 即分支）：发版分支自带只含本线路镜像的
+workflow 副本；Dockerfile 从 `packaging/hcu-adapter/VERSION` 读取本线路版本
+（main 为 `0.0.1`，发版线为各自线版本），不再在 Dockerfile 里写死。
+镜像的 sglang 依赖、镜像 tag 和插件 pin 中，release 线统一由 `ci/line_version`
+标识并等于 sglang 版本；main 的镜像 tag/插件版本由 `ci/line_version` 标识
+（`1.0.1.dev0`），sglang 依赖安装公网最新版本。
+手动触发 wheel 构建只保留 artifact，不做上传后版本改写。

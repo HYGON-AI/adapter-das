@@ -21,7 +21,7 @@ from pathlib import Path
 import torch
 
 LOG = logging.getLogger("hcu.adapter")
-_TORCH_POST_TOKEN_CHUNK = 1024
+_TORCH_TOKEN_CHUNK = 1024
 _PRE = ('residual', 'fn', 'hc_scale', 'hc_base', 'rms_eps', 'hc_pre_eps',
         'hc_sinkhorn_eps', 'hc_post_mult_value', 'sinkhorn_repeat')
 _SPECS = {
@@ -117,6 +117,12 @@ def _schema_string(name):
     """Registered torch schema text for an AITER op, or None when unreadable."""
     import torch
     try:
+        # Look up the current default schema on every check. Calling the
+        # namespace's __getattr__ directly rebuilds an OpOverloadPacket and
+        # rebinds it on every layer, even when no registration has changed.
+        find = getattr(torch._C, "_dispatch_find_schema_or_throw", None)
+        if find is not None:
+            return str(find(f"aiter::{name}", "").schema())
         return str(torch.ops.aiter.__getattr__(name).default._schema)
     except BaseException:
         return None
@@ -248,6 +254,7 @@ class MhcAiterRuntime:
         if split_k not in ('auto', '1', '2', '4', '8', '16', '32'):
             raise ValueError('mHC split-K must be auto or 1/2/4/8/16/32')
         self.provider = provider
+        self.architecture = None
         self.kernels = kernels
         self.rms_norm = rms_norm
         self.pre_mix = pre_mix
@@ -259,7 +266,22 @@ class MhcAiterRuntime:
                           and 'use_tf32' in provider.parameters_of('mhc_pre'))
 
     def _norm(self, layer, weight, eps):
-        return self.rms_norm(layer, weight, eps) if weight is not None and layer.numel() else layer
+        if weight is None or not layer.numel():
+            return layer
+        from hcu_adapter import rms_int8_scope as scope
+        if scope.active() and scope.supported(layer, weight, eps):
+            try:
+                from .rms_int8_cpp import module as rms_int8_mod
+                fused = getattr(rms_int8_mod(), 'apply', None)
+            except torch.cuda.OutOfMemoryError:
+                raise
+            except Exception:
+                fused = None
+            if callable(fused):
+                y, codes, scales = fused(layer, weight, float(eps))
+                scope.publish(y, codes, scales)
+                return y
+        return self.rms_norm(layer, weight, eps)
 
     @staticmethod
     def _empty_pre(residual):
@@ -321,6 +343,16 @@ class MhcAiterRuntime:
                                    rms_eps, pre_eps, sinkhorn_eps, post_mult, repeat)
         return post, comb, layer, gemm, sqrsum
 
+    def _requires_torch_pre(self, residual):
+        if self.provider.tilelang_enabled:
+            return self.provider.tilelang_pre is None
+        # Legacy AITER big_fuse corrupts the H4096 mixing matrix on odd
+        # gfx936 batches, also when called indirectly through mhc_pre.
+        return residual.shape[0] == 1 or (
+            self.architecture == 'gfx936' and residual.shape[1:] == (4, 4096)
+            and residual.shape[0] % 2 != 0
+        )
+
     def pre(self, residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
             hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat, n_splits=1,
             norm_weight=None, norm_eps=0.0):
@@ -328,15 +360,14 @@ class MhcAiterRuntime:
                 hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat)
         if residual.numel() == 0:
             return self._empty_pre(residual)[:3]
-        supported = self._pre_supported(residual, fn, hc_scale, hc_base)
-        tilelang_ready = self.provider.tilelang_enabled and self.provider.tilelang_pre is not None
-        t1_fallback = residual.shape[0] == 1 and not tilelang_ready
+        supported = (not self._requires_torch_pre(residual)
+                     and self._pre_supported(residual, fn, hc_scale, hc_base))
         # Enabling TileLang rejects every legacy Pre route, including mhc_pre
         # which can call big_fuse internally. Missing project/stage2 capability
         # must select Torch before execution, exactly as delayed() does.
-        native = (supported and not t1_fallback and not self.provider.tilelang_enabled
+        native = (supported and not self.provider.tilelang_enabled
                   and self.provider.pre is not None and n_splits == 1)
-        staged = (supported and not t1_fallback and not native
+        staged = (supported and not native
                   and self.provider.project is not None and self.provider.stage2_ready)
         if native:
             with torch.device(residual.device):
@@ -345,6 +376,13 @@ class MhcAiterRuntime:
         elif staged:
             splits = select_splits(residual.shape[0], 4, residual.shape[-1], str(n_splits))
             post, comb, layer, _, _ = self._staged_pre(*args, splits)
+        elif residual.ndim == 3 and residual.shape[0] > _TORCH_TOKEN_CHUNK:
+            # Bound the FP32 residual copies. Keep normalization and optional
+            # quantization on the reassembled layer, once per batch.
+            chunks = [self.kernels.mhc_pre_torch(rows, *args[1:], n_splits)
+                      for rows in residual.split(_TORCH_TOKEN_CHUNK)]
+            post, comb, layer = (torch.cat(parts) for parts in zip(*chunks))
+            del chunks
         else:
             post, comb, layer = self.kernels.mhc_pre_torch(*args, n_splits)
         normed = self._norm(layer, norm_weight, norm_eps)
@@ -373,14 +411,14 @@ class MhcAiterRuntime:
         if self.provider.post is not None and supported:
             out = torch.empty_like(residual)
             self.provider.post(out, x, residual, post_layer_mix, comb_res_mix)
-        elif (len(outer) == 1 and outer[0] > _TORCH_POST_TOKEN_CHUNK
+        elif (len(outer) == 1 and outer[0] > _TORCH_TOKEN_CHUNK
               and x.shape == (*outer, hidden)
               and comb_res_mix.shape == (*outer, hc, hc)):
             # The reference post operation mixes streams independently per token.
             # Bound its FP32 temporaries while keeping the full BF16 output.
             out = torch.empty_like(residual)
-            for start in range(0, outer[0], _TORCH_POST_TOKEN_CHUNK):
-                rows = slice(start, start + _TORCH_POST_TOKEN_CHUNK)
+            for start in range(0, outer[0], _TORCH_TOKEN_CHUNK):
+                rows = slice(start, start + _TORCH_TOKEN_CHUNK)
                 out[rows].copy_(self.kernels.mhc_post_torch(
                     x[rows], residual[rows], post_layer_mix[rows], comb_res_mix[rows]))
         else:
@@ -394,9 +432,7 @@ class MhcAiterRuntime:
                 hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat)
         if residual.numel() == 0:
             return self._empty_pre(residual)
-        tilelang_ready = self.provider.tilelang_enabled and self.provider.tilelang_pre is not None
-        t1_fallback = residual.shape[0] == 1 and not tilelang_ready
-        staged = (not t1_fallback and self.provider.project is not None
+        staged = (not self._requires_torch_pre(residual) and self.provider.project is not None
                   and self.provider.stage2_ready
                   and self._pre_supported(residual, fn, hc_scale, hc_base, pre_mix, x))
         if staged:
@@ -423,24 +459,53 @@ class MhcAiterRuntime:
         normed = self._norm(layer, norm_weight, norm_eps)
         return post, comb, normed, next_pre
 
-    def boundary(self, residual, fn, scale, base, previous, x, post_in, comb_in,
-                 rms_eps, pre_eps, sinkhorn_eps, post_mult, repeat):
-        """Keep native projection arithmetic when its reduction is unsplit.
-
-        The combined partial-reduction kernel matches the split projection
-        contract. An unsplit native projection uses a different sum order;
-        retain that projection and the optimized Post for those calls.
-        Neither route limits the number of token rows.
-        """
+    def _run_boundary(self, residual, fn, scale, base, previous, x, post_in, comb_in,
+                      rms_eps, pre_eps, sinkhorn_eps, post_mult, repeat, *,
+                      norm_weight=None, norm_eps=1e-6):
         splits = select_splits(residual.shape[0], residual.shape[1],
                                residual.shape[2], self.split_k)
-        if splits == 1:
+        use_fused = (x is None or splits > 1 or 0 < residual.shape[0] <= 256)
+        if not use_fused:
             updated = self.post(x, residual, post_in, comb_in)
-            return updated, *self.delayed(updated, fn, scale, base, rms_eps,
-                pre_eps, sinkhorn_eps, post_mult, repeat, pre_mix=previous)
-        from .mhc_boundary_triton import boundary
-        return boundary(residual, fn, scale, base, previous, x, post_in, comb_in,
-                        rms_eps, eps=pre_eps, post_mult=post_mult, repeat=repeat)
+            post, comb, out_layer, pre = self.delayed(
+                updated, fn, scale, base, rms_eps,
+                pre_eps, sinkhorn_eps, post_mult, repeat, pre_mix=previous,
+                norm_weight=norm_weight, norm_eps=norm_eps)
+            return updated, post, comb, out_layer, pre
+        from hcu_adapter import rms_int8_scope as scope
+        from .mhc_boundary_triton import boundary_with_norm
+        emit_int8 = (norm_weight is not None and scope.active()
+                     and residual.shape[2] == 5120
+                     and norm_weight.dtype == torch.bfloat16)
+        updated, post, comb, out_layer, pre, q_out, q_scales = boundary_with_norm(
+            residual, fn, scale, base, previous, x, post_in, comb_in,
+            rms_eps, norm_weight=norm_weight, norm_eps=norm_eps,
+            emit_int8=emit_int8, post_mult=post_mult, eps=pre_eps, repeat=repeat)
+        if q_out is not None and q_scales is not None and scope.active():
+            scope.publish(out_layer, q_out, q_scales)
+        return updated, post, comb, out_layer, pre
+
+    def boundary(self, residual, fn, scale, base, previous, x, post_in, comb_in,
+                 rms_eps, pre_eps, sinkhorn_eps, post_mult, repeat, *,
+                 norm_weight=None, norm_eps=1e-6):
+        """Fused 2-launch mHC boundary with optional exact RMSNorm and INT8."""
+        updated, post, comb, out_layer, pre = self._run_boundary(
+            residual, fn, scale, base, previous, x, post_in, comb_in,
+            rms_eps, pre_eps, sinkhorn_eps, post_mult, repeat,
+            norm_weight=norm_weight, norm_eps=norm_eps)
+        return (residual if updated is None else updated), post, comb, out_layer, pre
+
+    def boundary_pre(self, residual, fn, scale, base, previous,
+                     rms_eps, pre_eps, sinkhorn_eps, post_mult, repeat, *,
+                     norm_weight=None, norm_eps=1e-6):
+        """Non-aliasing Stage-1/2 boundary when sublayer_out is None."""
+        updated, post, comb, out_layer, pre = self._run_boundary(
+            residual, fn, scale, base, previous, None, None, None,
+            rms_eps, pre_eps, sinkhorn_eps, post_mult, repeat,
+            norm_weight=norm_weight, norm_eps=norm_eps)
+        if updated is not None:
+            raise RuntimeError('boundary_pre expected x=None without updated residual')
+        return post, comb, out_layer, pre
 
     def fused(self, x, residual, post_layer_mix, comb_res_mix, fn, hc_scale,
               hc_base, rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_mult_value,

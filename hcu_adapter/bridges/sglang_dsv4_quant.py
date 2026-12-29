@@ -83,3 +83,18 @@ def install(_he=None) -> None:
             "HCU adapter: dsv4 elementwise bridge not installed",
             exc_info=True,
         )
+
+    # DSV4 Q-RoPE: the fused store is pinned to the rounded-products order (the
+    # jit_dpskmeta kBatchedRopeOrder needle); hold the Triton side of that
+    # bitwise contract to the same order by launching the module's RoPE kernels
+    # with fp fusion off -- contraction there is codegen, and the 12-03 DTK
+    # Triton build started emitting v_pk_fma_f32. HCU_DSV4_ROPE_NO_FUSION=0
+    # restores the stock launches.
+    try:
+        from hcu_adapter.features.dsv4 import dsv4_rope_fp_fusion
+
+        dsv4_rope_fp_fusion.install()
+    except Exception:
+        logging.getLogger("hcu.adapter").warning(
+            "HCU adapter: DSV4 rope fp-fusion pin not installed", exc_info=True
+        )

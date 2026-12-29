@@ -8,11 +8,33 @@ import re
 import subprocess
 
 
-def check_devices(table, requested):
+def _ids(requested):
     ids = requested.split(",")
     if (not ids or any(not re.fullmatch(r"0|[1-9][0-9]*", x) for x in ids)
             or len(set(ids)) != len(ids)):
         raise ValueError("configure distinct numeric HCU_GPU_IDS")
+    return ids
+
+
+def check_groups(reserved, groups):
+    """Partition one explicit reservation. The scheduler still owns the lease."""
+    remaining = set(reserved)
+    names = set()
+    for group in groups:
+        name, _, devices = group.partition("=")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) or name in names:
+            raise ValueError(f"invalid or duplicate job name: {name}")
+        names.add(name)
+        for device in _ids(devices):
+            if device not in remaining:
+                raise ValueError(f"{name}: device {device} outside reservation or already assigned")
+            remaining.remove(device)
+    if remaining:
+        raise ValueError("unassigned reserved devices: " + ",".join(sorted(remaining, key=int)))
+
+
+def check_devices(table, requested):
+    ids = _ids(requested)
     rows = {}
     for line in table.splitlines():
         columns = line.split()
@@ -43,14 +65,20 @@ def check_devices(table, requested):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--devices", required=True)
+    parser.add_argument("--group", action="append", metavar="JOB=IDS",
+                        help="repeat for all concurrent jobs to check exact reservation coverage")
     args = parser.parse_args()
     try:
+        if args.group:
+            check_groups(_ids(args.devices), args.group)
         result = subprocess.run(["rocm-smi"], capture_output=True, text=True,
                                 check=True, timeout=30)
         ids = check_devices(result.stdout, args.devices)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         parser.exit(2, f"HCU resource preflight failed: {exc}\n")
     print("HCU reserved-device preflight: PASS (" + ",".join(ids) + ")")
+    if args.group:
+        print("Planned groups:", *args.group)
 
 
 if __name__ == "__main__":

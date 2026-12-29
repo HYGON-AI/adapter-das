@@ -1,7 +1,39 @@
 # adapter-das（HCU 适配层）
 
-> 团队仓库：adapter-das（内网私仓；克隆地址与凭据走团队流程）。
-> 从镜像到跑通的手工部署看 [docs/bootstrap.md](docs/bootstrap.md)。
+## 海光 HCU 上的 vLLM 0.36.0
+
+`main` 的 vLLM 基线为 [v0.36.0](https://github.com/vllm-project/vllm/releases/tag/v0.36.0)，
+与 [vllm-plugin-das 主线](https://github.com/HYGON-AI/vllm-plugin-das/tree/main)
+的 `hcu-vllm-das-plugin==0.36.0` 配套。目标版本和上游提交见
+[ci/line_card.json](ci/line_card.json) 的 `targets.vllm`。
+Adapter 与 `sgl-kernel` 使用各自配套的构建版本。SGLang 的版本独立维护。
+
+在已准备好匹配的 DTK、PyTorch、Triton 和运行依赖的干净环境中，
+将同一批次的四个 wheel 放在 `/wheels`，每个包只保留一个匹配版本。
+
+```bash
+python3 -m pip install --no-deps --no-index --find-links /wheels 'vllm==0.36.0'
+python3 -m pip install --no-deps /wheels/sgl_kernel-*.whl /wheels/hcu_adapter-*.whl
+python3 -m pip install --no-deps /wheels/hcu_vllm_das_plugin-0.36.0-*.whl
+vllm --version
+vllm serve /models/Qwen3-8B
+```
+
+版本匹配允许本地 vLLM wheel 带 DTK 构建后缀。模型路径按实际挂载目录替换。
+停止 Python 服务后，可用同一模型验证随 vLLM wheel 打包的 Rust 前端。
+
+```bash
+VLLM_USE_RUST_FRONTEND=1 vllm serve /models/Qwen3-8B
+```
+
+参阅 [vLLM CI 和设备验证](docs/frameworks/vllm-ci-gates.md)、
+[扩展加载要求](docs/frameworks/vllm-required-extensions.md) 和
+[镜像部署说明](docs/bootstrap.md)。
+
+## 框架适配
+
+SGLang独立Rust Router补丁的源码准备、构建和适用边界见
+[Router补丁说明](docs/sglang-router-patches.md)；它不随adapter wheel自动应用。
 
 **许可证与第三方声明**：本仓库以 Apache-2.0 发布（[LICENSE](LICENSE)）；
 引入的外部开源源码（flash-linear-attention、vLLM、causal-conv1d）与内部
@@ -61,8 +93,8 @@ NVIDIA CUDA）上有的行为，HCU 上补齐到一致（影子库/
 双 dist（governance §7.4）：`sgl-kernel` native 影子内核（setup_hip.py 编译，
 缺 native 时回退 triton/torch 档）+ `hcu-adapter` 适配层（sitecustomize + 桥 +
 vllm entry-points），版本线各自独立、`==` 互锁（构建期把同一个
-`DAS_PLATFORM_TAG=dtk<DTK>.torch<TORCH>` 与 `DAS_BUILD_STAMP=<时间>.g<commit>`
-渲染成 `+dtk<DTK>.torch<TORCH>.<时间>.g<commit>` 写入两包版本，adapter 精确依赖
+`DAS_PLATFORM_TAG=dtk<DTK>.torch<TORCH>` 与 `DAS_BUILD_STAMP=<时间>.g<commit>[.<host><版本>]`
+渲染成 `+dtk<DTK>.torch<TORCH>.<时间>.g<commit>[.<host><版本>]` 写入两包版本，adapter 精确依赖
 同标签内核，无需上传后处理），`sgl_kernel/__init__` 哨兵防半装（只装内核不装
 适配层 → import 期响亮报错）。构建标签、互锁、`--no-stamp`、安装组合与排障见
 [docs/build.md](docs/build.md)。

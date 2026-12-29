@@ -11,7 +11,7 @@ w8a8 (fp8 or int8) bf16-activation MoE layer, this bridge first tries the
 DTK aiter ``aiter_moe`` kernel:
 
   * blockwise quant (``block_shape=[128,128]``) -> ASM solution, keyed by
-    the tuned_fmoe_asm_w8a8_group.csv rows;
+    the tuned_fmoe_asm_w8a8_group.csv rows or the gfx938 Qwen4 schedule;
   * channelwise quant (``block_shape=None``) -> moe_c solution, keyed by
     the moe_c_configs JSONs.
 
@@ -19,6 +19,8 @@ Only the ASM and moe_c solutions are admitted by this bridge. Newer DTK
 wheels can return success with an untuned Triton default, so the status
 alone does not establish a supported solution. Missing or other solutions
 fall back to the stock triton kernel and log the miss once per shape.
+Once a weight is shuffled in place, a later request for its original
+layout is an error, even if the token count changes.
 
 Validation (validation-host-18, BW200/gfx938, dtk26041 image 20261010):
   E=256 / inter=512 / K=4096 / topk=8, fp8_w8a8 blockwise, solution=asm
@@ -36,6 +38,8 @@ from __future__ import annotations
 
 import logging
 import os
+from functools import lru_cache
+from importlib import metadata
 
 import torch
 
@@ -49,7 +53,7 @@ _MODE_AITER_ONLY = ("aiter",)
 _miss_log_once: set = set()
 _hit_log: set = set()
 
-# tensors already converted to the moe_c shuffled layout carry this attr
+# True means converted in place. False pins raw storage read by a graph.
 _SHUF_FLAG = "_hcu_aiter_moe_c_shuffled"
 
 
@@ -79,18 +83,106 @@ def _activation_str(activation) -> str:
     return "silu"
 
 
+# SOL_IDs are specific to the tested DTK wheel and gfx938.
+_QWEN4_ASM = (
+    (24, 10007, 20000, 16),
+    (48, 10005, 20000, 16),
+    (320, 10002, 20000, 16),
+    (768, 11009, 21000, 32),
+    (1536, 11010, 21000, 32),
+    (3072, 12003, 22000, 64),
+    (float("inf"), 12005, 22000, 64),
+)
+
+
+@lru_cache(maxsize=1)
+def _qwen4_asm_build():
+    try:
+        return metadata.version("aiter") == "0.1.7+dtk2604.torch2110.2610212257.g57929e"
+    except metadata.PackageNotFoundError:
+        return False
+
+
+def _qwen4_asm_config(x, w1, w2, s1, s2, block_shape, runner, quant_type):
+    if (
+        x.shape[0] <= 0 or not x.is_cuda
+        or w1.shape != (256, 1024, 2048) or w2.shape != (256, 2048, 512)
+        or w1.dtype != torch.float8_e4m3fn or w2.dtype != w1.dtype
+        or tuple(block_shape or ()) != (128, 128)
+        or s1 is None or s2 is None
+        or s1.shape != (256, 8, 16) or s2.shape != (256, 16, 4)
+        or s1.dtype != torch.float32 or s2.dtype != torch.float32
+        or any(t.device != x.device or not t.is_contiguous() for t in (x, w1, w2, s1, s2))
+        or str(getattr(runner, "activation", "silu")).split(".")[-1].lower() not in ("silu", "0")
+        or any(getattr(runner, field, None) is not None
+               for field in ("gemm1_alpha", "gemm1_beta", "swiglu_limit", "gemm1_clamp_limit"))
+        or not getattr(runner, "is_gated", True)
+        or getattr(runner, "apply_router_weight_on_input", False)
+        or getattr(runner, "silu_mul_keep_fp32", False)
+        or getattr(runner, "num_experts", None) not in (None, 256)
+        or getattr(runner, "num_local_experts", None) not in (None, 256)
+        or not _qwen4_asm_build()
+        or getattr(torch.cuda.get_device_properties(x.device), "gcnArchName", "").split(":")[0] != "gfx938"
+    ):
+        return None
+
+    from aiter.moe import AiterMoeConfig
+
+    for limit, first, second, rows in _QWEN4_ASM:
+        if x.shape[0] <= limit:
+            return AiterMoeConfig(
+                quant_type=quant_type, solution_type="asm",
+                config={"SOL_ID1": first, "SOL_ID2": second, "BLOCK_SIZE_M": rows},
+                need_shuffle=False, need_shuffle_scale=False,
+            )
+
+
+def _is_shuffled(w: torch.Tensor) -> bool:
+    return (
+        getattr(w, _SHUF_FLAG, None) is True
+        or getattr(w, "is_shuffled", False) is True
+    )
+
+
+def _pin_raw_for_capture(w: torch.Tensor) -> bool:
+    # A graph recorded against raw storage must keep seeing raw bytes on
+    # replay, even if a later eager call selects another solution.
+    if getattr(w, _SHUF_FLAG, None) is False:
+        return True
+    if w.is_cuda and torch.cuda.is_current_stream_capturing():
+        try:
+            setattr(w, _SHUF_FLAG, False)
+        except (AttributeError, TypeError, RuntimeError):
+            pass  # Unmarkable weights always use a temporary.
+        return True
+    return False
+
+
+@torch.no_grad()
 def _shuffled(w: torch.Tensor) -> torch.Tensor:
-    cached = getattr(w, _SHUF_FLAG, None)
-    if cached is not None and cached.shape == w.shape:
-        return cached
+    if _is_shuffled(w):
+        return w
     from aiter.ops.shuffle import moe_layout_shuffle_gemm2
 
-    out = moe_layout_shuffle_gemm2(w).view(w.shape)
+    out = moe_layout_shuffle_gemm2(w.contiguous()).view(w.shape)
+    if not w.is_contiguous() or _pin_raw_for_capture(w):
+        return out
+    # Establish that the marker sticks before changing any weight bytes.
     try:
-        setattr(w, _SHUF_FLAG, out)
+        setattr(w, _SHUF_FLAG, True)
+    except (AttributeError, TypeError, RuntimeError):
+        return out
+    if getattr(w, _SHUF_FLAG, None) is not True:
+        return out
+    try:
+        # Also permit inference weights passed outside their creation context.
+        with torch.inference_mode():
+            w.copy_(out)
     except Exception:
-        pass  # plain tensors (tests) just skip the cache
-    return out
+        delattr(w, _SHUF_FLAG)
+        raise
+    del out
+    return w
 
 
 def try_aiter_fused_moe(
@@ -111,9 +203,25 @@ def try_aiter_fused_moe(
 ):
     """Run the DTK aiter fused-MoE for this call, or return None to fall
     back to the stock triton kernel."""
+
+    def _require_raw():
+        # Selection varies with M. Never pass converted weights to Triton
+        # or to an AITER solution that expects the checkpoint layout.
+        for weight in (w1, w2):
+            if not (use_fp8_w8a8 or use_int8_w8a8) and getattr(
+                weight, _SHUF_FLAG, None
+            ) is not True:
+                continue  # Other quantization schemes own their layout flags.
+            if _is_shuffled(weight):
+                raise RuntimeError(
+                    "fused_moe: cannot use raw layout with shuffled weights"
+                )
+            _pin_raw_for_capture(weight)
+
     mode = _mode()
     explicit_aiter = mode in _MODE_AITER_ONLY
     if mode in _MODE_TRITON:
+        _require_raw()
         _dbg(f"mode={mode}")
         return None
 
@@ -124,11 +232,11 @@ def try_aiter_fused_moe(
         # honored for this call is a hard error -- no descent.
         if explicit_aiter:
             raise RuntimeError(
-                "fused_moe: explicit tier 'aiter' refused this call (%s); "
+                f"fused_moe: explicit tier 'aiter' refused this call ({reason}); "
                 "runtime fallback is forbidden (governance 3b-8) -- fix "
-                "the config/wheel or select another tier" % reason)
+                "the config/wheel or select another tier")
+        _require_raw()
         _dbg(reason)
-        return None
 
     if (
         hidden_states.dtype != torch.bfloat16
@@ -157,6 +265,7 @@ def try_aiter_fused_moe(
     else:
         quant_type = getattr(MoeQuantType, "W8A8", None)
     if quant_type is None:
+        _require_raw()
         _dbg("quant enum missing")
         return None
 
@@ -179,7 +288,19 @@ def try_aiter_fused_moe(
     # bridge's validated ASM/moe_c contract; all other solutions stay on
     # the original SGLang path, including in explicit aiter mode.
     solution = getattr(cfg, "solution_type", None)
+    if (
+        (not status or solution in (None, "triton"))
+        and use_fp8_w8a8 and not use_int8_w8a8
+        and (E, N1, N2, K, top_k, block_size) == (256, 1024, 2048, 2048, 8, 128)
+    ):
+        fallback = _qwen4_asm_config(
+            hidden_states, w1, w2, w1_scale, w2_scale, block_shape,
+            moe_runner_config, quant_type,
+        )
+        if fallback is not None:
+            status, cfg, solution = True, fallback, fallback.solution_type
     if not status or solution not in ("asm", "moe_c"):
+        _require_raw()
         key = (E, N1, N2, K, top_k, block_size)
         if key not in _miss_log_once:
             _miss_log_once.add(key)
@@ -191,14 +312,19 @@ def try_aiter_fused_moe(
         if explicit_aiter:
             raise RuntimeError(
                 "fused_moe: explicit tier 'aiter' has no validated config "
-                "for E=%d N1=%d N2=%d K=%d topk=%d block=%d (solution=%s); "
+                f"for E={E} N1={N1} N2={N2} K={K} topk={top_k} "
+                f"block={block_size} (solution={solution}); "
                 "runtime fallback is forbidden (governance 3b-8) -- tune "
-                "the config or select another tier" % (*key, solution)
+                "the config or select another tier"
             )
         return None
 
-    aw1 = _shuffled(w1) if getattr(cfg, "need_shuffle", False) else w1
-    aw2 = _shuffled(w2) if getattr(cfg, "need_shuffle", False) else w2
+    if getattr(cfg, "need_shuffle", False):
+        aw1 = _shuffled(w1)
+        aw2 = _shuffled(w2)
+    else:
+        _require_raw()
+        aw1, aw2 = w1, w2
 
     routed = getattr(moe_runner_config, "routed_scaling_factor", None)
     gemm1_limit = getattr(moe_runner_config, "swiglu_limit", None)
@@ -235,6 +361,8 @@ def try_aiter_fused_moe(
     )
     if bool(getattr(moe_runner_config, "inplace", False)):
         return hidden_states
+    if output is None:
+        raise RuntimeError("fused_moe: aiter_moe returned no output")
     return output
 
 
@@ -297,5 +425,5 @@ def install():
         if getattr(pkg, "fused_experts", None) is orig:
             pkg.fused_experts = fused_experts_hcu
     except Exception:
-        pass
+        LOG.debug("Could not rebind the fused_experts package export", exc_info=True)
     LOG.info("HCU aiter moe bridge: fused_experts wrapped (mode=%s)", _mode())

@@ -26,10 +26,25 @@ DTYPES = [torch.float32, torch.float16, torch.bfloat16]
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_silu_and_mul_cpu(dtype):
+    torch.manual_seed(0)
     x = torch.randn(4, 10, 32, dtype=torch.float32).to(dtype)
     y = sgl_kernel.silu_and_mul(x)
     ref = torch.nn.functional.silu(x[..., :16].float()) * x[..., 16:].float()
-    torch.testing.assert_close(y.float(), ref.to(y.dtype).float(), rtol=1e-3, atol=1e-3)
+    if dtype == torch.float32:
+        torch.testing.assert_close(y.float(), ref, rtol=1e-3, atol=1e-3)
+        return
+    # The fallback evaluates silu as x * sigmoid(x) while F.silu's vectorised
+    # kernel may differ in the last float32 bit; for ~1e-5 of the elements the
+    # two land on opposite sides of an fp16/bf16 rounding boundary. The
+    # low-precision contract is therefore "within one representable step of
+    # the float32 reference" (the 1e-3 bound is finer than one bf16 step for
+    # |ref| >= 0.25 and flaked on a single element in unseeded CI runs).
+    expected = ref.to(dtype)
+    one_ulp = (
+        torch.nextafter(expected.abs(), torch.full_like(expected, math.inf))
+        - expected.abs()
+    ).float()
+    assert (y.float() - expected.float()).abs().le(one_ulp).all()
 
 
 @pytest.mark.parametrize("dtype", DTYPES)

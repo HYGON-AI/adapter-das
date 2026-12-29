@@ -38,7 +38,7 @@ def platform(monkeypatch):
     rocm.RocmPlatform = RocmPlatform
     registry = ModuleType("vllm.v1.attention.backends.registry")
     registry.AttentionBackendEnum = SimpleNamespace(
-        FLASH_ATTN="FLASH", TRITON_ATTN="TRITON", FLASHMLA_SPARSE="SPARSE",
+        FLASH_ATTN="FLASH", TRITON_ATTN="TRITON", FLASHMLA="MLA", FLASHMLA_SPARSE="SPARSE",
     )
     monkeypatch.setitem(sys.modules, rocm.__name__, rocm)
     monkeypatch.setitem(sys.modules, registry.__name__, registry)

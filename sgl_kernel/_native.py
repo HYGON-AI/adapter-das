@@ -63,7 +63,19 @@ def _load_own_so() -> bool:
     import os
 
     here = os.path.dirname(__file__)
-    for so in sorted(glob.glob(os.path.join(here, "native_ops*.so"))):
+    candidates = sorted(glob.glob(os.path.join(here, "native_ops*.so")))
+    if not candidates:
+        from hcu_adapter.infra import hcu_env
+
+        if hcu_env.enabled("HCU_USE_INSTALLED_NATIVE"):
+            import sysconfig
+
+            suffix = sysconfig.get_config_var("EXT_SUFFIX")
+            if suffix:
+                path = os.path.join(sysconfig.get_path("platlib"), "sgl_kernel", "native_ops" + suffix)
+                if os.path.isfile(path):
+                    candidates.append(path)
+    for so in candidates:
         try:
             ctypes.CDLL(so)
         except OSError:

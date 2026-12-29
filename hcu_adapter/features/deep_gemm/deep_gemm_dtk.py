@@ -114,7 +114,7 @@ def fp8_gemm_nt_dequant(lhs, rhs, out):
     return out
 
 
-def install():
+def install(*, force: bool = False):
     """Bind ``deep_gemm`` (+ ``deep_gemm.utils.layout``) to the DTK wheel.
 
     No-op when a real ``deep_gemm`` is importable or an alias already
@@ -122,13 +122,14 @@ def install():
     """
     if "deep_gemm" in sys.modules:
         return sys.modules["deep_gemm"]
-    try:
-        import importlib.util
+    if not force:
+        try:
+            import importlib.util
 
-        if importlib.util.find_spec("deep_gemm") is not None:
-            return None  # real deep_gemm present; do not shadow it
-    except Exception:
-        pass
+            if importlib.util.find_spec("deep_gemm") is not None:
+                return None  # real deep_gemm present; do not shadow it
+        except Exception:
+            pass
     import deepgemm
 
     shim = types.ModuleType("deep_gemm")

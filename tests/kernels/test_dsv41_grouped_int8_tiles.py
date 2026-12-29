@@ -29,7 +29,8 @@ def _reference(x, weight, scales):
     (0, 8, 4096, 1024), (1, 8, 4096, 1024), (12, 8, 4096, 1024),
     (31, 3, 513, 129), (33, 3, 513, 129), (63, 3, 513, 129),
     (65, 3, 513, 129), (72, 8, 4096, 1024), (127, 3, 513, 129),
-    (129, 3, 513, 129), (256, 8, 4096, 1024), (513, 8, 4096, 1024),
+    (129, 3, 513, 129), (256, 8, 4096, 1024), (257, 8, 4096, 1024),
+    (513, 8, 4096, 1024),
     (65, 4, 2048, 256), (129, 5, 3073, 257),
 ])
 @torch.inference_mode()
@@ -50,26 +51,114 @@ def test_projection_matches_integer_reduction(m, g, k, n):
         torch.testing.assert_close(actual[:, :, cols], expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("m", [16, 17, 32, 33, 48, 49])
 @torch.inference_mode()
-def test_graph_replay_consumes_changed_values():
-    from hcu_adapter.kernels.dsv41_grouped_int8_triton import grouped_projection
+def test_decode_projection_and_requantization_boundaries(m):
+    from hcu_adapter.kernels.dsv41_grouped_int8_triton import (
+        grouped_projection, grouped_projection_quantized,
+    )
+    from lightop.quant import per_token_quant_int8
 
+    torch.manual_seed(109 + m)
+    g, k, n = 8, 4096, 1024
+    x = torch.randn((m, g, k), device="cuda", dtype=torch.bfloat16)
+    x[0].zero_()
+    weight = torch.randint(-128, 128, (g * n, k), device="cuda", dtype=torch.int8)
+    scales = torch.rand((g * n, 1), device="cuda") * 0.02
+    q, sx = per_token_quant_int8(x.flatten(0, 1))
+    q = q.reshape(m, g, 1, k).int()
+    # Check all channels by integer reduction. Bound the temporary product
+    # to 16 channels per group instead of materializing M x G x N x K.
+    acc = torch.cat([
+        (q * tile.int()).sum(-1, dtype=torch.int32)
+        for tile in weight.view(g, n, k).split(16, dim=1)
+    ], dim=-1)
+    reference = (acc.float() * sx.view(m, g, 1) * scales.view(g, n)).bfloat16()
+    result = grouped_projection(x, weight, scales)
+    torch.testing.assert_close(result, reference, atol=0, rtol=0)
+
+    fused = grouped_projection_quantized(x, weight, scales)
+    if m == 49:
+        assert fused is None
+        return
+    codes, scale = fused
+    values = result.flatten(1).float()
+    peak = values.abs().amax(dim=1, keepdim=True)
+    # Use FP32 division, not Python scalar / Tensor (reciprocal then
+    # multiply), which can move a half-integer across the rounding boundary.
+    limit = torch.full_like(peak, 127.0)
+    inv = torch.where(peak == 0, 0.0, limit / peak)
+    expected = (values * inv).round().clamp(-128, 127).to(torch.int8)
+    torch.testing.assert_close(codes, expected, atol=0, rtol=0)
+    torch.testing.assert_close(scale, peak / limit, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("m,g,k,n,padded", [
+    (72, 3, 513, 129, False),
+    (257, 8, 4096, 1024, False), (257, 8, 4096, 1024, True),
+    (4096, 8, 4096, 1024, False), (4096, 8, 4096, 1024, True),
+])
+@torch.inference_mode()
+def test_graph_replay_consumes_changed_values(m, g, k, n, padded):
+    from hcu_adapter.kernels.dsv41_grouped_int8_triton import (
+        grouped_projection, try_grouped_projection,
+    )
+
+    project = try_grouped_projection if padded else grouped_projection
     torch.manual_seed(193)
-    x = torch.randn((72, 3, 513), device="cuda", dtype=torch.bfloat16)
-    weight = torch.randint(-128, 128, (3 * 129, 513), device="cuda", dtype=torch.int8)
-    scales = torch.rand((3 * 129, 1), device="cuda") * .02
+    x = torch.randn((m, g, k), device="cuda", dtype=torch.bfloat16)
+    weight = torch.randint(-128, 128, (g * n, k), device="cuda", dtype=torch.int8)
+    scales = torch.rand((g * n, 1), device="cuda") * .02
     for _ in range(3):
-        grouped_projection(x, weight, scales)
+        if project(x, weight, scales) is None:
+            pytest.skip("native LightOP quantizer unavailable")
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        out = grouped_projection(x, weight, scales)
+        out = project(x, weight, scales)
     graph.replay()
     initial = out.clone()
     x.normal_()
     weight.random_(-128, 128)
     scales.mul_(.5)
     graph.replay()
-    expected, cols = _reference(x, weight, scales)
-    torch.testing.assert_close(out[:, :, cols], expected, rtol=0, atol=0)
+    # Sample the large step to bound the explicit integer reference's workspace.
+    rows = [0, m // 2, m - 1] if m == 4096 else slice(None)
+    expected, cols = _reference(x[rows], weight, scales)
+    torch.testing.assert_close(out[rows][:, :, cols], expected, rtol=0, atol=0)
     assert not torch.equal(out, initial)
+
+
+@pytest.mark.parametrize("pitch", [4096, 4160])
+@torch.inference_mode()
+def test_prefill_quantization_matches_lightop(pitch):
+    from lightop.quant import per_token_quant_int8
+    from hcu_adapter.kernels.dsv41_grouped_int8_triton import _quantize_wo_a, _quantizer
+
+    quantize = _quantizer()
+    if quantize is None:
+        pytest.skip("native LightOP quantizer unavailable")
+    torch.manual_seed(643)
+    x = torch.randn((4096, 8, 4096), device="cuda", dtype=torch.bfloat16)
+    x[0].zero_()
+    x[-1].mul_(1e-12)
+    expected, scales = per_token_quant_int8(x.flatten(0, 1))
+    actual, row_scale = _quantize_wo_a(x, quantize, pitch)
+    assert torch.equal(actual[:, :4096], expected)
+    assert torch.equal(row_scale, scales.flatten())
+
+
+@torch.inference_mode()
+def test_padded_replay_matches_grouped_projection():
+    from hcu_adapter.kernels.dsv41_grouped_int8_triton import (
+        grouped_projection, try_grouped_projection,
+    )
+
+    torch.manual_seed(113)
+    x = torch.randn((257, 8, 4096), device="cuda", dtype=torch.bfloat16)
+    weight = torch.randint(-128, 128, (8192, 4096), device="cuda", dtype=torch.int8)
+    scales = torch.rand((8192, 1), device="cuda") * .02
+    actual = try_grouped_projection(x, weight, scales)
+    if actual is None:
+        pytest.skip("native LightOP quantizer unavailable")
+    assert torch.equal(actual, grouped_projection(x, weight, scales))

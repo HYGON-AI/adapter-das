@@ -1,0 +1,138 @@
+name: vLLM Mooncake PD evidence
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Same-repository run containing the vllm-mooncake-pd artifact
+        type: string
+        required: true
+      arch:
+        description: HCU architecture on both nodes
+        type: choice
+        options: [gfx928, gfx92a, gfx936, gfx938, gfx946]
+        required: true
+      adapter_sha:
+        description: Deployed Adapter commit (40 hex characters)
+        type: string
+        required: true
+      plugin_sha:
+        description: Deployed Plugin commit (40 hex characters)
+        type: string
+        required: true
+      core_version:
+        description: Exact vLLM version including the local build suffix
+        type: string
+        required: true
+      tools_sha:
+        description: Adapter commit used to collect the evidence (40 hex characters)
+        type: string
+        required: true
+      graph_mode:
+        description: Expected decode graph mode
+        type: choice
+        options: [FULL_AND_PIECEWISE, PIECEWISE]
+        default: FULL_AND_PIECEWISE
+      capture_tokens:
+        description: Leave empty for default policy or set the controlled decode capture limit
+        type: string
+        default: ''
+  workflow_call:
+    inputs:
+      run_id:
+        type: string
+        required: true
+      arch:
+        type: string
+        required: true
+      adapter_sha:
+        type: string
+        required: true
+      plugin_sha:
+        type: string
+        required: true
+      core_version:
+        type: string
+        required: true
+      tools_sha:
+        type: string
+        required: true
+      graph_mode:
+        type: string
+        default: FULL_AND_PIECEWISE
+      capture_tokens:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SOURCE_RUN_ID: ${{ inputs.run_id }}
+      ARCH: ${{ inputs.arch }}
+      ADAPTER_SHA: ${{ inputs.adapter_sha }}
+      PLUGIN_SHA: ${{ inputs.plugin_sha }}
+      CORE_VERSION: ${{ inputs.core_version }}
+      TOOLS_SHA: ${{ inputs.tools_sha }}
+      GRAPH_MODE: ${{ inputs.graph_mode }}
+      CAPTURE_TOKENS: ${{ inputs.capture_tokens }}
+    steps:
+      - name: Validate independent expectations
+        shell: python3 -IB {0}
+        run: |
+          import os
+          import re
+
+          patterns = {
+              "SOURCE_RUN_ID": r"[1-9][0-9]{0,15}",
+              "ARCH": "gfx(928|92a|936|938|946)",
+              "CORE_VERSION": r"0\.36\.0(?:\+[a-zA-Z0-9]+(?:[._-][a-zA-Z0-9]+)*)?",
+              "GRAPH_MODE": "FULL_AND_PIECEWISE|PIECEWISE",
+              "CAPTURE_TOKENS": r"(?:[1-9][0-9]*)?",
+          }
+          for key in ("ADAPTER_SHA", "PLUGIN_SHA", "TOOLS_SHA"):
+              patterns[key] = "[0-9a-f]{40}"
+          for key, pattern in patterns.items():
+              if not re.fullmatch(pattern, os.environ[key]):
+                  raise SystemExit(f"Invalid {key}")
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.run_id }}
+          name: vllm-mooncake-pd
+          path: ${{ runner.temp }}/vllm-mooncake-pd
+      - name: Verify paired reports against deployed revisions
+        shell: python3 -IB {0}
+        run: |
+          import os
+          from pathlib import Path
+          import sys
+
+          # Import only the checked-out validator. The artifact is data.
+          sys.path.insert(0, os.environ["GITHUB_WORKSPACE"])
+          from ci.vllm_pd_report import main
+
+          root = Path(os.environ["RUNNER_TEMP"]) / "vllm-mooncake-pd"
+          files = list(root.iterdir())
+          pd = [p for p in files if p.match("*-PD*.json")]
+          evaluation = [p for p in files if p.match("EvalScope-*.json")]
+          if (root.is_symlink() or len(files) != 2 or len(pd) != 1 or len(evaluation) != 1
+                  or pd == evaluation or any(p.is_symlink() or not p.is_file() for p in files)):
+              raise SystemExit("Expected one PD report and one EvalScope report at the artifact root")
+          env = os.environ
+          argv = [str(pd[0]), str(evaluation[0]), "--arch", env["ARCH"],
+                  "--adapter", env["ADAPTER_SHA"], "--plugin", env["PLUGIN_SHA"],
+                  "--core", env["CORE_VERSION"], "--adapter-tools", env["TOOLS_SHA"],
+                  "--expected-graph-mode", env["GRAPH_MODE"]]
+          if env["CAPTURE_TOKENS"]:
+              argv.extend(["--capture-tokens", env["CAPTURE_TOKENS"]])
+          raise SystemExit(main(argv))

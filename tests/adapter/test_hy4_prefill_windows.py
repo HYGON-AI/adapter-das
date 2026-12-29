@@ -4,6 +4,7 @@
 import torch
 import pytest
 from types import SimpleNamespace as NS
+from weakref import ref
 
 
 def test_prefill_can_delegate_bounded_full_result_without_compaction():
@@ -22,7 +23,8 @@ def test_prefill_can_delegate_bounded_full_result_without_compaction():
         return full
 
     class Windows:
-        def try_prefill(self, function, *args):
+        def try_prefill(self, function, *args, requires_single_chunk):
+            assert not requires_single_chunk
             calls.append('window')
             return function(*args)
 
@@ -53,7 +55,7 @@ def fixture(rows=2, budget=64, topk=None):
         cols = begin[:, None].long() + torch.arange(output.shape[1])
         output[offset:offset+len(scores)] = scores.gather(1, cols)
     prefill = make_prefill(provider, compact, budget, windows=windows)
-    def run(dcp_world_size=1, candidate_blocks=None, use_fp4_cache=False):
+    def run(dcp_world_size=1, candidate_blocks=None, use_fp4_cache=False, k_cache_prefix='layer'):
         scores = prefill((q, None), (keys, scale), weights, starts, ends, 4)
         return windows.top_k_per_row_prefill(scores, torch.zeros_like(starts), ends-starts)
     return windows, run, calls, starts, ends
@@ -78,10 +80,24 @@ def test_other_layouts_keep_compacted_scores(kwargs):
     assert windows.current.get() is None
 
 
-def test_budget_overflow_retains_bounded_compaction():
+@pytest.mark.parametrize('num_decodes,width', [(0, 8), (1, 4)])
+def test_only_pure_single_chunk_can_use_compact_output_budget(monkeypatch, num_decodes, width):
+    from vllm import forward_context
+
+    layer = NS(num_decodes=num_decodes, num_decode_tokens=num_decodes,
+               prefill=NS(chunks=[object()]))
+    monkeypatch.setattr(forward_context, 'get_forward_context',
+                        lambda: NS(attn_metadata={'layer': layer}))
     windows, run, calls, starts, ends = fixture(rows=4, budget=64)
+    assert windows.scope(run, str)().shape == (4, width)
+    assert torch.equal(calls[0][1], starts if not num_decodes else torch.zeros_like(starts))
+    assert torch.equal(calls[0][2], ends if not num_decodes else ends-starts)
+
+
+def test_budget_overflow_retains_bounded_compaction():
+    windows, run, calls, starts, _ = fixture(rows=5, budget=64)
     result = windows.scope(run)()
-    assert result.shape == (4, 4)
+    assert result.shape == (5, 4)
     assert torch.equal(calls[0][1], torch.zeros_like(starts))
 
 
@@ -128,11 +144,12 @@ def test_wrong_logit_owner_is_rejected():
     assert windows.current.get() is None
 
 
-@pytest.mark.parametrize('budget,columns', [(256, 8), (64, 4)])
-@pytest.mark.parametrize('rank,multiple_chunks', [(None, False), (0, True), (1, True), (2, True)])
-def test_complete_native_prefill_body_uses_owned_windows(budget, columns, rank, multiple_chunks):
+@pytest.mark.parametrize('budget', [256, 64])
+@pytest.mark.parametrize('rank,multiple_chunks', [(None, False), (None, True), (0, True), (1, True), (2, True)])
+def test_complete_native_prefill_body_uses_owned_windows(budget, rank, multiple_chunks, monkeypatch):
     """Execute Core's real loop, isolating device kernels and workspace leaves."""
     import inspect
+    from vllm import forward_context
     from vllm.model_executor.layers import sparse_attn_indexer as native
     from hcu_adapter.infra.native_namespace import bind_native
     from hcu_adapter.features.dsa.hy4_sparse_indexer import make_prefill, PrefillWindows
@@ -156,16 +173,24 @@ def test_complete_native_prefill_body_uses_owned_windows(budget, columns, rank, 
         seq_lens=torch.tensor([4, 4]), max_seq_len=4,
         slot_mapping=torch.arange(6), num_decodes=0, num_decode_tokens=0,
         num_prefills=2, num_prefill_tokens=6,
-        prefill=NS(chunks=chunks, row_shard_sizes=None if rank is None else [2, 4, 0]))
+        prefill=NS(chunks=chunks, shardq_gather_indices=None, row_shard_sizes=None if rank is None else [2, 4, 0]))
     context = NS(attn_metadata={'layer': metadata}, cudagraph_runtime_mode=CUDAGraphMode.NONE)
+    monkeypatch.setattr(forward_context, 'get_forward_context', lambda: context)
     topk_calls = []
+    previous_logits = None
+    live_logit_bytes = []
     def topk(logits, begin, end, output, rows, stride0, stride1, count):
+        nonlocal previous_logits
+        previous_logits = ref(logits)
         topk_calls.append((logits.shape[1], begin.clone(), end.clone()))
         for row in range(rows):
             lo, hi = int(begin[row]), int(end[row])
             output[row] = logits[row, lo:hi].topk(count).indices.int()
     windows = PrefillWindows(NS(top_k_per_row_prefill=topk))
     def provider(query, k, sf, w, *args):
+        previous = None if previous_logits is None else previous_logits()
+        if previous is not None:
+            live_logit_bytes.append(previous.numel() * previous.element_size())
         return torch.einsum('mhd,nd->mhn', query.float(), k.float()).relu().mul(
             w[..., None]).sum(1).mul(sf.squeeze(-1))
     def compact(scores, output, begin, end, offset):
@@ -175,23 +200,45 @@ def test_complete_native_prefill_body_uses_owned_windows(budget, columns, rank, 
     original = inspect.unwrap(native.sparse_attn_indexer)
     original_ops = original.__globals__['ops']
     exchanges = []
-    class CPUShard(native.PrefillRowShard):
-        @classmethod
-        def from_metadata(cls, prefill, num_decodes):
-            return None if rank is None else cls(num_decodes, prefill.row_shard_sizes, rank)
-        def exchange_topk(self, buffer, width):
-            exchanges.append((self.start, self.stop, width))
+    bindings = {}
+    v036 = hasattr(native, 'get_indexer_topk')
+    if v036:
+        # 0.36 uses ShardQ indices in place of the row-shard object.
+        if rank is not None:
+            lo, hi = [(0, 2), (2, 6), (6, 6)][rank]
+            metadata.prefill.shardq_gather_indices = torch.arange(lo, hi)
+            chunks = [NS(**(vars(c) | dict(
+                token_start=max(c.token_start, lo) - lo,
+                token_end=min(c.token_end, hi) - lo,
+                cu_seqlen_ks=starts[max(c.token_start, lo):min(c.token_end, hi)],
+                cu_seqlen_ke=ends[max(c.token_start, lo):min(c.token_end, hi)])))
+                for c in chunks if max(lo, c.token_start) < min(hi, c.token_end)]
+            metadata.prefill.chunks = chunks
+        def select(logits, begin, end, output, count):
+            if begin is None:
+                begin = torch.zeros_like(end)
+            topk(logits, begin, end, output, len(logits), *logits.stride(), count)
+        selector = NS(prefill_takes_bf16_logits=lambda *args: False, forward_prefill=select)
+        bindings['get_indexer_topk'] = windows.bind_topk(lambda backend: selector)
+    else:
+        class CPUShard(native.PrefillRowShard):
+            @classmethod
+            def from_metadata(cls, prefill, num_decodes):
+                return None if rank is None else cls(num_decodes, prefill.row_shard_sizes, rank)
+            def exchange_topk(self, buffer, width):
+                exchanges.append((self.start, self.stop, width))
+        bindings['PrefillRowShard'] = CPUShard
     body = bind_native(original, {
         'get_forward_context': lambda: context,
-        'current_platform': NS(fp8_dtype=lambda: torch.float8_e4m3fn, is_xpu=lambda: False),
+        'current_platform': NS(fp8_dtype=lambda: torch.float8_e4m3fn, is_xpu=lambda: False, is_device_capability_family=lambda family: False),
         'current_workspace_manager': lambda: NS(get_simultaneous=lambda *args: (keys, scales.view(torch.uint8))),
         'mqa_logits_use_mx_scales': lambda: False,
-        'mqa_logits_mx_inputs': lambda query, scale, w: (scale, w),
+        'mqa_logits_mx_inputs': lambda query, scale, w, *args: (scale, w),
         'fp8_fp4_mqa_logits': make_prefill(provider, compact, budget, windows=windows),
-        'PrefillRowShard': CPUShard,
+        **bindings,
         'ops': windows})
     output = torch.full((6, 2), -99, dtype=torch.int32)
-    result = windows.scope(body)(torch.ones(6, 4), 'layer', torch.empty(0), q,
+    result = windows.scope(body, native._resolve_layer_name)(torch.ones(6, 4), 'layer', torch.empty(0), q,
         None, None, weights, 128, 'ue8m0', 2, 4, 8, 8, output, True,
         False, False, '')
     assert result is output
@@ -199,10 +246,14 @@ def test_complete_native_prefill_body_uses_owned_windows(budget, columns, rank, 
     active = (0, 6) if rank is None else [(0, 2), (2, 6), (6, 6)][rank]
     expected[:active[0]] = -1
     expected[active[1]:] = -1
+    if v036 and rank is not None:
+        # ShardQ returns packed query order, not the old all-rank buffer.
+        expected = expected.roll(-active[0], dims=0)
     assert torch.equal(output, expected)
     expected_calls = []
     for c in chunks:
-        lo, hi = max(c.token_start, active[0]), min(c.token_end, active[1])
+        offset = active[0] if v036 else 0
+        lo, hi = max(c.token_start + offset, active[0]), min(c.token_end + offset, active[1])
         if lo < hi:
             width = 8 if (hi-lo)*8*4 <= budget else 4
             expected_calls.append((width, starts[lo:hi] if width == 8 else torch.zeros_like(starts[lo:hi]),
@@ -212,6 +263,10 @@ def test_complete_native_prefill_body_uses_owned_windows(budget, columns, rank, 
         assert call[0] == expected_call[0]
         assert torch.equal(call[1], expected_call[1])
         assert torch.equal(call[2], expected_call[2])
-    assert exchanges == ([] if rank is None else [(*active, 2)])
+    assert exchanges == ([] if v036 or rank is None else [(*active, 2)])
+    if rank is None and multiple_chunks:
+        # The second allocation sees the prior Core result. At a 64-byte tile
+        # limit, each 96-byte full matrix must return a 48-byte compact result.
+        assert live_logit_bytes == ([] if v036 else ([96] if budget == 256 else [48, 48]))
     assert windows.current.get() is None
     assert original.__globals__['ops'] is original_ops

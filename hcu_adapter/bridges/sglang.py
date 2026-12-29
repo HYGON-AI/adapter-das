@@ -192,11 +192,14 @@ def install() -> None:
         # sglang.srt import so the first-pass scan imports them cleanly.
         try:
             import deep_gemm  # noqa: F401
-        except ImportError:
+        except (ImportError, OSError, RuntimeError):
+            import sys as _sys_dg
+
+            _sys_dg.modules.pop("deep_gemm", None)
             try:
                 from hcu_adapter.features.deep_gemm import deep_gemm_dtk as _dgd_early
 
-                _dgd_early.install()
+                _dgd_early.install(force=True)
             except Exception:
                 logging.getLogger("hcu.adapter").warning(
                     "HCU adapter: early deep_gemm alias not installed", exc_info=True
@@ -226,6 +229,29 @@ def install() -> None:
             logging.getLogger("hcu.adapter").warning(
                 "HCU adapter: scheduler device bridge not installed", exc_info=True
             )
+        # Name SGLang's CPU-only service workers at their spawn, before the
+        # engine starts any of them.
+        try:
+            from hcu_adapter.bridges import sglang_cpu_worker
+
+            sglang_cpu_worker.install()
+        except Exception:
+            logging.getLogger("hcu.adapter").warning(
+                "HCU adapter: CPU-only worker isolation not installed", exc_info=True
+            )
+        try:
+            from hcu_adapter import diffusion_norm
+
+            diffusion_norm.install()
+        except Exception:
+            logging.getLogger("hcu.adapter").warning(
+                "HCU adapter: diffusion norm CUDA dispatch not registered",
+                exc_info=True,
+            )
+        _install_bridge("qwen3_parsers", _he)
+        _install_bridge("qwen4_parsers", _he)
+        
+        
         # runtime bootstrap fixes (TP broadcast, watchdog floor, kv strides, JIT cache, dsa_topk_v2, tvm-ffi alias, JIT progress, V41 archs alias) -> hcu_adapter/bridges/sglang_bootstrap_fixes.py
         _install_bridge("bootstrap_fixes", _he)
 

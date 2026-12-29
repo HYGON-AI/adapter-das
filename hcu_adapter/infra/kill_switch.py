@@ -33,6 +33,9 @@ LOG = logging.getLogger("hcu.adapter")
 
 # canonical name -> (what gets blocked, opt-in env that re-enables it)
 SWITCHES = {
+    "vllm_tokenizer_aliases": ("Hygon DeepSeek 70B W8A8 tokenizer mirror aliases; fresh-process upstream routing", None),
+    "glm4_linear_nn": ("GLM4 BF16 Linear NN layout; fresh-process Core fallback", None),
+    "diffusion_bf16_gemm": ("DTK rocBLAS BF16 GEMM; native PyTorch fallback", None),
     "vllm_hisparse": ("Explicit Core033 HiSparse provider; startup refusal without fallback", None),
     "hy4_mooncake_grouping_reuse": ("Plugin invocation-local Mooncake grouping; native builder fallback", None),
     "hy4_prefill_workspace": ("Plugin PCP KV workspace coalescing; startup-only native builder fallback", None),
@@ -48,6 +51,7 @@ SWITCHES = {
     "vllm_fp4_packer": ("Plugin E2M1 lowering; fresh-process original-binding rollback", "HCU_VLLM_FP4_PACKER_IMPL"),
     "hy4_indexpool_topk": ("Candidate Flash coarse Top511 via LightOp ragged Top512; fresh-process Torch fallback", None),
     "vllm_scaled_mm": ("vLLM LightOp FP8/INT8 execution bridge; startup Triton fallback", None),
+    "vllm_empty_linear": ("vLLM 0.36 empty linear batch output shape", None),
     "w4a8_contiguous_gemm": ("Optional DTK W4A8 HIPC COV5 ABI repair (startup only)", None),
     "vllm_dsv41_channel_fp8": ("vLLM V4.1 channel-FP8 config registration; fresh-process stock fallback", "HCU_VLLM_DSV41_CHANNEL_FP8_IMPL"),
     "vllm_ct_w4a8": ("vLLM V4.1 CT W4A8 config registration; fresh-process stock fallback", "HCU_VLLM_CT_W4A8_IMPL"),
@@ -63,8 +67,15 @@ SWITCHES = {
 
     "qsa_mqa": ("QSA MQA BoltOPs dispatch (falls back to Torch reference)", None),
     "vllm_minimax_prefill": ("MiniMax Plugin prefill fusion; startup veto retains the stock composition", None),
+    "vllm_minimax_m3_sparse_decode": ("M3 HCU sparse decode one-stage compatibility; disabling rejects launch", None),
     "vllm_minimax_qknorm_abi": ("vLLM MiniMax fused native ABI bridge; disabling rejects old ABI", None),
     "vllm_sparse_indexer": ("vLLM C4 indexer public OOT compatibility; fresh-process stock fallback", "HCU_VLLM_SPARSE_INDEXER_IMPL"),
+    "vllm_compressor_gemm": ("V4.1 compressor Split-K projection, falls back to native torch.mm", None),
+    "vllm_mla_step_hoist": ("V4.1 eager sparse MLA metadata reuse, rebuild per invocation", None),
+    "vllm_mhc_stage2": ("V4.1 mHC LightOp Stage-2, retain the Triton reduction", None),
+    "vllm_mhc_seam_norm": ("V4.1 mHC seam norm, keep the paired RMS/INT8 path", None),
+    "vllm_qkv_rope": ("V4.1 fused Q/KV RoPE, keep the native operation", None),
+    "vllm_qkv_norm_int8": ("V4.1 Q/KV INT8 norm, keep separate normalization and quantization", None),
     "vllm_mhc": ("vLLM official Torch/AITER mHC compatibility registration (startup only)", "HCU_VLLM_MHC_IMPL"),
     "deep_ep": ("DeepInfer DeepEP compatibility surface", None),
     "sglang_tree_sampling": ("SGLang target-only stochastic tree sampling; disabled calls fail explicitly", None),

@@ -15,8 +15,8 @@ def install(artifacts):
 
     root = Path(artifacts).resolve()
     manifest = json.loads((root / "hcu-build.json").read_text())
-    if manifest["upstream_pin"] != "774ce244b87cc0eb8d4b94ab9f5de2ab22049f01":
-        raise RuntimeError("Native extension was built against a different upstream pin")
+    if not isinstance(manifest, dict):
+        raise ValueError("Expected a JSON object in hcu-build.json")
     provider = root / "deepinfer"
     if not list(provider.glob("_C*.so")):
         raise FileNotFoundError("Native extension artifact is absent: " + str(provider))

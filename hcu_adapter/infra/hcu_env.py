@@ -152,6 +152,11 @@ def _auto_hcu_fork_impl():
 
 
 REGISTRY = {
+    "VLLM_HCU_USE_CUSTOM_OPS": {
+        "env": "VLLM_HCU_USE_CUSTOM_OPS", "default": "1",
+        "hosts": ("vllm",),
+        "about": "vLLM 可选算子总控。=0 保留官方路径，不改变必要兼容层和显式后端。",
+    },
     "HCU_TRITON_FAST_LAUNCH": {
         "env": "HCU_TRITON_FAST_LAUNCH", "default": "0",
         "about": "MLA Triton selector 的可选 CompiledKernel launch replay。"
@@ -172,7 +177,7 @@ REGISTRY = {
     "HCU_VLLM_MHC_MEGA": {
         "env": "HCU_VLLM_MHC_MEGA", "default": "1",
         "hosts": ("vllm",),
-        "about": "Shifted mega_mhc seam defaults on for the validated gfx938 vLLM and DeepGEMM builds in AITER mode. 0 disables it at startup.",
+        "about": "Shifted mega_mhc defaults on for eligible gfx938 vLLM deployments with a compatible DeepGEMM interface in AITER mode. 0 disables it at startup.",
     },
     "HCU_DSV41_W4A8_MOE_EXPECTED_M": {
         "env": "HCU_DSV41_W4A8_MOE_EXPECTED_M", "default": "1",
@@ -188,6 +193,11 @@ REGISTRY = {
         "env": "HCU_VLLM_FLASHMLA_PREFILL", "default": "native",
         "hosts": ("vllm",),
         "about": "vLLM 0.33 V4.1 FlashMLA prefill: default native; explicit stock falls back; startup only; kill switch wins",
+    },
+    "HCU_MLA_PREFILL_ZERO_COPY": {
+        "env": "HCU_MLA_PREFILL_ZERO_COPY", "default": "1",
+        "hosts": ("vllm",),
+        "about": "vLLM 0.33 V4.1 FlashMLA prefill 零拷贝输出置换：默认开启（1）；显式 0 回退为 copy_。",
     },
     "HCU_VLLM_FP4_INDEXER_IMPL": {
         "env": "HCU_VLLM_FP4_INDEXER_IMPL", "default": "lightop",
@@ -298,6 +308,10 @@ REGISTRY = {
                  "专用，会打 DEGRADED 汇总）",
     },
     # serve-time AOT requirement (bridges/sglang_native_ops_gate.py)
+    "HCU_USE_INSTALLED_NATIVE": {
+        "env": "HCU_USE_INSTALLED_NATIVE", "default": "0",
+        "about": "源码调试：仅在源码目录没有 native_ops 时使用当前 Python 环境的同 ABI 扩展",
+    },
     "HCU_REQUIRE_NATIVE": {
         "env": "HCU_REQUIRE_NATIVE", "default": "1",
         "about": "serve 硬门：无 native sgl_kernel 算子注册时 ModelRunner 启动"
@@ -319,6 +333,16 @@ REGISTRY = {
                  "（两融合无 HIP 臂）、fp16 GDN 底模设 "
                  "SGLANG_MAMBA_CONV_DTYPE=float16（上游 conv 池硬编码 bf16，"
                  "fp16 首 forward 必崩）；显式 export 永远赢；off=退回手敲",
+    },
+    # SGLang CPU-only service workers off the cards (bridges/sglang_cpu_worker.py)
+    "HCU_SGLANG_CPU_WORKER_ISOLATION": {
+        "env": "HCU_SGLANG_CPU_WORKER_ISOLATION", "default": "0",
+        "about": "SGLang 纯 CPU 服务进程离卡（detokenizer worker / router、"
+                 "scheduler 已预拉起的 DP controller、文本模型的 HTTP tokenizer "
+                 "worker）：1=spawn 时父进程发一次性提示，子进程 sitecustomize "
+                 "在导入 torch 前隐藏卡且不装桥（给一碰导入链就留上下文的 "
+                 "HIP 运行时用）；0=默认不改（DTK 2610 发版镜像实测这些进程"
+                 "只打开 /dev/kfd、不挂卡）；只认显式 export",
     },
     # bring-up env guards (box16 campaign 2026-10-25; each acts only on a
     # detectable failure precondition and logs one line when it acts)
@@ -646,8 +670,8 @@ REGISTRY = {
     "HCU_LINEAR_ATTN_GDN_VERIFY": {
         "env": "HCU_LINEAR_ATTN_GDN_VERIFY", "default": "auto",
         "about": "GDN target_verify: auto=qualified gfx936/DTK2610 build and packed "
-                 "BF16 H8/HV24 N<=18/draft4 with FP32 state/snapshots -> AITER; "
-                 "others upstream. triton=upstream rollback, aiter=manual provider. "
+                 "BF16 H8/HV24 draft4 with FP32 state/snapshots -> AITER; "
+                 "others upstream. triton=upstream rollback, aiter=manual provider, aiter_hip=native HIP draft4. "
                  "Independent of prefill/packed decode; startup/capture policy",
     },
     "HCU_DSA_PRESHUFFLE": {
@@ -693,7 +717,7 @@ REGISTRY = {
         "env": "HCU_FUSED_MOE_IMPL", "default": "auto",
         "about": "fused MoE（triton runner 入口）后端档位：auto=先试 DTK "
                  "aiter(aiter_moe，块量化走 ASM 调优表/通道量化走 moe_c)，"
-                 "无调优形状自动回 triton；aiter=同上但回退时告警；triton=关闭",
+                 "未命中时先检查 gfx938 Qwen4 FP8 分段 ASM，再回 triton；aiter=同上但回退时告警；triton=关闭",
     },
     "HCU_W4A16_MOE_IMPL": {
         "env": "HCU_W4A16_MOE_IMPL", "default": "auto",
@@ -831,6 +855,20 @@ REGISTRY = {
                  "转录。=0 走官方内核（注：glm5_next 实际不消费这两个内核，"
                  "该开关是无效操作，留作其他 mHC 模型用）",
     },
+    "HCU_DSA_ORDERED_SHORT_TOPK": {
+        "env": "HCU_DSA_ORDERED_SHORT_TOPK", "default": "0",
+        "about": "Use fixed KPool projections and stable logical-order DSA selection on HIP.",
+    },
+    "HCU_DSA_SPARSE_TRITON": {
+        "env": "HCU_DSA_SPARSE_TRITON", "default": "1",
+        "about": "HIP 上单 KV 头 DSA 稀疏 MQA 使用固定分块 Triton 核。"
+                 "默认让位于 hcu 插件和 HCU_FA_IMPL=emu，0 回退 PyTorch，force 跳过让位判断",
+    },
+    "HCU_TILELANG_MHC": {
+        "env": "HCU_TILELANG_MHC", "default": "1",
+        "about": "HIP 上为 SGLang 的 TileLang mHC 路径适配 Wave64。"
+                 "仅适配显式启用的前后处理或 fixed 模式，默认让位于 hcu 插件，0 关闭，force 跳过上述判断",
+    },
     "HCU_MHC_UNFUSE": {
         "env": "HCU_MHC_UNFUSE", "default": "1",
         "about": "强制 SGLANG_OPT_FUSE_MHC_POST_PRE=false（HIP 上）：跨层融合"
@@ -863,6 +901,31 @@ def environment_value(name):
     """
     spec = REGISTRY[name]
     return os.environ.get(spec["env"], str(spec["default"]))
+
+
+def vllm_custom_ops_allowed() -> bool:
+    """Match the DAS plugin's process switch without enabling opt-in kernels."""
+    name = "VLLM_HCU_USE_CUSTOM_OPS"
+    raw = environment_value(name)
+    value = raw.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be a boolean value, got {raw!r}")
+
+
+def vllm_sparse_indexer_mode() -> str:
+    """Effective C4 OOT selection shared by registration and FP4 admission."""
+    from .kill_switch import op_disabled
+
+    if not vllm_custom_ops_allowed() or op_disabled("vllm_sparse_indexer"):
+        return "stock"
+    name = "HCU_VLLM_SPARSE_INDEXER_IMPL"
+    value, _ = resolve(name, host="vllm")
+    if value not in ("stock", "native"):
+        raise ValueError(f"{name} must be stock or native")
+    return value
 
 
 def resolve(name, *, host=None, evaluate_auto=True):
@@ -906,6 +969,17 @@ def enabled(name):
     """Boolean convenience: tri-state envs count '0'/'' as off."""
     v, _ = resolve(name)
     return v not in ("", "0", "None", "refused")
+
+
+def custom_ops_enabled():
+    """Return the process-wide custom-operator master switch.
+
+    This small runtime predicate intentionally reads the environment on every
+    call. The switch is used as a rollback control, so a test or an embedding
+    process may change it after the adapter module has been imported.
+    """
+    raw = os.environ.get("VLLM_HCU_USE_CUSTOM_OPS", "1").strip().lower()
+    return raw not in ("", "0", "false", "no", "off")
 
 
 def adapter_log_mode():

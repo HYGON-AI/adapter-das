@@ -57,7 +57,12 @@ def _install_function(function):
                 if following.opname not in ("LOAD_ATTR", "LOAD_METHOD"):
                     raise RuntimeError("dsv41_request_indices: upstream Torch access changed")
                 accesses.append(following.argval)
-        if (sorted(accesses) != ["int64", "int64", "repeat_interleave", "repeat_interleave"]
+        # v0.5.22/v0.5.23 use [int64, int64, repeat_interleave, repeat_interleave];
+        # v1.0.0 added a ragged_verify_layout branch using torch.cat.
+        if (sorted(accesses) not in (
+                ["int64", "int64", "repeat_interleave", "repeat_interleave"],
+                ["cat", "int64", "int64", "repeat_interleave", "repeat_interleave"],
+            )
                 or not {"is_decode", "is_target_verify", "is_extend", "extend_seq_lens",
                         "req_pool_indices", "draft_token_num"}.issubset(function.__code__.co_names)):
             raise RuntimeError("dsv41_request_indices: upstream expansion contract changed")

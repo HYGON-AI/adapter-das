@@ -35,26 +35,46 @@ def _compress(score_win, latent_win):
 
 
 def compress_prefill(score, latent, state_cache, state_block_idx, compressed_batch_mapping, cu_seqlens_q,
-                     cu_seqlens_k, cu_compressed_seqlens_q, mirror_cp_reverse_index, kv_compressed, *, ratio):
+                     cu_seqlens_k, cu_compressed_seqlens_q, mirror_cp_reverse_index, kv_compressed,
+                     *, ratio, stage="both", cp_local=False):
+    if stage not in ("both", "compute", "store"):
+        raise ValueError("compress_prefill stage must be both, compute, or store")
     total_c = compressed_batch_mapping.shape[0]
-    seq = compressed_batch_mapping.long()
     qs, qe = cu_seqlens_q.long()[:-1], cu_seqlens_q.long()[1:]
     klen = cu_seqlens_k.long()[1:] - cu_seqlens_k.long()[:-1]
     qstart = klen - (qe - qs)
     state_idx = state_block_idx.long()
-    if total_c:
-        block_id = torch.arange(total_c, device=score.device) - cu_compressed_seqlens_q.long()[seq]
+    if stage != "store" and total_c:
+        if cp_local:
+            token = mirror_cp_reverse_index.long()
+            seq = (torch.searchsorted(cu_seqlens_q[1:], token.clamp_min(0), right=True)).clamp(
+                0, max(qs.shape[0] - 1, 0))
+            block_id = torch.where(
+                token >= 0,
+                (qstart[seq] + token - qs[seq]) // ratio - qstart[seq] // ratio,
+                -1,
+            )
+        else:
+            seq = compressed_batch_mapping.long()
+            block_id = torch.arange(total_c, device=score.device) - cu_compressed_seqlens_q.long()[seq]
         new_blocks = klen[seq] // ratio - qstart[seq] // ratio
         valid = (block_id >= 0) & (block_id < new_blocks)
-        start = (qstart[seq] // ratio + block_id) * ratio
+        start = (qstart[seq] // ratio + block_id.clamp_min(0)) * ratio
         pos = start[:, None] + torch.arange(ratio, device=score.device)
-        src = pos - qstart[seq][:, None] + qs[seq][:, None]
-        if mirror_cp_reverse_index is not None:
-            src = mirror_cp_reverse_index.long().index_select(
-                0, src.clamp(0, mirror_cp_reverse_index.shape[0] - 1).flatten()).view_as(src)
+        if cp_local:
+            src = (ratio * torch.arange(total_c, device=score.device)[:, None]
+                   + torch.arange(ratio, device=score.device)[None, :])
+        else:
+            src = pos - qstart[seq][:, None] + qs[seq][:, None]
+            if mirror_cp_reverse_index is not None:
+                src = mirror_cp_reverse_index.long().index_select(
+                    0, src.clamp(0, mirror_cp_reverse_index.shape[0] - 1).flatten()).view_as(src)
         score_win, latent_win = _window_rows(state_cache, state_idx[seq], score, latent, pos, qstart[seq][:, None], src)
         result = _compress(score_win, latent_win)
         kv_compressed.copy_(torch.where(valid[:, None], result, torch.zeros((), dtype=result.dtype, device=result.device)))
+
+    if stage == "compute":
+        return
 
     # Tail store: the last min(state_size, qlen) new rows of each sequence.
     size = state_cache.shape[1]
@@ -64,7 +84,7 @@ def compress_prefill(score, latent, state_cache, state_block_idx, compressed_bat
     lastq = torch.arange(size, device=score.device)
     stored = lastq[None, :] < torch.minimum(qe - qs, torch.full_like(qs, size))[:, None]  # [S, size]
     row = qe[:, None] - lastq[None, :] - 1
-    if mirror_cp_reverse_index is not None:
+    if mirror_cp_reverse_index is not None and not cp_local:
         row = mirror_cp_reverse_index.long().index_select(
             0, row.clamp(0, mirror_cp_reverse_index.shape[0] - 1).flatten()).view_as(row)
     row = row.clamp(0, max(score.shape[0] - 1, 0))

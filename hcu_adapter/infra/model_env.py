@@ -20,12 +20,15 @@ single-arm design never firing in real launches:
   on and boot dies with "Unsupported dsa_topk_backend ... TORCH").
 * ModelRunner.__init__ hook (backstop) — covers API-style launches with no
   argv; the original importlib.import_module wrapper idea silently missed
-  the launch path (static ``import`` statements never call it).
+  the launch path (static ``import`` statements never call it), so since
+  2026-12-03 the hook is armed by ``infra.post_import`` (a meta-path
+  post-import watch that sees every import path).
 
 Rules (each logged once at apply time):
 * has_indexer (config exposes index_kpool / indexer-head keys anywhere in
   the (possibly composite) config — GLM-5.3-Flash keeps them under
-  text_config; DeepSeek V3.2 at top level):
+  text_config; DeepSeek V3.2 at top level). The HCU plugin supplies both
+  defaults for GLM-5.3 and Flash when selected and installed:
   - SGLANG_DSA_FUSE_TOPK=0        — fused topk transform has no HIP arm
   - SGLANG_DISABLE_DSA_INDEXER_FUSION=1 — rope_first/indexer fusion has no
     HIP arm (upstream's own escape hatch, default False)
@@ -45,11 +48,12 @@ Gated by env HCU_MODEL_ENV (default on, =0 opts out).
 
 from __future__ import annotations
 
-import importlib
 import json
 import logging
 import os
 import sys
+
+from .glm53_launch import hcu_plugin_active, model_kind
 
 logger = logging.getLogger("hcu.adapter")
 
@@ -108,18 +112,25 @@ def _setdefault(pairs):
     return applied
 
 
+def _indexer_defaults(cfg):
+    # GLM Loop's CP policy is resolved in the plugin. Do not turn a missing
+    # user choice into an explicit veto before SGLang has parsed its args.
+    field = cfg.get if isinstance(cfg, dict) else lambda name: getattr(cfg, name, None)
+    loop = field("model_type") in ("glm_loop", "glm_loop_text") or (
+        "GlmLoopForConditionalGeneration" in (field("architectures") or ())
+    )
+    if not (loop and hcu_plugin_active()):
+        yield "SGLANG_DSA_FUSE_TOPK", "0"
+    yield "SGLANG_DISABLE_DSA_INDEXER_FUSION", "1"
+
+
 def apply_model_env(model_config) -> list[str]:
     """setdefault the per-model envs; returns the lines that were applied
     (empty list = nothing to do / everything already explicit)."""
     hf = _hf_config_like(model_config)
     applied = []
-    if _has_indexer(hf):
-        applied += _setdefault(
-            (
-                ("SGLANG_DSA_FUSE_TOPK", "0"),
-                ("SGLANG_DISABLE_DSA_INDEXER_FUSION", "1"),
-            )
-        )
+    if _has_indexer(hf) and not (model_kind(hf) and hcu_plugin_active()):
+        applied += _setdefault(_indexer_defaults(hf))
     if _is_fp16_gdn(model_config, hf):
         applied += _setdefault((("SGLANG_MAMBA_CONV_DTYPE", "float16"),))
     for line in applied:
@@ -140,6 +151,8 @@ def _walk_sections(cfg: dict, depth: int = 0):
 
 def _model_path_from_argv(argv=None) -> str | None:
     argv = list(sys.argv if argv is None else argv)
+    if len(argv) >= 3 and argv[1] == "serve" and not argv[2].startswith("-"):
+        return argv[2]
     for i, a in enumerate(argv):
         if a == "--model-path" and i + 1 < len(argv):
             return argv[i + 1]
@@ -164,13 +177,10 @@ def apply_from_argv(argv=None) -> list[str]:
         return []
     applied = []
     sections = list(_walk_sections(cfg))
-    if any(any(sec.get(k) for k in _DSA_HINT_KEYS) for sec in sections):
-        applied += _setdefault(
-            (
-                ("SGLANG_DSA_FUSE_TOPK", "0"),
-                ("SGLANG_DISABLE_DSA_INDEXER_FUSION", "1"),
-            )
-        )
+    if any(any(sec.get(k) for k in _DSA_HINT_KEYS) for sec in sections) and not (
+        model_kind(cfg) and hcu_plugin_active()
+    ):
+        applied += _setdefault(_indexer_defaults(cfg))
     for sec in sections:
         if not any(sec.get(k) for k in _GDN_HINT_KEYS):
             continue
@@ -186,6 +196,7 @@ def install() -> None:
     ModelRunner hook as an API-launch backstop."""
     from . import registry
     from . import hcu_env
+    from . import post_import
 
     mode, _src = hcu_env.resolve("HCU_MODEL_ENV")
     if str(mode).lower() in ("off", "0", "none", "false", ""):
@@ -207,38 +218,31 @@ def install() -> None:
     except Exception:
         logger.warning("hcu model-env: argv sniff failed", exc_info=True)
 
-    orig_import = importlib.import_module
-    patched = [False]
+    def _arm(mod) -> None:
+        runner_cls = getattr(mod, "ModelRunner", None)
+        if runner_cls is None or getattr(
+            runner_cls, "_hcu_model_env_patched", False
+        ):
+            return
+        runner_cls._hcu_model_env_patched = True
+        orig_init = runner_cls.__init__
 
-    def _import(name, *a, **k):
-        mod = orig_import(name, *a, **k)
-        global _APPLIED
-        if name == _TARGET_MODULE and not patched[0]:
-            patched[0] = True
-            runner_cls = getattr(mod, "ModelRunner", None)
-            if runner_cls is not None and not getattr(
-                runner_cls, "_hcu_model_env_patched", False
-            ):
-                runner_cls._hcu_model_env_patched = True
-                orig_init = runner_cls.__init__
-
-                def _init(self, *args, **kwargs):
-                    cfg = args[0] if args else kwargs.get("model_config")
-                    try:
-                        if cfg is not None:
-                            apply_model_env(cfg)
-                    except Exception:
-                        logger.warning(
-                            "hcu model-env: derive failed", exc_info=True
-                        )
-                    return orig_init(self, *args, **kwargs)
-
-                runner_cls.__init__ = _init
-                logger.info(
-                    "HCU adapter: model-env ModelRunner backstop armed"
-                    " (HCU_MODEL_ENV=0 opts out)"
+        def _init(self, *args, **kwargs):
+            cfg = args[0] if args else kwargs.get("model_config")
+            try:
+                if cfg is not None:
+                    apply_model_env(cfg)
+            except Exception:
+                logger.warning(
+                    "hcu model-env: derive failed", exc_info=True
                 )
-        return mod
+            return orig_init(self, *args, **kwargs)
 
-    importlib.import_module = _import
+        runner_cls.__init__ = _init
+        logger.info(
+            "HCU adapter: model-env ModelRunner backstop armed"
+            " (HCU_MODEL_ENV=0 opts out)"
+        )
+
+    post_import.on_module_loaded(_TARGET_MODULE, _arm)
 

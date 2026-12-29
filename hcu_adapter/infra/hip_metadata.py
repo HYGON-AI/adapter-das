@@ -5,13 +5,12 @@
 
 import ctypes
 from functools import lru_cache
+from pathlib import Path
 
 
 @lru_cache(maxsize=1)
 def _runtime():
     # Use the runtime already loaded by torch, rather than a second DTK install.
-    from pathlib import Path
-
     for line in Path('/proc/self/maps').read_text().splitlines():
         path = line.split()[-1]
         if path.startswith('/') and any(
@@ -45,6 +44,18 @@ def _check(status, operation):
         raise RuntimeError(f'{operation} failed with HIP error {status}')
 
 
+@lru_cache(maxsize=1)
+def runtime_identity():
+    """Return the mapped HIP library's real basename and runtime API version."""
+    runtime = _runtime()
+    query = runtime.hipRuntimeGetVersion
+    query.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    query.restype = ctypes.c_int
+    version = ctypes.c_int()
+    _check(query(ctypes.byref(version)), "hipRuntimeGetVersion")
+    return Path(runtime._name).resolve().name, version.value
+
+
 def device_attribute(attribute, device=None):
     runtime = _runtime()
     if device is None:
@@ -74,6 +85,20 @@ def current_device():
     value = ctypes.c_int()
     _check(runtime.hipGetDevice(ctypes.byref(value)), 'hipGetDevice')
     return value.value
+
+
+def xdp_capacity():
+    """DTK's per-device XDP pool size in bytes, or None if unsupported."""
+    runtime = _runtime()
+    query = getattr(runtime, "duGetXdpSize", None)
+    if query is None:
+        return None
+    query.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_size_t),
+                      ctypes.c_int]
+    query.restype = ctypes.c_int
+    enabled, size = ctypes.c_int(), ctypes.c_size_t()
+    _check(query(ctypes.byref(enabled), ctypes.byref(size), current_device()), "duGetXdpSize")
+    return size.value if enabled.value else 0
 
 
 def _device_index(device):

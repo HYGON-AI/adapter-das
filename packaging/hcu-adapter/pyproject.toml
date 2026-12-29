@@ -44,6 +44,8 @@ sglang-runtime = [
     "watchfiles",
     "pyzmq>=25.1.2",
     "orjson",
+    # upstream v1.0.1 reads and writes JSON with meteorjson and no longer declares orjson
+    "meteorjson>=3.13.0,<4",
     "msgspec",
     "setproctitle",
     "psutil",
@@ -139,13 +141,19 @@ hcu-runtime-kernels = [
     "flash_kda",
     "flash_mla",
     "lightop",
+    # HCU SageAttention port (INT8 QK / FP8 or BF16 PV, gfx92a/gfx936/gfx938);
+    # the archive builds it for the pinned torch, module name sageattention.
+    "sageattention-das",
 ]
 hcu-runtime-serve = [
-    "vllm",
+    # vLLM 本体按线卡目标钉死，避免 nightly 归档同时有 0.33/0.36 时解析到其他线路。
+    "vllm==0.36.0",
     "tilelang",
     "lmcache",
     "mooncake-transfer-engine",
     "nixl",
+    # HCU MoRI RDMA library.
+    "mori",
 ]
 hcu-runtime-aux = [
     "torchvision",
@@ -157,6 +165,9 @@ hcu-runtime = [
     "hcu-adapter[hcu-runtime-kernels]",
     "hcu-adapter[hcu-runtime-serve]",
     "hcu-adapter[hcu-runtime-aux]",
+]
+vllm-runtime = [
+    "modelscope",
 ]
 
 [project.entry-points."vllm.platform_plugins"]
@@ -178,7 +189,7 @@ py-modules = ["sitecustomize"]
 "" = "../.."
 
 [tool.setuptools.package-data]
-"hcu_adapter.kernels" = ["fp8_scaled_mm_cpp.cpp"]
+"hcu_adapter.kernels" = ["fp8_scaled_mm_cpp.cpp", "int8_scaled_mm_cpp.cpp", "int8_hip_gemm.hip"]
 
 [tool.setuptools.packages.find]
 where = ["../.."]

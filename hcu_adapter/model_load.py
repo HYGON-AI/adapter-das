@@ -49,6 +49,15 @@ class PostModelLoadContext:
         return self.worker.vllm_config
 
 
+@dataclass(frozen=True)
+class _ScopedPostModelLoad:
+    callback: Callable[[PostModelLoadContext], None]
+    applies_to: Callable[[PostModelLoadContext], bool]
+
+    def __call__(self, context):
+        return self.callback(context)
+
+
 class _Callbacks:
     def __init__(self):
         self.callbacks: dict[str, Callable] = {}
@@ -187,27 +196,39 @@ def register_model_lifecycle_hooks(
 
 def register_post_model_load(
     owner: str, callback: Callable[[PostModelLoadContext], None],
+    *, applies_to: Callable[[PostModelLoadContext], bool] | None = None,
 ) -> None:
-    """Register one callback per named owner; same callable is idempotent.
+    """Register a callback, optionally scoped before host admission.
 
-    Another callable cannot replace an owner. Register in ExtensionSpec.activate,
-    not while dispatching. Fork preserves declarations, not dispatch state/locks;
-    callbacks must keep their own mutable model state process-local.
+    Exact callback/scope identities are idempotent; neither can replace an owner.
+    A scope must synchronously return bool using configuration only, without
+    loading or mutating a model. Unselected owners do not require host admission.
+    Register during activation, not dispatch. Fork preserves declarations but
+    resets synchronization; callbacks keep mutable model state process-local.
     """
     if not isinstance(owner, str) or not owner.strip():
         raise ValueError("post-model-load owner must be a non-empty string")
     if not callable(callback):
         raise TypeError("post-model-load callback must be callable")
+    if applies_to is not None:
+        if not callable(applies_to):
+            raise TypeError("post-model-load scope must be callable")
+        _require_synchronous(applies_to, "post-model-load scope")
     _ensure_lifecycle_process()
     with _lifecycle_lock, _callbacks.lock:
         previous = _callbacks.callbacks.get(owner)
-        if previous is callback:
+        if (previous is callback and applies_to is None) or (
+            isinstance(previous, _ScopedPostModelLoad)
+            and previous.callback is callback and previous.applies_to is applies_to
+        ):
             return
         if previous is not None:
             raise PostModelLoadError(f"post-model-load owner {owner!r} already registered")
         if _callbacks.dispatching:
             raise PostModelLoadError("cannot register during post-model-load dispatch")
-        _callbacks.callbacks[owner] = callback
+        _callbacks.callbacks[owner] = (
+            callback if applies_to is None else _ScopedPostModelLoad(callback, applies_to)
+        )
 
 
 def dispatch_post_model_load(
@@ -216,23 +237,41 @@ def dispatch_post_model_load(
 ) -> None:
     """Worker-only dispatch after super.load_model; once per successful call.
 
-    Owners run in name order. An optional synchronous host admission callback
-    runs under the lifecycle gate before owners, only when declarations exist.
+    Scopes run in owner order under the lifecycle gate before host admission.
+    If any owners apply, optional host admission runs before their callbacks.
     Exceptions abort loading; there is no implicit retry or load latch.
     """
     _ensure_lifecycle_process()
     with _lifecycle_lock, _callbacks.lock:
         if not _callbacks.callbacks:
             return
-        if before_dispatch is not None:
-            _require_synchronous(before_dispatch, "post-model-load admission")
-            before_dispatch()
         if _callbacks.dispatching:
             raise PostModelLoadError("recursive post-model-load dispatch")
         _callbacks.dispatching = True
         try:
             context = PostModelLoadContext(worker, load_dummy_weights)
+            selected = []
             for owner, callback in sorted(_callbacks.callbacks.items()):
+                if isinstance(callback, _ScopedPostModelLoad):
+                    try:
+                        applies = callback.applies_to(context)
+                        if type(applies) is not bool:
+                            if inspect.iscoroutine(applies):
+                                applies.close()
+                            raise TypeError("post-model-load scope must return bool")
+                    except Exception as exc:
+                        raise PostModelLoadError(
+                            f"post-model-load scope {owner!r} failed: {exc}"
+                        ) from exc
+                    if not applies:
+                        continue
+                selected.append((owner, callback))
+            if not selected:
+                return
+            if before_dispatch is not None:
+                _require_synchronous(before_dispatch, "post-model-load admission")
+                before_dispatch()
+            for owner, callback in selected:
                 try:
                     callback(context)
                 except Exception as exc:

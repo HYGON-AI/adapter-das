@@ -58,6 +58,13 @@ def install(_he=None) -> None:
         from hcu_adapter.bridges import sglang_fa_vendor as fa_vendor
 
         fa_vendor.install()
+        import importlib.util
+        import sys
+
+        if "sgl_fa3" not in sys.modules and importlib.util.find_spec("sgl_fa3") is None:
+            from sgl_kernel import flash_attn
+
+            sys.modules.setdefault("sgl_fa3", flash_attn)
     except Exception:
         logging.getLogger("hcu.adapter").warning(
             "HCU adapter: fa vendor router not installed", exc_info=True

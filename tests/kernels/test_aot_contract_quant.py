@@ -73,7 +73,7 @@ def _trunc_boundaries_ok(q_out, slab_exact, dst_min, dst_max, group_size):
     TRUNCATING int8 cast amplifies the ULP into ±1. Bit-exact against
     the float64 truncation everywhere except within 1e-3 of an integer,
     where ±1 is accepted (surfaced while verifying the review #80 P1
-    fix on DCU)."""
+    fix on HCU)."""
     g = slab_exact.double().reshape(-1, group_size)
     amax = g.abs().amax(dim=-1, keepdim=True).clamp_min(1e-10)
     exact = (g * (float(dst_max) / amax)).clamp(dst_min, dst_max).reshape(-1)

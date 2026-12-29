@@ -131,3 +131,48 @@ def test_enabled_but_missing_tilelang_uses_torch_not_big_fuse(
     mock_kernels.mhc_pre_delayed_torch.assert_called_once()
     provider.project.assert_not_called()
     provider.big_fuse.assert_not_called()
+
+
+def test_registered_schema_falls_back_to_default_overload(monkeypatch):
+    from hcu_adapter.kernels import mhc_aiter
+
+    with torch.library._scoped_library("aiter", "FRAGMENT") as lib:
+        name = "test_mhc_schema_fallback"
+        lib.define(f"{name}(Tensor x, int n=1) -> Tensor")
+        lib.define(f"{name}.other(Tensor x, Tensor y) -> Tensor")
+        expected = str(getattr(torch.ops.aiter, name).default._schema)
+        with monkeypatch.context() as patch:
+            patch.delattr(torch._C, "_dispatch_find_schema_or_throw", raising=False)
+            assert mhc_aiter._schema_string(name) == expected
+            assert mhc_aiter._schema_string(name + "_missing") is None
+
+
+@pytest.mark.skipif(
+    getattr(torch._C, "_dispatch_find_schema_or_throw", None) is None,
+    reason="requires the dispatcher schema lookup API",
+)
+def test_registered_schema_is_read_fresh_without_rebinding(monkeypatch):
+    from hcu_adapter.kernels import mhc_aiter
+
+    with torch.library._scoped_library("aiter", "FRAGMENT") as lib:
+        name = "test_mhc_schema_lookup"
+        lib.define(f"{name}(Tensor x, int n=1) -> Tensor")
+        packet = getattr(torch.ops.aiter, name)
+        expected = str(packet.default._schema)
+        assert mhc_aiter._schema_string(name) == expected
+        assert getattr(torch.ops.aiter, name) is packet
+        mock = MagicMock()
+        mock.mhc_pre = object()
+        provider = MhcAiterProvider(
+            module=mock, pre=mock.mhc_pre,
+            signatures=(("mhc_pre", "signature"),),
+            schemas=(("mhc_pre", expected),),
+        )
+        find = torch._C._dispatch_find_schema_or_throw
+        monkeypatch.setattr(torch._C, "_dispatch_find_schema_or_throw",
+                            lambda op, overload: find(f"aiter::{name}", overload))
+        provider.require_healthy()
+        monkeypatch.setattr(torch._C, "_dispatch_find_schema_or_throw",
+                            lambda op, overload: find("aten::relu", overload))
+        with pytest.raises(RuntimeError, match="provider changed"):
+            provider.require_healthy()

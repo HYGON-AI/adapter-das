@@ -92,6 +92,19 @@ import、特性探测 hasattr 恒真、dlpack/numpy 标量、JIT hipcc nvcc-isms
 支持达成，性能不设门槛。stub 每次真实触发记录为**缺口清单**条目
 （符号+调用点+频次）——这张表就是 triton 排期与向 DTK 提 vendor 需求的输入。
 
+### 0.6 SGLang diffusion 平台解析优先级
+
+多模态 diffusion 平台采用单一解析顺序，优先级固定为：
+
+1. `SGLANG_DIFFUSION_PLATFORM_OVERRIDE`。显式设置时直接选择指定平台，定位为调试和故障隔离的逃生门。
+2. adapter-das 的标准 `sglang.multimodal_gen.platforms` entry point。未设置 override 时，由 adapter 自动发现 HCU 平台并提供 HCU 设备语义。
+3. SGLang 官方 automatic probe。adapter 未命中时由官方探测提供兜底平台。
+
+Override 只改变当前进程的显式选择，不改变 adapter entry point 的唯一注册来源。
+plugin 侧维持模型 hook 与能力接线，平台解析沿上述顺序交给统一入口处理。
+平台相关变更需要记录有效 override、adapter entry point 结果、官方 probe 结果和最终
+`current_platform`。
+
 ## 1. 分工与授权边界
 
 | 层 | 仓库 | 允许 | 禁止 |
@@ -203,6 +216,8 @@ sglang 符号面，shim 妥协不进契约。
      复用 Core 的压缩和注意力实现。
    - `mhc_mega.py`：校验 DeepGEMM Mega mHC 的绑定和 ABI，管理 packed Fn 与工作区，
      组织厂商算子与现有 BF16 collapse 的交接。
+   - `mori_ep.py` 管理 Mori CCO 通信器、LSA 拓扑校验和路由句柄交接，
+     按组复用厂商算子并处理退出，不实现数值计算核。
    - `hisparse.py` / `_hisparse_abi.py`：显式 native 加载、Core033 ABI 校验与 schema 数据，
      不含张量计算或 import-time 编译；实现/build spec 为 `hisparse_cpp`。
    L0 对 `hcu_adapter/kernels/` 按此清单或档位后缀检查；新增豁免需同步说明职责。
@@ -529,14 +544,16 @@ Adapter 不保存 Plugin backend 路径，正式 registry 发布与健康检查�
   `packaging/hcu-adapter/VERSION`）。两包版本号第二位表示线路：`0` = main 主线
   （`0.0.1+hcu.dev0`），奇数（`0.1.x`、`0.3.x`…）= sglang 发版线，偶数
   （`0.2.x`、`0.4.x`…）= vllm 发版线；拉出 release 分支时按线路定死，上游基线不再
-  编入版本号；镜像 Dockerfile 随分支走：main 钉 `0.0.1`（主线），发版分支在
+  编入公共版本号（发版线的宿主版本只写在构建戳里，见 §7.5）；镜像
+  Dockerfile 随分支走：main 钉 `0.0.1`（主线），发版分支在
   自己的 Dockerfile 里钉具体线路版本（如 sglang 线 `0.1.0`、vllm 线 `0.2.0`）。
   互锁：hcu-adapter 依赖 `sgl-kernel==<内核公共版本>[+<平台标签>[.<戳>]]` 精确等号，
   禁止 `>=`/`~`。构建期由 `packaging/hcu-adapter/_pin.py` 从单一版本源渲染 pin：
   `packaging/build.sh` 用 setup_hip.py 编译 native 内核，并把同一个
   `DAS_PLATFORM_TAG=dtk<DTK>.torch<TORCH>`（native 扩展的 ABI 标签）和
-  `DAS_BUILD_STAMP=<时间>.g<commit>` 传给两张 wheel（渲染为
-  `+dtk<DTK>.torch<TORCH>.<时间>.g<commit>`），内核与 adapter 依赖逐字互锁；
+  `DAS_BUILD_STAMP=<时间>.g<commit>[.<host><版本>]` 传给两张 wheel（渲染为
+  `+dtk<DTK>.torch<TORCH>.<时间>.g<commit>[.<host><版本>]`，如 `.sglang1.0.0`、
+  `.vllm0.32.0`），内核与 adapter 依赖逐字互锁；
   无戳时平台标签仍保留（精确等号），只有直接 `pip wheel` 的纯 python 变体
   （测试/开发）才退回 `+hcu.<戳>` 或内核公共版本等号。
   `ci/l0_gate.py` 与 `packaging/build.sh` 双重校验。当初评估解耦的结论：单
@@ -555,6 +572,35 @@ Adapter 不保存 Plugin backend 路径，正式 registry 发布与健康检查�
   kernel 共享 `sgl_kernel`、格式规范与 conformance 单测**单源**——判别
   仍走 §0 问句，与"动机是性能"无关。
 
+
+### 7.5 分支与发版线（2026-12-08 定，双宿主共用）
+
+本仓为 sglang 与 vLLM 双宿主共用适配层，发版线机制按双宿主对称设计：sglang 侧与
+`sglang-plugin-das` `docs/governance.md` §7 配对，上游每出一个正式 tag 拉一条同名线
+`release/sglang_v<tag>`；vLLM 侧预留同构机制（`release/vllm_v<tag>`），具体拉线节奏
+由 vLLM owner 自主决定。
+
+| 分支 | 收什么 | 版本号（§7.4） |
+|---|---|---|
+| `main` | 双宿主共用唯一开发入口：行为还原、算子与路由演进、对新上游版本的适配；sglang 侧只追最新正式 tag，vLLM 侧追当前目标基线（§7.4），两宿主均不强制在 main 上长期向旧版兼容 | `0.0.x` |
+| `release/sglang_v<tag>` | sglang 发版线（配对 `sglang-plugin-das` 同名线）；拉出后只收 bug 修复和不改产品行为的改动，由 reviewer 把控 | 奇数位，一条线一个：`release/sglang_v0.5.22` 是 `0.1.x`，之后的线依次取下一个未用的奇数位 |
+| `release/vllm_v<tag>` | vLLM 发版线（配对 `vllm-plugin-das`）；按 vLLM owner 节奏启用，可复用同一套线卡与构建戳机制 | 偶数位，一条线一个（`0.2.x`、`0.4.x`…） |
+
+- **拉线与线卡**：发版线与对应宿主 plugin 仓同一时点、从各自的 main 头拉出。本线上：
+  `sgl_kernel/version.py` 与 `packaging/hcu-adapter/VERSION` 按 §7.4 定死线路版本，
+  Dockerfile 钉本线版本，写入线卡 `ci/line_card.json`（release 线使用宿主中立字段
+  `"kind": "release"`、`"host": "sglang" | "vllm"`、`"host_version": "<tag>"`、
+  `"plugin_line"`；sglang 线向后兼容 `"sglang"` 键）。main 上如落开发态线卡
+  （`"kind": "development"`），用于记录双宿主当前目标基线，不触发构建戳后缀。
+- **workflow 的上游版本**：sglang 侧 `pr-hcu-test.yml` 与 `hcu-nightly-test.yml` 现在把
+  `SGLANG_REF` 写死在 `release/v0.5.22`；改成读线卡之前，新 sglang 线上的 PR 与夜间
+  workflow 仍按 0.5.22 的上游树跑，不能当作对该线的验证。L1.5 的 binding manifest 已按
+  版本备好：`tests/manifests/l15_v0522.json`、`l15_v0523.json`、`l15_v100.json`、`l15_v101.json`。vLLM 侧
+  独立走 `vllm-validation.yml`，与 sglang 线互不干扰。
+- **过渡例外**：`release/sglang_v0.5.22` 继续与 main 一起维护，不补线卡。
+- **出包**：`kind == "release"` 的发版线上，`packaging/build.sh` 从 `ci/line_card.json`
+  读取宿主与版本，在构建戳末尾追加 `.<host><版本>`（如 `.sglang1.0.0`、`.vllm0.32.0`），
+  两张 wheel 同戳；main（无线卡或 `kind == "development"`）与未启用线卡的分支不带宿主后缀。
 
 ## 算子三居地图与宿主绑定层
 

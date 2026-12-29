@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from test_cpu_metadata_native import binary, library
+from test_cpu_metadata_native import binary, bridge_free_children, library
 
 SOURCE = Path(__file__).resolve().parents[2] / "hcu_adapter/features/cpu_metadata.py"
 
@@ -109,7 +109,7 @@ def worker(rank, world, binary, root, mode):
 
 @pytest.mark.parametrize("mode", ["normal", "missing-binary", "different-mount", "unavailable-file",
                                   "map-failure", "root-failure", "allocation-enospc", "unlink-failure"])
-def test_collective_bootstrap_and_uniform_fallback(binary, tmp_path, mode):
+def test_collective_bootstrap_and_uniform_fallback(binary, tmp_path, mode, bridge_free_children):
     module()  # RED checks the product module before starting processes.
     (tmp_path / "shm").mkdir()
     ctx = mp.get_context("spawn")

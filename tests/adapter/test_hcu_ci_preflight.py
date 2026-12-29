@@ -3,7 +3,7 @@
 
 import pytest
 
-from tools.hcu_ci_preflight import check_devices
+from tools.hcu_ci_preflight import check_devices, check_groups
 
 
 TABLE = """HCU Temp AvgPwr Perf PwrCap VRAM% HCU% Dec% Enc% Mode
@@ -15,6 +15,19 @@ TABLE = """HCU Temp AvgPwr Perf PwrCap VRAM% HCU% Dec% Enc% Mode
 
 def test_only_explicit_reserved_devices_are_checked():
     assert check_devices(TABLE, "4,5") == ["4", "5"]
+
+
+def test_parallel_groups_allow_noncontiguous_lease():
+    check_groups(["0", "1", "3", "5"], ["device=3", "tp2=0,1", "kv=5"])
+
+
+@pytest.mark.parametrize("groups", [
+    ["device=4"], ["tp=4,5", "device=5"], ["tp=4,5,7"],
+    ["device=4", "device=5"], ["=4,5"], ["tp=4,4,5"], ["tp=04,5"], ["tp"],
+])
+def test_incomplete_or_invalid_parallel_plan_is_refused(groups):
+    with pytest.raises(ValueError):
+        check_groups(["4", "5"], groups)
 
 
 @pytest.mark.parametrize("devices", ["", "4,4", "4,", "-1", "04", "auto", "0", "8"])

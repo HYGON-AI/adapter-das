@@ -217,3 +217,17 @@ return None or raise, and does not bypass the other native PCP checks.
 The Plugin validates its exact owner-aware connector and rejects unqualified
 FP4/stock/kill-switch combinations. This interface migration is CPU-validated;
 historical GPU results do not qualify the migrated commits.
+
+
+## Sparse FlashMLA optional prefill ABI
+
+The DTK FlashMLA wrapper may retain the original seven sparse prefill arguments
+and append the audited optional MSA arguments. Admission accepts the original
+signature or that exact extension with unchanged defaults and parameter kinds.
+Unknown/required additions, changed dimensions, or active default causal behavior
+are rejected. The Adapter still calls the original sparse contract; it neither
+enables MSA nor changes Core's writer, metadata, sink handling or sparse forward.
+Public backend registration, foreign-owner checks and the existing kill switch
+remain authoritative. Signature compatibility alone does not qualify a device
+or whole model. See `tests/adapter/test_sparse_flashmla_optional_abi.py` and
+`tests/vendor/test_hy4_sparse_flashmla.py` for separate contracts and native gates.

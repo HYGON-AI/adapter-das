@@ -30,6 +30,14 @@ def test_tiny_models_are_separate_architectures():
         tiny_config("typo")
 
 
+def test_tiny_mamba_declares_the_norm_upstream_reads():
+    # sglang's Mamba2DecoderLayer reads config.rms_norm unconditionally and
+    # transformers' Mamba2Config carries no default for it, so a config that
+    # omits the field fails at model build (every dummy-mamba L1.6 run since
+    # #77). The dummy must declare what a real Mamba2 checkpoint declares.
+    assert tiny_config("mamba")["rms_norm"] is True
+
+
 def test_default_binding_manifest_is_anchored_to_repository(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     args = smoke.build_parser().parse_args(["--up-tree", str(tmp_path)])
@@ -351,6 +359,49 @@ def test_tp2_controller_binds_worker_parallelism(tmp_path, monkeypatch, fault, h
     assert report["passed"] is (fault == "clean")
 
 
+def _descendant_stopped(stat, timeout):
+    """True once the task behind a /proc/<pid>/stat is gone or a zombie; False if it is
+    still executing when ``timeout`` runs out.
+
+    The kill is sent before run_job returns; a loaded runner (the CPU job runs four files
+    at once) may still be tearing the descendant down when we look. Give it a bounded wait
+    instead of reading /proc once -- a descendant that survives is still a failure. procfs
+    answers a read with ESRCH when the task is reaped between the stat() that found the file
+    and the read (PR job of #388, 2026-12-19): that is the task being gone, not a failed
+    probe, and it must not fail a kill that worked."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            text = stat.read_text() if stat.exists() else ""
+        except (FileNotFoundError, ProcessLookupError):
+            return True
+        fields = text.split()
+        if not fields or fields[2] == "Z":
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+class _StatOf:
+    """A /proc/<pid>/stat stand-in: ``exists()`` as told, ``read_text()`` as queued (a
+    state letter, or an exception to raise)."""
+
+    def __init__(self, reads, exists=True):
+        self.left = list(reads)
+        self._exists = exists
+
+    def exists(self):
+        return self._exists
+
+    def read_text(self):
+        assert self.left, "read beyond the queued states"
+        item = self.left.pop(0)
+        if isinstance(item, OSError):
+            raise item
+        return f"4242 (python) {item} 1 0 0 0 0"
+
+
 @pytest.mark.skipif(os.name != "posix", reason="remote Linux job lifecycle")
 @pytest.mark.parametrize("nested", [False, True])
 def test_timeout_stops_own_descendants(tmp_path, nested):
@@ -378,15 +429,30 @@ def test_timeout_stops_own_descendants(tmp_path, nested):
     )
     assert result["timed_out"] and result["returncode"] == 124
     child = int(pid_log.read_text().strip())
-    stat = Path(f"/proc/{child}/stat")
-    # The kill is sent before run_job returns; a loaded runner (the CPU job runs four files at
-    # once) may still be tearing the descendant down when we look. Give it a bounded wait
-    # instead of reading /proc once -- a descendant that survives is still a failure.
-    deadline = time.monotonic() + 10
-    while stat.exists() and stat.read_text().split()[2] != "Z" and time.monotonic() < deadline:
-        time.sleep(0.05)
-    if stat.exists():
-        assert stat.read_text().split()[2] == "Z", "timed-out child still executing"
+    assert _descendant_stopped(Path(f"/proc/{child}/stat"), 10), "timed-out child still executing"
+
+
+@pytest.mark.parametrize("gone", [
+    ProcessLookupError(3, "No such process"),      # reaped between stat() and read()
+    FileNotFoundError(2, "No such file or directory"),   # gone before stat()
+])
+def test_descendant_probe_reads_a_reaped_task_as_gone(gone):
+    # The PR job of #388 failed the kill check with ProcessLookupError although the kill had
+    # worked: init reaped the orphan between the two calls.
+    assert _descendant_stopped(_StatOf([gone]), 10) is True
+
+
+def test_descendant_probe_passes_a_task_that_is_already_gone():
+    assert _descendant_stopped(_StatOf([], exists=False), 10) is True
+
+
+def test_descendant_probe_polls_a_live_task_and_stays_red_while_it_runs():
+    probe = _StatOf(["R", "S", "Z"])
+    assert _descendant_stopped(probe, 5) is True
+    assert probe.left == []
+    probe = _StatOf(["R"] * 50)
+    assert _descendant_stopped(probe, 0.12) is False
+    assert len(probe.left) < 50, "the probe gave up without polling"
 
 
 @pytest.mark.parametrize("fault", ["clean", "tokens", "batches"])
@@ -405,6 +471,20 @@ def test_request_replay_rejects_state_leakage(fault):
     else:
         with pytest.raises(ValueError, match="replay"):
             smoke.validate_request_replay(batches)
+
+
+def test_checkpoint_cache_probe_uses_stable_prompts_without_mutating_request():
+    original = {
+        "prompt": ["The capital of France is", "2 + 2 ="],
+        "sampling_params": {"temperature": 0, "max_new_tokens": 8},
+        "logprob_start_len": 0,
+    }
+    probe = smoke.cache_probe_request(original, "checkpoint")
+    assert probe["prompt"] == ["The capital of France is Paris", "2 + 2 = 4"]
+    assert probe["sampling_params"] is original["sampling_params"]
+    assert original["prompt"] == ["The capital of France is", "2 + 2 ="]
+    assert original["logprob_start_len"] == 0
+    assert smoke.cache_probe_request(original, "dense") is original
 
 
 @pytest.mark.parametrize("fault", ["clean", "zero", "missing", "boolean", "tokens"])
@@ -431,3 +511,72 @@ def test_cache_probe_requires_actual_hit_and_stable_output(fault):
         with pytest.raises(ValueError, match="cache"):
             smoke.probe_cache_reuse(Engine(), original, 256)
     assert original["logprob_start_len"] == 0
+
+
+def _tie_request(token, competitor, tied=True, cached_tokens=None):
+    """One smoke request whose every position picked `token`."""
+    meta = {
+        "output_token_logprobs": [[-1.5, token, None]] * 8,
+        "output_top_logprobs": [
+            [[-1.5, token, None], [-1.5 if tied else -2.5, competitor, None]]
+        ] * 8,
+    }
+    if cached_tokens is not None:
+        meta["cached_tokens"] = cached_tokens
+    return {"output_ids": [token] * 8, "meta_info": meta}
+
+
+def test_request_replay_accepts_exact_logprob_ties():
+    original = _tie_request(7, 8)
+    replay = _tie_request(8, 7)
+    result = smoke.validate_request_replay([[original], [original], [replay]])
+    assert result["passed"] and result["greedy_tokens_equal"] is False
+    assert result["cache_hit_proven"] is False
+
+
+def test_request_replay_rejects_a_non_tie_even_with_top_logprobs():
+    original = _tie_request(7, 8)
+    replay = _tie_request(8, 7, tied=False)
+    with pytest.raises(ValueError, match="replay"):
+        smoke.validate_request_replay([[original], [original], [replay]])
+
+
+def test_request_replay_rejects_a_tie_the_top_logprobs_do_not_show():
+    original = _tie_request(7, 8)
+    replay = _tie_request(8, 7)
+    replay["meta_info"]["output_top_logprobs"] = [
+        [[-1.5, 8, None], [-2.5, 99, None]]
+    ] * 8
+    with pytest.raises(ValueError, match="replay"):
+        smoke.validate_request_replay([[original], [original], [replay]])
+
+
+def test_cache_probe_accepts_exact_logprob_ties():
+    class Engine:
+        def __init__(self):
+            self.calls = 0
+
+        def generate(self, **kwargs):
+            assert kwargs["logprob_start_len"] == -1
+            assert kwargs["top_logprobs_num"] == smoke.TIE_TOP_LOGPROBS
+            self.calls += 1
+            token, competitor = (7, 8) if self.calls == 1 else (8, 7)
+            return [_tie_request(token, competitor, cached_tokens=3) for _ in range(2)]
+
+    report = smoke.probe_cache_reuse(Engine(), {"logprob_start_len": 0}, 256)
+    assert report["cache_hit_proven"] and report["cached_tokens"] == [3, 3]
+
+
+def test_cache_probe_rejects_a_non_tie():
+    class Engine:
+        def __init__(self):
+            self.calls = 0
+
+        def generate(self, **kwargs):
+            self.calls += 1
+            token, competitor = (7, 8) if self.calls == 1 else (8, 7)
+            return [_tie_request(token, competitor, tied=self.calls == 1,
+                                 cached_tokens=3) for _ in range(2)]
+
+    with pytest.raises(ValueError, match="cache"):
+        smoke.probe_cache_reuse(Engine(), {"logprob_start_len": 0}, 256)

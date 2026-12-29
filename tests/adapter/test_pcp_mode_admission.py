@@ -12,6 +12,8 @@ CPU only: the native selector is replaced, so no vLLM platform is required.
 """
 from __future__ import annotations
 
+from types import SimpleNamespace as NS
+
 import pytest
 
 from hcu_adapter.bridges import vllm_pcp
@@ -47,6 +49,29 @@ def test_unknown_mode_is_refused(clean_env):
     clean_env.setenv("HCU_VLLM_PCP_IMPL", "bogus")
     with pytest.raises(pcp_fork.PcpAttentionError, match="stock or native"):
         pcp_fork.selected_mode()
+
+
+@pytest.mark.parametrize('width,expert_parallel,expected', [
+    (1, True, 'stock'), (4, True, 'native'), (8, True, 'native'), (8, False, 'stock'),
+])
+def test_compatible_plugin_enables_the_pcp_default(clean_env, width, expert_parallel, expected):
+    clean_env.delenv(pcp_fork.ATTENTION_VARIABLE, raising=False)
+    clean_env.setattr(pcp_fork, '_automatic_defaults', False)
+    text = NS(model_type='deepseek_v41_text', num_hidden_layers=40, hidden_size=5120)
+    config = NS(use_v2_model_runner=True,
+                model_config=NS(hf_text_config=text, enforce_eager=True),
+                parallel_config=NS(prefill_context_parallel_size=width,
+                    enable_expert_parallel=expert_parallel, tensor_parallel_size=1,
+                    pipeline_parallel_size=1, data_parallel_size=1,
+                    decode_context_parallel_size=1))
+    assert pcp_fork.mode_for_config(config) == 'stock'
+    pcp_fork.enable_automatic_pcp()
+    assert pcp_fork.mode_for_config(config) == expected
+    clean_env.setenv('HCU_VLLM_PCP_IMPL', 'stock')
+    assert pcp_fork.mode_for_config(config) == 'stock'
+    clean_env.delenv('HCU_VLLM_PCP_IMPL')
+    clean_env.setenv(pcp_fork.ATTENTION_VARIABLE, '0')
+    assert pcp_fork.mode_for_config(config) == 'stock'
 
 
 class _NativeSelector:
@@ -134,6 +159,16 @@ def test_non_pcp_config_stays_native_even_in_native_mode(clean_env, native, monk
     cfg = object()
     assert pcp_fork.select_attention(cfg) == "native-attention"
     assert native.calls == [cfg]
+
+
+def test_master_off_skips_pcp_rope_probes(clean_env):
+    from hcu_adapter.kernels import pcp_rope_policy
+
+    clean_env.setenv('VLLM_HCU_USE_CUSTOM_OPS', '0')
+    clean_env.setenv(pcp_rope_policy.MODE_VARIABLE, 'hcu')
+    clean_env.setattr(pcp_rope_policy, '_compatible_route', lambda: pytest.fail('unexpected probe'))
+    for op in (pcp_fork.Q_ROPE_OP, 'vllm_inverse_rope'):
+        assert pcp_rope_policy.selected_mode(op) == 'stock'
 
 
 def test_published_stock_q_rope_cannot_be_enabled_in_place(clean_env):

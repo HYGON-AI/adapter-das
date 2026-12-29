@@ -85,6 +85,7 @@ def test_real_worker_class_registers_profile_only_for_its_scope(startup, monkeyp
     """Execute the real Worker class with only the upstream base isolated."""
     import ast
     import importlib.util
+    from functools import wraps
     from pathlib import Path
 
     source = Path(importlib.util.find_spec('hcu_adapter.bridges.vllm_worker').origin)
@@ -97,6 +98,9 @@ def test_real_worker_class_registers_profile_only_for_its_scope(startup, monkeyp
     official = object()
 
     class OfficialWorker:
+        def reload_weights(self, weights_iterator=None, weights_path=None, is_checkpoint_format=True):
+            raise AssertionError('profile selection must not reload weights')
+
         def _make_model_runner(self):
             return official
 
@@ -104,7 +108,7 @@ def test_real_worker_class_registers_profile_only_for_its_scope(startup, monkeyp
         def __init__(self, config, device):
             self.config, self.device = config, device
 
-    namespace = {'OfficialWorker': OfficialWorker}
+    namespace = {'OfficialWorker': OfficialWorker, 'wraps': wraps}
     exec(compile(module, str(source), 'exec'), namespace)
     cfg = NS(model_config=NS(hf_config=NS(model_type='hy_v4'), enforce_eager=True),
         parallel_config=NS(prefill_context_parallel_size=16,

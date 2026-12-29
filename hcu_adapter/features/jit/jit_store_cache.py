@@ -34,6 +34,16 @@ LOG = logging.getLogger("hcu.adapter")
 
 _RELPATH = "dsa/fused_store_index_cache.cuh"
 
+# anchor-baseline(①): pack_fp8 — v0.5.22..v1.0.0: defined in this file as a brace
+# construction over fp32x2_t (patch 1 adds the delegate's include, patch 2 routes
+# the construction to it); v1.0.1: the definition is gone and
+# `using device::fp8::pack_fp8;` pulls the shared packer from
+# sgl_kernel/quantization/fp8.cuh (whose gfx938 arm is jit_quant_fp8's include
+# patch) = upstream self-heal, both patches are skipped loudly. The marker and
+# the old definition together, or neither: raise.
+_SELF_HEAL_PACK_FP8 = "using device::fp8::pack_fp8;"
+_DELEGATE_PATCHES = 2
+
 # (needle, replacement)
 _PATCHES = (
     (
@@ -78,7 +88,15 @@ def _apply(root, register):
     original_text = text
     applied = 0
     registered = []
-    for needle, repl in _PATCHES:
+    healed = _SELF_HEAL_PACK_FP8 in text
+    if healed and _PATCHES[1][0] in text:
+        raise RuntimeError(
+            f"jit_store_cache: {_RELPATH} both imports the shared pack_fp8 and "
+            "still defines its own -- upstream changed; re-derive (governance §3)"
+        )
+    for index, (needle, repl) in enumerate(_PATCHES):
+        if healed and index < _DELEGATE_PATCHES:
+            continue
         if repl in text:
             applied += 1  # already patched (spawn'd child / second install)
         elif needle not in text:
@@ -90,6 +108,11 @@ def _apply(root, register):
             text = text.replace(needle, repl)
             applied += 1
         registered.append(needle)
+    if healed:
+        LOG.info(
+            "HCU adapter: JIT dsa store-cache pack_fp8 delegates to the shared "
+            "packer upstream (self-healed); delegate patch skipped"
+        )
     from hcu_adapter.infra.atomic_io import atomic_write
 
     if text != original_text:

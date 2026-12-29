@@ -29,6 +29,9 @@ def install():
     patch(qsa_kv_pool)
     from sglang.srt.layers.attention.qsa import mqa
     mqa.HAS_TILELANG = False
+    from sglang.srt.layers.attention.qsa import qsa_indexer
+    qsa_indexer.HAS_TILELANG = False
+    register("qsa_mqa", "torch", qsa_indexer.__name__+".HAS_TILELANG", MECH_REBIND, source=__name__)
     register("qsa_mqa", "torch", mqa.__name__+".HAS_TILELANG", MECH_REBIND, source=__name__)
     if not getattr(mqa.qsa_mqa_prefill, "_hcu_boltops", False):
         from .kernels import qsa_mqa_boltops
@@ -41,7 +44,6 @@ def install():
             return qsa_mqa_boltops.decode(original_decode, *args, **kwargs)
         prefill._hcu_boltops = decode._hcu_boltops = True
         mqa.qsa_mqa_prefill, mqa.qsa_mqa_decode = prefill, decode
-        from sglang.srt.layers.attention.qsa import qsa_indexer
         qsa_indexer.qsa_mqa_prefill, qsa_indexer.qsa_mqa_decode = prefill, decode
         for module in (mqa, qsa_indexer):
             for name in ("qsa_mqa_prefill", "qsa_mqa_decode"):
@@ -54,7 +56,9 @@ def install():
         def best_config(total_q):
             block, warps, stages = original_config(total_q)
             arch = getattr(sparse_attn.torch.cuda.get_device_properties(0), "gcnArchName", "").split(":", 1)[0]
-            if arch == "gfx936" and block == 64 and stages == 2:
+            # 64 KiB LDS: the BLOCK_N = 64 tiles with two stages sit exactly on that budget and
+            # the 12-03 DTK Triton build needs 2 KiB more for them.
+            if arch in ("gfx936", "gfx938") and block == 64 and stages == 2:
                 if total_q <= 64:
                     stages = 1
                 else:

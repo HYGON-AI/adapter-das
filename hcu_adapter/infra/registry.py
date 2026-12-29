@@ -48,8 +48,75 @@ _BOUND = {}
 # JIT entries below govern transformations of adapter-owned compiler inputs.
 # They do not authorize writing to the community source tree.
 TEXT_PATCH_ALLOWLIST = {
+    # elementwise/grouped_gemma_rmsnorm.cuh + hc_combine*.cuh + rmsnorm.cuh:
+    # the whole elementwise JIT family structured-binds fp32x2_t (HIP float2,
+    # anonymous union) — same ABI fact as rope.cuh / dot_product.cuh above,
+    # rewritten to .x/.y member reads. grouped_gemma aborts scheduler init
+    # before weights load; hc_combine aborts decode CUDA-graph capture.
+    (
+        "rms_norm",
+        "      const auto [x, y] = cast<fp32x2_t>(input_vec[j][i]);",
+    ),
+    (
+        "rms_norm",
+        "      const auto [ix, iy] = cast<fp32x2_t>(input_vec[j][i]);",
+    ),
+    (
+        "rms_norm",
+        "      const auto [wx, wy] = cast<fp32x2_t>(weight_vec[j][i]);",
+    ),
+    (
+        "rms_norm",
+        "        const auto [nx, ny] = cast<fp32x2_t>(n_vec[j][i]);",
+    ),
+    (
+        "rms_norm",
+        "      const auto [rx, ry] = cast<fp32x2_t>(r_vec[i]);",
+    ),
+    (
+        "rms_norm",
+        "    const auto [rx, ry] = cast<fp32x2_t>(residual_values[i]);",
+    ),
+    (
+        "rms_norm",
+        "    const auto [x, y] = cast<fp32x2_t>(combined[i]);",
+    ),
+    (
+        "rms_norm",
+        "      const auto [x, y] = cast<fp32x2_t>(combined[i]);",
+    ),
+    (
+        "rms_norm",
+        "    const auto [x, y] = cast<fp32x2_t>(input_first[j]);",
+    ),
+    (
+        "rms_norm",
+        "    const auto [x, y] = cast<fp32x2_t>(input_second[j]);",
+    ),
+    (
+        "rms_norm",
+        "    const auto [ix, iy] = cast<fp32x2_t>(input_first[j]);",
+    ),
+    (
+        "rms_norm",
+        "    const auto [ix, iy] = cast<fp32x2_t>(input_second[j]);",
+    ),
+    (
+        "rms_norm",
+        "    const auto [x, y] = cast<fp32x2_t>(input_vec[j]);",
+    ),
+    (
+        "rms_norm",
+        "    const auto [ix, iy] = cast<fp32x2_t>(input_vec[j]);",
+    ),
     ("per_token_quant", "#include <sgl_kernel/atomic.cuh>"),
     ("per_token_quant", "static_cast<DST_DTYPE>(value)"),
+    # same cast on sglang v1.0.1: the clamp moved into the cast argument (NaN
+    # maps to +448 by fminf); the DTK conversion takes the same argument.
+    (
+        "per_token_quant",
+        "static_cast<DST_DTYPE>(fminf(value, math::FP8_E4M3_MAX))",
+    ),
     ("per_token_quant", "math::FP8_E4M3_MAX"),
     ("per_token_quant", " / math::FP8_E4M3_MAX"),
     ("per_token_quant", "#include <sgl_kernel/tensor.h>"),
@@ -194,6 +261,13 @@ TEXT_PATCH_ALLOWLIST = {
     ),
     ("platform_detect", "template <bool kUsePDL>\n__global__ void concat_mla_absorb_q_kernel("),
     ("platform_detect", "    LaunchKernel(grid_size, block_size, device.unwrap())\n        .enable_pdl(kUsePDL)("),
+    # same launcher on sglang v1.0.1: block size spelled out, strides read off
+    # the tensors; the device kernel is unchanged, so is the native insert.
+    (
+        "platform_detect",
+        "    LaunchKernel(grid_size, kNumWarpsPerBlock * 32, device.unwrap())\n"
+        "        .enable_pdl(kUsePDL)(",
+    ),
     # deepseek_v4/paged_mqa_metadata.cuh includes NVIDIA cub for BlockScan;
     # DTK ships hipCUB only (namespace cub mirrors the API, umbrella header
     # per the tree's own lora JIT convention) — DSV4-Flash decode graph
@@ -219,6 +293,18 @@ TEXT_PATCH_ALLOWLIST = {
     (
         "platform_detect",
         "        const float other = __shfl_xor_sync(0xFFFFFFFFu, data[i], mask, kWarpThreads);",
+    ),
+    # deepseek_v4/main_norm_rope.cuh kBatchedRopeOrder: the gfx950 Triton
+    # contraction order (sine product rounded, one fma) is not what Triton emits
+    # on HCU (both products rounded, then add / sub); the fused Q RoPE store has
+    # to stay bitwise equal to the batched Triton kernel it replaces.
+    (
+        "platform_detect",
+        "  if constexpr (kBatchedRopeOrder) {\n"
+        "    rotated = {\n"
+        "        fmaf(x_real, freq_real, -__fmul_rn(x_imag, freq_imag)),\n"
+        "        fmaf(x_imag, freq_real, __fmul_rn(x_real, freq_imag)),\n"
+        "    };",
     ),
     (
         "platform_detect",
@@ -332,6 +418,12 @@ TEXT_PATCH_ALLOWLIST = {
     # kDLCUDA; ROCm tensors arrive as kDLROCM (upstream's own kDLGPU
     # indirection in utils.cuh exists for this reason). Six identical sites.
     ("platform_detect", "        .with_device<kDLCUDA>(device)"),
+    # same option on sglang v1.0.1, set on the symbolic device (two sites).
+    ("platform_detect", "device.set_options<kDLCUDA>();"),
+    # mamba/causal_conv1d.cuh host side: SymbolicDevice is pinned to kDLCUDA
+    # in both entry points; same class as concat_mla above, rewritten to the
+    # kDLGPU indirection (sglang v1.0.0 reaches this kernel from Mamba2).
+    ("platform_detect", "  device_sym.set_options<kDLCUDA>();"),
     # gemm/dot_product.cuh: bf16 dot-product accumulation decomposes
     # fp32x2_t (HIP float2, anonymous union) — third site of the same ABI
     # fact after rope.cuh / fused_store_index_cache.cuh. .x/.y member reads.

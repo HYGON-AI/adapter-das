@@ -1,10 +1,10 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Opt-in vLLM 0.33 mHC compatibility via public OOT and official Torch math.
+"""vLLM 0.33 and 0.36 mHC compatibility via public OOT and official Torch math.
 
-This host bridge owns registration/ABI only. Official post/head stay unchanged;
-no vendor implementation, framework source rewrite or private registry is used.
+This host bridge owns registration and ABI checks. On gfx936 it selects Core's
+Triton head and, in Torch mode, the native residual post operation.
 """
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from pathlib import Path
 
 from packaging.version import Version
 
+from hcu_adapter.features.dsv41.pcp_defaults import supports_native_pcp_defaults
 from hcu_adapter.infra import hcu_env
 from hcu_adapter.infra import registry
 from hcu_adapter.infra.kill_switch import op_disabled
@@ -58,15 +59,28 @@ class _Publication:
     provider: object = None
     mega_provider: object = None
     mega_runtime: object = None
+    mega_requires_pcp: bool = False
+
+
+def _needs_delayed_mhc_workaround() -> bool:
+    """DTK 26.10 TileLang 0.1.15 rejects the delayed pre kernel's barrier."""
+    try:
+        version = Version(metadata.version("tilelang"))
+    except (metadata.PackageNotFoundError, ValueError):
+        return False
+    return (version.public == "0.1.15"
+            and (version.local or "").split(".", 1)[0] == "dtk2610")
 
 
 def selected_mode() -> str:
-    if op_disabled('vllm_mhc'):
+    if not hcu_env.vllm_custom_ops_allowed() or op_disabled('vllm_mhc'):
         return 'stock'
     value, source = hcu_env.resolve(MODE_VARIABLE, host='vllm')
     if value not in ('stock', 'torch', 'aiter'):
         raise ValueError(f'{MODE_VARIABLE} must be stock, torch or aiter')
-    if source == 'default' and _publication is None:
+    if source == 'default':
+        if _publication is not None:
+            return _publication.mode
         # General plugins run before model construction on every HCU host.
         # A feature default must not impose V4.1-only admission on that host.
         # Environment/config requests still go through the strict install checks.
@@ -75,6 +89,16 @@ def selected_mode() -> str:
         if not detected.detected or detected.architecture not in VALIDATED_ARCHES:
             return 'stock'
         version = Version(_installed_vllm_version() or '0')
+        # v0.36 uses TileLang for mHC pre/fused when AITER cannot handle
+        # the signature. Its packed BF16 conversion cannot compile on gfx936.
+        if not version.epoch and version.release[:2] == (0, 36):
+            if detected.architecture == 'gfx936':
+                return 'torch'
+            # gfx938 supports the conversion, but this compiler rejects the
+            # non-uniform barrier in mhc_pre_delayed_tilelang during warmup.
+            if detected.architecture == 'gfx938' and _needs_delayed_mhc_workaround():
+                return 'aiter'
+            return 'stock'
         if version.epoch or version.release[:2] != (0, 33):
             return 'stock'
     return value
@@ -99,22 +123,32 @@ def selected_delayed_fusion(mode):
 
 
 @lru_cache(maxsize=1)
-def _supports_mega_default():
-    from hcu_adapter.bridges.vllm import detect_hcu, _installed_vllm_version
+def _default_mega_provider():
+    from hcu_adapter.bridges.vllm import detect_hcu
 
-    if _installed_vllm_version() != '0.33.0+dtk2610.torch2130.2611101131.g7364da':
-        return False
-    try:
-        if metadata.version('deepgemm') != '2.1.0+dtk2610.torch2130.2611122142.g793351':
-            return False
-    except metadata.PackageNotFoundError:
-        return False
     detected = detect_hcu()
-    return detected.detected and detected.architecture == 'gfx938'
+    if not detected.detected or detected.architecture != 'gfx938':
+        return None
+    try:
+        deepgemm_version = metadata.version('deepgemm')
+    except metadata.PackageNotFoundError:
+        deepgemm_version = 'unknown'
+    try:
+        backend = import_module('hcu_adapter.kernels.mhc_mega')
+        provider = backend.load_provider()
+    except (ImportError, AttributeError, OSError, TypeError, ValueError, RuntimeError) as error:
+        LOG.info('Mega mHC unavailable with DeepGEMM %s; using ordinary mHC: %s',
+                 deepgemm_version, error)
+        return None
+
+    # Compatible DeepGEMM builds enable Mega mHC globally by default (both
+    # Prefill and Decode); small-row batches (<= 64) still take the verified
+    # split boundary fast-path in HcuMHCPreDelayedOp.forward_hip.
+    return provider, False
 
 
 def selected_mega():
-    if op_disabled('vllm_mhc'):
+    if not hcu_env.vllm_custom_ops_allowed() or op_disabled('vllm_mhc'):
         return False
     value, source = hcu_env.resolve(MEGA_VARIABLE, host='vllm')
     if value not in ('0', '1'):
@@ -122,8 +156,16 @@ def selected_mega():
     if value == '0':
         return False
     if source == 'default':
-        return selected_mode() == 'aiter' and _supports_mega_default()
+        return selected_mode() == 'aiter' and _default_mega_provider() is not None
     return True
+
+
+def _mega_requires_pcp():
+    _, source = hcu_env.resolve(MEGA_VARIABLE, host='vllm')
+    if source != 'default' or selected_mode() != 'aiter':
+        return False
+    default = _default_mega_provider()
+    return default is not None and default[1]
 
 
 def _refuse(reason, error=None):
@@ -143,7 +185,9 @@ def _check_publication(p):
     if (selected_mode() != p.mode or selected_split_k(p.mode) != p.split_k
             or selected_delayed_fusion(p.mode) != p.delayed_fusion_requested):
         _refuse('mHC startup policy changed after registration; start a fresh process')
-    if selected_mega() != (p.mega_provider is not None):
+    mega_enabled = selected_mega()
+    if (mega_enabled != (p.mega_provider is not None)
+            or (mega_enabled and _mega_requires_pcp() != p.mega_requires_pcp)):
         _refuse('mHC mega startup policy changed after registration; start a fresh process')
     _check_providers(p)
     for original, replacement in zip(p.originals, p.replacements):
@@ -199,7 +243,12 @@ def check_graph_providers() -> None:
 
 
 def prepare_weight_mutation(vllm_config):
-    """Protect cached Fn against writes that bypass PyTorch's version counter."""
+    """Refresh live packed boundary weights in-place across weight-mutation prep."""
+    try:
+        from hcu_adapter.kernels.mhc_boundary_triton import invalidate_packed_weights
+        invalidate_packed_weights()
+    except ImportError:
+        pass
     publication = _publication
     if publication is None or publication.mega_runtime is None:
         return
@@ -210,6 +259,15 @@ def prepare_weight_mutation(vllm_config):
         raise MhcCompatibilityError(
             'mHC Mega weight updates after Graph warmup require a fresh process')
     runtime.invalidate_packed_weights()
+
+
+def finish_weight_mutation(vllm_config=None):
+    """Refresh live packed boundary weights in-place after weight mutation."""
+    try:
+        from hcu_adapter.kernels.mhc_boundary_triton import refresh_packed_weights
+        refresh_packed_weights()
+    except ImportError:
+        pass
 
 
 def _require_parameters(fn, names, defaults):
@@ -280,7 +338,8 @@ def _declare(mhc, kernels, ir):
 
 
 
-def _declare_aiter(mhc, kernels, ir, backend, provider, split_k, mega=None, *, mega_provider=None):
+def _declare_aiter(mhc, kernels, ir, backend, provider, split_k, mega=None, *,
+                   mega_provider=None, mega_requires_pcp=False):
     global torch
     torch = import_module('torch')
     runtime = backend.MhcAiterRuntime(provider, kernels, ir.ops.rms_norm,
@@ -329,11 +388,23 @@ def _declare_aiter(mhc, kernels, ir, backend, provider, split_k, mega=None, *, m
                  pre_mix: torch.Tensor | None, norm_weight: torch.Tensor | None,
                  norm_eps: float, rms_eps: float, hc_eps: float, post_mult: float, repeat: int
                  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        updated, post_mix, comb_mix, layer, next_pre = execute(
-            runtime.boundary, residual, fn, hc_scale, hc_base, pre_mix,
-            sublayer_out, post_layer_mix, comb_res_mix, rms_eps, hc_eps, hc_eps, post_mult, repeat)
-        normed = execute(runtime._norm, layer, norm_weight, norm_eps)
-        return updated, post_mix, comb_mix, normed, next_pre
+        def _run():
+            return runtime.boundary(
+                residual, fn, hc_scale, hc_base, pre_mix,
+                sublayer_out, post_layer_mix, comb_res_mix, rms_eps, hc_eps, hc_eps,
+                post_mult, repeat, norm_weight=norm_weight, norm_eps=norm_eps)
+        return execute(_run)
+
+    def boundary_pre(residual: torch.Tensor,
+                     fn: torch.Tensor, hc_scale: torch.Tensor, hc_base: torch.Tensor,
+                     pre_mix: torch.Tensor | None, norm_weight: torch.Tensor | None,
+                     norm_eps: float, rms_eps: float, hc_eps: float, post_mult: float, repeat: int
+                     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        def _run():
+            return runtime.boundary_pre(
+                residual, fn, hc_scale, hc_base, pre_mix, rms_eps, hc_eps, hc_eps,
+                post_mult, repeat, norm_weight=norm_weight, norm_eps=norm_eps)
+        return execute(_run)
 
     def pre_fake(residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps, hc_sinkhorn_eps,
                  hc_post_mult_value, sinkhorn_repeat, n_splits=1, norm_weight=None, norm_eps=0.0):
@@ -367,6 +438,14 @@ def _declare_aiter(mhc, kernels, ir, backend, provider, split_k, mega=None, *, m
                 residual.new_empty((m, h)),
                 residual.new_empty((m, c), dtype=torch.float32))
 
+    def boundary_pre_fake(residual, fn, hc_scale, hc_base, pre_mix, norm_weight,
+                          norm_eps, rms_eps, hc_eps, post_mult, repeat):
+        m, c, h = residual.shape
+        return (residual.new_empty((m, c, 1), dtype=torch.float32),
+                residual.new_empty((m, c, c), dtype=torch.float32),
+                residual.new_empty((m, h)),
+                residual.new_empty((m, c), dtype=torch.float32))
+
     class HcuMHCPreOp(mhc.MHCPreOp):
         def forward_hip(self, residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps, hc_sinkhorn_eps,
                         hc_post_mult_value, sinkhorn_repeat, n_splits=1, norm_weight=None, norm_eps=0.0):
@@ -382,6 +461,25 @@ def _declare_aiter(mhc, kernels, ir, backend, provider, split_k, mega=None, *, m
                 sinkhorn_repeat,n_splits,tile_n,norm_weight,norm_eps)
 
     class HcuMHCPreDelayedOp(mhc.MHCPreDelayedOp):
+        def __init__(self):
+            super().__init__()
+            self._mega_enabled = mega is not None
+            if self._mega_enabled and mega_requires_pcp:
+                from vllm.config import get_current_vllm_config_or_none
+
+                self._mega_enabled = supports_native_pcp_defaults(get_current_vllm_config_or_none())
+
+        @staticmethod
+        def _norm_supported(residual, norm_weight, norm_eps):
+            return (isinstance(norm_weight, torch.Tensor)
+                    and norm_weight.is_cuda and norm_weight.device == residual.device
+                    and norm_weight.dtype == residual.dtype
+                    and norm_weight.ndim == 1 and norm_weight.shape[0] == residual.shape[-1]
+                    and norm_weight.is_contiguous()
+                    and isinstance(norm_eps, (int, float))
+                    and norm_eps == norm_eps and abs(norm_eps) != float('inf')
+                    and norm_eps >= 0)
+
         def forward_hip(self, residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
                         hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat, pre_mix=None,
                         x=None, norm_weight=None, norm_eps=1e-6, sublayer_out=None,
@@ -391,41 +489,72 @@ def _declare_aiter(mhc, kernels, ir, backend, provider, split_k, mega=None, *, m
             # dense fn; never reinterpret the packed cache as dense weights.
             if _failure is not None:
                 raise MhcCompatibilityError(_failure)
-            if mega is not None and mega.supported(
-                    residual, fn, hc_scale, hc_base, pre_mix, x, norm_weight,
-                    sublayer_out, post_layer_mix, comb_res_mix, sinkhorn_repeat):
+
+            def _call_boundary():
+                if sublayer_out is None:
+                    return residual, *torch.ops.vllm.hcu_adapter_mhc_boundary_pre(
+                        residual, fn, hc_scale, hc_base, pre_mix, norm_weight, norm_eps,
+                        rms_eps, hc_pre_eps, hc_post_mult_value, sinkhorn_repeat)
+                return torch.ops.vllm.hcu_adapter_mhc_boundary(
+                    residual, sublayer_out, post_layer_mix, comb_res_mix,
+                    fn, hc_scale, hc_base, pre_mix, norm_weight, norm_eps, rms_eps,
+                    hc_pre_eps, hc_post_mult_value, sinkhorn_repeat)
+
+            use_mega = mega is not None and (not mega_requires_pcp or self._mega_enabled)
+            if (x is None and norm_weight is not None and split_k == 'auto'
+                    and provider.project is not None
+                    and provider.tilelang_enabled and provider.tilelang_pre is not None
+                    and 0 < residual.shape[0] <= 64
+                    and boundary_supported(residual, fn, hc_scale, hc_base, pre_mix,
+                        sublayer_out, post_layer_mix, comb_res_mix, rms_eps, hc_pre_eps,
+                        hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
+                        norm_weight, norm_eps)):
+                if use_mega:
+                    _check_dispatch_provider(mega_provider)
+                return _call_boundary()
+            if (use_mega
+                    and mega.supported(
+                        residual, fn, hc_scale, hc_base, pre_mix, x, None,
+                        sublayer_out, post_layer_mix, comb_res_mix, sinkhorn_repeat)
+                    and (norm_weight is None
+                         or self._norm_supported(residual, norm_weight, norm_eps))):
                 # The existing split boundary preserves native Torch BF16
                 # storage and folds collapse into its partial kernel. Mega
                 # computes a mandatory normalized y that this seam discards,
                 # then launches collapse again. Prefer the verified boundary
                 # in the runtime's generic small-row split range; larger or
-                # unsupported calls retain Mega and its established contract.
-                if (split_k == 'auto' and provider.project is not None
+                # unsupported calls retain Mega (plus runtime._norm when normed).
+                if (norm_weight is None and split_k == 'auto'
+                        and provider.project is not None
                         and provider.tilelang_enabled and provider.tilelang_pre is not None
                         and boundary_supported(residual, fn, hc_scale, hc_base, pre_mix,
                             sublayer_out, post_layer_mix, comb_res_mix, rms_eps, hc_pre_eps,
                             hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat)
                         and 0 < residual.shape[0] <= 64):
                     _check_dispatch_provider(mega_provider)
-                    return torch.ops.vllm.hcu_adapter_mhc_boundary(
-                        residual, sublayer_out, post_layer_mix, comb_res_mix,
-                        fn, hc_scale, hc_base, pre_mix, norm_weight, norm_eps, rms_eps,
-                        hc_pre_eps, hc_post_mult_value, sinkhorn_repeat)
-                return torch.ops.vllm.hcu_adapter_mhc_mega_seam(
+                    return _call_boundary()
+                out = torch.ops.vllm.hcu_adapter_mhc_mega_seam(
                     residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
                     hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
                     pre_mix, sublayer_out, post_layer_mix, comb_res_mix)
-            if mega is not None:
+                if norm_weight is not None:
+                    updated, post, comb, layer, pre = out
+                    return updated, post, comb, runtime._norm(layer, norm_weight, norm_eps), pre
+                return out
+            if use_mega:
                 _check_dispatch_provider(mega_provider)
             if (x is None and split_k == 'auto' and provider.project is not None
                     and provider.tilelang_enabled and provider.tilelang_pre is not None
-                    and boundary_supported(residual, fn, hc_scale, hc_base, pre_mix,
-                        sublayer_out, post_layer_mix, comb_res_mix, rms_eps, hc_pre_eps,
-                        hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat)):
-                return torch.ops.vllm.hcu_adapter_mhc_boundary(
-                    residual, sublayer_out, post_layer_mix, comb_res_mix,
-                    fn, hc_scale, hc_base, pre_mix, norm_weight, norm_eps, rms_eps,
-                    hc_pre_eps, hc_post_mult_value, sinkhorn_repeat)
+                    and (boundary_supported(residual, fn, hc_scale, hc_base, pre_mix,
+                            sublayer_out, post_layer_mix, comb_res_mix, rms_eps, hc_pre_eps,
+                            hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat)
+                         if norm_weight is None else
+                         (0 < residual.shape[0] <= 64
+                          and boundary_supported(residual, fn, hc_scale, hc_base, pre_mix,
+                              sublayer_out, post_layer_mix, comb_res_mix, rms_eps, hc_pre_eps,
+                              hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
+                              norm_weight, norm_eps)))):
+                return _call_boundary()
             residual = self._maybe_post(residual,sublayer_out,post_layer_mix,comb_res_mix)
             return residual, *torch.ops.vllm.hcu_adapter_mhc_delayed(residual,fn,hc_scale,hc_base,
                 rms_eps,hc_pre_eps,hc_sinkhorn_eps,hc_post_mult_value,sinkhorn_repeat,
@@ -437,7 +566,7 @@ def _declare_aiter(mhc, kernels, ir, backend, provider, split_k, mega=None, *, m
 
     return (((pre, pre_fake, HcuMHCPreOp), (fused, fused_fake, HcuMHCFusedPostPreOp),
              (delayed, delayed_fake, HcuMHCPreDelayedOp), (post, post_fake, HcuMHCPostOp),
-              (boundary, boundary_fake, None)),
+             (boundary, boundary_fake, None), (boundary_pre, boundary_pre_fake, None)),
             runtime)
 
 
@@ -460,6 +589,50 @@ def _declare_mega(runtime, mega_provider=None):
         except BaseException as error:
             _refuse('mHC mega seam execution failed; start a fresh process', error)
     return seam, runtime.seam_meta
+
+
+def _torch_delayed(mhc):
+    # Core owns the optional preceding post, carried mix and final RMSNorm.
+    # Its HIP fallback otherwise enters TileLang even for the first broadcast.
+    class HcuTorchMHCPreDelayedOp(mhc.MHCPreDelayedOp):
+        forward_hip = mhc.MHCPreDelayedOp.forward_native
+
+    return HcuTorchMHCPreDelayedOp
+
+
+def _torch_post(mhc, kernels):
+    # The final residual has no following pre operation to fuse with.
+    class HcuTorchMHCPostOp(mhc.MHCPostOp):
+        def forward_hip(self, x, residual, post_layer_mix, comb_res_mix):
+            return kernels.mhc_post_torch(x, residual, post_layer_mix, comb_res_mix)
+
+    return HcuTorchMHCPostOp
+
+
+def _triton_head(mhc):
+    torch = import_module('torch')
+
+    class HcuHCHeadOp(mhc.HCHeadOp):
+        def forward_hip(self, hidden_states, hc_fn, hc_scale, hc_base, rms_norm_eps, hc_eps):
+            mult, width = hidden_states.shape[-2:]
+            flat = hidden_states.view(-1, mult, width)
+            out = hidden_states.new_empty((flat.shape[0], width), dtype=torch.bfloat16)
+            torch.ops.vllm.hc_head_triton(
+                flat, hc_fn, hc_scale, hc_base, out, width, rms_norm_eps, hc_eps, mult,
+            )
+            return out.view(*hidden_states.shape[:-2], width)
+
+    return HcuHCHeadOp
+
+
+def _provider_for_arch(provider, arch):
+    # TileLang's packed BF16 conversion needs gfx938 or gfx92a instructions.
+    # Keep TileLang requested but unavailable so both Pre paths use Torch
+    # instead of the legacy big_fuse kernel on odd token counts.
+    if arch == "gfx936" and provider.tilelang_enabled and provider.tilelang_pre is not None:
+        return replace(provider, tilelang_pre=None, tilelang_module=None,
+                       tilelang_source_digest="unsupported-gfx936")
+    return provider
 
 
 def _load_aiter_provider():
@@ -507,8 +680,8 @@ def install() -> bool:
                 f'official Torch mHC requires real HCU arch in {sorted(VALIDATED_ARCHES)}; '
                 f'got detected={detected.detected}, arch={detected.architecture!r}')
         parsed = Version(_installed_vllm_version())
-        if parsed.epoch or parsed.release[:2] != (0,33):
-            raise MhcCompatibilityError('official Torch mHC requires the vLLM 0.33 release line')
+        if parsed.epoch or parsed.release[:2] not in ((0, 33), (0, 36)):
+            raise MhcCompatibilityError('official Torch mHC requires the vLLM 0.33 or 0.36 release line')
         if _publication is not None:
             _check_publication(_publication)
             _publication = replace(_publication, pid=os.getpid())
@@ -531,8 +704,7 @@ def install() -> bool:
             dict(**defaults,tile_n=1))
         _require_parameters(kernels.mhc_pre_torch, pre_names[:10], dict(n_splits=1))
         _require_parameters(kernels.mhc_post_torch, ('x','residual','post_layer_mix','comb_res_mix'), {})
-        # Both tiers wrap these two entries: deepseek_v41 calls MHCPreDelayedOp
-        # and MHCPostOp, never MHCPreOp/MHCFusedPostPreOp.
+        # DeepSeek V4.1 uses the delayed pre and post entries.
         delayed_names = ('self',*pre_names[:9],'pre_mix','x','norm_weight','norm_eps',
                          'sublayer_out','post_layer_mix','comb_res_mix')
         delayed_defaults = dict(pre_mix=None,x=None,norm_weight=None,norm_eps=1e-6,
@@ -551,19 +723,42 @@ def install() -> bool:
                 raise MhcCompatibilityError(f'official mHC delayed ABI changed: {attribute}')
         mega = None
         mega_provider = None
+        mega_requires_pcp = mega_requested and _mega_requires_pcp()
         if mega_requested:
             mega_backend = import_module('hcu_adapter.kernels.mhc_mega')
-            mega_provider = mega_backend.load_provider()
+            _, source = hcu_env.resolve(MEGA_VARIABLE, host='vllm')
+            if source == 'default':
+                mega_provider, _ = _default_mega_provider()
+            else:
+                mega_provider = mega_backend.load_provider()
             mega = mega_backend.MhcMegaRuntime(
                 mega_provider, import_module('torch').ops.vllm.hc_collapse_triton)
         if aiter_mode:
-            provider = _load_aiter_provider()
+            provider = _provider_for_arch(_load_aiter_provider(), detected.architecture)
             split_k = selected_split_k(mode)
         else:
             provider = None
             split_k = '1'
         owners = ((mhc.MHCPreOp, mhc.MHCFusedPostPreOp, mhc.MHCPreDelayedOp, mhc.MHCPostOp)
                   if aiter_mode else (mhc.MHCPreOp, mhc.MHCFusedPostPreOp))
+        triton_head = detected.architecture == "gfx936" and getattr(mhc, "HAS_TILELANG_MHC", False)
+        torch_post = triton_head and not aiter_mode
+        torch_delayed = torch_post and parsed.release[:2] == (0, 36)
+        if torch_delayed:
+            native = getattr(mhc.MHCPreDelayedOp, 'forward_native', None)
+            if not callable(native):
+                raise MhcCompatibilityError('official mHC delayed forward_native unavailable')
+            _require_parameters(native, delayed_names, delayed_defaults)
+            owners += (mhc.MHCPreDelayedOp,)
+        if torch_post:
+            owners += (mhc.MHCPostOp,)
+        if triton_head:
+            _require_parameters(mhc.HCHeadOp.forward_hip,
+                                ('self', 'hidden_states', 'hc_fn', 'hc_scale', 'hc_base',
+                                 'rms_norm_eps', 'hc_eps'), {})
+            if not callable(getattr(import_module('torch').ops.vllm, 'hc_head_triton', None)):
+                raise MhcCompatibilityError('official mHC hc_head_triton is unavailable')
+            owners += (mhc.HCHeadOp,)
         for original in owners:
             if type(original.__new__(original)) is not original:
                 raise MhcCompatibilityError('another owner already selects an mHC OOT implementation')
@@ -572,27 +767,42 @@ def install() -> bool:
         if aiter_mode:
             backend = import_module('hcu_adapter.kernels.mhc_aiter')
             declarations, runtime = _declare_aiter(
-                mhc, kernels, ir, backend, provider, split_k, mega, mega_provider=mega_provider)
+                mhc, kernels, ir, backend, provider, split_k, mega,
+                mega_provider=mega_provider, mega_requires_pcp=mega_requires_pcp)
+            runtime.architecture = detected.architecture
             names = ('hcu_adapter_mhc_pre','hcu_adapter_mhc_fused',
-                     'hcu_adapter_mhc_delayed','hcu_adapter_mhc_post','hcu_adapter_mhc_boundary')
+                     'hcu_adapter_mhc_delayed','hcu_adapter_mhc_post',
+                     'hcu_adapter_mhc_boundary','hcu_adapter_mhc_boundary_pre')
         else:
             declarations = _declare(mhc, kernels, ir)
             runtime = None
             names = ('hcu_adapter_mhc_pre','hcu_adapter_mhc_fused')
         files = (Path(__file__), Path(inspect.getfile(kernels)), Path(inspect.getfile(rms_ops)))
+        if torch_delayed:
+            files += (Path(inspect.getfile(native)),)
         if mega is not None:
             files += (Path(inspect.getfile(type(mega))),)
         if aiter_mode:
             source_dir = Path(__file__).parent.parent / 'kernels'
             files += (source_dir / 'mhc_aiter.py', source_dir / 'mhc_post_5120_triton.py',
                       source_dir / 'mhc_boundary_triton.py')
-        content = dict(sources=[hashlib.sha256(p.read_bytes()).hexdigest() for p in files],
+        # Boundary operations are registered functions, not OOT classes.
+        replacements = tuple(item[2] for item in declarations[:4 if aiter_mode else 2])
+        if torch_delayed:
+            replacements += (_torch_delayed(mhc),)
+        if torch_post:
+            replacements += (_torch_post(mhc, kernels),)
+        if triton_head:
+            replacements += (_triton_head(mhc),)
+        content = dict(triton_head=triton_head, torch_delayed=torch_delayed,
+                       sources=[hashlib.sha256(p.read_bytes()).hexdigest() for p in files],
                        torch=torch.__version__, hip=torch.version.hip,
                        mode=mode, split_k=split_k,
                        delayed_fusion_requested=delayed_fusion_requested,
                        delayed_fusion_sources=None,
                        provider=None if provider is None else provider.fingerprint(),
                        mega_requested=mega_requested,
+                       mega_requires_pcp=mega_requires_pcp,
                        mega=None if mega_provider is None else mega_provider.fingerprint())
         prefix = 'aiter' if aiter_mode else 'official-torch'
         impl = 'aiter' if aiter_mode and provider.available else 'torch'
@@ -627,22 +837,27 @@ def install() -> bool:
             def factor_getter():
                 return factor
 
-            for owner, (_, _, replacement) in zip(owners, declarations):
+            for owner, replacement in zip(owners, replacements, strict=True):
                 owner.register_oot(replacement)
             envs.environment_variables[COMPILE_FACTOR] = factor_getter
             _publication = _Publication(os.getpid(), owners,
-                tuple(item[2] for item in declarations[:len(owners)]), envs, factor_getter, factor,
-                mode, split_k, delayed_fusion_requested, provider, mega_provider, mega)
+                replacements, envs, factor_getter, factor,
+                mode, split_k, delayed_fusion_requested, provider, mega_provider, mega,
+                mega_requires_pcp)
             _check_publication(_publication)
-            detail = (f'candidate {detected.architecture}/v0.33 AITER HIP mHC '
+            detail = (f'candidate {detected.architecture}/v{parsed.major}.{parsed.minor} AITER HIP mHC '
                       f'pre/delayed/fused/post via public OOT; split-K={split_k}; '
                       f'TileLang-stage2={provider.tilelang_enabled}; provider={impl}; '
                       f'delayed-fusion={runtime.pre_mix_collapse is not None}; '
                       f'mega-shifted-seam={mega is not None}; '
                       f'gfx938 W4A8 eager validated; Graph and other models pending'
                       if aiter_mode else
-                      f'candidate {detected.architecture}/v0.33 official Torch pre/post and '
-                      f'public IR RMS via public OOT; post/head unchanged')
+                      f'candidate {detected.architecture}/v{parsed.major}.{parsed.minor} official Torch pre/post and '
+                      f'public IR RMS via public OOT')
+            if triton_head:
+                detail += '; HC head via Core Triton'
+            if torch_delayed:
+                detail += '; delayed pre via Core forward_native'
             registry.register(op='vllm_mhc', impl=impl,
                 target='vllm.model_executor.layers.mhc.MHCPreOp',
                 mechanism=registry.MECH_SEAM, source=__name__, detail=detail)

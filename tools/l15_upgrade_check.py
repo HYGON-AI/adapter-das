@@ -53,15 +53,28 @@ def run(args):
     if args.checkpoint is None:
         raise ValueError("upgrade readiness requires a local real --checkpoint")
     matrix_manifest = json.loads((root / "tests/manifests/l15_family_matrix_v1.json").read_text())
+    # The matrix binds its default release; a candidate on another release
+    # selects that release's binding manifest for both GPU stages.
+    binding = root / matrix_manifest["upstream_manifest"]
+    if args.upstream_manifest is not None:
+        # A relative path names a manifest of this checkout, as in the matrix tool.
+        binding = (root / args.upstream_manifest).resolve()
+        try:
+            binding.relative_to(root / "tests/manifests")
+        except ValueError as exc:
+            raise ValueError("--upstream-manifest must live under tests/manifests/") from exc
+    verdict["upstream_manifest"] = str(binding)
     env = test_env(tree, root)
     env["HCU_ADAPTER_HOST"] = "none"
+    components = [sys.executable, "-m", "tools.l15_family_matrix", "run", "--up-tree", str(tree)]
+    if args.upstream_manifest is not None:
+        components += ["--upstream-manifest", str(binding)]
     commands = [
-        ("components", "l15-family-matrix-run",
-         [sys.executable, "-m", "tools.l15_family_matrix", "run", "--up-tree", str(tree)]),
+        ("components", "l15-family-matrix-run", components),
         ("models", "l16-model-readiness",
          [sys.executable, "-m", "tools.l16_model_readiness", "run", "--up-tree", str(tree),
           "--checkpoint", str(args.checkpoint.resolve()),
-          "--binding-manifest", str(root / matrix_manifest["upstream_manifest"])]),
+          "--binding-manifest", str(binding)]),
     ]
     for name, artifact, argv in commands:
         report = work / (name + ".json")
@@ -97,6 +110,8 @@ def main():
     parser.add_argument("--audit-only", action="store_true")
     parser.add_argument("--reviewed-drift", type=Path,
                         help="explicitly accept an already reviewed, exactly matching static drift report")
+    parser.add_argument("--upstream-manifest", type=Path,
+                        help="binding manifest of the candidate release (default: the matrix's upstream_manifest)")
     parser.add_argument("--timeout", type=int, default=7200)
     parser.add_argument("--out", type=Path, default=Path("results/l15-readiness/upgrade.json"))
     args = parser.parse_args()

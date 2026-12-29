@@ -143,11 +143,13 @@ def gather_engram_tokens(win_compressed, curr_fresh, prev_sampled, prev_predict,
     out.copy_(torch.where(hit, engram_compressed_pad_token, token))
 
 
-def compute_seqlens_k(seqlens_k, seqlens_q, remap, prev_num_accepted, *, nextn):
-    pidx = remap.long()
+def compute_seqlens_k(seqlens_k, seqlens_q, remap, prev_num_accepted, n_seq, *, nextn):
+    if not n_seq:
+        return
+    pidx = remap[:n_seq].long()
     if prev_num_accepted.shape[0]:
         accepted = prev_num_accepted[pidx.clamp(0, prev_num_accepted.shape[0] - 1)]
     else:
-        accepted = torch.zeros_like(seqlens_k)
+        accepted = torch.zeros_like(seqlens_k[:n_seq])
     adjust = torch.where(pidx >= 0, nextn - accepted, 0)
-    seqlens_k.add_(seqlens_q - adjust)
+    seqlens_k[:n_seq].add_(seqlens_q[:n_seq] - adjust)

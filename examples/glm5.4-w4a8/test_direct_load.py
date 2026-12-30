@@ -21,7 +21,7 @@ def config(fmt, cp):
               model_config=NS(model="checkpoint", dtype=torch.bfloat16, max_model_len=148480,
                               hf_config=NS(model_type="glm_loop")),
               scheduler_config=NS(max_num_seqs=16, max_num_batched_tokens=512),
-              cache_config=NS(enable_prefix_caching=True),
+              cache_config=NS(enable_prefix_caching=True, kv_cache_memory_bytes=None),
               parallel_config=NS(prefill_context_parallel_size=cp, data_parallel_size=8 if cp == 1 else 1,
                                  tensor_parallel_size=1, pipeline_parallel_size=1, enable_eplb=False,
                                  decode_context_parallel_size=1, enable_expert_parallel=True))

@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pytest
 
 from hcu_adapter.features.glm54.hs_profile import history_stride, tuned_bench
-from hcu_adapter.features.glm54.serving import configure_decode_mtp, native_widths
+from hcu_adapter.features.glm54.serving import configure_decode_mtp, configure_serving, native_widths
 
 
 @pytest.mark.parametrize("doc,heading", [
@@ -31,7 +31,9 @@ def service():
               kv_transfer_config=None, additional_config={}, parallel_config=NS(use_ubatching=False),
               cache_config=NS(enable_prefix_caching=True, kv_cache_memory_bytes=None),
               model_config=NS(max_model_len=148480),
-              scheduler_config=NS(max_num_batched_tokens=512, max_num_seqs=16))
+              scheduler_config=NS(max_num_batched_tokens=512, max_num_seqs=16, async_scheduling=None),
+              compilation_config=NS(mode=None, cudagraph_mode=None, cudagraph_capture_sizes=None,
+                                    max_cudagraph_capture_size=None))
 
 
 def test_real_defaults_are_idempotent():
@@ -88,20 +90,35 @@ def test_direct_mtp_tuning(length, requests, step, enabled):
     if enabled:
         assert spec.call_args.kwargs["num_speculative_tokens"] == 3
         assert max(native_widths(requests, True)) == 4 * requests
-        assert cfg.cache_config.kv_cache_memory_bytes // (107 * 640) == 149504
     else:
         spec.assert_not_called()
-        assert cfg.cache_config.kv_cache_memory_bytes is None
 
 
-def test_direct_mtp_preserves_explicit_kv_budget():
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("length,requests,step,override", [
+    (148480, 16, 512, None),
+    (8192, 4, 256, None),
+    (148480, 4, 512, None),
+    (8192, 16, 512, None),
+    (8192, 4, 256, 123),
+])
+def test_direct_mtp_memory_budget(explicit, length, requests, step, override):
     cfg = service()
     cfg.load_config.load_format = "glm54_direct"
-    cfg.cache_config.kv_cache_memory_bytes = 123
-    with patch("vllm.config.speculative.SpeculativeConfig"):
+    cfg.model_config.max_model_len = length
+    cfg.scheduler_config.max_num_seqs = requests
+    cfg.scheduler_config.max_num_batched_tokens = step
+    cfg.cache_config.kv_cache_memory_bytes = override
+    if explicit:
+        cfg.speculative_config = NS(method="mtp", num_speculative_tokens=3)
+    with patch("vllm.config.speculative.SpeculativeConfig", side_effect=NS) as spec:
         configure_decode_mtp(cfg)
-    assert cfg.speculative_config is not None
-    assert cfg.cache_config.kv_cache_memory_bytes == 123
+    assert spec.call_count == (0 if explicit else 1)
+    assert cfg.speculative_config.num_speculative_tokens == 3
+    with patch.dict("os.environ"):
+        configure_serving(cfg, pcp=False, ifb=False)
+    assert max(cfg.compilation_config.cudagraph_capture_sizes) == 4 * requests
+    assert cfg.cache_config.kv_cache_memory_bytes == (149504 * 107 * 640 if override is None else override)
 
 
 @pytest.mark.parametrize("prefix,owners", [
@@ -141,13 +158,8 @@ def test_consumer_reuses_private_producer(tmp_path, monkeypatch):
 
 
 def test_real_mtp_memory_budget():
-    from hcu_adapter.features.glm54.serving import configure_serving
     cfg = service()
     cfg.speculative_config = NS(num_speculative_tokens=3)
-    cfg.scheduler_config.async_scheduling = False
-    cfg.compilation_config = NS(mode=None, cudagraph_mode=None, cudagraph_capture_sizes=None,
-                                max_cudagraph_capture_size=None)
-    cfg.cache_config.kv_cache_memory_bytes = None
     configure_serving(cfg, pcp=False, ifb=False)
     assert cfg.cache_config.kv_cache_memory_bytes // (107 * 640) == 149504
     cfg.cache_config.kv_cache_memory_bytes = 123

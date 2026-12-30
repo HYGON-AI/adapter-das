@@ -876,6 +876,7 @@ def hcu_runtime_plugin() -> None:
         _ensure_hcu_platform_selected()
         configure_vllm_hip_runtime_path()
         _require_vllm_hip_runtime_abi()
+        preload_launcher = False
         if Version(vllm_version).release[:2] == (0, 36):
             import sys
             from . import vllm_batch_invariant, vllm_gemm
@@ -884,9 +885,10 @@ def hcu_runtime_plugin() -> None:
             vllm_batch_invariant.prepare_flash_attention()
             vllm_gemm.register()
             if sys.argv[1:2] == ["preload"]:
-                from .vllm_preload import install_native_preload
+                from .vllm_preload import install_native_preload, is_preload_launcher
 
                 install_native_preload()
+                preload_launcher = is_preload_launcher()
         if vllm_version.split(".")[:2] == ["0", "33"]:
             from hcu_adapter.bridges.vllm_audio import install as install_audio_wav_fallback
 
@@ -907,9 +909,12 @@ def hcu_runtime_plugin() -> None:
         from hcu_adapter.bridges.vllm_fp8 import install as install_fp8_fallback
 
         install_fp8_fallback()
-        from hcu_adapter.bridges.vllm_scaled_mm import install as install_scaled_mm
+        # The coordinator only supervises spawn children. Loading LightOp here
+        # also makes it unregister all its HIP kernels after the ranks exit.
+        if not preload_launcher:
+            from hcu_adapter.bridges.vllm_scaled_mm import install as install_scaled_mm
 
-        install_scaled_mm()
+            install_scaled_mm()
         if Version(vllm_version).release[:2] == (0, 36):
             from . import vllm_empty_linear
 
@@ -919,7 +924,7 @@ def hcu_runtime_plugin() -> None:
             from hcu_adapter.bridges.vllm_cutedsl_router import install as install_cutedsl_router
 
             install_cutedsl_router()
-        if Version(vllm_version).release[:2] in ((0, 33), (0, 36)):
+        if not preload_launcher and Version(vllm_version).release[:2] in ((0, 33), (0, 36)):
             from hcu_adapter.bridges.vllm_input_quant_lightop import (
                 install as install_input_quant_lightop,
             )

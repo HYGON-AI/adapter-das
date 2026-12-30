@@ -363,6 +363,41 @@ def test_runtime_plugin_runs_guards_then_extensions_once_and_keeps_reports(
     assert bridge.extension_reports() == (report,)
 
 
+@pytest.mark.parametrize("executable, command, module, child, launcher", [
+    ("/bin/vllm", "preload", None, False, True),
+    ("main.py", "preload", "vllm.entrypoints.cli.main", False, True),
+    ("/bin/vllm", "preload", None, True, False),
+    ("main.py", "preload", "vllm.entrypoints.cli.main", True, False),
+    ("app.py", "preload", None, False, False),
+    ("/bin/vllm", "serve", None, False, False),
+])
+def test_runtime_linear_ops_only_deferred_in_preload_launcher(
+    monkeypatch, executable, command, module, child, launcher,
+):
+    import multiprocessing
+    from hcu_adapter.bridges import vllm_preload
+
+    calls = []
+    _stub_runtime_owners(monkeypatch, calls)
+    monkeypatch.setattr(sys, "argv", [executable, command, "--model", "example"])
+    monkeypatch.setattr(sys.modules["__main__"], "__spec__", SimpleNamespace(name=module))
+    monkeypatch.setattr(multiprocessing, "parent_process", lambda: object() if child else None)
+    monkeypatch.setattr(bridge, "_RUNTIME_ACTIONS", bridge.ProcessLocalActions())
+    monkeypatch.setattr(bridge, "detect_hcu", lambda: bridge.HcuDetection(True, "gfx936", ""))
+    monkeypatch.setattr(bridge, "_ensure_vllm_compatible", lambda: "0.36.0")
+    monkeypatch.setattr(bridge, "_ensure_hcu_platform_selected", lambda: None)
+    monkeypatch.setattr(bridge, "configure_vllm_hip_runtime_path", lambda: None)
+    monkeypatch.setattr(bridge, "_require_vllm_hip_runtime_abi", lambda: None)
+    monkeypatch.setattr(bridge, "_installed_adapter_version", lambda: "0.1.0")
+    monkeypatch.setattr(bridge, "activate_extensions", lambda *a, **kw: ())
+    monkeypatch.setattr(vllm_preload, "install_native_preload", lambda: calls.append("preload"))
+    bridge.hcu_runtime_plugin()
+    assert ("preload" in calls) == (command == "preload")
+    assert "gemm" in calls and "empty-linear" in calls
+    for op in ("scaled-mm", "input-fp8", "input-int8"):
+        assert calls.count(op) == int(not launcher)
+
+
 def test_runtime_plugin_records_required_reports_before_latching(monkeypatch):
     report = ExtensionReport(
         "required",

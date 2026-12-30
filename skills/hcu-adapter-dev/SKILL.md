@@ -726,6 +726,10 @@ L2 对比 eager 和默认图时先看 `graphs.dispatches`，再看 `probe_differ
 分别去掉 PP、MTP 或只改注意力后端，保留每轮完整结果。双机正式窗口只走 FULL
 时单独复测 D 端短输入，不把直连结果计入双机调度。TP2 preload 超时先区分
 子进程清理和父进程退出，保留上游超时值和原始失败，绑核对照独立报告。
+原生 `vllm preload` 升级时先确认 Core 仍用 spawn。协调进程不执行线性算子，
+避免为它引入 LightOp 的 HIP 注册和退出开销。就绪后检查实际加载权重的进程
+仍按原配置注册算子，覆盖命令行和 `python -m` 入口。分别核对各 rank 退出、
+父进程退出码和显存回落。禁止通过关闭总开关或强退父进程满足退出时限。
 若 TP2 preload 在 serving 或 unresponsive-sibling 阶段报 `AF_UNIX path too long`，
 核对 CI 的 TMPDIR 字节长度。只为上游权重缓存测试创建私有短路径别名，保留
 原暂存盘和设备绑定。复跑 startup、serving、unresponsive-sibling 三项，检查

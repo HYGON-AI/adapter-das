@@ -2095,6 +2095,9 @@ modify vLLM's shared installation.
   只有实际在内核内完成头归约的打分路径才能按行预留。保留分阶段后端的按头缓冲，
   不全局修改平台标志。单步与 MTP 均需覆盖每请求和每步长度、图回放及锁定工作区。
   使用原始并发和最大长度重测，分别报告工作区峰值、实际扩容日志和整模请求结果。
+- GLM5Next 的本机 Kpool 与 FlashMLA 应共享通道量化的布局检查。通过
+  `supports_glm5next_packed_nope` 验证实际查询精度、KV 格式、维度和并行策略。
+  分别测 INT4 和 INT8，不从权重位宽推断 KV 布局。保留独立的 P/D 和 MTP 约束。
 - 在 gfx936 上单独验证显式 `glm53-channel-int4` 的 TP8 路径。直接用未改写的
   `GlmMoeDsaForCausalLM` 配置验证索引器，确认 FP8 预填充和 SHUFFLE 解码。
   分开记录分片加载、首次前向、短请求、超过 2048 token 的预填充和后续解码。

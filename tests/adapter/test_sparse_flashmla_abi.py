@@ -24,7 +24,7 @@ def test_glm5next_packed_nope_requires_qualified_layout(monkeypatch, ep):
              parallel_config=parallel, speculative_config=None,
              cache_config=ns(cache_dtype='fp8_ds_mla'),
              attention_config=ns(backend='FLASHMLA_SPARSE', hisparse_config=None))
-    enabled = kernel._glm5next_packed_nope
+    enabled = kernel.supports_glm5next_packed_nope
     monkeypatch.setattr(hcu_env, 'vllm_custom_ops_allowed', lambda: True)
     assert enabled(cfg, 'gfx936')
     assert not enabled(None, 'gfx936')
@@ -33,6 +33,12 @@ def test_glm5next_packed_nope_requires_qualified_layout(monkeypatch, ep):
         patch.setattr(cfg.model_config, 'quantization', 'fp8', raising=False)
         assert not enabled(cfg, 'gfx938')
         patch.setattr(parallel, 'tensor_parallel_size', 4)
+        assert enabled(cfg, 'gfx938')
+        patch.setattr(cfg.model_config, 'quantization', 'hcu_channel_w4a8')
+        assert enabled(cfg, 'gfx938')
+        patch.setattr(cfg.model_config, 'quantization', 'compressed-tensors')
+        assert not enabled(cfg, 'gfx938')
+        patch.setattr(cfg, 'quant_config', ns(quant_format='int-quantized'), raising=False)
         assert enabled(cfg, 'gfx938')
         patch.setattr(cfg, 'kv_transfer_config', ns(kv_role='kv_consumer'), raising=False)
         assert not enabled(cfg, 'gfx938')
@@ -367,14 +373,14 @@ def test_glm5next_gfx938_pd(monkeypatch, role, pcp, dp):
              cache_config=ns(cache_dtype="fp8_ds_mla"), attention_config=ns(hisparse_config=None),
              speculative_config=ns(method="mtp", num_speculative_tokens=3),
              kv_transfer_config=transfer)
-    assert kernel._glm5next_packed_nope(cfg, "gfx938")
+    assert kernel.supports_glm5next_packed_nope(cfg, "gfx938")
     for obj, key, value in [(cfg.model_config, "quantization", "compressed-tensors"),
                             (pc, "data_parallel_size", 4), (text, "kv_lora_rank", 448),
                             (cfg.cache_config, "cache_dtype", "auto"),
                             (cfg.kv_transfer_config, "kv_connector", "other")]:
         with monkeypatch.context() as patch:
             patch.setattr(obj, key, value)
-            assert not kernel._glm5next_packed_nope(cfg, "gfx938")
+            assert not kernel.supports_glm5next_packed_nope(cfg, "gfx938")
 
     monkeypatch.setattr(config, "get_current_vllm_config", lambda: cfg)
     monkeypatch.setattr(bridge, "detect_hcu", lambda: ns(architecture="gfx938"))

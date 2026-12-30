@@ -15,7 +15,7 @@ from copy import copy
 from hcu_adapter.infra.native_namespace import bind_native
 
 
-def _glm5next_packed_nope(cfg, architecture):
+def supports_glm5next_packed_nope(cfg, architecture):
     """Core pads the absent RoPE slot for packed KV and the DTK D576 reader."""
     import torch
 
@@ -49,8 +49,14 @@ def _glm5next_packed_nope(cfg, architecture):
         return False
     # Unsplit inference shares the same padded cache reader. Keep the
     # GLM5Next PD profile above separate from ordinary tensor parallelism.
-    if architecture == 'gfx938' and getattr(model, 'quantization', None) != 'fp8':
-        return False
+    if architecture == 'gfx938':
+        # Channel INT weights feed the same BF16 query and packed KV ABI.
+        method = getattr(model, 'quantization', None)
+        if method not in ('fp8', 'hcu_channel_w4a8') and not (
+            method == 'compressed-tensors'
+            and getattr(getattr(cfg, 'quant_config', None), 'quant_format', None) == 'int-quantized'
+        ):
+            return False
     parallel = cfg.parallel_config
     attention = cfg.attention_config
     return (
@@ -184,12 +190,12 @@ def build_backend(vendor):
                 if dtype != 'fp8_ds_mla':
                     raise ValueError('HCU GLM5Next NoPE D512 requires fp8_ds_mla for this layer')
                 arch = detect_hcu().architecture
-                if not _glm5next_packed_nope(cfg, arch):
+                if not supports_glm5next_packed_nope(cfg, arch):
                     if arch == 'gfx936':
                         raise ValueError('HCU GLM5Next NoPE D512 on gfx936 requires packed KV without MTP')
                     if arch == 'gfx938':
                         raise ValueError('HCU GLM5Next NoPE D512 on gfx938 requires a supported '
-                                         'P/D configuration with fp8_ds_mla')
+                                         'TP4 or P/D configuration with fp8_ds_mla')
                     raise ValueError(f'HCU GLM5Next NoPE D512 is unsupported on {arch}')
             super().__init__(*args, **kwargs)
             parallel = cfg.parallel_config
@@ -314,7 +320,7 @@ def build_backend(vendor):
             cfg = get_current_vllm_config_or_none()
             if (getattr(getattr(cfg, 'cache_config', None), 'cache_dtype', None) == 'fp8_ds_mla'
                     and 512 in super().get_supported_head_sizes()
-                    and _glm5next_packed_nope(cfg, detect_hcu().architecture)):
+                    and supports_glm5next_packed_nope(cfg, detect_hcu().architecture)):
                 return [576, 512]
             return [576]
 

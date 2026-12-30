@@ -1,6 +1,6 @@
 # 算子档位矩阵（自动生成，勿手改）
 
-> 生成：`python tools/gen_tier_matrix.py`（最近 2026-12-30）；事实源 = `BACKEND_CATALOG`（hcu_adapter/infra/hcu_config.py）。
+> 生成：`python tools/gen_tier_matrix.py`（最近 2026-12-31）；事实源 = `BACKEND_CATALOG`（hcu_adapter/infra/hcu_config.py）。
 > L0 `impl-naming` 做新鲜度校验改表须随 catalog 同 commit（governance §3b）。
 > 文件命名导航规则见 governance §3b；缺档 = 该行空白——那是实现排期的直接输入。
 
@@ -76,11 +76,11 @@ Core HY4 PCP FP8 indexer with bounded native scoring ABI glue
 
 ## vllm_inverse_rope
 
-Plugin HCU inverse GPT-J RoPE on V41 PCP BF16 attention output
+Inverse RoPE for V4 ragged decode and V4.1 PCP attention output
 
 | 档位 | 状态 / 备注 |
 |---|---|
-| hcu | candidate Default on eligible gfx938 native ea |
+| hcu | candidate Core standalone rotation on V4 gener |
 | stock | candidate Original Core inverse RoPE |
 
 路由变量：（auto）

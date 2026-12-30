@@ -192,11 +192,14 @@ def install() -> None:
         # sglang.srt import so the first-pass scan imports them cleanly.
         try:
             import deep_gemm  # noqa: F401
-        except ImportError:
+        except (ImportError, OSError, RuntimeError):
+            import sys as _sys_dg
+
+            _sys_dg.modules.pop("deep_gemm", None)
             try:
                 from hcu_adapter.features.deep_gemm import deep_gemm_dtk as _dgd_early
 
-                _dgd_early.install()
+                _dgd_early.install(force=True)
             except Exception:
                 logging.getLogger("hcu.adapter").warning(
                     "HCU adapter: early deep_gemm alias not installed", exc_info=True

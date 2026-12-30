@@ -175,7 +175,8 @@ def experts(x: torch.Tensor, name: str) -> torch.Tensor:
         from .hs_draft import local_mlp
         y = local_mlp(state, padded, w, expert_project)
     else:
-        y = prompt_mlp(state.expert, padded, w, 8 * width, expert_project, skip_zero=width >= 64)
+        y = prompt_mlp(state.expert, padded, w, 8 * width, expert_project,
+                       skip_zero=width >= 64, ordered=state.slot is not None)
     return x + y[:len(x)]
 
 

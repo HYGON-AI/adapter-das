@@ -75,9 +75,11 @@ IFB 默认每卡分配 8 GiB KV 缓存，可用 `--kv-cache-memory-bytes` 覆盖
 
 每个 DP 调度器将新提示、在途生成和投机验证行一起送入主模型。106 个执行层各执行一次，层内根据请求选择注意力实现，随后共同执行 EP。混批使用分段图，统一解码使用整步图。IFB 暂不支持 DBO 和大于 1 的 `--ubatch-size`。Prefill 的前 128 个位置沿用 W8A8 投影和稠密注意力。后续位置在压缩 KV 上做 BF16 稀疏 FlashMLA。前缀命中不改变分界，短尾段也不会切换为 FP8 Decode。第二轮循环的 28 层只保留 128 个位置的滑窗，按逻辑位置将窗口和第一轮历史送入同一次注意力计算。DSA 索引在 KV 池之外按物理槽独立分配，暂不支持 KV offload 和跨实例 KV 传输。
 
+IFB 主模型按固定的专家来源顺序进行 FP32 累加，避免请求换卡时因归约顺序变化而改变 BF16 舍入。
+
 排查混批时可加 `--cudagraph-metrics`，查看各 rank 的 `GLM54 IFB step` 日志。同一步中 `prompt` 和 `decode` 或 `verify` 同时非零表示实际混批。
 
-默认开启思考。单次请求可以传入 `"chat_template_kwargs":{"enable_thinking":false}`。在空闲服务上运行 `python3 check_ifb.py`，检查同卡插入请求、文本检索、思考字段、工具调用和 MTP 指标。自定义端口可传 `--base http://127.0.0.1:8054`。
+默认开启思考。单次请求可以传入 `"chat_template_kwargs":{"enable_thinking":false}`。在空闲服务上运行 `python3 check_ifb.py`，逐卡比较同一贪心补全请求的原始 token ID，并检查同卡插入请求、文本检索、思考字段、工具调用和 MTP 指标。自定义端口可传 `--base http://127.0.0.1:8054`。
 
 ## 可选的 CP8 预填充与 DP8 解码
 

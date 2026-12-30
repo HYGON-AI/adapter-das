@@ -4,26 +4,12 @@ import copy
 
 import torch
 import torch.distributed as dist
-import triton
-import triton.language as tl
 from hcu_vllm_das.parallel.glm54_parallel import Phase
 
 from .model import TOP_K
 from .online_kv import StepKV, prepare_query
-from .online_ops import Projection, expert_partial, tie_order
+from .online_ops import Projection, expert_partial, ordered_sum, tie_order
 from .phase import GraphVerificationError
-
-
-@triton.jit
-def _ordered_sum(Received, Shared, Output, N: tl.constexpr):
-    # Reproduce the single-request rank-0 FP32 addition order measured on
-    # the gfx938 eight-card reference. Keep it fixed across DP migrations.
-    i = tl.program_id(0) * 256 + tl.arange(0, 256)
-    acc = tl.load(Received + N + i)
-    for source in tl.static_range(7):
-        rank = (3, 2, 4, 6, 5, 7, 0)[source]
-        acc += tl.load(Received + rank * N + i)
-    tl.store(Output + i, acc + tl.load(Shared + i).to(tl.float32))
 
 
 def bucket_width(size):
@@ -236,9 +222,7 @@ class DecodeBucket:
             return partial
         received = torch.empty_like(partial)
         dist.all_to_all_single(received, partial, group=expert.group)
-        out = torch.empty_like(shared)
-        _ordered_sum[(out.numel() // 256,)](received, shared, out, out.numel())
-        return out
+        return ordered_sum(received, shared)
 
     def read_kv(self, main, window, slot):
         return self.kv.read(main, window, self.rows, self.position, slot)

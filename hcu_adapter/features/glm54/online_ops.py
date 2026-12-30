@@ -515,10 +515,31 @@ def expert_partial(expert, h, layer, project, local, transport, permutations, *,
     return partial, common
 
 
-def prompt_mlp(expert, h, layer, valid, project, layout=None, *, skip_zero=False):
+@triton.jit
+def _ordered_sum(Received, Shared, Output, N: tl.constexpr):
+    # Reproduce the single-request rank-0 FP32 addition order measured on
+    # the gfx938 eight-card reference. Keep it fixed across DP migrations.
+    i = tl.program_id(0) * 256 + tl.arange(0, 256)
+    acc = tl.load(Received + N + i)
+    for source in tl.static_range(7):
+        rank = (3, 2, 4, 6, 5, 7, 0)[source]
+        acc += tl.load(Received + rank * N + i)
+    tl.store(Output + i, acc + tl.load(Shared + i).to(tl.float32))
+
+
+def ordered_sum(received, shared):
+    """Combine eight source-major FP32 partials with the local shared expert."""
+    out = torch.empty_like(shared)
+    _ordered_sum[(out.numel() // 256,)](received, shared, out, out.numel())
+    return out
+
+
+def prompt_mlp(expert, h, layer, valid, project, layout=None, *, skip_zero=False, ordered=False):
     """Bound masked-GEMM scratch while keeping CP, routing and reduction intact."""
     from hcu_vllm_das.parallel.glm54_decode.moe import local_moe
 
+    if ordered and layout is not None:
+        raise ValueError("Ordered IFB reduction requires rank-major rows")
     gathered = h.new_empty((8 * len(h), 6144))
     dist.all_gather_into_tensor(gathered, h.contiguous(), group=expert.group)
     x = gathered[:valid] if layout is None else gathered.index_select(0, layout.live)
@@ -537,10 +558,19 @@ def prompt_mlp(expert, h, layer, valid, project, layout=None, *, skip_zero=False
             partial[rows].copy_(values)
         else:
             partial.index_copy_(0, layout.dest[rows], values)
-    routed = partial.new_empty((rows_out // 8, 6144))
-    work = dist.reduce_scatter_tensor(routed, partial, group=expert.group, async_op=True)
+    if ordered:
+        # IFB sends a request to any DP rank. RCCL reduce-scatter varies the
+        # FP32 sum order with the destination, which can change BF16 rounding.
+        # Receive each source separately and use the decode reduction order.
+        received = torch.empty_like(partial)
+        work = dist.all_to_all_single(received, partial, group=expert.group, async_op=True)
+    else:
+        routed = partial.new_empty((rows_out // 8, 6144))
+        work = dist.reduce_scatter_tensor(routed, partial, group=expert.group, async_op=True)
     common = project(project(h, layer["gate_up"]), layer["down"], swiglu=True)
     work.wait()
+    if ordered:
+        return ordered_sum(received, common)
     if layout is not None:
         from hcu_vllm_das.parallel.glm54_parallel import gather
         routed = gather(routed, expert.group).index_select(0, layout.owned)

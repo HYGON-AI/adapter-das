@@ -76,8 +76,8 @@ L1.5 v2/代表矩阵的下列 HCU 计数是**拆分前兼容快照的历史证�
 `pr-hcu-test.yml` 的 SGLang L1 在 `kernels` 选集之外运行 `coverage_model`。
 `Fetch coverage-model-das` 步骤先克隆 coverage-model-das 仓库
 （仓库变量 `COVERAGE_MODEL_REPO_URL` 必填，`COVERAGE_MODEL_REF` 指定分支/tag，
-默认 `main`；仓库为私有地址时需在 Secrets 配置对它有只读权限的
-`COVERAGE_MODEL_TOKEN`，未配置时退回 `github.token`，令牌经 `GIT_CONFIG_*`
+默认 `main`；该仓库是组织内私有仓库，用 Secrets 里的 `FETCH_FINGER` 只读 PAT 拉取，
+未配置时退回 `github.token`，令牌经 `GIT_CONFIG_*`
 环境变量传给 git，不写 `.git/config`、不回显）到 `$RUNNER_TEMP/coverage-model-das`，
 并执行 `check_checkout.py`。
 PR 与 nightly 的 l15 job 都执行这一步。门禁容器需要提供 `hcu-sglang-serve`，并以只读方式把权重挂载到默认路径

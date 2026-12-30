@@ -209,6 +209,8 @@ vllm-runtime = [
     "tensorizer==2.10.1",
     "tiktoken>=0.6.0",
     "timm>=1.0.17",
+    # Standalone HTTP/PD router. The DTK 26.10 build of 0.1.16 pins torch 2.11.
+    "vllm-router==0.1.18.1",
     "watchfiles",
     'xgrammar==0.2.9; platform_machine == "x86_64" or platform_machine == "aarch64" or platform_machine == "arm64" or platform_machine == "s390x" or platform_machine == "ppc64le"',
     "modelscope",

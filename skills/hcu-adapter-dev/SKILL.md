@@ -159,6 +159,11 @@ HyHAL 库和头文件可见性。CPU 门禁无法覆盖实际的 `_C` 链接步�
 `Requires-Dist` 在只选择 `vllm-runtime` 时生效，再在目标环境运行
 `python -I -c 'import meteorjson'`。仅用 `--no-deps` 安装不会解析 extra。
 不要依赖 SGLang 镜像预装的包，也不要无条件替换 DTK 的 PyTorch 或 Triton。
+独立的 `vllm-router` 由 `vllm-runtime` 安装，与 Core 自带的 `vllm-rs` 分开验收。
+升级前检查 DTK 源的 wheel 元数据。构建环境无法访问 PyPI 时，用
+`VLLM_ROUTER_FIND_LINKS` 构建参数指定仅含 Router 的镜像页，保留 DTK 主索引。
+在原始镜像核对 Torch、Triton、Core 的版本不变，检查 `vllm-router --help`
+和回环 HTTP 转发。单独验证真实 PD 链路。
 
 ### 提交前必查：启动方式与上游一致
 

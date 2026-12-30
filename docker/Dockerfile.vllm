@@ -100,11 +100,15 @@ RUN python3 -c 'import json; print(json.load(open("/tmp/line_card.json"))["targe
         "vllm==$(cat /tmp/vllm-version)"
 
 # 4) vLLM 侧运行时依赖：vllm-runtime extra 只承载依赖；vllm 本体版本由 line card 固定。
+# DTK 归档的旧 Router 依赖 torch 2.11。只补充 Router 的 wheel 列表，其余包仍从 DTK 解析。
+ARG VLLM_ROUTER_FIND_LINKS=https://pypi.org/simple/vllm-router/
 RUN ADAPTER_BASE="$(tr -d ' \t\r\n' < /tmp/hcu-adapter-version)"; \
     ADAPTER_BASE="${ADAPTER_BASE%%+*}"; \
     [ -n "${ADAPTER_BASE}" ] || { echo "empty packaging/hcu-adapter/VERSION" >&2; exit 1; }; \
     HCU_ADAPTER_HOST=none pip install --no-cache-dir \
+        --find-links "${VLLM_ROUTER_FIND_LINKS}" --only-binary=vllm-router \
         "hcu-adapter[vllm-runtime]==${ADAPTER_VERSION:-${ADAPTER_BASE}}" && \
+    HCU_ADAPTER_HOST=none vllm-router --help > /dev/null && \
     HCU_ADAPTER_HOST=none python3 -I -c 'import meteorjson'
 
 # 5) 收尾：hcu-runtime 自引用三个子 extra，确认整组已就位

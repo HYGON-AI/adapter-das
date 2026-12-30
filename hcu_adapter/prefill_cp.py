@@ -58,6 +58,9 @@ LOG = logging.getLogger("hcu.adapter")
 
 _TARGET_MOD = "sglang.srt.arg_groups.parallel_hook"
 _ROPE_MOD = "sglang.srt.layers.rotary_embedding.base"
+# sglang v1.0.1 moved MiniMaxHybridAttnBackend out of the flat minimax_sparse_backend
+# module into the minimax_sparse package (the class itself is unchanged).
+_MINIMAX_HYBRID_MOD = "sglang.srt.layers.attention.minimax_sparse.hybrid_backend"
 
 _drop_logged = False
 
@@ -307,7 +310,7 @@ def _patch_minimax_pools(module):
         for name in missing:
             registry.register(
                 "platform_detect", "minimax-cp-dense-pools",
-                target=f"sglang.srt.layers.attention.minimax_sparse_backend.MiniMaxHybridAttnBackend.{name}",
+                target=f"{_MINIMAX_HYBRID_MOD}.MiniMaxHybridAttnBackend.{name}",
                 mechanism=registry.MECH_REBIND,
                 detail="derive missing hybrid pool references from dense backend",
             )
@@ -326,9 +329,7 @@ def install():
     from .infra.post_import import on_module_loaded
     from ._base import LibStubFinder, register_finder
 
-    on_module_loaded(
-        "sglang.srt.layers.attention.minimax_sparse_backend", _patch_minimax_pools,
-    )
+    on_module_loaded(_MINIMAX_HYBRID_MOD, _patch_minimax_pools)
 
     # piece 1: platform gate
     mod = sys.modules.get(_TARGET_MOD)

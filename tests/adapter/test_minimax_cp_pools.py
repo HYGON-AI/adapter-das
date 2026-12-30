@@ -8,7 +8,9 @@ from hcu_adapter.infra import registry
 
 @pytest.fixture
 def backend(monkeypatch):
-    from sglang.srt.layers.attention.minimax_sparse_backend import MiniMaxHybridAttnBackend
+    # sglang v1.0.1 keeps the class in the minimax_sparse package and asks the
+    # sparse backend whether dense metadata is needed during __init__.
+    from sglang.srt.layers.attention.minimax_sparse.hybrid_backend import MiniMaxHybridAttnBackend
 
     cls = MiniMaxHybridAttnBackend
     for name in ("token_to_kv_pool", "req_to_token_pool"):
@@ -25,7 +27,8 @@ def backend(monkeypatch):
         token_to_kv_pool=SimpleNamespace(layer_router=object()),
         req_to_token_pool=object(),
     )
-    result = cls(dense, SimpleNamespace(), [1])
+    sparse = SimpleNamespace(skips_unused_dense_metadata=lambda: False)
+    result = cls(dense, sparse, [1])
     yield result
     for name in ("token_to_kv_pool", "req_to_token_pool"):
         value = vars(cls).get(name)

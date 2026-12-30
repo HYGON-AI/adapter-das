@@ -83,8 +83,11 @@ def summarize(jobs, output, codes):
         summary["devices"][name] = mask
         expected = {c["id"]: (c, e) for c, e in gate.trials(manifest["cases"], {})}
         items = dict.fromkeys(expected, "FAIL")
+        worker_error = None
         try:
             report = json.loads((output / name / "summary.json").read_text(encoding="utf-8"))
+            # Preflight can fail before the gate records the commit and runtime.
+            worker_error = report.get("error")
             if (report["upstream_commit"] != manifest["commit"]
                     or not report["runtime"].get("core_sha256")
                     or summary.setdefault("runtime", report["runtime"]) != report["runtime"]
@@ -100,11 +103,11 @@ def summarize(jobs, output, codes):
                     items[cid] = "PASS"
                     summary["executions"] += len(case["nodeids"])
                     nodes.update(case["nodeids"])
-            if (codes.get(name) != 0 or report.get("error")
+            if (codes.get(name) != 0 or worker_error
                     or report["verdict"] != "PASS" or "FAIL" in items.values()):
-                raise gate.GateError(report.get("error") or "non-passing trials")
+                raise gate.GateError("non-passing trials")
         except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
-            summary["errors"][name] = str(exc)
+            summary["errors"][name] = str(worker_error or exc)
         summary["items"].update(items)
     summary["distinct"] = len(nodes)
     if not summary["errors"] and summary["items"]:

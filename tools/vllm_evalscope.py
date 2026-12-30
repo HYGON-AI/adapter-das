@@ -645,7 +645,7 @@ def inspect_layerwise_endpoint(start, end, *, model, side, size, draft_width, de
     mode, override = resolve_graph_mode(start, end, "pcp" if producer else "dp", size)
     if producer and (override is None or mode != "PIECEWISE"):
         raise ValueError("expected Core 0.36 PCP graph override on the producer")
-    graphs = graph_evidence(end, previous_log=start, expected_mode=mode)
+    graphs = graph_evidence(end, previous_log=start, expected_mode=mode, exclude_buffered_table=True)
     delta = end[len(start):]
     inventory = {}
     if require_packed_mla:
@@ -774,7 +774,8 @@ def validate(args):
     elif args.graph_logs:
         from tools.vllm_model_suite import graph_evidence
 
-        result["graphs"] = graph_evidence(after, previous_log=before, expected_mode=mode)
+        result["graphs"] = graph_evidence(after, previous_log=before, expected_mode=mode,
+                                          exclude_buffered_table=True)
         observed_rust = result["graphs"].get("source") == "worker_dispatch"
         if observed_rust and not (args.verify_chat_window or metrics):
             worker_dispatches(before, after[len(before):])

@@ -64,6 +64,7 @@ def test_buffered_full_never_proves_current_decode(extra):
 
 @pytest.mark.parametrize("fault", [
     None, "old_only", "rotated", "recapture", "wrong_mode", "full", "padding", "no_capture",
+    "unexpected_boundary", "only_boundary",
 ])
 def test_eval_graph_window(tmp_path, monkeypatch, capsys, fault):
     from tools.vllm_evalscope import main
@@ -82,7 +83,9 @@ def test_eval_graph_window(tmp_path, monkeypatch, capsys, fault):
         "full": table + "| 1 | 1 | 0 | FULL | 1 |\n",
         "padding": table.replace("| 3 |", "| 0 |"),
     }.get(fault, table)
-    after.write_text(("rotated\n" if fault == "rotated" else prefix) + window)
+    boundary = table.replace("PIECEWISE | 13", "FULL | 13") if fault == "unexpected_boundary" else table
+    after.write_text(("rotated\n" if fault == "rotated" else prefix)
+                     + ("" if fault == "only_boundary" else boundary) + window)
     monkeypatch.setattr("sys.argv", [
         "check", str(tmp_path), "--model", "/models/model",
         "--graph-logs", str(before), str(after), "--expected-graph-mode", "PIECEWISE",
@@ -97,6 +100,7 @@ def test_eval_graph_window(tmp_path, monkeypatch, capsys, fault):
     assert exc.value.code == 1
     result = json.loads(capsys.readouterr().out)
     assert result["graphs"]["dispatches"] == {"PIECEWISE": 13, "FULL": 0, "NONE": 0}
+    assert result["graphs"]["excluded_boundary_dispatches"] == {"PIECEWISE": 13}
     assert result["graphs"]["verdict"] == "PASS"
 
 
@@ -1212,7 +1216,8 @@ def test_eval_chat_window(tmp_path, monkeypatch, capsys, request_line, count, ex
     if request_line == _RUST_CHAT:
         old, _, graphs = _frontend_logs("rust")
     else:
-        graphs = ("- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
+        graphs = ("- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n| 1 | 1 | 0 | NONE | 1 |\n"
+                  "- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
                   "| 4 | 4 | 0 | FULL | 20 |\n| 212 | 256 | 44 | PIECEWISE | 2 |\n")
     before.write_text(old)
     if extra:
@@ -1580,6 +1585,7 @@ def test_mtp_scrapes_with_equal_totals_still_check_source_and_distribution(tmp_p
 
 @pytest.mark.parametrize("fault", [
     None, "unmarked", "swapped", "other_graph", "other_api", "no_posts", "unknown_worker",
+    "buffered_piecewise", "buffered_full", "only_boundary", "malformed_boundary",
 ])
 def test_graphs_and_metrics_use_one_capture_even_without_layout(tmp_path, monkeypatch, fault):
     from tools import vllm_evalscope as suite
@@ -1597,6 +1603,18 @@ def test_graphs_and_metrics_use_one_capture_even_without_layout(tmp_path, monkey
     if fault == "unknown_worker":
         rows = rows.replace("pid=63", "pid=98")
     delta = access * (0 if fault == "no_posts" else 32) + rows
+    buffered = fault in ("buffered_piecewise", "buffered_full", "only_boundary", "malformed_boundary")
+    if buffered:
+        full = "| 4 | 4 | 0 | FULL | 32 |"
+        piecewise = "| 10 | 16 | 6 | PIECEWISE | 1 |"
+        # A Python stats flush can follow the marker before any measured request.
+        prior, current = {
+            "buffered_piecewise": (_python_graph_table(piecewise), _python_graph_table(full)),
+            "buffered_full": (_python_graph_table(full), _python_graph_table(piecewise)),
+            "only_boundary": (_python_graph_table(full, piecewise), ""),
+            "malformed_boundary": (_python_graph_table("| 4 | 4 | 1 | FULL | 1 |"), rows),
+        }[fault]
+        delta = prior + access * 32 + current
     if fault == "unmarked":
         end = start + delta
     else:
@@ -1613,6 +1631,13 @@ def test_graphs_and_metrics_use_one_capture_even_without_layout(tmp_path, monkey
     if fault == "swapped":
         for path in (before, after):
             path.write_bytes(b"process_start_time_seconds 42.0\n" + path.read_bytes())
+    if buffered:
+        report = suite.validate(args)
+        assert report["chat_window"]["verdict"] == "PASS"
+        assert report["speculative"]["draft_width"] == 3
+        with pytest.raises(ValueError, match="Unexpected graph dispatches"):
+            suite.passed(args, report)
+        return
     if fault:
         with pytest.raises(ValueError):
             suite.passed(args, suite.validate(args))
@@ -1631,6 +1656,7 @@ def test_graphs_and_metrics_use_one_capture_even_without_layout(tmp_path, monkey
     monkeypatch.setattr(Path, "read_bytes", replace_on_read)
     report = suite.validate(args)
     assert report["metric_round"] == "a" * 32
+    assert report["graphs"]["excluded_boundary_dispatches"] == {"NONE": 1}
     assert suite.passed(args, report)
 
 
@@ -1670,6 +1696,12 @@ def test_layerwise_mtp_requires_paired_evidence(tmp_path, flag, n):
     assert error.value.code == 2
 
 
+def _python_graph_table(*rows):
+    prefix = "(APIServer pid=42) INFO 12-27 23:48:52 [cuda_graph.py:122] "
+    return "".join(prefix + line + "\n" for line in (
+        "- Mode: FULL_AND_PIECEWISE", "**CUDAGraph Stats:**", *rows))
+
+
 def _frontend_logs(frontend, *, dp=1, topology=True):
     parent = "(MainProcess pid=42) INFO 12-28 01:30:13 "
     worker = "(Worker_TP0_EP0 pid=63) INFO 12-28 01:31:50 "
@@ -1697,10 +1729,8 @@ def _frontend_logs(frontend, *, dp=1, topology=True):
         return startup, _RUST_CHAT, graph
     startup = selection + capture + "INFO:     Started server process [42]\n"
     access = 'INFO:     127.0.0.1:59204 - "POST /v1/chat/completions HTTP/1.1" 200 OK\n'
-    prefix = "(APIServer pid=42) INFO 12-27 23:48:52 [cuda_graph.py:122] "
-    graph = "".join(prefix + line + "\n" for line in (
-        "- Mode: FULL_AND_PIECEWISE", "**CUDAGraph Stats:**",
-        "| 8 | 8 | 0 | FULL | 20 |", "| 10 | 16 | 6 | PIECEWISE | 2 |"))
+    graph = (_python_graph_table("| 1 | 1 | 0 | NONE | 1 |")
+             + _python_graph_table("| 8 | 8 | 0 | FULL | 20 |", "| 10 | 16 | 6 | PIECEWISE | 2 |"))
     return startup, access, graph
 
 
@@ -2542,7 +2572,8 @@ def test_eval_graph_failure_preserves_isolated_shapes(tmp_path, monkeypatch, cap
     header = "- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
     old = "Graph capturing finished in 4 secs\n" + header + "| 28 | 32 | 4 | PIECEWISE | 1 |\n"
     before.write_text(old)
-    after.write_text(old + header + "| 6 | 6 | 0 | FULL | 100 |\n" +
+    after.write_text(old + header + "| 4 | 4 | 0 | FULL | 8 |\n" +
+                     header + "| 6 | 6 | 0 | FULL | 100 |\n" +
                      header + "| 6 | 6 | 0 | FULL | 23 |\n| 12 | 12 | 0 | FULL | 7 |\n")
     monkeypatch.setattr("sys.argv", [
         "check", str(tmp_path), "--model", "/models/model", "--graph-logs", str(before), str(after),
@@ -2553,6 +2584,7 @@ def test_eval_graph_failure_preserves_isolated_shapes(tmp_path, monkeypatch, cap
     result = json.loads(capsys.readouterr().out)
     assert result["graphs"]["verdict"] == "FAIL"
     assert result["graphs"]["coverage_issues"] == ["no PIECEWISE dispatch observed"]
+    assert result["graphs"]["excluded_boundary_dispatches"] == {"FULL": 8}
     assert result["graphs"]["dispatches"] == {"PIECEWISE": 0, "FULL": 130, "NONE": 0}
     assert result["graphs"]["batches"] == [
         {"mode": "FULL", "tokens": 6, "padded": 6, "count": 123},

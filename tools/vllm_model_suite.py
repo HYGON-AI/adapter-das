@@ -1048,7 +1048,8 @@ def _worker_graph_rows(log, *, output_rank=None):
             adjacent = False
 
 
-def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None, output_rank=None):
+def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None, output_rank=None,
+                   exclude_buffered_table=False):
     """Parse Core's runtime table. Startup flags and capture alone are insufficient."""
     capture = "Graph capturing finished in "
     captured = capture in log
@@ -1073,9 +1074,11 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
     modes = re.findall(r"- Mode: (?:CUDAGraphMode\.)?([A-Z_]+)", log)
     counts = dict.fromkeys(("FULL", "PIECEWISE", "NONE"), 0)
     # Core buffers observations until log(). A table printed after the
-    # snapshot may still contain dispatches from before it. Atomic Rust
-    # worker records have no such aggregation boundary.
-    boundary = [] if previous_log is not None and expected_mode == "FULL_DECODE_ONLY" else None
+    # snapshot may still contain dispatches from before it. Strict windows
+    # exclude that table. Short probes already drain it before their snapshot.
+    # Atomic Rust worker records have no such aggregation boundary.
+    exclude_first = exclude_buffered_table or expected_mode == "FULL_DECODE_ONLY"
+    boundary = [] if previous_log is not None and exclude_first else None
     rows = (_worker_graph_rows(log, output_rank=output_rank) if worker_tables
             else _core_graph_rows(log, boundary_rows=boundary))
     batches = Counter()
@@ -1118,8 +1121,8 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
     if boundary is not None and not worker_tables:
         if not excluded:
             issues.append("no complete boundary table")
-        if excluded["PIECEWISE"]:
-            issues.append("unexpected PIECEWISE dispatch at window boundary")
+        for mode in sorted(set(excluded) - expected[expected_mode] - {"NONE"}):
+            issues.append(f"unexpected {mode} dispatch at window boundary")
     if invalid:
         issues.append("invalid graph statistics row")
     if not captured:

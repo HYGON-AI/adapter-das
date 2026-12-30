@@ -12,18 +12,27 @@ from hcu_adapter.features.glm54.hs_profile import history_stride, tuned_bench
 from hcu_adapter.features.glm54.serving import configure_decode_mtp, native_widths
 
 
-def test_documented_argv(tmp_path):
+@pytest.mark.parametrize("positional", [False, True])
+def test_documented_argv(tmp_path, positional):
     vllm = tmp_path / "vllm"
     vllm.write_text('#!/bin/bash\nprintf "%s\\n" "$@"\n')
     vllm.chmod(0o700)
     env = dict(PATH=f"{tmp_path}:{os.environ['PATH']}", MODEL="/path with spaces")
     cmd = Path(__file__).with_name("serve_decode.sh")
-    assert subprocess.check_output(["bash", cmd], env=env, text=True).splitlines() == [
-        "serve", env["MODEL"], "--served-model-name", "glm54", "--api-server-count", "1",
+    path = "/override with spaces" if positional else env["MODEL"]
+    argv = ["bash", cmd, path] if positional else ["bash", cmd]
+    assert subprocess.check_output(argv, env=env, text=True).splitlines() == [
+        "serve", path, "--served-model-name", "glm54", "--api-server-count", "1",
         "--data-parallel-size", "8", "--enable-expert-parallel", "--max-model-len", "148480",
         "--max-num-seqs", "16", "--max-num-batched-tokens", "512", "--enable-prompt-tokens-details",
         "--gpu-memory-utilization", "0.8", "--load-format", "glm54_ipc",
     ]
+
+
+def test_launcher_rejects_ambiguous_or_missing_model():
+    cmd = Path(__file__).with_name("serve_decode.sh")
+    for args in ([], [""], ["/one", "/two"]):
+        assert subprocess.run(["bash", cmd, *args], env={"PATH": os.environ["PATH"]}).returncode != 0
 
 
 def service():

@@ -29,7 +29,13 @@ python3 -m pip install --no-build-isolation --no-deps -e packaging/hcu-adapter
 
 ## DP8EP8 在线 Decode
 
-使用 [Decode 命令](DECODE.md#dp8ep8-online-decode) 或运行 `bash serve_decode.sh`，端口为 8000。请先安装包含 GLM-5.4 Decode 算子的配套 gfx938 Plugin。服务复用 08 常驻主模型，只从相同检查点读取第 78 号预测层。默认启用真实 MTP3、FP8 KV 和前缀缓存。旧静态实验入口保留为 `serve_decode_static.sh`。
+安装配套 gfx938 Plugin 并确认 08 常驻主模型就绪后，在示例目录执行
+
+```bash
+./serve_decode.sh /path/to/GLM-5.4-Channel-INT4-w4a8
+```
+
+已设置 `MODEL` 时只需 `./serve_decode.sh`。端口为 8000，完整参数见 [Decode 命令](DECODE.md#dp8ep8-online-decode)。服务复用 08 常驻主模型，只从相同检查点读取第 78 号预测层。默认启用真实 MTP3、FP8 KV 和前缀缓存。旧静态实验入口保留为 `serve_decode_static.sh`。
 
 ## 基础 serve.sh 的实现与适用范围
 

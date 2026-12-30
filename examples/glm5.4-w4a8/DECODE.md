@@ -40,8 +40,9 @@ Set the same MODEL in the preload shell. Run `bash preload.sh` only when the mat
 
 ## DP8EP8 online Decode
 
-Use the matching gfx938 plugin with packaged Decode kernels. With the 08 owner
-ready and MODEL set, run `bash serve_decode.sh` or the same command directly.
+With the matching gfx938 plugin installed and the 08 owner ready, run
+`./serve_decode.sh /path/to/model`. If MODEL is already exported, run
+`./serve_decode.sh`. The equivalent direct command is below.
 
 ```bash
 vllm serve "$MODEL" \

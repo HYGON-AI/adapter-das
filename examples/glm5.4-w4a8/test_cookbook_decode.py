@@ -29,7 +29,8 @@ def test_documented_argv(doc, heading):
 def service():
     return NS(load_config=NS(load_format="glm54_ipc"), speculative_config=None,
               kv_transfer_config=None, additional_config={}, parallel_config=NS(use_ubatching=False),
-              cache_config=NS(enable_prefix_caching=True), model_config=NS(max_model_len=148480),
+              cache_config=NS(enable_prefix_caching=True, kv_cache_memory_bytes=None),
+              model_config=NS(max_model_len=148480),
               scheduler_config=NS(max_num_batched_tokens=512, max_num_seqs=16))
 
 
@@ -50,7 +51,8 @@ def test_real_defaults_are_idempotent():
 
 @pytest.mark.parametrize("field,value", [
     ("load_config.load_format", "glm54_ifb"), ("model_config.max_model_len", 8192),
-    ("scheduler_config.max_num_seqs", 8), ("cache_config.enable_prefix_caching", False),
+    ("scheduler_config.max_num_seqs", 8), ("scheduler_config.max_num_batched_tokens", 256),
+    ("cache_config.enable_prefix_caching", False),
     ("parallel_config.use_ubatching", True), ("kv_transfer_config", object()),
     ("speculative_config", object()), ("additional_config", {"glm54_hisparse": True}),
 ])
@@ -61,6 +63,45 @@ def test_no_implicit_profile_for_other_modes(field, value):
     original = cfg.speculative_config
     configure_decode_mtp(cfg)
     assert cfg.speculative_config is original
+
+
+@pytest.mark.parametrize("length,requests,step,enabled", [
+    (148480, 16, 512, True),
+    (8192, 16, 512, True),
+    (148480, 4, 512, True),
+    (148480, 16, 256, True),
+    (8192, 4, 256, True),
+    (148480, 16, 64, True),
+    (148481, 16, 512, False),
+    (148480, 8, 512, False),
+    (148480, 16, 63, False),
+    (148480, 16, 513, False),
+])
+def test_direct_mtp_tuning(length, requests, step, enabled):
+    cfg = service()
+    cfg.load_config.load_format = "glm54_direct"
+    cfg.model_config.max_model_len = length
+    cfg.scheduler_config.max_num_seqs = requests
+    cfg.scheduler_config.max_num_batched_tokens = step
+    with patch("vllm.config.speculative.SpeculativeConfig") as spec:
+        configure_decode_mtp(cfg)
+    if enabled:
+        assert spec.call_args.kwargs["num_speculative_tokens"] == 3
+        assert max(native_widths(requests, True)) == 4 * requests
+        assert cfg.cache_config.kv_cache_memory_bytes // (107 * 640) == 149504
+    else:
+        spec.assert_not_called()
+        assert cfg.cache_config.kv_cache_memory_bytes is None
+
+
+def test_direct_mtp_preserves_explicit_kv_budget():
+    cfg = service()
+    cfg.load_config.load_format = "glm54_direct"
+    cfg.cache_config.kv_cache_memory_bytes = 123
+    with patch("vllm.config.speculative.SpeculativeConfig"):
+        configure_decode_mtp(cfg)
+    assert cfg.speculative_config is not None
+    assert cfg.cache_config.kv_cache_memory_bytes == 123
 
 
 @pytest.mark.parametrize("prefix,owners", [

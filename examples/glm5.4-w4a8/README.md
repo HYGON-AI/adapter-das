@@ -17,6 +17,8 @@ vllm serve "$MODEL" --served-model-name glm54 \
 
 独立 CP8EP8 Prefill 和 DP8EP8 Decode 使用 `--load-format glm54_direct`，其余参数沿用各自的服务命令。直接加载和下方的 IPC 方式二选一。IPC 启动失败时不会切换为直接加载。
 
+直启模式默认给 worker 留出 60 秒清理资源，已有的 `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS` 设置优先。该设置不改变 `--shutdown-timeout` 的请求排空策略。停服时请等进程退出并确认显存已释放，再启动下一实例。
+
 ## 安装和启动
 
 使用已安装匹配版本原生 `sgl-kernel` 的环境。从仓库根目录以 editable 方式安装 Python 适配层。示例沿用镜像内核的构建标记，适用于版本格式为 `0.0.1+dtk2610.torch2130.<时间>.g<提交>` 的配套镜像。

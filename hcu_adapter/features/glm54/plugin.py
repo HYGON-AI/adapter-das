@@ -97,6 +97,9 @@ class GlmServingConfig(VerifyAndUpdateConfig):
             raise ValueError(f"GLM54 {mode} requires Model Runner V{2 if v2 else 1}. "
                              "Unset VLLM_USE_V2_MODEL_RUNNER and restart the service.")
         configure_serving(config, pcp=v2, ifb=ifb)
+        if fmt in (ifb_config.DIRECT, ifb_config.IFB_DIRECT):
+            from .shutdown import configure_shutdown
+            configure_shutdown()
         os.environ.setdefault("LIGHTOP_MQA_LOGITS_BETA", "1")
 
 

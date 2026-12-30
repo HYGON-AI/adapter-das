@@ -158,11 +158,13 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(stage["env"]["QWEN_DEVICES"], "${{ steps.l2_plan.outputs.devices }}")
         stub = 'python3() { printf "%s\\n" "$@"; }\n'
         for model in ("q38-27b-bf16", "q38-27b-prefix", "q38-27b-int8",
+                      "q38-27b-bf16-fa", "q38-27b-int8-fa",
                       "q4-ple-w4a8", "q4-ple-w8a8", "q38-next-int8",
                       "q4-ple-w4a8-tp-aiter", "q4-ple-w8a8-tp-aiter", "q4-ple-fp8-tp-aiter",
                       "q38-next-int8-tp-aiter", "q38-next-fp8-tp-aiter"):
             devices = "0,1,2,3" if model.startswith("q38-next-") else "0,1"
             suffix = {"q38-27b-prefix": ":graphs", "q4-ple-w4a8": ":frontends",
+                      "q38-27b-bf16-fa": ":graphs", "q38-27b-int8-fa": ":rust",
                       "q4-ple-w8a8": ":rust", "q38-next-int8": ":rust"}.get(model, "")
             masks, output = self.plan_models(model + suffix)
             self.assertEqual(masks, {"HIP_VISIBLE_DEVICES": devices, "CUDA_VISIBLE_DEVICES": devices})

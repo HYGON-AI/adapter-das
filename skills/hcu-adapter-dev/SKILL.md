@@ -67,6 +67,9 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
   `auto` 均从实际层表取值。只有命令行名称可以忽略大小写，实际层表仍须完整、
   规范且主干与草稿一致。核对草稿显式覆盖、KV 格式与分组后端优先级。
   拼写错误、借用其他 Worker 的层表或混用稀疏后端均应失败。
+  验证本地 Flash Attention 时只在主干设置 `--attention-backend FLASH_ATTN`，
+  MTP 沿用主干。保留不指定后端的对照用例。混合模型只检查全注意力层，
+  线性注意力层单独验证。
   保持官方自动选择与总控语义。不得按模型名强制切换。预填充显示 `FLASH_ATTN`、
   仅导入本地包或仅捕获图均不足以证明解码命中。另验真实请求和图调度。
   稀疏 MLA 独立验证 `--attention-backend FLASHMLA_SPARSE`，不得混用两类 KV 布局。

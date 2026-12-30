@@ -1324,7 +1324,16 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 self.assertEqual(cmd[cmd.index("--moe-backend") + 1], "aiter")
                 self.assertEqual(case["aiter_experts"]["layers"], 40 if q4 else 48)
             self.assertEqual(case["mtp"], 3)
-            self.assertNotIn("--attention-backend", cmd)
+            self.assertEqual(json.loads(cmd[cmd.index("--speculative-config") + 1]),
+                             {"method": "mtp", "num_speculative_tokens": 3})
+            if case["id"] in ("q38-27b-bf16-fa", "q38-27b-int8-fa"):
+                self.assertTrue(case["verify_mtp_attention"])
+                self.assertTrue(case["explicit_only"])
+                self.assertEqual(cmd.count("--attention-backend"), 1)
+                self.assertEqual(cmd[cmd.index("--attention-backend") + 1], "FLASH_ATTN")
+                self.assertEqual(cmd[cmd.index("--max-model-len") + 1], "-1")
+            else:
+                self.assertNotIn("--attention-backend", cmd)
 
     def test_native_concurrency_and_prefix_options(self):
         case = dict(id="test", path="local", tp=1)

@@ -824,6 +824,7 @@ PR 的 vLLM 验证要求 L0 和构建检出相同提交。若两次检出之间 
 | 模型 ID | 设备 | 主要检查 |
 |---|---|---|
 | `q38-27b-bf16`、`q38-27b-int8` | 0、1 | TP2、MTP3、前缀缓存 |
+| `q38-27b-bf16-fa`、`q38-27b-int8-fa` | 0、1 | TP2、MTP3、前缀缓存，`--max-model-len -1`。只在主干指定 `FLASH_ATTN`，核验同一 Worker 的主干和 MTP 层表 |
 | `q38-27b-prefix` | 0、1 | 另测 64 token 边界和共享检查点 |
 | `q4-ple-w4a8`、`q4-ple-w8a8` | 0、1 | TP2、EP、MTP3、工具调用和前缀缓存 |
 | `q38-next-int8` | 0–3 | TP4、EP、MTP3、工具调用和前缀缓存 |

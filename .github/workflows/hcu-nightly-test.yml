@@ -346,9 +346,17 @@ jobs:
         env:
           COVERAGE_MODEL_REPO_URL: ${{ vars.COVERAGE_MODEL_REPO_URL }}
           COVERAGE_MODEL_REF: ${{ vars.COVERAGE_MODEL_REF || 'main' }}
+          # coverage-model-das 在组织内为私有仓库时需配置此只读令牌；未配置时退回本次 github.token
+          COVERAGE_MODEL_TOKEN: ${{ secrets.COVERAGE_MODEL_TOKEN || github.token }}
         run: |
           set -euo pipefail
           [ -n "$COVERAGE_MODEL_REPO_URL" ] || { echo "::error::缺少仓库变量 COVERAGE_MODEL_REPO_URL"; exit 1; }
+          # 令牌只经 GIT_CONFIG_* 环境变量传给 git，不写入 .git/config，也不回显
+          if [ -n "$COVERAGE_MODEL_TOKEN" ]; then
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader"
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$COVERAGE_MODEL_TOKEN" | base64 -w0)"
+          fi
           checkout="$RUNNER_TEMP/coverage-model-das"
           rm -rf "$checkout"
           ok=0
@@ -356,7 +364,7 @@ jobs:
             if git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$COVERAGE_MODEL_REF" "$COVERAGE_MODEL_REPO_URL" "$checkout"; then ok=1; break; fi
             echo "coverage-model clone attempt $i failed"; rm -rf "$checkout"; sleep 30
           done
-          [ "$ok" = 1 ] || { echo "::error::拉取 coverage-model-das 失败：$COVERAGE_MODEL_REPO_URL @ $COVERAGE_MODEL_REF"; exit 1; }
+          [ "$ok" = 1 ] || { echo "::error::拉取 coverage-model-das 失败：$COVERAGE_MODEL_REPO_URL @ $COVERAGE_MODEL_REF（请确认仓库私有权限与 secrets.COVERAGE_MODEL_TOKEN）"; exit 1; }
           echo "coverage-model checkout: $checkout (ref=$COVERAGE_MODEL_REF, HEAD=$(git -C "$checkout" rev-parse HEAD))"
           python3 "$checkout/check_checkout.py"
 

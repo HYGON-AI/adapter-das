@@ -13,7 +13,7 @@ hcu_adapter/bridges/sglang.py。本文件把该高爆炸半径启动面的五层
   L2 no-op       非 HIP 解释器下零副作用（子进程验证——no-op 本身是契约，
                  开发机/无卡 CI 可跑）
   L3 smoke       HIP 容器：干净子进程 import 后逐项断言落位（platform 语义
-                 翻转 / rms_norm 重绑 / VLLM_PLUGINS setdefault）
+                 翻转 / SGLang RMSNorm 路由 / VLLM_PLUGINS setdefault）
   L4 gated arms  显式 env 永远赢 setdefault（HCU_MQA_LOGITS_IMPL / VLLM_PLUGINS
                  双臂）
   L5 instrument  HCU_ADAPTER_DUMP 布线：import 期 log_summary 落盘
@@ -240,39 +240,6 @@ def _child(script, extra_env=None, timeout=240):
 
 # ------------------------------------------------------------- L2 no-op
 
-_OPTIONAL_RMS_PROBE = """
-import importlib.util
-import sys
-if importlib.util.find_spec("vllm") is None:
-    assert "vllm._custom_ops" not in sys.modules
-else:
-    import vllm._custom_ops as vco
-    assert vco.rms_norm.__module__ == "hcu_adapter.bridges.vllm"
-"""
-
-
-@pytest.mark.parametrize("package, error", [
-    (None, None),
-    ("def rms_norm(): pass\nrms_norm.__module__ = 'hcu_adapter.bridges.vllm'", None),
-    ("def rms_norm(): pass", "AssertionError"),
-    ("raise ImportError('broken native extension')", "broken native extension"),
-])
-def test_optional_rms_probe(tmp_path, package, error):
-    if package is not None:
-        mod = tmp_path / "vllm"
-        mod.mkdir()
-        (mod / "__init__.py").touch()
-        (mod / "_custom_ops.py").write_text(package, encoding="utf-8")
-    script = "import sys\nsys.path.insert(0, sys.argv[1])\n" + _OPTIONAL_RMS_PROBE
-    result = subprocess.run(
-        [sys.executable, "-ISB", "-c", script, str(tmp_path)],
-        capture_output=True, text=True)
-    if error is None:
-        assert result.returncode == 0, result.stderr
-    else:
-        assert result.returncode != 0 and error in result.stderr, result.stderr
-
-
 # ------------------------------------------- L3/L4/L5（HIP 容器臂）
 
 @pytest.mark.skipif(
@@ -284,9 +251,9 @@ def test_optional_rms_probe(tmp_path, package, error):
 @pytest.mark.fresh_process
 def test_install_smoke_and_dump_wiring():
     """干净子进程 import 全链后：platform 语义翻转（is_cuda()=True on HIP）、
-    已安装 vLLM 时，vllm._custom_ops.rms_norm 重绑到 vllm 宿主桥、VLLM_PLUGINS 被
+    SGLang 的 rmsnorm 和 fused_add_rmsnorm 均由 Adapter 接管、VLLM_PLUGINS 被
     setdefault 成 "none"、HCU_ADAPTER_DUMP 布线落盘 registry.dump
-    （ops/unbound/env 三键；import 期 ops 尚空是预期——dump 在链首
+    （ops/unbound/env/overrides 四键；import 期 ops 尚空是预期——dump 在链首
     log_summary 期写）。"""
     with tempfile.TemporaryDirectory() as td:
         dump = os.path.join(td, "dump.json").replace("\\", "/")
@@ -294,11 +261,13 @@ def test_install_smoke_and_dump_wiring():
             "import os, json\n"
             "import sitecustomize\n"
             "from sglang.srt.utils import is_cuda\n"
-            f"{_OPTIONAL_RMS_PROBE}\n"
+            "from sglang.kernels.ops.layernorm import norm\n"
             "d = json.load(open(os.environ['HCU_ADAPTER_DUMP']))\n"
             "print('RESULT', json.dumps({\n"
             "  'vp': os.environ.get('VLLM_PLUGINS'),\n"
             "  'is_cuda': bool(is_cuda()),\n"
+            "  'rmsnorm': getattr(norm.rmsnorm, '_hcu_adapter_route', False),\n"
+            "  'fused_add_rmsnorm': getattr(norm.fused_add_rmsnorm, '_hcu_adapter_route', False),\n"
             "  'dump_keys': sorted(d.keys()),\n"
             "  'mqa_src': d['env'].get('HCU_MQA_LOGITS_IMPL', {}).get('source'),\n"
             "}))\n",
@@ -312,6 +281,8 @@ def test_install_smoke_and_dump_wiring():
         r = json.loads(line[len("RESULT "):])
         assert r["vp"] == "none", r
         assert r["is_cuda"] is True, r
+        assert r["rmsnorm"] is True, r
+        assert r["fused_add_rmsnorm"] is True, r
         assert r["dump_keys"] == ["env", "ops", "overrides", "unbound"], r
         assert r["mqa_src"] == "explicit", r  # L4: 显式 env 赢 setdefault
 

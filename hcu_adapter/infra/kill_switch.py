@@ -33,6 +33,8 @@ LOG = logging.getLogger("hcu.adapter")
 
 # canonical name -> (what gets blocked, opt-in env that re-enables it)
 SWITCHES = {
+    "humming_megamoe": ("Humming native EP8 W4A8 MegaMoE. Restart for stock fallback", None),
+    "humming_gemm": ("Humming N32 weight packing and GEMM. Restart for stock fallback", None),
     "vllm_tokenizer_aliases": ("Hygon DeepSeek 70B W8A8 tokenizer mirror aliases; fresh-process upstream routing", None),
     "glm4_linear_nn": ("GLM4 BF16 Linear NN layout; fresh-process Core fallback", None),
     "diffusion_bf16_gemm": ("DTK rocBLAS BF16 GEMM; native PyTorch fallback", None),

@@ -121,3 +121,34 @@ Adapter 只提供配置/catalog/快关，数学实现位于独立 `vllm-plugin-d
 ### FA E5M2 显式选择
 
 `HCU_FA_IMPL=vendor` 才安装 HCU E5M2 启动检查适配；auto/triton/emu、非 HIP 和未支持架构保留当前检查。支持范围为 gfx928/gfx936/gfx938，真机证据目前仅 gfx936。每个实际消费者先登记再替换，重复安装不叠加。与 Plugin 的分页布局配套运行时，在外层部署环境显式设置 `SGLANG_KV_LAYOUT_HCU_FA=1`，不改用户原启动脚本，也不扩大布局默认值。
+
+### MiniMax M3.1 Flash 的 Humming W8A8
+
+使用 `humming-das` 的 `feat/minimax-m3.1-flash` 分支，核对版本为 `c1972839`。
+安装对应架构的 HIP 库后，插件在加载权重前用 `HCU_PLUGIN_MINIMAX_M31_HUMMING=w8a8`
+选择 `humming_gemm_dtk`。需要启用 DeepEP 和 `W8A8_SUPPORT_METHODS=3`。
+`pack_w8a8` 接受 INT8 权重 `[N,K]` 和同设备 FP32 尺度 `[N,1]`。
+`dense_w8a8` 接收量化输入及逐行尺度，使用显式输出和流内工作区。
+默认不导入 Humming。设置 `HCU_DISABLE_OPS=humming_gemm` 后重启所有 worker 可回退。
+运行 `python3 -m pytest -q tests/kernels/test_humming_gemm.py -rs` 检查打包和图回放，
+其中图回放需要 HIP 环境。
+
+### MiniMax M3.1 Flash 原生 MegaMoE
+
+插件设置 `SGLANG_ENABLE_HUMMING_MOE=1` 和 `SGLANG_MOE_BACKEND=humming_native` 后使用
+`hcu_adapter.kernels.humming_megamoe_dtk`。需要带
+`humming.ops.hip_megamoe` 的 Humming，安装版本与 W8A8 相同。
+设置 `HCU_DISABLE_OPS=humming_megamoe` 并重启可在加载前关闭此路径。
+
+- `pack_w4a8` 接收原始 SlimQuant 的 W13（先 gate 后 up）和 W2 字节及原始尺度。
+  Humming 打包并将尺度乘 16 一次。调用方在 TopK 中应用路由系数。
+- 各 EP rank 在模型加载时按相同顺序调用 `build_runner`，传 EP8 设备组及同序 CPU 控制组。
+  同一组、设备、角色和规格的各层按流顺序复用一个 IPC 工作区，图捕获前完成预热。
+  swigluoai 的 alpha、beta 在工作区构建时传入，limit 在每次前向时传入。
+- CP8 预填充可给出各 rank 一致的主机整数 `global_max_tokens`，缺省由 Humming 在
+  eager 模式下跨 rank 协调。DP8 解码的单轮容量上限为 128 行，超容时调用方按全局最大
+  行数计算统一的 `rounds`，最少一轮。空 rank 仍参与通信。传入 `shared_out` 时原生
+  combine 同时加上共享专家输出，调用方无需再相加。
+- 停止图重放后、销毁通信组前，所有 EP rank 调用 `close_runners()` 释放 IPC 映射。
+  主机测试命令为 `python3 -m pytest -q tests/kernels/test_humming_megamoe.py`。
+  实机联调还需验证 IPC、数值、HIP 图和服务吞吐。

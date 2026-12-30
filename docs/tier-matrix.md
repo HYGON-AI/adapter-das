@@ -4,6 +4,26 @@
 > L0 `impl-naming` 做新鲜度校验改表须随 catalog 同 commit（governance §3b）。
 > 文件命名导航规则见 governance §3b；缺档 = 该行空白——那是实现排期的直接输入。
 
+## humming_megamoe
+
+MiniMax M3.1 Flash EP8 native Humming W4A8
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| humming | candidate Explicit plugin selection at load ti |
+
+路由变量：（auto）
+
+## humming_gemm
+
+Humming N32 GEMM on HCU
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| humming | candidate Explicit plugin selection at load ti |
+
+路由变量：（auto）
+
 ## sglang_qwen3_parsers
 
 Qwen3 non-streaming tool parsing on SGLang 1.0.0 and 1.0.1

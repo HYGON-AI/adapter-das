@@ -69,6 +69,26 @@ class HcuConfigError(RuntimeError):
 # backends   selectable backend -> {status, note}
 
 BACKEND_CATALOG = {
+    "humming_megamoe": {
+        "var": None,
+        "summary": "MiniMax M3.1 Flash EP8 native Humming W4A8",
+        "backends": {
+            "humming": {
+                "status": "candidate",
+                "note": "Explicit plugin selection at load time. EP8 prefill and decode share one IPC arena across layers per role. HCU_DISABLE_OPS=humming_megamoe restores stock on restart.",
+            },
+        },
+    },
+    "humming_gemm": {
+        "var": None,
+        "summary": "Humming N32 GEMM on HCU",
+        "backends": {
+            "humming": {
+                "status": "candidate",
+                "note": "Explicit plugin selection at load time. W8A8 dense INT8 only. HCU_DISABLE_OPS=humming_gemm restores stock on restart.",
+            },
+        },
+    },
     "sglang_qwen3_parsers": {
         "var": None,
         "summary": "Qwen3 non-streaming tool parsing on SGLang 1.0.0 and 1.0.1",

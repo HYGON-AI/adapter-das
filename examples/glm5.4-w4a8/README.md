@@ -29,13 +29,23 @@ python3 -m pip install --no-build-isolation --no-deps -e packaging/hcu-adapter
 
 ## DP8EP8 在线 Decode
 
-安装配套 gfx938 Plugin 并确认 08 常驻主模型就绪后，在示例目录执行
+安装配套的 gfx938 Plugin 和 Adapter，确认 08 预加载已就绪。在第二个终端将 `MODEL` 设为预加载使用的模型路径，然后执行
 
 ```bash
-./serve_decode.sh /path/to/GLM-5.4-Channel-INT4-w4a8
+vllm serve "$MODEL" \
+  --served-model-name glm54 \
+  --api-server-count 1 \
+  --data-parallel-size 8 \
+  --enable-expert-parallel \
+  --max-model-len 148480 \
+  --max-num-seqs 16 \
+  --max-num-batched-tokens 512 \
+  --enable-prompt-tokens-details \
+  --gpu-memory-utilization 0.8 \
+  --load-format glm54_ipc
 ```
 
-已设置 `MODEL` 时只需 `./serve_decode.sh`。端口为 8000，完整参数见 [Decode 命令](DECODE.md#dp8ep8-online-decode)。服务复用 08 常驻主模型，只从相同检查点读取第 78 号预测层。默认启用真实 MTP3、FP8 KV 和前缀缓存。旧静态实验入口保留为 `serve_decode_static.sh`。
+服务端口为 8000。上述配置自动启用 FP8 KV、MTP3 和前缀缓存。主模型复用常驻权重，预测层从同一检查点读取。可在各 rank 的日志中查找 `GLM54 paged MTP3` 确认优化已启用。
 
 ## 基础 serve.sh 的实现与适用范围
 

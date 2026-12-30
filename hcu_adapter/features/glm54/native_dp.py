@@ -99,6 +99,10 @@ class LocalBucket(DecodeBucket):
 
 class LocalPrompt(PCPForward):
     """Reuse the causal DSA and streamed SWA math with private FP8 pages."""
+    # Leave room for the draft layer and graph pool. Wider histories use
+    # the existing online softmax without materializing a full FP32 bank.
+    history_tile = TOP_K
+
     def __init__(self, pages):
         self.pages = pages
         self.tiers = self.suffix = None

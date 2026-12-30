@@ -15,6 +15,8 @@ from .model import index_key, index_query, rotary, TOP_K
 
 
 class PCPForward:
+    history_tile = 4096
+
     def project(self, x, pair, *, swiglu=False):
         if self.suffix is not None and len(pair[0]) != 24576 and (not swiglu or x.size(1) == 4096):
             return self.c4.dense(x,pair,swiglu)
@@ -229,7 +231,7 @@ class PCPForward:
             subset = read.index_select(0, index[0])
         else:
             subset = read
-        if len(subset) <= 4096 and len(q) <= 128:
+        if len(subset) <= self.history_tile and len(q) <= 128:
             # Keep the fused cast/SWA path for small segments.
             history = expand(self.read(source, subset), kb)
             mask = index <= p[:, None] if single else tile_mask(p, 0, len(read), index)
@@ -250,7 +252,7 @@ class PCPForward:
             timeline, index = torch.unique(index, sorted=True, return_inverse=True)
             subset = read.index_select(0, timeline)
         def consume(bank, rows, base, sliding):
-            parts = rows.split(4096)
+            parts = rows.split(self.history_tile)
             tiles = (self.tiers.tiles(bank, parts) if self.tiers else
                      (self.read(bank, part) for part in parts))
             for x in tiles:

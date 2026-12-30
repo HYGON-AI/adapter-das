@@ -121,3 +121,11 @@ def test_real_mtp_memory_budget():
     cfg.cache_config.kv_cache_memory_bytes = 123
     configure_serving(cfg, pcp=False, ifb=False)
     assert cfg.cache_config.kv_cache_memory_bytes == 123
+
+
+def test_decode_history_tile_preserves_cp_default():
+    from hcu_adapter.features.glm54.native_dp import LocalPrompt
+    from hcu_adapter.features.glm54.pcp_forward import PCPForward
+
+    assert LocalPrompt.history_tile == 2048
+    assert PCPForward.history_tile == 4096

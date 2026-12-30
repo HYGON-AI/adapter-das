@@ -1464,11 +1464,27 @@ python -m tools.vllm_model_suite q3-extensible-numa --manifest tests/manifests/v
 python -m tools.vllm_model_suite q25-awq --manifest tests/manifests/vllm_hcu_v036.json --model-root /llm-models --out results/awq
 ```
 
+### 合入前验证完整 vLLM L2
+
+在已包含此入口的受信任分支上打开 `pr-hcu-test.yml`，选择 `vllm-l2` 并填写 PR 号。
+任务复用本轮 L0 和构建所验证的合并提交、源码树与 wheel。使用现有 L2 默认模型，
+每个模型分别启动 eager 与默认图服务，核对启动、生成、精度、长文、图回放及
+逐 token 的 logprobs 探针。保留每个模型两次运行的 `result.json` 和 `server.log`。
+单模型的 `vllm-observe` 只提供该次运行的观测数据。
+
+```bash
+gh workflow run pr-hcu-test.yml --repo HYGON-AI/adapter-das --ref main \
+  -f pr-number="$PR_NUMBER" -f lane=vllm-l2
+```
+
 ### 在两个 TP2 服务之间复用预加载权重
 
 上游 L1.5 双卡清单检查异常退出与同组清理。另在 `pr-hcu-test.yml` 手动选择
 `vllm-preload`，验证真实权重映射。该任务在四卡运行器上只用 0、1 两张预留卡。
-模型路径为 `$HCU_VLLM_MODEL_ROOT/Qwen3-8B`，此任务未配置根目录时使用 `/models`。
+Actions 与 L2 共用 `HCU_VLLM_MODEL_ROOT`。依次检查根目录下的 `Qwen3-8B` 和
+`qwen3/Qwen3-8B`。共享默认挂载和本地默认挂载 `/models` 互为兼容路径，只在当前挂载
+没有该模型目录时再检查另一处。已有目录缺少 `config.json` 时停止，其他自定义根目录不会跨目录查找。
+Mooncake 默认使用同一规则。指定 `HCU_MOONCAKE_MODEL` 时直接使用给出的完整模型路径。
 使用配套的 Core、Adapter 和 Plugin 安装包，确认两张卡空闲，并给守护进程和一个
 服务的 KV、图缓存留足显存。已有的 HIP、CUDA 可见卡列表应与分配顺序一致。
 

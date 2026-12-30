@@ -24,7 +24,7 @@ on:
         lane:
             description: '选择常规车道或单独执行 vLLM 扩展验收'
             type: choice
-            options: [sglang, vllm, all, vllm-preload, vllm-mooncake, vllm-comm, vllm-readiness, vllm-observe, vllm-numerics, vllm-kv-gfx928, vllm-kv-gfx92a, vllm-kv-gfx936, vllm-kv-gfx938, vllm-kv-gfx946, vllm-g5-gfx936, vllm-g5-gfx938, vllm-pp-mtp-bf16, vllm-pp-mtp-fp8, vllm-pp-mtp-w4a8, vllm-pp-mtp-slimquant, vllm-pp-mtp-bf16-rust, vllm-pp-mtp-fp8-rust, vllm-pp-mtp-w4a8-rust, vllm-pp-mtp-slimquant-rust]
+            options: [sglang, vllm, all, vllm-l2, vllm-preload, vllm-mooncake, vllm-comm, vllm-readiness, vllm-observe, vllm-numerics, vllm-kv-gfx928, vllm-kv-gfx92a, vllm-kv-gfx936, vllm-kv-gfx938, vllm-kv-gfx946, vllm-g5-gfx936, vllm-g5-gfx938, vllm-pp-mtp-bf16, vllm-pp-mtp-fp8, vllm-pp-mtp-w4a8, vllm-pp-mtp-slimquant, vllm-pp-mtp-bf16-rust, vllm-pp-mtp-fp8-rust, vllm-pp-mtp-w4a8-rust, vllm-pp-mtp-slimquant-rust]
             default: sglang
         full-kernels:
             description: 'kernels 段跑全量（不按 tools/l1_affected.py 的受影响选集）'
@@ -742,12 +742,12 @@ jobs:
     needs: [image, l0, build]
     if: >-
       github.event_name == 'workflow_dispatch' &&
-      contains(fromJSON('["vllm-preload","vllm-mooncake","vllm-comm","vllm-readiness","vllm-observe","vllm-numerics","vllm-kv-gfx928","vllm-kv-gfx92a","vllm-kv-gfx936","vllm-kv-gfx938","vllm-kv-gfx946","vllm-g5-gfx936","vllm-g5-gfx938","vllm-pp-mtp-bf16","vllm-pp-mtp-fp8","vllm-pp-mtp-w4a8","vllm-pp-mtp-slimquant","vllm-pp-mtp-bf16-rust","vllm-pp-mtp-fp8-rust","vllm-pp-mtp-w4a8-rust","vllm-pp-mtp-slimquant-rust"]'), inputs.lane)
+      contains(fromJSON('["vllm-l2","vllm-preload","vllm-mooncake","vllm-comm","vllm-readiness","vllm-observe","vllm-numerics","vllm-kv-gfx928","vllm-kv-gfx92a","vllm-kv-gfx936","vllm-kv-gfx938","vllm-kv-gfx946","vllm-g5-gfx936","vllm-g5-gfx938","vllm-pp-mtp-bf16","vllm-pp-mtp-fp8","vllm-pp-mtp-w4a8","vllm-pp-mtp-slimquant","vllm-pp-mtp-bf16-rust","vllm-pp-mtp-fp8-rust","vllm-pp-mtp-w4a8-rust","vllm-pp-mtp-slimquant-rust"]'), inputs.lane)
     uses: ./.github/workflows/vllm-validation.yml
     with:
       image: ${{ needs.image.outputs.vllm_image }}
       ref: ${{ needs.build.outputs.source_commit }}
-      suite: ${{ inputs.lane }}
+      suite: ${{ inputs.lane == 'vllm-l2' && 'models' || inputs.lane }}
       wheel-dir: ${{ needs.build.outputs.wheel_dir }}
       source-tree: ${{ needs.build.outputs.source_tree }}
       source-commit: ${{ needs.build.outputs.source_commit }}

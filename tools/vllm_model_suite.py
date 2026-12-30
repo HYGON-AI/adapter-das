@@ -37,6 +37,8 @@ from tools.vllm_parallel_profile import graph_output_rank, worker_dispatches
 from tools.vllm_runtime_versions import check_versions
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_MODEL_ROOT = Path("/public/opendas/DL_DATA/llm-models")
+LOCAL_MODEL_ROOT = Path("/models")
 GATES = ("G1-launch", "G2-generation", "G3-precision", "G4-long")
 GRAPH_PROMPTS = ("1 + 2 =", "4 + 5 =")
 GRAPH_BUDGET = 4
@@ -59,6 +61,23 @@ class SuiteError(ValueError):
 
 class TruncatedCompletion(SuiteError):
     """A completed HTTP response exhausted the generation budget."""
+
+
+def transfer_checkpoint(root):
+    """Resolve the shared Preload/Mooncake fixture, never a different model."""
+    root = Path(root)
+    # Older PR workflows pass the flat local mount even on shared runners.
+    # Keep custom roots isolated and let an incomplete checkpoint fail in place.
+    mounts = (DEFAULT_MODEL_ROOT, LOCAL_MODEL_ROOT)
+    roots = [root]
+    if root in mounts:
+        roots.extend(p for p in mounts if p != root)
+    fixture = Path("qwen3/Qwen3-8B")
+    for base in roots:
+        for model in (base / fixture.name, base / fixture):
+            if model.exists() or model.is_symlink():
+                return model
+    return root / fixture.name
 
 
 def completion_text(response):
@@ -2513,7 +2532,7 @@ def main(argv=None):
     pair.add_argument("--compare-frontends", action="store_true",
                         help="run the same cases sequentially with Python and Rust")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
-    parser.add_argument("--model-root", type=Path, default=Path("/public/opendas/DL_DATA/llm-models"))
+    parser.add_argument("--model-root", type=Path, default=DEFAULT_MODEL_ROOT)
     parser.add_argument("--out", type=Path, default=Path("results/vllm-l2"))
     parser.add_argument("--devices", default="0")
     parser.add_argument("--startup-timeout", type=int, default=1500)

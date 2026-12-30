@@ -275,7 +275,28 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("未执行", card)
         self.assertEqual(notify.overall(notify.job_results(needs), needs)[1], "red")
 
-    def test_default_nightly_l2_requires_the_manifest_gates_and_both_arms(self):
+    def test_manual_pr_l2_uses_the_shared_manifest_and_pr_wheel(self):
+        import yaml
+
+        directory = ROOT / ".github/workflows"
+        pr = yaml.safe_load((directory / "pr-hcu-test.yml").read_text(encoding="utf-8"))
+        events = pr.get("on", pr.get(True))
+        self.assertIn("vllm-l2", events["workflow_dispatch"]["inputs"]["lane"]["options"])
+        job = pr["jobs"]["vllm-extended"]
+        self.assertIn("github.event_name == 'workflow_dispatch'", job["if"])
+        self.assertIn('"vllm-l2"', job["if"])
+        self.assertEqual(job["with"]["suite"], "${{ inputs.lane == 'vllm-l2' && 'models' || inputs.lane }}")
+        self.assertEqual(job["with"]["ref"], "${{ needs.build.outputs.source_commit }}")
+        self.assertEqual(job["with"]["wheel-dir"], "${{ needs.build.outputs.wheel_dir }}")
+        self.assertNotIn("nightly", job["with"])
+        self.assertNotIn("models", job["with"])
+        validation = yaml.safe_load((directory / "vllm-validation.yml").read_text(encoding="utf-8"))
+        inputs = validation.get("on", validation.get(True))["workflow_call"]["inputs"]
+        self.assertIs(inputs["compare-graphs"]["default"], True)
+        manifest = json.loads((ROOT / "tests/manifests/vllm_l2_models.json").read_text(encoding="utf-8"))
+        self.assertEqual(inputs["models"]["default"].split(), [case["id"] for case in manifest["models"]])
+
+    def test_default_l2_requires_the_manifest_gates_and_both_arms(self):
         from ci.vllm_l2_report import check_summary
 
         ids = "q25-05b q3-32b q3-30b-a3b"
@@ -302,9 +323,15 @@ class WorkflowTests(unittest.TestCase):
             p = Path(temp) / "results/vllm-l2/summary.json"
             p.parent.mkdir(parents=True)
             p.write_text(json.dumps(report))
-            outputs = self.summarize(self.validation_steps(), temp, "models", "success",
-                                     MODEL_IDS=ids, L2_PAIR="graphs", NIGHTLY="1")
-            self.assertEqual(json.loads(outputs["summary"]), report)
+            steps = self.validation_steps()
+            for nightly in ("0", "1"):
+                env = dict(MODEL_IDS=ids, L2_PAIR="graphs", NIGHTLY=nightly)
+                p.write_text(json.dumps(report))
+                outputs = self.summarize(steps, temp, "models", "success", **env)
+                self.assertEqual(json.loads(outputs["summary"]), report)
+                p.write_text(json.dumps(dict(report, probe_logprobs=False)))
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.summarize(steps, temp, "models", "success", **env)
         report["placements"]["q3-32b"]["default"]["devices"] = [1]
         self.assertFalse(check_summary(report, ids, ""))
         report["placements"]["q3-32b"]["default"]["devices"] = [0]
@@ -344,16 +371,16 @@ class WorkflowTests(unittest.TestCase):
             outputs = self.summarize(steps, temp, "models", "failure", MODEL_IDS=model + ":rust", QWEN_DEVICES="0,1")
             self.assertEqual(json.loads(outputs["summary"])["verdict"], "FAIL")
 
-    def test_only_nightly_graph_pairs_replay_logprobs(self):
+    def test_pr_and_nightly_graph_pairs_replay_logprobs(self):
         import yaml
 
         workflow = yaml.safe_load((ROOT / ".github/workflows/vllm-validation.yml").read_text(encoding="utf-8"))
         step = next(s for s in workflow["jobs"]["validate"]["steps"]
                     if s.get("name") == "vLLM L2 real server suite")
-        self.assertEqual(step["env"]["NIGHTLY"], "${{ inputs.nightly && '1' || '0' }}")
+        self.assertNotIn("NIGHTLY", step["env"])
         for nightly, graph, frontend, expected in (
             ("1", "true", "false", ["--compare-graphs", "--probe-logprobs"]),
-            ("0", "true", "false", ["--compare-graphs"]),
+            ("0", "true", "false", ["--compare-graphs", "--probe-logprobs"]),
             ("1", "true", "true", ["--compare-frontends"]),
             ("1", "false", "false", []),
         ):
@@ -484,10 +511,45 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("'hygon-bw1100-4card'", job["runs-on"])
         for key in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
             self.assertRegex(job["env"][key], r"inputs.suite == 'vllm-preload'[^)]*\) && '0,1'")
-        self.assertIn("inputs.suite == 'vllm-preload' && '/models'", job["env"]["HCU_VLLM_MODEL_ROOT"])
+        self.assertNotIn("inputs.suite", job["env"]["HCU_VLLM_MODEL_ROOT"])
         check = next(s for s in job["steps"] if s.get("name") == "Validate suite and reserved device")
         self.assertIn('vllm-preload) [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$NIGHTLY" == 0 ]]',
                       check["run"])
+
+    def test_transfer_checkpoint_uses_the_same_named_model_under_the_reserved_root(self):
+        from tools import vllm_model_suite as suite
+        with tempfile.TemporaryDirectory() as tmp:
+            shared = Path(tmp) / "shared mount"
+            flat = Path(tmp) / "local"
+            nested = shared / "qwen3" / "Qwen3-8B"
+            nested.mkdir(parents=True)
+            (nested / "config.json").touch()
+            with mock.patch.object(suite, "DEFAULT_MODEL_ROOT", shared), \
+                    mock.patch.object(suite, "LOCAL_MODEL_ROOT", flat):
+                self.assertEqual(suite.transfer_checkpoint(shared), nested)
+                self.assertEqual(suite.transfer_checkpoint(flat), nested)
+                # An explicitly configured root must never borrow another mount.
+                other = Path(tmp) / "custom"
+                self.assertEqual(suite.transfer_checkpoint(other), other / "Qwen3-8B")
+                # Do not silently substitute a different copy for a broken local model.
+                local = flat / "Qwen3-8B"
+                local.mkdir(parents=True)
+                self.assertEqual(suite.transfer_checkpoint(flat), local)
+                (local / "config.json").touch()
+                self.assertEqual(suite.transfer_checkpoint(flat), local)
+                self.assertEqual(suite.transfer_checkpoint(shared), nested)
+                with mock.patch.object(suite, "DEFAULT_MODEL_ROOT", other):
+                    self.assertEqual(suite.transfer_checkpoint(other), local)
+
+    def test_preload_summary_retains_the_preflight_error_without_package_inventory(self):
+        from ci.vllm_preload_report import validate_reuse
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            error = "local model config.json required"
+            (root / "summary.json").write_text(json.dumps({"verdict": "FAIL", "error": error}))
+            result = validate_reuse(root, tmp, "0,1")
+            self.assertEqual(result["verdict"], "FAIL")
+            self.assertIn(error, result["error"])
 
     @unittest.skipUnless(shutil.which("bash"), "requires Bash")
     def test_preload_controller_consumes_preparation_and_preserves_failure(self):
@@ -497,7 +559,7 @@ class WorkflowTests(unittest.TestCase):
           [[ "$2" == tools.vllm_preload_reuse && "$3" == --devices && "$4" == 2,3 ]]
           [[ "$HIP_VISIBLE_DEVICES" == 2,3 && "$CUDA_VISIBLE_DEVICES" == 2,3 ]]
           [[ -z "${HCU_ADAPTER_HOST:-}" && -z "${VLLM_PLUGINS:-}" ]]
-          [[ "$5" == --model && "$6" == "/mounted models/Qwen3-8B" ]]
+          [[ "$5" == --model-root && "$6" == "/mounted models" ]]
           [[ "$7" == --out && "$8" == "$OUTPUT_DIR/reuse" && -d "$8" && -z "$(ls -A "$8")" ]]
           if [[ "$RESULT" == missing ]]; then return 0; fi
           echo '{}' > "$8/summary.json"
@@ -528,13 +590,16 @@ class WorkflowTests(unittest.TestCase):
 
         steps = self.validation_steps()
         lane = "vllm-preload"
-        env = dict(HCU_VLLM_MODEL_ROOT="/models", HIP_VISIBLE_DEVICES="0,1")
         with tempfile.TemporaryDirectory() as temp:
+            mount = (Path(temp) / "test models").as_posix()
+            env = dict(HCU_VLLM_MODEL_ROOT=mount, HIP_VISIBLE_DEVICES="0,1")
             root = Path(temp) / "results" / lane
             directory = root / "reuse"
             directory.mkdir(parents=True)
             sockets = ["/tmp/pc/a.sock", "/tmp/pc/b.sock"]
-            model = "/models/Qwen3-8B"
+            model = f"{mount}/qwen3/Qwen3-8B"
+            Path(model).mkdir(parents=True)
+            (Path(model) / "config.json").touch()
             common = [model, "-tp", "2", "--dtype", "bfloat16"]
             daemon = dict(command=["vllm", "preload", "--model", *common, "--weight-cache-socket-dir", "/tmp/pc"],
                           pid=100, exit_code=143, identities=[[1, 2, 3], [1, 3, 4]])
@@ -570,6 +635,7 @@ class WorkflowTests(unittest.TestCase):
             child.write_text(json.dumps(report))
             summary = self.summarize(steps, temp, lane, "success", **env)
             self.assertEqual(json.loads(summary["summary"])["items"], {"preload-tp2-reuse": "PASS"})
+            self.assertEqual(validate_reuse(directory, str(Path(temp) / "wrong"), "0,1")["verdict"], "FAIL")
             with self.assertRaises(subprocess.CalledProcessError):
                 self.summarize(steps, temp, lane, "failure", **env)
             for fault in ("fallback", "wrong-rank", "missing-client", "wrong-devices", "wrong-answer",
@@ -609,7 +675,7 @@ class WorkflowTests(unittest.TestCase):
                 if fault == "missing-summary":
                     child.unlink()
                 with self.subTest(fault=fault):
-                    self.assertEqual(validate_reuse(directory, "/models", "0,1")["verdict"], "FAIL")
+                    self.assertEqual(validate_reuse(directory, mount, "0,1")["verdict"], "FAIL")
             child.write_text(json.dumps(report))
             for filename, before, after in (
                 ("client2.log", "ipc-pc-2", "ipc-pc-1"),
@@ -618,7 +684,7 @@ class WorkflowTests(unittest.TestCase):
                 ("client2.log", "8012", "8011"),
                 ("client2.log", "load_format=ipc_cache", "load_format=auto"),
                 ("client2.log", "False", "True"),
-                ("client2.log", "model='/models", "model='/other"),
+                ("client2.log", f"model='{model}'", "model='/other'"),
                 ("client2.log", "dtype=torch.bfloat16", "dtype=torch.float16"),
                 ("client2.log", "sharing", "sharing\nnanobind: leaked 4 instances!"),
                 ("daemon.log", "sent 430", "sent 0"),
@@ -630,7 +696,7 @@ class WorkflowTests(unittest.TestCase):
                 with self.subTest(filename=filename, before=before):
                     self.assertIn(before, good)
                     path.write_text(good.replace(before, after, 1))
-                    self.assertEqual(validate_reuse(directory, "/models", "0,1")["verdict"], "FAIL")
+                    self.assertEqual(validate_reuse(directory, mount, "0,1")["verdict"], "FAIL")
                 path.write_text(good)
             (directory / "client2.log").unlink()
             with self.assertRaises(subprocess.CalledProcessError):
@@ -1451,8 +1517,7 @@ class WorkflowTests(unittest.TestCase):
         import yaml
 
         job = yaml.safe_load((ROOT / ".github/workflows/vllm-validation.yml").read_text())["jobs"]["validate"]
-        self.assertIn("vars.HCU_VLLM_MODEL_ROOT || (inputs.suite == 'vllm-preload' && '/models')"
-                      " || '/public/opendas/DL_DATA/llm-models'",
+        self.assertIn("vars.HCU_VLLM_MODEL_ROOT || '/public/opendas/DL_DATA/llm-models'",
                       job["env"]["HCU_VLLM_MODEL_ROOT"])
         steps = {s["id"]: s for s in job["steps"] if "id" in s}
         models = next(s for s in job["steps"] if s.get("if") == "inputs.suite == 'models'")

@@ -711,6 +711,11 @@ token 到达的先后顺序，再查通信超时。禁止通过关闭图或把�
 升级 Core 时先复查上游 #52179 和 #72920，原生调度通过以上回归后移除
 0.36 的 SyncPPScheduler。自定义调度器、异步和总开关关闭时保留原行为。
 
+合入前单独验证 L2 时，手动选择 `pr-hcu-test.yml` 的 `lane=vllm-l2` 并填 PR 号。
+从 PR 合并树构建 wheel，沿用夜测的模型清单和图对照。逐模型核对 eager 和默认图
+两份原始结果、实际图调度与 logprobs，缺任一项判失败。不得用单模型 observe、
+L1.5 或 main 的另一轮夜测代替 PR 的 L2。新增入口需先存在于调度分支的受信任工作流。
+
 L1.5 的 PR 标签和默认手动任务保留单卡。完整复测时在 `pr-hcu-test.yml` 手动选择
 `lane=vllm` 或 `lane=all`，填写 `pr-number` 并勾选 `full-vllm-upstream`。留空 PR 号则
 验证所选分支。沿用 PR 的 L0、提交、源码树及本轮构建 wheel 校验，只有夜测下载夜测产物。
@@ -1419,8 +1424,10 @@ CI 中把仅安装 Adapter 的插件发现探针和已安装 Plugin 的集成测
 验证 TP2 权重复用时，在空闲的双卡上单独执行手动车道 `vllm-preload`。
 新增测试文件时，在 `tests/manifests/cpu_contracts.json` 登记分类并执行
 `python ci/l0_gate.py`。模拟进程和日志的单测进入 CPU 合约，实机服务留在手动车道。
-L1.5 的三条异常恢复用例不提供零拷贝证据。默认模型为 `/models/Qwen3-8B`，
-模型盘不同才设置已有的 `HCU_VLLM_MODEL_ROOT`。复测用新的输出目录。
+L1.5 的三条异常恢复用例不提供零拷贝证据。Preload 和 Mooncake 默认与 L2 共用
+`HCU_VLLM_MODEL_ROOT`。同一份权重允许平铺或按模型家族挂载，优先平铺。兼容旧工作流
+传入的本地默认根目录，其他自定义根目录严格隔离。显式模型路径优先。缺配置的目录
+直接报错，禁止换模型或借用其他轮次的报告。预检失败时保留原始原因，复测用新的输出目录。
 
 ```bash
 HCU_GPU_IDS=0,1 OUTPUT_DIR=results/vllm-preload bash ci/vllm_extended.sh vllm-preload

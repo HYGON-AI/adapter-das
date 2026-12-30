@@ -80,7 +80,7 @@ jobs:
       HIP_VISIBLE_DEVICES: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && (inputs.nightly || inputs.full-vllm-upstream))) && '0,1,2,3' || (inputs.suite == 'parallel' && inputs.nightly) && '0,1,2' || (startsWith(inputs.suite, 'vllm-g5-') || inputs.suite == 'vllm-preload' || inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
       CUDA_VISIBLE_DEVICES: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && (inputs.nightly || inputs.full-vllm-upstream))) && '0,1,2,3' || (inputs.suite == 'parallel' && inputs.nightly) && '0,1,2' || (startsWith(inputs.suite, 'vllm-g5-') || inputs.suite == 'vllm-preload' || inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
       RELAY_PP: ${{ inputs.nightly && '3' || '2' }}
-      HCU_VLLM_MODEL_ROOT: ${{ vars.HCU_VLLM_MODEL_ROOT || (inputs.suite == 'vllm-preload' && '/models') || '/public/opendas/DL_DATA/llm-models' }}
+      HCU_VLLM_MODEL_ROOT: ${{ vars.HCU_VLLM_MODEL_ROOT || '/public/opendas/DL_DATA/llm-models' }}
       PIP_INDEX_URL: ${{ inputs.pip-index-url || vars.PIP_INDEX_URL }}
       PIP_TRUSTED_HOST: ${{ inputs.pip-trusted-host || vars.PIP_TRUSTED_HOST }}
     outputs:
@@ -172,7 +172,7 @@ jobs:
             [[ -n "$WHEEL_ARTIFACT" && -n "$WHEEL_DIGEST" && "$SOURCE_COMMIT" == "$GITHUB_SHA" ]] || exit 1
             WHEEL_DIR=.vllm-wheels
           fi
-          if [[ "$SUITE" == vllm-* || -n "$WHEEL_DIR$SOURCE_TREE$SOURCE_COMMIT$L0_COMMIT" ]]; then
+          if [[ "$SUITE" == vllm-* || "$SUITE" == models || -n "$WHEEL_DIR$SOURCE_TREE$SOURCE_COMMIT$L0_COMMIT" ]]; then
             [[ "$L0_COMMIT" == "$SOURCE_COMMIT" ]] || { echo "L0/build commit mismatch"; exit 1; }
             [[ -n "$WHEEL_DIR" && -n "$SOURCE_TREE" && -n "$SOURCE_COMMIT" ]] || exit 1
             [[ "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)" == "$SOURCE_COMMIT" ]] || exit 1
@@ -260,7 +260,6 @@ jobs:
           QWEN_DEVICES: ${{ steps.l2_plan.outputs.devices }}
           COMPARE_GRAPHS: ${{ inputs.compare-graphs }}
           COMPARE_FRONTENDS: ${{ inputs.compare-frontends }}
-          NIGHTLY: ${{ inputs.nightly && '1' || '0' }}
         run: |
           read -r -a models <<< "$MODEL_IDS"
           [ "${#models[@]}" -gt 0 ]
@@ -281,10 +280,7 @@ jobs:
           if [ "$COMPARE_FRONTENDS" = true ]; then
             options+=(--compare-frontends)
           elif [ "$COMPARE_GRAPHS" = true ]; then
-            options+=(--compare-graphs)
-            if [ "$NIGHTLY" = 1 ]; then
-              options+=(--probe-logprobs)
-            fi
+            options+=(--compare-graphs --probe-logprobs)
             if [[ -n "${QWEN_DEVICES:-}" ]]; then
               frontend=python
               if [[ "$MODEL_IDS" == *:rust ]]; then frontend=rust; fi
@@ -312,7 +308,6 @@ jobs:
           MODEL_IDS: ${{ inputs.models }}
           QWEN_DEVICES: ${{ steps.l2_plan.outputs.devices }}
           L2_PAIR: ${{ inputs.compare-frontends && 'frontends' || inputs.compare-graphs && 'graphs' || 'single' }}
-          NIGHTLY: ${{ inputs.nightly && '1' || '0' }}
           OUTCOME: ${{ inputs.suite == 'models' && steps.l2_models.outcome || inputs.suite == 'parallel' && steps.parallel.outcome || steps.extended.outcome }}
           UPSTREAM_CHECKOUT: ${{ steps.upstream_checkout.outcome }}
           UPSTREAM_DEPS: ${{ steps.upstream_deps.outcome }}
@@ -388,7 +383,7 @@ jobs:
               from ci.vllm_l2_report import check_summary
               if os.environ['OUTCOME'] != 'success' or not check_summary(
                       value, os.environ['MODEL_IDS'], os.environ.get('QWEN_DEVICES'),
-                      pair=os.environ['L2_PAIR'], nightly=os.environ['NIGHTLY'] == '1'):
+                      pair=os.environ['L2_PAIR']):
                   value['verdict'] = 'FAIL'
           if path and (suite in ('models', 'upstream', 'parallel') or suite.startswith('vllm-')):
               path.parent.mkdir(parents=True, exist_ok=True)

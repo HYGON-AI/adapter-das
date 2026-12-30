@@ -42,7 +42,7 @@ def test_bw1000_ep_changed_input_graph(monkeypatch, size, geometry):
         _check_experts(monkeypatch, torch.bfloat16, "SILU", geometry, size, rank)
 
 
-def _check_experts(monkeypatch, dtype, activation_name, geometry, ep_size=1, ep_rank=0):
+def _check_experts(monkeypatch, dtype, activation_name, geometry, ep_size=1, ep_rank=0, *, tp_size=1):
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.config import (
         FUSED_MOE_UNQUANTIZED_CONFIG,
@@ -62,6 +62,8 @@ def _check_experts(monkeypatch, dtype, activation_name, geometry, ep_size=1, ep_
     activation = getattr(MoEActivation, activation_name)
     parallel = FusedMoEParallelConfig.make_no_parallel()
     local_experts, mapping, mask = experts, None, None
+    if tp_size > 1:
+        parallel = replace(parallel, tp_size=tp_size, tp_rank=tp_size - 1)
     if ep_size > 1:
         from vllm.model_executor.layers.fused_moe.expert_map_manager import (
             determine_expert_map,
@@ -86,6 +88,9 @@ def _check_experts(monkeypatch, dtype, activation_name, geometry, ep_size=1, ep_
     provider = get_compatibility()
     assert provider.architecture == arch
     assert provider.supports_config(config) == (True, None)
+    if tp_size > 1:
+        assert provider._supports_tp8_raw_ipc(config)
+        intermediate = config.intermediate_size_per_partition
     provider.prepare()
     torch.manual_seed(931)
     rows = 3
@@ -176,3 +181,24 @@ def _check_experts(monkeypatch, dtype, activation_name, geometry, ep_size=1, ep_
         assert addresses == [t.data_ptr() for t in (x, w1, w2, ids, weights, out)]
     torch.testing.assert_close(w1, original_w1, atol=0, rtol=0)
     torch.testing.assert_close(w2, original_w2, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    torch.version.hip is None or not torch.cuda.is_available(), reason="requires HCU"
+)
+@torch.inference_mode()
+def test_gfx938_qwen3_ep8_changed_input_graph(monkeypatch):
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx938":
+        pytest.skip("requires gfx938")
+    for rank in range(8):
+        _check_experts(monkeypatch, torch.bfloat16, "SILU", (128, 4096, 1536, 8), 8, rank)
+
+
+@pytest.mark.skipif(
+    torch.version.hip is None or not torch.cuda.is_available(), reason="requires HCU"
+)
+@torch.inference_mode()
+def test_gfx938_qwen3_vl_tp8_raw_shard_graph(monkeypatch):
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx938":
+        pytest.skip("requires gfx938")
+    _check_experts(monkeypatch, torch.bfloat16, "SILU", (128, 4096, 1536, 8), tp_size=8)

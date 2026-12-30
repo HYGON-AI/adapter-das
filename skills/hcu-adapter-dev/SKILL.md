@@ -191,6 +191,12 @@ L1 用只安装 Core 和 Adapter 的环境复测 `test_vllm_bridge.py`。确认�
 `tests/adapter/test_sglang_vllm_rms_norm.py` 中独立检查输出、残差和别名。
 两组结果分列。不得为通过 vLLM 的 L1 临时安装配套包。
 GLM-5.3 的 TP8、TP8+MTP3 和 DP8+EP8 低延时 MTP3 分开测试，分别记录命令及证据。
+双节点长上下文优先对比 PP×TP 与 PP×DP+EP，保持权重、KV 格式和 MTP 宽度一致。
+要求跨机 PP、机内 DP 和 EP 时，每台只应出现自身 PP 阶段，逐一核对同一 DP 的两个
+PP rank 分属不同机器，以及各阶段 EP 组全部在本机。仅凭并行度和启动成功不能确认放置。
+单体 IFB 沿用 Core 的 all2all 默认值，核对实际通信管理器和各节点 rank。DP 副本间不合并
+单请求 KV，分别报告自动解析长度、每副本容量、真实检索长度和前缀命中。不要把配置上限、
+多副本总块数或 PD 分离的吞吐结果当成单请求长文验证。
 PCP+EP 使用高吞吐，并与 DP 的低延时分开。独占服务可在启动时增加 `--cudagraph-metrics`，
 使用 `python -m tools.vllm_parallel_probe` 的 `--layout tp|pcp|dp|ifb` 分别验证，
 核对实际通信后端和每个引擎的起草计数。PCP 仅在 Core 日志明确降级时单列 PIECEWISE，
@@ -1426,10 +1432,9 @@ CI 中把仅安装 Adapter 的插件发现探针和已安装 Plugin 的集成测
 `python ci/l0_gate.py`。模拟进程和日志的单测进入 CPU 合约，实机服务留在手动车道。
 L1.5 的三条异常恢复用例不提供零拷贝证据。Preload 和 Mooncake 默认与 L2 共用
 `HCU_VLLM_MODEL_ROOT`。同一份权重允许平铺或按模型家族挂载，优先平铺。兼容旧工作流
-传入的本地默认根目录，其他自定义根目录严格隔离。显式模型路径优先。缺配置的目录
-直接报错，禁止换模型或借用其他轮次的报告。仅当两个默认挂载都没有首选权重目录时，
-允许使用 L2 清单唯一标记 `transfer_fixture` 的共享模型。Preload 须支持 TP2，Mooncake
-须在单卡装下完整模型。按报告中的实际模型单独记账。预检失败时保留原始原因，复测用新的输出目录。
+传入的本地默认根目录，其他自定义根目录严格隔离。显式模型路径优先。只跳过完全为空的
+普通占位目录。符号链接、包含分片但缺配置的目录必须在原路径报错，不得换模型。
+在两端分别复核模型、分片索引和启动日志。复测用新目录并保留预检的首个错误。
 
 ```bash
 HCU_GPU_IDS=0,1 OUTPUT_DIR=results/vllm-preload bash ci/vllm_extended.sh vllm-preload

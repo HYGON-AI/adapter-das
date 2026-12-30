@@ -1304,7 +1304,7 @@ vLLM 0.36 禁止在带 GDN_ATTN 的投机解码或 ReplaySSM 服务上开启批�
 
 | suite | 所需设备 | 验收内容 |
 | --- | --- | --- |
-| `vllm-preload` | 同节点两卡 | 让两个 TP2 服务依次复用同一份权重，核对逐卡零拷贝映射和短答 |
+| `vllm-preload` | 同节点两卡 | 让两个 TP2 服务依次复用同一份 Qwen3-8B 权重，核对逐卡零拷贝映射和短答 |
 | `vllm-comm` | 同节点两卡 | 两个总控值各启动一次 torchrun。AllGather 和 AllReduce 执行 eager 与三次变输入回放。显式 DeepEP LL 在两个设置下都需要 ABI 桥，检查 8 行与 3 行输入的专家计数和 BF16/FP8 回传。按 rank、行数与通信精度分别使用固定种子生成符号。每 128 通道一组，幅值取 1、1/2、1/4 或 1/8。前三行的幅值组合可区分全部 32 组，用来检查分组缩放因子错位。两路专家分别返回 x 和 −x，按 0.75 和 0.25 加权后应为 0.5x。 |
 | `vllm-readiness` | 单卡 | 离线构造 Qwen3、Qwen3 MoE、DeepSeek V3 MLA、Qwen3 Next 纯 GDN 层与混合层。每个配置在独立进程分别启动 eager 和 FULL_DECODE_ONLY，校验捕获计数、单请求和混合长度双请求生成、模式间 token 一致性。 |
 | `vllm-numerics` | 单卡 | 总控关闭、开启、默认三个进程，每组检查六条输入的 24 个生成位置 |
@@ -1482,12 +1482,10 @@ gh workflow run pr-hcu-test.yml --repo HYGON-AI/adapter-das --ref main \
 上游 L1.5 双卡清单检查异常退出与同组清理。另在 `pr-hcu-test.yml` 手动选择
 `vllm-preload`，验证真实权重映射。该任务在四卡运行器上只用 0、1 两张预留卡。
 Actions 与 L2 共用 `HCU_VLLM_MODEL_ROOT`。依次检查根目录下的 `Qwen3-8B` 和
-`qwen3/Qwen3-8B`。共享默认挂载和本地默认挂载 `/models` 互为兼容路径，只在当前挂载
-没有该模型目录时再检查另一处。已有目录缺少 `config.json` 时停止，其他自定义根目录不会跨目录查找。
-两个默认挂载都没有 8B 目录时，共享运行器使用 `tests/manifests/vllm_l2_models.json` 中
-唯一标为 `transfer_fixture: true` 的模型，当前为 `q3-32b`。Preload 运行 TP2，
-Mooncake 在两张卡上各加载一个 TP1。按报告的 `model` 记录结果，32B 的结果不计入 8B。
-指定 `--model` 或 `HCU_MOONCAKE_MODEL` 时直接使用给出的完整模型路径。
+`qwen3/Qwen3-8B`。跳过完全为空的普通占位目录。共享默认挂载和本地默认挂载
+`/models` 互为兼容路径，当前挂载两种布局均未找到时再检查另一处。自定义根目录保持隔离。
+符号链接或含有文件的目录仍须就地通过校验，禁止用其他模型替代。
+Mooncake 默认使用同一规则。指定 `--model` 或 `HCU_MOONCAKE_MODEL` 时使用给出的完整模型路径。
 使用配套的 Core、Adapter 和 Plugin 安装包，确认两张卡空闲，并给守护进程和一个
 服务的 KV、图缓存留足显存。已有的 HIP、CUDA 可见卡列表应与分配顺序一致。
 

@@ -64,7 +64,7 @@ class TruncatedCompletion(SuiteError):
 
 
 def transfer_checkpoint(root):
-    """Keep explicit roots local. Shared CI may use its declared L2 fixture."""
+    """Resolve the shared Preload/Mooncake fixture, never a different model."""
     root = Path(root)
     # Older PR workflows pass the flat local mount even on shared runners.
     # Keep custom roots isolated and let an incomplete checkpoint fail in place.
@@ -75,16 +75,14 @@ def transfer_checkpoint(root):
     fixture = Path("qwen3/Qwen3-8B")
     for base in roots:
         for model in (base / fixture.name, base / fixture):
-            if model.exists() or model.is_symlink():
+            # Shared mounts can have an empty placeholder beside the real
+            # family directory. Keep explicit links and partial installs visible.
+            if model.is_symlink():
                 return model
-    if root in mounts:
-        # Use only the shared L2 manifest path, never a directory scan. A broken
-        # preferred checkpoint above must fail in place rather than being skipped.
-        declared = [m["path"] for m in load_models(DEFAULT_MANIFEST)
-                    if m.get("transfer_fixture") is True]
-        if len(declared) != 1:
-            raise SuiteError("expected one shared L2 transfer fixture")
-        return DEFAULT_MODEL_ROOT / declared[0]
+            if model.is_dir() and next(model.iterdir(), None) is None:
+                continue
+            if model.exists():
+                return model
     return root / fixture.name
 
 

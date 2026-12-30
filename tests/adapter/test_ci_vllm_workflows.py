@@ -534,6 +534,7 @@ class WorkflowTests(unittest.TestCase):
                 # Do not silently substitute a different copy for a broken local model.
                 local = flat / "Qwen3-8B"
                 local.mkdir(parents=True)
+                (local / "model.safetensors").touch()
                 self.assertEqual(suite.transfer_checkpoint(flat), local)
                 (local / "config.json").touch()
                 self.assertEqual(suite.transfer_checkpoint(flat), local)
@@ -541,24 +542,29 @@ class WorkflowTests(unittest.TestCase):
                 with mock.patch.object(suite, "DEFAULT_MODEL_ROOT", other):
                     self.assertEqual(suite.transfer_checkpoint(other), local)
 
-    def test_only_default_mounts_can_use_the_declared_shared_l2_fixture(self):
+    def test_empty_mount_placeholder_cannot_shadow_a_nested_checkpoint(self):
         from tools import vllm_model_suite as suite
         with tempfile.TemporaryDirectory() as tmp:
-            shared, flat, other = (Path(tmp) / name for name in ("shared", "local", "custom"))
-            fixture = shared / "qwen3/Qwen3-32B"
-            fixture.mkdir(parents=True)
+            shared, flat = Path(tmp) / "shared", Path(tmp) / "flat"
+            placeholder = shared / "Qwen3-8B"
+            placeholder.mkdir(parents=True)
+            nested = shared / "qwen3/Qwen3-8B"
+            nested.mkdir(parents=True)
+            (nested / "config.json").touch()
             with mock.patch.object(suite, "DEFAULT_MODEL_ROOT", shared), \
                     mock.patch.object(suite, "LOCAL_MODEL_ROOT", flat):
-                self.assertEqual(suite.transfer_checkpoint(flat), fixture)
-                self.assertEqual(suite.transfer_checkpoint(shared), fixture)
-                self.assertEqual(suite.transfer_checkpoint(other), other / "Qwen3-8B")
-                for marked in ([], [{"path": "one", "transfer_fixture": True}] * 2):
-                    with mock.patch.object(suite, "load_models", return_value=marked), \
-                            self.assertRaisesRegex(suite.SuiteError, "one shared"):
-                        suite.transfer_checkpoint(shared)
-                partial = flat / "Qwen3-8B"
-                partial.mkdir(parents=True)
-                self.assertEqual(suite.transfer_checkpoint(shared), partial)
+                self.assertEqual(suite.transfer_checkpoint(flat), nested)
+                self.assertEqual(suite.transfer_checkpoint(shared), nested)
+                (nested / "config.json").unlink()
+                (shared / "qwen3/Qwen3-32B").mkdir()
+                self.assertEqual(suite.transfer_checkpoint(shared), placeholder)
+                self.assertEqual(suite.transfer_checkpoint(flat), flat / "Qwen3-8B")
+                if os.name != "nt":
+                    flat.mkdir()
+                    link = flat / "Qwen3-8B"
+                    link.symlink_to(flat / "missing")
+                    (nested / "config.json").touch()
+                    self.assertEqual(suite.transfer_checkpoint(flat), link)
 
     def test_mooncake_summary_rejects_mixed_models_or_incomplete_phases(self):
         steps = self.validation_steps()

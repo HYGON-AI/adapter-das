@@ -338,8 +338,21 @@ def _configure_indexer_kv_dtype(vllm_config) -> None:
     )
 
 
+def _is_bench_serve_client() -> bool:
+    import sys
+
+    return sys.argv[1:3] == ["bench", "serve"] and Path(sys.argv[0]).name == "vllm"
+
+
 def install() -> None:
-    """Defer vLLM activation to its official plugin discovery lifecycle."""
+    """Defer all runtime activation to vLLM's official plugin discovery."""
+    # The HTTP benchmark freezes its own heap without starting EngineCore.
+    # Bootstrap has checked HIP. Use PCI identity even when all cards are hidden.
+    if not _is_bench_serve_client() or not _has_hygon_pci_device():
+        return
+    version = _installed_vllm_version()
+    if is_supported_vllm_version(version) and Version(version).release[:2] == (0, 36):
+        _register_vllm_gc_cleanup()
 
 
 def _rocr_physical_ids(mask: str) -> list[int]:
@@ -845,18 +858,18 @@ def _register_vllm_gc_cleanup() -> None:
 
     if sys.argv[1:2] == ["preload"] or not hcu_env.vllm_custom_ops_allowed():
         return
-    serving = sys.argv[1:2] == ["serve"]
+    cli = sys.argv[1:2] == ["serve"] or _is_bench_serve_client()
 
     def thaw_triton_heap() -> None:
         # Offline LLM also runs V1 EngineCore, which can refreeze the heap
         # after shutdown. It may load after the runtime plugin was activated.
         # Do not import Core here or change GC during inference.
-        if not serving and "vllm.v1.engine.core" not in sys.modules:
+        if not cli and "vllm.v1.engine.core" not in sys.modules:
             return
         if "triton._C.libtriton" in sys.modules and gc.get_freeze_count():
             gc.unfreeze()
 
-    atexit.register(thaw_triton_heap)
+    _RUNTIME_ACTIONS.run_once("vllm-gc-cleanup", lambda: atexit.register(thaw_triton_heap))
 
 
 def hcu_runtime_plugin() -> None:

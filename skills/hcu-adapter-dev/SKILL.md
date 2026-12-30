@@ -2141,6 +2141,7 @@ modify vLLM's shared installation.
 ### 0.36 INT8 dispatch verification
 
 - Keep Triton tuning arguments and nonempty azp/azp_adj on the native path. Accept only omitted or explicitly null corrections after checking the signature. Both the host bridge and optional Plugin route use requires_native_scaled_mm.
+- Treat `vllm_lightop_scaled_mm` as a dispatch boundary. Record the architecture, dtype, M/N/K, bias, capture mode and actual provider. Trace the LightOp GEMM call independently of activation quantization. The gfx938 INT8 path tries native HIP for eligible small M, then direct hipBLASLt for eligible unbiased BF16 output, with official Triton fallback. Use gfx936 as a LightOp INT8 positive control. Check specialized projections and MoE separately.
 - On gfx938 run tests/tools/_probe_vllm_scaled_mm_lightop.py with --output pointing to a fresh directory. Verify the dispatch observation, output error and changed-input graph replay separately. Vendor-eligible shapes are not a call count. The mixed INT8/FP8 probe belongs on gfx938. Test the master switch and malformed calls with tests/adapter/test_vllm_scaled_mm_bridge.py.
 
 ### v0.36 HiSparse registration and capacity

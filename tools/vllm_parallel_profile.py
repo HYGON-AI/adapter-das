@@ -308,19 +308,10 @@ def check_tp_ep_layout(before, after, model, layout, size, tp, width):
     checkpoint, spec = _tp_ep_request(args, model)
     _check_axes(before, dict(args, speculative_config=spec), checkpoint, layout, size, width, tp=tp)
     pp, dcp = (size, 1) if layout == "pp" else (1, size)
-    world = tp * pp
     # ParallelConfig.use_all2all is false at DP=PCP=1, even with EP enabled.
     if _MANAGER.search(after):
         raise ValueError("unexpected all2all manager for TP+EP")
-    start, delta = (re.sub(r"\x1b\[[0-9;]*m", "", text) for text in (before, after[len(before):]))
-    init = "Initializing a V1 LLM engine"
-    if init in delta or " is assigned as DP rank " in delta:
-        raise ValueError("engine or process group restarted in parallel window")
-    engines = re.findall(r"^\(EngineCore pid=([1-9]\d*)\) INFO [^\n]*\[core\.py:\d+\] "
-                         r"Initializing a V1 LLM engine \(v[^)]+\) with config: (.*)$", start, re.M)
-    if len(engines) != 1 or start.count(init) != 1:
-        raise ValueError("expected one EngineCore initialization")
-    engine_pid, config = engines[0]
+    config, evidence = tp_process_group(before, tp, ep=True, pp=pp, dcp=dcp, delta=after[len(before):])
     expected = (f"tensor_parallel_size={tp}, pipeline_parallel_size={pp}, data_parallel_size=1, "
                 f"decode_context_parallel_size={dcp}, dcp_comm_backend=")
     backend = re.findall(re.escape(expected) + r"(ag_rs|a2a)\b", config)
@@ -333,12 +324,32 @@ def check_tp_ep_layout(before, after, model, layout, size, tp, width):
             or re.findall(r"\bnum_spec_tokens=(\d+)\)", config) != [str(width)]
             or len(backend) != 1 or args.get("dcp_comm_backend", backend[0]) != backend[0]):
         raise ValueError("resolved engine configuration does not match the requested MTP layout")
+    evidence.update(model_path=checkpoint, served_model_name=model)
+    if layout == "dcp":
+        evidence["dcp_comm_backend"] = backend[0]
+    return evidence
+
+
+def tp_process_group(log, tp, *, ep, pp=1, dcp=1, delta=""):
+    """Bind the single EngineCore to its actual TP workers and optional EP suffixes."""
+    world = tp * pp
+    start, delta = (re.sub(r"\x1b\[[0-9;]*m", "", text) for text in (log, delta))
+    init = "Initializing a V1 LLM engine"
+    if init in delta or " is assigned as DP rank " in delta:
+        raise ValueError("engine or process group restarted in parallel window")
+    engines = re.findall(r"^\(EngineCore pid=([1-9]\d*)\) INFO [^\n]*\[core\.py:\d+\] "
+                         r"Initializing a V1 LLM engine \(v[^)]+\) with config: (.*)$", start, re.M)
+    if len(engines) != 1 or start.count(init) != 1:
+        raise ValueError("expected one EngineCore initialization")
+    engine_pid, config = engines[0]
 
     # Core logs the group assignment only on local rank zero, before changing
     # the generic Worker name to its PP, TP, DCP and EP coordinates.
+    # A MoE can create an EP group even when its experts remain TP-sharded.
+    ep_rank = "0" if ep else "(?:N/A|0)"
     root = re.findall(r"^\(Worker pid=([1-9]\d*)\) INFO [^\n]*\[parallel_state\.py:\d+\] "
                       rf"rank 0 in world size {world} is assigned as DP rank 0, PP rank 0, PCP rank 0, "
-                      r"TP rank 0, ETP rank 0, EP rank 0, EPLB rank (?:N/A|0)\s*$", start, re.M)
+                      rf"TP rank 0, ETP rank 0, EP rank {ep_rank}, EPLB rank (?:N/A|0)\s*$", start, re.M)
     if len(root) != 1 or start.count(" is assigned as DP rank ") != 1:
         raise ValueError("missing or conflicting Core rank assignment")
     proc = re.compile(r"^\((EngineCore\w*|Worker_\w+) pid=([1-9]\d*)\)", re.M)
@@ -350,16 +361,15 @@ def check_tp_ep_layout(before, after, model, layout, size, tp, width):
         raise ValueError("missing, duplicate or changed TP+EP process")
     for rank in range(world):
         stage, shard = divmod(rank, tp)
-        name = (f"Worker_PP{stage}_TP{shard}_EP{shard}" if layout == "pp" else
-                f"Worker_TP{shard}_DCP{shard % dcp}_EP{shard}")
+        name = (f"Worker_PP{stage}" if pp > 1 else "Worker") + f"_TP{shard}"
+        if dcp > 1:
+            name += f"_DCP{shard % dcp}"
+        if ep:
+            name += f"_EP{shard}"
         if name not in workers or (rank == 0 and workers[name] != root[0]):
             raise ValueError("worker ranks do not match the Core groups")
-    evidence = dict(model_path=checkpoint, served_model_name=model,
-                    tensor_parallel_size=tp, world_size=world, engine_pid=int(engine_pid),
-                    worker_pids={name: int(workers[name]) for name in sorted(workers)})
-    if layout == "dcp":
-        evidence["dcp_comm_backend"] = backend[0]
-    return evidence
+    return config, dict(tensor_parallel_size=tp, world_size=world, engine_pid=int(engine_pid),
+                        worker_pids={name: int(workers[name]) for name in sorted(workers)})
 
 
 def mla_attention_requests(options, spec):

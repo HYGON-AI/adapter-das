@@ -1850,6 +1850,9 @@ RDMA 容量、token 上限和显式设置。默认命令无需手动指定
 Nightly 的 vLLM 任务复用本次 `vllm-build` 产物，安装前校验提交、树和 wheel 摘要。
 单卡 L2 与 `vllm_parallel_models.json` 中的 TP2 / EP2 分开验收。双卡用例不降级为
 单卡。新增观察任务的失败与缺失结果必须在报告和通知中可见。详见上述 CI 文档。
+用同一轮的启动命令、设备分配、模型别名及 Core 日志核对 TP 和 EP。
+检查 API、引擎与各 Worker 的进程号、组大小及实际 TP/EP 坐标。仅有命令行参数、
+rank 0 的 EP 组或独立的 PP 逐 token 对照，均不能证明双卡按预期执行。复用现有服务日志。
 `vllm-numerics` 固定权重字节和输入。开启、默认、关闭分别使用独立进程。
 报告应为 `vllm-bf16-switch-top20-v1`，不要把独立 LightOp 探针命中计入模型调用。
 `vllm-readiness` 要同时核对真实回放调用、变输入、交换槽位和重复请求。

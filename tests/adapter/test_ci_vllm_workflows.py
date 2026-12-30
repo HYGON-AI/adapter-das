@@ -944,7 +944,87 @@ class WorkflowTests(unittest.TestCase):
         ids = ("q3-32b-tp2", "q3-30b-a3b-ep2")
         return {"verdict": "PASS", "items": dict.fromkeys((*ids, "sync-pp3"), "PASS"),
                 "relay": {"pp": 3, "tokens": [[expected(n) for n in batch] for batch in BATCHES]},
-                "models": {mid: dict.fromkeys((k for k, _ in notify.GATES), "PASS") for mid in ids}}
+                "models": {mid: dict.fromkeys((k for k, _ in notify.GATES), "PASS") for mid in ids},
+                "placements": {mid: {"devices": [0, 1]} for mid in ids}}
+
+    @staticmethod
+    def parallel_runs(root, report):
+        from ci.vllm_parallel_report import MANIFEST
+        from tools.vllm_model_suite import load_models, server_argv
+
+        for case in load_models(MANIFEST):
+            mid, tp = case["id"], case["tp"]
+            ep = case.get("enable_expert_parallel", False)
+            path, alias = "/models/" + case["path"], "ci-" + mid + "-" + "b" * 32
+            run = dict(id=mid, pid=19, tp=tp, enable_expert_parallel=ep, workers=tp, devices=[0, 1],
+                       model_path=path, served_model_name=alias, command=server_argv(case, path, 8000, alias),
+                       verdict="PASS", gates=report["models"][mid])
+            log = ("(APIServer pid=19) INFO 12-31 00:00:00 [startup.py:96] Starting server\n"
+                   "(EngineCore pid=20) INFO 12-31 00:00:01 [core.py:162] Initializing a V1 LLM engine "
+                   f"(v0.36.0+dtk2610) with config: model={path!r}, speculative_config=None, "
+                   f"tensor_parallel_size={tp}, pipeline_parallel_size=1, data_parallel_size=1, "
+                   f"decode_context_parallel_size=1, dcp_comm_backend=ag_rs, served_model_name={alias}, "
+                   "enable_prefix_caching=True\n"
+                   "(Worker pid=31) INFO 12-31 00:00:04 [parallel_state.py:2510] "
+                   f"rank 0 in world size {tp} is assigned as DP rank 0, PP rank 0, PCP rank 0, "
+                   f"TP rank 0, ETP rank 0, EP rank {'0' if ep else 'N/A'}, EPLB rank N/A\n")
+            for rank in range(tp):
+                suffix = f"_EP{rank}" if ep else ""
+                log += f"(Worker_TP{rank}{suffix} pid={31 + rank}) INFO Loading model\n"
+            (root / mid).mkdir()
+            (root / mid / "result.json").write_text(json.dumps(run))
+            (root / mid / "server.log").write_text(log)
+
+    def test_parallel_report_requires_real_tp_and_ep_groups(self):
+        from ci.vllm_parallel_report import validate_pair
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = self.parallel_report()
+            self.parallel_runs(root, report)
+            (root / "relay.json").write_text(json.dumps(report["relay"]))
+            dense, moe = report["models"]
+
+            def replay():
+                return validate_pair(self.parallel_report(), root, 3)
+
+            passed = replay()
+            self.assertEqual(passed["verdict"], "PASS")
+            self.assertEqual(passed["process_groups"][moe]["worker_pids"],
+                             {"Worker_TP0_EP0": 31, "Worker_TP1_EP1": 32})
+            for mid, old, new in (
+                (dense, "tensor_parallel_size=2", "tensor_parallel_size=1"),
+                (dense, "Worker_TP1", "Worker"),
+                (dense, "Worker_TP0", "Worker_TP0_EP0"),
+                (dense, "APIServer pid=19", "APIServer pid=17"),
+                (moe, "world size 2", "world size 1"),
+                (moe, "_EP1", ""),
+                (moe, "_EP1", "_EP0"),
+                (moe, "EP rank 0", "EP rank N/A"),
+                (moe, "pid=32", "pid=31"),
+                (moe, "Worker pid=31", "Worker pid=32"),
+                (moe, "served_model_name=ci-", "served_model_name=other-"),
+            ):
+                with self.subTest(mid=mid, old=old, new=new):
+                    path = root / mid / "server.log"
+                    content = path.read_text()
+                    self.assertIn(old, content)
+                    path.write_text(content.replace(old, new))
+                    try:
+                        failed = replay()
+                        self.assertEqual(failed["verdict"], "FAIL")
+                        self.assertEqual(failed["items"][mid], "FAIL")
+                    finally:
+                        path.write_text(content)
+            report["placements"][moe]["devices"] = [0]
+            self.assertEqual(validate_pair(report, root, 3)["items"][moe], "FAIL")
+            result_path = root / moe / "result.json"
+            run = json.loads(result_path.read_text())
+            run["command"].remove("--enable-expert-parallel")
+            result_path.write_text(json.dumps(run))
+            self.assertEqual(replay()["items"][moe], "FAIL")
+            (root / dense / "server.log").unlink()
+            self.assertEqual(replay()["items"][dense], "FAIL")
 
     @staticmethod
     def validation_steps():
@@ -1265,6 +1345,7 @@ class WorkflowTests(unittest.TestCase):
             relay = path.with_name("relay.json")
             tokens = [[expected(length) for length in batch] for batch in BATCHES]
             path.write_text(json.dumps(self.parallel_report()))
+            self.parallel_runs(path.parent, self.parallel_report())
             for bad in (None, "{", {"pp": 3, "tokens": tokens}, {"pp": 2, "tokens": tokens[:1]},
                         {"pp": 2, "tokens": [tokens[0], tokens[1][::-1]]}):
                 if bad is not None:

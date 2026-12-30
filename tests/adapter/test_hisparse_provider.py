@@ -231,6 +231,20 @@ def test_incomplete_native_fragment_refused(provider, tmp_path):
         m.ensure_hisparse_ops(path)
 
 
+@pytest.mark.parametrize('legacy_only', [False, True])
+def test_missing_private_provider_names_the_required_extension(
+        provider, monkeypatch, tmp_path, legacy_only):
+    m, *_ = provider
+    if legacy_only:
+        package = tmp_path / 'sgl_kernel'
+        package.mkdir()
+        (package / '__init__.py').write_text('raise AssertionError("unexpected bootstrap")')
+        (package / 'hisparse_ops.so').touch()
+    monkeypatch.setattr(sys, 'path', [str(tmp_path)])
+    with pytest.raises(RuntimeError, match=r'sgl_kernel\.hisparse_private.*--hisparse-only'):
+        m._packaged_library('sgl_kernel.hisparse_private')
+
+
 def test_package_discovery_does_not_import_sgl_kernel(provider, monkeypatch, tmp_path):
     m, fake, *rest = provider
     path = tmp_path / 'hisparse_ops.so'

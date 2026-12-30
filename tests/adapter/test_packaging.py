@@ -213,6 +213,17 @@ def test_vllm_runtime_supplies_meteorjson_without_sglang(adapter_wheel):
     assert active.specifier == Requirement("meteorjson>=3.13.0,<4").specifier
 
 
+def test_router_is_only_in_vllm_runtime(adapter_wheel):
+    meta = _metadata(adapter_wheel)
+    requirements = [Requirement(row) for row in meta.get_all("Requires-Dist", [])]
+    router, = (r for r in requirements if r.name.lower().replace("_", "-") == "vllm-router")
+    assert router.marker is not None and router.url is None
+    extras = ["", *meta.get_all("Provides-Extra", [])]
+    assert [e for e in extras if router.marker.evaluate({"extra": e})] == ["vllm-runtime"]
+    assert router.specifier.contains("0.1.18.1")
+    assert not router.specifier.contains("0.1.16+dtk2610.torch2110")
+
+
 def test_vllm_bridge_reads_adapter_wheel_without_kernel(adapter_wheel, tmp_path):
     """Exclude the checkout and any kernel installed in the runner image."""
     import packaging

@@ -62,6 +62,8 @@ def test_all_exclusions_have_exactly_one_vllm_owner():
             assert sum(item in {target, target.partition("::")[0]} for item in paths) == 1
     assert ("tests/adapter/test_vllm_preload.py", "host") in inventory
     assert ("tests/adapter/test_sparse_flashmla_abi.py", "contract") in inventory
+    assert ("tests/adapter/test_minimax31_wheel_abi_guard.py::test_installed_core_wrapper_matches_its_native_schema",
+            "contract") in inventory
     assert ("tests/adapter/test_hy4_prefill_windows.py::test_complete_native_prefill_body_uses_owned_windows",
             "contract") in inventory
     assert ("tests/kernels/test_tra114_regressions.py::test_f002_worker_reload_and_finish_weight_update_refresh",

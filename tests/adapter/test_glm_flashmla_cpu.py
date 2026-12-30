@@ -83,10 +83,13 @@ def test_mtp_decode_calls_real_adapter_closure_with_shuffle():
     assert calls[0][0] == (q, "cache", "weights", lengths, "tables", 32768)
     assert calls[0][1] == {"cache_layout": "SHUFFLE"}
     namespace["has_layout"] = False
-    namespace["core"].rocm_fp8_paged_mqa_logits = (
-        lambda *args, **kwargs: calls.append((args, kwargs)) or "native")
-    assert decode(q, "cache", "weights", lengths, "tables", None, 32768) == "native"
-    assert calls[-1][1] == dict(compress_ratio=1, cache_layout=None, dcp_world_size=1)
+    namespace["core"]._decode_logits_workspace = lambda rows, width: (rows, width)
+    namespace["paged_logits"] = lambda *args, out: (args, out)
+    args, workspace = decode(q, "cache", "weights", lengths, "tables", None, 1048576)
+    assert args == (q, "cache", "weights", lengths, "tables", 1048576)
+    assert workspace == (8, 1048576)
+    single = NS(shape=(64, 1, 32, 128))
+    assert decode(single, "cache", "weights", lengths, "tables", None, 256)[1] == (64, 256)
     with pytest.raises(RuntimeError, match="SHUFFLE"):
         decode(q, None, None, None, None, None, 32768, cache_layout="NORMAL")
     with pytest.raises(RuntimeError, match="compress_ratio"):

@@ -231,16 +231,19 @@ def install() -> bool:
             return original(input, weight, scale_a, scale_b, out_dtype, bias, *args, **kwargs)
         return op(input, weight, scale_a, scale_b, out_dtype, bias)
 
+    # The registered op name is stable for existing graphs. It identifies
+    # the dispatch boundary, not the provider chosen for a particular shape.
+    routes = ('INT8: HIP / hipBLASLt / Triton; FP8: hipBLASLt / LightOp / Triton'
+              if architecture == 'gfx938' else 'INT8: LightOp / Triton')
     registry.register(
         op='vllm_scaled_mm', impl='lightop',
         target=module.__name__ + '.triton_scaled_mm',
         mechanism=registry.MECH_REBIND, source=__name__,
-        detail=f'{architecture}; native FP8/INT8 providers and loading preserved; '
-               'token/channel LightOp with metadata fallback to official Triton',
+        detail=f'{architecture} scaled-MM candidates ({routes})',
     )
     if architecture == 'gfx938':
         routed._hcu_markov_uses_lt = _markov_uses_lt
     module.triton_scaled_mm = int8_module.triton_scaled_mm = routed
     setattr(module, _MARKER, (routed, (choice, disabled)))
-    _LOG.info('HCU scaled-MM: LightOp enabled on %s; unsupported contracts use official Triton', architecture)
+    _LOG.debug('HCU scaled-MM candidates on %s (%s)', architecture, routes)
     return True

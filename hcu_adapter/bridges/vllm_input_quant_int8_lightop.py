@@ -14,11 +14,10 @@ and the per-token scales and calls `torch.ops._C.dynamic_scaled_int8_quant`
 float>`.
 
 On the w4a8 trace (`20261117_162243`, dp0 rank0, 7.96 s window) this path runs
-2280 times and is the densest quantization in the model: the dense GEMM itself
-already goes through LightOp (`hcu_adapter/kernels/scaled_mm_lightop.py` ->
-`lightop hipblaslt_w8a8_channelwise_gemm`), and the MoE activation quant is
-already `at::native::swiglu_clamp_quant_kernel` from `lightop/op*.so`. Only the
-dense activation quant was still upstream.
+2280 times. That trace used LightOp for dense GEMM and MoE activation
+quantization. Trace the GEMM separately on other builds and architectures.
+The vllm_lightop_scaled_mm registration also covers gfx938 INT8 dispatch
+to native HIP, direct hipBLASLt and official Triton.
 
 What this bridge does
 ---------------------

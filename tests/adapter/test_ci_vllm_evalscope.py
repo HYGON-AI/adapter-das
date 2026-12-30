@@ -12,6 +12,56 @@ import pytest
 from tools.vllm_evalscope import inspect_run
 
 
+@pytest.mark.parametrize("mode,dispatch,valid", [
+    ("FULL_DECODE_ONLY", "FULL", True),
+    ("FULL_DECODE_ONLY", "NONE", False),
+    ("FULL_DECODE_ONLY", "PIECEWISE", False),
+    ("FULL", "FULL", False),
+    ("FULL_AND_PIECEWISE", "FULL", False),
+])
+def test_full_decode_only_eval_window(tmp_path, monkeypatch, capsys, mode, dispatch, valid):
+    from tools.vllm_evalscope import main
+
+    make_run(tmp_path)
+    before, after = tmp_path / "start.log", tmp_path / "end.log"
+    capture = "Graph capturing finished in 4 secs, took 0.5 GiB\n"
+    prior = "- Mode: FULL_DECODE_ONLY\n**CUDAGraph Stats:**\n| 1 | 1 | 0 | FULL | 3 |\n"
+    before.write_text(capture + prior)
+    after.write_text(capture + prior + prior + f"- Mode: {mode}\n**CUDAGraph Stats:**\n"
+                     f"| 1 | 1 | 0 | {dispatch} | 2 |\n| 9 | 9 | 0 | NONE | 1 |\n")
+    monkeypatch.setattr("sys.argv", [
+        "check", str(tmp_path), "--model", "/models/model",
+        "--graph-logs", str(before), str(after), "--expected-graph-mode", "FULL_DECODE_ONLY",
+    ])
+    if not valid:
+        with pytest.raises(ValueError, match="graph"):
+            main()
+        return
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 1  # The independent truncation check still fails.
+    report = json.loads(capsys.readouterr().out)["graphs"]
+    assert report["dispatches"] == {"FULL": 2, "PIECEWISE": 0, "NONE": 1}
+    assert report["verdict"] == "PASS"
+    assert report["excluded_boundary_dispatches"] == {"FULL": 3}
+
+
+@pytest.mark.parametrize("extra", ["", "| 1 | 1 | 0 | NONE | 32 |", "| malformed |"])
+def test_buffered_full_never_proves_current_decode(extra):
+    from tools.vllm_model_suite import graph_evidence
+
+    start = "Graph capturing finished in 4 secs\n"
+    header = "- Mode: FULL_DECODE_ONLY\n**CUDAGraph Stats:**\n"
+    stale = header + "| 1 | 1 | 0 | FULL | 1 |\n| 9 | 9 | 0 | NONE | 32 |\n"
+    if extra == "| malformed |":
+        stale += extra + "\n" + header + "| 1 | 1 | 0 | FULL | 2 |\n"
+    elif extra:
+        stale += header + extra + "\n"
+    result = graph_evidence(start + stale, previous_log=start, expected_mode="FULL_DECODE_ONLY")
+    assert result["verdict"] == "FAIL"
+    assert result["excluded_boundary_dispatches"] == {"FULL": 1, "NONE": 32}
+
+
 @pytest.mark.parametrize("fault", [
     None, "old_only", "rotated", "recapture", "wrong_mode", "full", "padding", "no_capture",
 ])

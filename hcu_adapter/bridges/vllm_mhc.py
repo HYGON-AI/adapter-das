@@ -60,6 +60,7 @@ class _Publication:
     mega_provider: object = None
     mega_runtime: object = None
     mega_requires_pcp: bool = False
+    replaced_warmups: tuple = ()
 
 
 def _needs_delayed_mhc_workaround() -> bool:
@@ -181,6 +182,30 @@ def _refuse(reason, error=None):
     raise MhcCompatibilityError(_failure) from error
 
 
+def _tilelang_warmups():
+    """Identify Core mHC warmups whose entire HIP dispatch is replaced."""
+    kernels = import_module('vllm.model_executor.kernels.mhc.tilelang_kernels')
+    base = import_module('vllm.model_executor.warmup.jit_warmup').VllmJitKernel
+    entries = (
+        kernels._HC_PRENORM_GEMM_TILELANG_KERNEL,
+        kernels._MHC_PRE_BIG_FUSE_TILELANG_KERNEL,
+        kernels._MHC_POST_TILELANG_KERNEL,
+        kernels._MHC_FUSED_TILELANG_KERNEL,
+        kernels._HC_HEAD_FUSED_TILELANG_KERNEL,
+    )
+    for kernel in entries:
+        if (not isinstance(kernel, base)
+                or getattr(kernel.register_warmup, '__func__', None) is not base.register_warmup):
+            raise MhcCompatibilityError('unexpected mHC TileLang warmup owner')
+    return entries
+
+
+def _register_replaced_warmup(*args, **kwargs):
+    # Some constructors request TileLang directly even when OOT owns all mHC
+    # calls. Keep actual execution, direct compilation and unrelated JIT intact.
+    require_healthy()
+
+
 def _check_publication(p):
     if (selected_mode() != p.mode or selected_split_k(p.mode) != p.split_k
             or selected_delayed_fusion(p.mode) != p.delayed_fusion_requested):
@@ -195,6 +220,9 @@ def _check_publication(p):
         # needs a current VllmConfig. No private OOT registry access is needed.
         if type(original.__new__(original)) is not replacement:
             _refuse('official mHC constructor selection changed after registration')
+    if any(kernel.register_warmup is not _register_replaced_warmup
+           for kernel in p.replaced_warmups):
+        _refuse('mHC TileLang warmup ownership changed after registration')
     if p.envs.environment_variables.get(COMPILE_FACTOR) is not p.factor_getter:
         _refuse('official mHC compilation factor ownership changed')
 
@@ -762,6 +790,8 @@ def install() -> bool:
         for original in owners:
             if type(original.__new__(original)) is not original:
                 raise MhcCompatibilityError('another owner already selects an mHC OOT implementation')
+        replaced_warmups = (_tilelang_warmups()
+                            if triton_head and parsed.release[:2] == (0, 36) else ())
         if COMPILE_FACTOR in envs.environment_variables:
             raise MhcCompatibilityError('mHC compilation factor already has another owner')
         if aiter_mode:
@@ -839,11 +869,13 @@ def install() -> bool:
 
             for owner, replacement in zip(owners, replacements, strict=True):
                 owner.register_oot(replacement)
+            for kernel in replaced_warmups:
+                kernel.register_warmup = _register_replaced_warmup
             envs.environment_variables[COMPILE_FACTOR] = factor_getter
             _publication = _Publication(os.getpid(), owners,
                 replacements, envs, factor_getter, factor,
                 mode, split_k, delayed_fusion_requested, provider, mega_provider, mega,
-                mega_requires_pcp)
+                mega_requires_pcp, replaced_warmups)
             _check_publication(_publication)
             detail = (f'candidate {detected.architecture}/v{parsed.major}.{parsed.minor} AITER HIP mHC '
                       f'pre/delayed/fused/post via public OOT; split-K={split_k}; '

@@ -7,6 +7,9 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ## 海光 HCU 升级到 vLLM 0.36
 
+- 验收 FULL_DECODE_ONLY 时，Python 首张新增聚合表可能包含窗口前的调度，后续完整表必须独立证明 FULL。Rust 逐次日志按实际进程验收。主干和草稿的后端证据要来自语言层，不能用视觉层的 FLASH_ATTN 代替 QSA。
+- CI 按实际宿主划分。真实 Core ABI 用例归 vLLM，核对 SGLang 普通和独立进程两处收集以及 vLLM 的唯一执行归属。SGLang 启动只检验自身路由。历史 wrapper 使用本地 fixture，不依赖已安装的 vLLM。
+
 - 禁止按模型名或卡号强行指定注意力后端。保留用户显式选择，让 Core 验证真实层参数。
   稀疏 MLA 的自动选择只在提供者已注册、总开关及算子开关开启、Core 认可层配置时
   优先 FLASHMLA_SPARSE。保留 E5M2 的独立缓存布局，分别核对默认、显式及回退路径。
@@ -67,6 +70,12 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
   `auto` 均从实际层表取值。只有命令行名称可以忽略大小写，实际层表仍须完整、
   规范且主干与草稿一致。核对草稿显式覆盖、KV 格式与分组后端优先级。
   拼写错误、借用其他 Worker 的层表或混用稀疏后端均应失败。
+  对照官方配方和安装版本选择图模式。若显式使用 `FULL_DECODE_ONLY`，
+  查同一服务窗口内的 FULL 调度，允许混合批次 NONE。不得混用其他图模式的
+  输出，也不要把该配置推广为所有模型的默认值。
+  验证本地 Flash Attention 时只在主干设置 `--attention-backend FLASH_ATTN`，
+  MTP 沿用主干。保留不指定后端的对照用例。混合模型只检查全注意力层，
+  线性注意力层单独验证。
   保持官方自动选择与总控语义。不得按模型名强制切换。预填充显示 `FLASH_ATTN`、
   仅导入本地包或仅捕获图均不足以证明解码命中。另验真实请求和图调度。
   稀疏 MLA 独立验证 `--attention-backend FLASHMLA_SPARSE`，不得混用两类 KV 布局。
@@ -153,8 +162,20 @@ HyHAL 库和头文件可见性。CPU 门禁无法覆盖实际的 `_C` 链接步�
 `Requires-Dist` 在只选择 `vllm-runtime` 时生效，再在目标环境运行
 `python -I -c 'import meteorjson'`。仅用 `--no-deps` 安装不会解析 extra。
 不要依赖 SGLang 镜像预装的包，也不要无条件替换 DTK 的 PyTorch 或 Triton。
+独立的 `vllm-router` 由 `vllm-runtime` 安装，与 Core 自带的 `vllm-rs` 分开验收。
+升级前检查 DTK 源的 wheel 元数据。构建环境无法访问 PyPI 时，用
+`VLLM_ROUTER_FIND_LINKS` 构建参数指定仅含 Router 的镜像页，保留 DTK 主索引。
+在原始镜像核对 Torch、Triton、Core 的版本不变，检查 `vllm-router --help`
+和回环 HTTP 转发。单独验证真实 PD 链路。
 
 ### 提交前必查：启动方式与上游一致
+
+多模态模型的示例命令、CI 和整模验证默认保留官方多模态入口，TP、DP、EP 及其组合都适用。
+先核对实际权重、处理器和 Core 支持的模态。不要为节省显存或绕过启动失败默认添加
+`--language-model-only`，也不要用其他参数把支持的模态配额全部置零。
+仅在用户明确要求纯文本、做对照或排障时单列纯文本命令，说明原因和限制。
+在同一默认图服务上分别验证文本请求和真实媒体请求（如有图像能力，检查图片内容与回答是否相符）。
+MR 中分别记录命令与结果，未测或受阻的模态明确标注。文本精度不能代替多模态验收。
 
 保留通用安装和 SGLang 的精确内核版本约束。vLLM 基础运行路径不得将 `sgl_kernel`
 作为启动条件或 Adapter 版本来源。不要按架构区分这个约束。对 gfx928、gfx92a、gfx936、
@@ -247,6 +268,8 @@ D 端按 DP + EP + DeepEP LL 启动，分别保留带图指标的单次启动日
 默认卡号、默认后端和重复的草稿配置。若必须偏离官方行为，列明复现方法、
 影响范围、对照结果和退出条件。缺少依据时不得把绕行参数写入默认路径。
 Rust 对照组只切换 `VLLM_USE_RUST_FRONTEND=1`，核对实际前端与忽略项。
+Python 和 Rust 均以本轮进程、监听端口、`/health` 成功及 `/v1/models` 返回的目标模型
+共同判定就绪。不要等待特定前端的启动日志。就绪后分别记录请求、图调度和精度。
 单独验证 Rust 与 Attention 的组合时，用同一权重分别测试 TRITON_ATTN 和
 FLASH_ATTN 的 eager 与默认图模式。用 EngineCore 或 Worker 的语言层表确认实际
 后端。视觉层、包导入和启动参数都不能代替语言层证据。区分图捕获与请求分派。
@@ -476,6 +499,14 @@ VLLM_BATCH_INVARIANT=1 python -m tools.vllm_batch_probe "$MODEL" --tensor-parall
 用 `paired/plugin-python.json` 追查文件差异。不同摘要的验证结果分开保留。
 单独调整 rms_norm 或 fused_add_rms_norm 时仅配合 `--compare-graphs --probe-logprobs`，
 诊断结果单列。禁止依靠修改全局默认或加模型特例掩盖原始差异。
+
+每次升级 vLLM 时，Daily 镜像版本和仓库只从 `ci/line_card.json` 中的
+`targets.vllm` 读取，注册中心取 `HARBOR_SITE`。通过
+`python3 -ISB ci/vllm_runtime_check.py --image` 生成完整三段版本的发布标签。
+禁止把某次的完整镜像、日期、版本、摘要或机器本地缓存写成工作流默认值。
+与 Plugin 同步核查发布版本和仓库。跨卡验证时记录当轮不可变摘要，
+升级后重新解析，并用模拟的新版本测试选镜像逻辑。验证镜像中的 Core 版本和
+导入来源，现有依赖匹配时不重复安装。解析或校验失败时不得自动改用旧镜像。
 
 手动 G5 选用已包含两条入口和配套工作流的 ref，`pr-number` 仅指定待测合并提交。
 构建和 G5 共用镜像，L0 独立运行。用受信镜像摘要固定 `HCU_VLLM_CI_IMAGE`，记录
@@ -926,7 +957,10 @@ Qwen3-0.6B 的 PP2 和 Rust TRITON_ATTN 使用
 仍要单列评测窗口实际使用的图模式。
 在 gfx938 上用 `tests/manifests/vllm_pp_mtp_v036.json`，对 BF16 和 Channel FP8
 分别运行 `tools.vllm_model_suite` 的 `--compare-graphs`。每组预留四张卡，
-启动前核对分片头。gfx936 跳过 FP8 权重，不能由计算精度推断权重精度。
+启动前核对根目录、text_config 的量化声明和实际分片头，包括权重索引引用的子目录。
+gfx936 禁止加载 FP8 权重，不能由目录名或 BF16 计算精度推断权重精度。INT4/INT8
+模型可在已验证的稀疏 MLA 配置下使用 `fp8_ds_mla` KV。不得将该缓存选项当作 FP8
+权重放行条件。GLM5Next NoPE D512 在 gfx936 上使用 TP8、关闭 MTP，并核对 Kpool。
 
 GLM-5.3-Flash 的 Python 对照仅测文本，按上游要求将图片和视频上限设为零。
 Rust 不加该限制。两端文本通过不能推断多模态请求已通过。
@@ -1430,6 +1464,12 @@ TP8 gfx938 仅在 Core 支持显式 provider 时使用 LightOp，否则与 gfx93
 不得伪装架构、全局开启 AITER 或改写共享 Core callable；沿用既有 kill switch。
 CPU 契约不是设备、Graph、并发或完整精度验收。各候选历史服务结果、截断与
 配套 Core/native 交付限制仍以本分支已有验证文档为准，不因本次修复自动转绿。
+
+vLLM 的 OOT 算子替换要同时核对模型构造时登记的 JIT 内核和运行时分派。
+只在替换覆盖全部相关入口后排除原实现的预热。保留无关内核、原生模式、总开关和实际编译错误。
+用构造器登记路径复现，验证不同输入的图回放。gfx936 上安装 0.36 后用
+`python -P tests/tools/_probe_vllm_mhc_warmup.py` 对照 Core Torch 的 mHC 数值。
+单卡算子验证和多卡整模结果分别记录。
 
 vLLM 0.33 的 LL BF16 CuteDSL router kernel 只具备 CUDA 后端资格。旧 Core 的独立预热入口可能因 HCU 的 capability 和可导入的 CUDA 绑定包误选该 JIT。宿主兼容在 `bridges/vllm_cutedsl_router.py` 收口，只修正已核对函数的可用性，保留 cached callable aliases，不修改共享 vendor cache、全局设备能力或其他 warmup。未知/已修复接口保留 Core 原实现，真实 Qwen3 MoE FULL_AND_PIECEWISE 四门用于验收。
 
@@ -2058,6 +2098,14 @@ modify vLLM's shared installation.
   验证查询精度由实际后端能力决定。每行 KV 包含 512 字节 FP8、16 字节缩放值
   和 128 字节 BF16 旋转位置编码，共 656 字节。不要把它传给普通 FP8 读取器，
   不要伪造卡型或删除其他内核的设备检查。
+- 长上下文启动显存不足时，先用调用栈区分索引器工作区、KV 预留和图捕获。
+  沿用 Core 的行数上限、工作区管理、预热后跨 rank 取最小块数和自动长度回算。
+  只有实际在内核内完成头归约的打分路径才能按行预留。保留分阶段后端的按头缓冲，
+  不全局修改平台标志。单步与 MTP 均需覆盖每请求和每步长度、图回放及锁定工作区。
+  使用原始并发和最大长度重测，分别报告工作区峰值、实际扩容日志和整模请求结果。
+- GLM5Next 的本机 Kpool 与 FlashMLA 应共享通道量化的布局检查。通过
+  `supports_glm5next_packed_nope` 验证实际查询精度、KV 格式、维度和并行策略。
+  分别测 INT4 和 INT8，不从权重位宽推断 KV 布局。保留独立的 P/D 和 MTP 约束。
 - 在 gfx936 上单独验证显式 `glm53-channel-int4` 的 TP8 路径。直接用未改写的
   `GlmMoeDsaForCausalLM` 配置验证索引器，确认 FP8 预填充和 SHUFFLE 解码。
   分开记录分片加载、首次前向、短请求、超过 2048 token 的预填充和后续解码。
@@ -2123,12 +2171,14 @@ modify vLLM's shared installation.
 ### 0.36 INT8 dispatch verification
 
 - Keep Triton tuning arguments and nonempty azp/azp_adj on the native path. Accept only omitted or explicitly null corrections after checking the signature. Both the host bridge and optional Plugin route use requires_native_scaled_mm.
+- Treat `vllm_lightop_scaled_mm` as a dispatch boundary. Record the architecture, dtype, M/N/K, bias, capture mode and actual provider. Trace the LightOp GEMM call independently of activation quantization. The gfx938 INT8 path tries native HIP for eligible small M, then direct hipBLASLt for eligible unbiased BF16 output, with official Triton fallback. Use gfx936 as a LightOp INT8 positive control. Check specialized projections and MoE separately.
 - On gfx938 run tests/tools/_probe_vllm_scaled_mm_lightop.py with --output pointing to a fresh directory. Verify the dispatch observation, output error and changed-input graph replay separately. Vendor-eligible shapes are not a call count. The mixed INT8/FP8 probe belongs on gfx938. Test the master switch and malformed calls with tests/adapter/test_vllm_scaled_mm_bridge.py.
 
 ### v0.36 HiSparse registration and capacity
 
 - Validate the four Core cache schemas and HIP dispatch before enabling HiSparse. Never load the legacy fragment into a Core 0.36 process, including when the Core wheel is incomplete.
-- For QSA, ask Core to check the shared memory requirement before graph capture. Exercise a small Core case and the 10752-slot, 4 × 2051 union on a 64 KiB HCU. Only the latter needs the HCU global hash resolver in its own namespace. Keep Core gather and test changing resident and host rows on replay.
+- For QSA, ask Core to check the shared memory requirement before graph capture. Exercise a small Core case and the 10752-slot, 4 × 2051 union on a 64 KiB HCU. Only the latter needs the HCU global hash resolver in its own namespace. Use Core gather with the Core resolver. With the private resolver use the paired compact gather when available. Test changing resident and host rows on replay.
+- Check the actual installed `sgl_kernel.hisparse_private` extension only when Core rejects the requested union for shared memory. The legacy `hisparse_ops` file alone cannot serve that case. Keep ordinary vLLM independent of this optional provider. In a matching DTK build checkout use `python setup_hip.py --hisparse-only build_ext --inplace` for an isolated retest. Verify the loaded artifact in a fresh process, then rerun the full Plugin device tier without reducing the union or skipping tests.
 - Run the CPU provider tests and build both native fragments. Check installed wheels in fresh processes, including the disabled-op path. A valid schema alone cannot certify numerical results or device launch capacity.
 
 ### Cross-node Mooncake evidence

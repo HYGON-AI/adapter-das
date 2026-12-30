@@ -957,12 +957,13 @@ def auto_fit_evidence(models, name, log):
     return {"requested": -1, "served": lengths[0], "decisions": decisions}
 
 
-def _core_graph_rows(log):
+def _core_graph_rows(log, *, boundary_rows=None):
     """Only accept contiguous stats rows from a single API server."""
     server = re.compile(r"\(APIServer(?:_\d+)? pid=(\d+)\)")
     logger = re.compile(r"\[(?:[\w/]+/)?(\w+\.py):\d+\][ \t]*")
     marker = "**CUDAGraph Stats:**"
     pending = active = False
+    table = 0
     sources = set()
     rows = []
     for line in log.splitlines():
@@ -980,6 +981,7 @@ def _core_graph_rows(log):
                 return []
             sources.add(source)
             active, pending = pending, False
+            table += 1
         elif active:
             # Core prefixes every line, including blank lines, with its logger.
             # Strip only a logger prefix. A layer dump can contain, for
@@ -988,7 +990,10 @@ def _core_graph_rows(log):
             if body.startswith("|") or re.match(r"[-+]?\d+\s*\|", body):
                 if foreign or source not in sources:
                     return []
-                rows.append(body)
+                if table == 1 and boundary_rows is not None:
+                    boundary_rows.append(body)
+                else:
+                    rows.append(body)
             elif body:
                 active = False
         if len(sources) > 1:
@@ -1067,9 +1072,23 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
         raise SuiteError("mixed or incomplete graph statistics sources")
     modes = re.findall(r"- Mode: (?:CUDAGraphMode\.)?([A-Z_]+)", log)
     counts = dict.fromkeys(("FULL", "PIECEWISE", "NONE"), 0)
-    rows = _worker_graph_rows(log, output_rank=output_rank) if worker_tables else _core_graph_rows(log)
+    # Core buffers observations until log(). A table printed after the
+    # snapshot may still contain dispatches from before it. Atomic Rust
+    # worker records have no such aggregation boundary.
+    boundary = [] if previous_log is not None and expected_mode == "FULL_DECODE_ONLY" else None
+    rows = (_worker_graph_rows(log, output_rank=output_rank) if worker_tables
+            else _core_graph_rows(log, boundary_rows=boundary))
     batches = Counter()
     invalid = False
+    excluded = Counter()
+    for row in boundary or ():
+        try:
+            parsed = parse_graph_row(row)
+        except ValueError:
+            invalid = True
+            continue
+        if parsed is not None:
+            excluded[parsed[0]] += parsed[3]
     for row in rows:
         try:
             parsed = parse_graph_row(row)
@@ -1087,12 +1106,20 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
             raise SuiteError("invalid worker dispatch statistics")
         counts[mode] += count
         batches[mode, actual, padded] += count
+    # Core FULL_DECODE_ONLY captures decode and leaves mixed batches eager.
+    # NONE is legal, but cannot by itself establish a graph replay.
     expected = {"FULL_AND_PIECEWISE": {"FULL", "PIECEWISE"},
+                "FULL_DECODE_ONLY": {"FULL"},
                 "PIECEWISE": {"PIECEWISE"}, "FULL": {"FULL"}}
     if expected_mode not in expected:
         raise SuiteError("unsupported graph mode")
     used = {key for key in ("FULL", "PIECEWISE") if counts[key] > 0}
     issues = []
+    if boundary is not None and not worker_tables:
+        if not excluded:
+            issues.append("no complete boundary table")
+        if excluded["PIECEWISE"]:
+            issues.append("unexpected PIECEWISE dispatch at window boundary")
     if invalid:
         issues.append("invalid graph statistics row")
     if not captured:
@@ -1105,6 +1132,8 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
     for mode in sorted(used - expected[expected_mode]):
         issues.append(f"unexpected {mode} dispatch")
     result = {"captured": captured, "modes": sorted(set(modes)), "dispatches": counts}
+    if excluded:
+        result["excluded_boundary_dispatches"] = dict(excluded)
     result["batches"] = [
         dict(mode=mode, tokens=tokens, padded=padded, count=count)
         for (mode, tokens, padded), count in sorted(batches.items()) if count
@@ -1793,26 +1822,47 @@ def compare_graphs(eager, default):
 
 def _declares_fp8(config):
     for section in (config, config.get("text_config") or {}):
-        quant = section.get("quantization_config") or {}
-        if str(quant.get("quant_method")).lower() in {"fp8", "modelopt_fp8", "fbgemm_fp8"}:
-            return True
-        for group in (quant.get("config_groups") or {}).values():
-            weights = group.get("weights") or {}
-            if weights.get("type") == "float" and weights.get("num_bits") == 8:
+        for field in ("quantization_config", "compression_config"):
+            quant = section.get(field) or {}
+            if str(quant.get("quant_method")).lower() in {"fp8", "modelopt_fp8", "fbgemm_fp8"}:
                 return True
-
+            for group in (quant.get("config_groups") or {}).values():
+                weights = group.get("weights") or {}
+                if weights.get("type") == "float" and weights.get("num_bits") == 8:
+                    return True
     return False
+
+
+def _checkpoint_shards(path):
+    """Include nested shards named by the HF index without scanning unrelated models."""
+    shards = set(path.glob("*.safetensors"))
+    index = path / "model.safetensors.index.json"
+    if index.is_file():
+        try:
+            mapping = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise SuiteError(f"cannot inspect checkpoint index {index}") from exc
+        if (not isinstance(mapping, dict) or not mapping
+                or not all(isinstance(name, str) for name in mapping.values())):
+            raise SuiteError(f"invalid weight_map in {index}")
+        for name in set(mapping.values()):
+            shard = Path(name)
+            if (shard.anchor or ".." in shard.parts or shard.suffix != ".safetensors"
+                    or not (path / shard).is_file()):
+                raise SuiteError(f"invalid or missing checkpoint shard {name!r}")
+            shards.add(path / shard)
+    return sorted(shards)
 
 
 def _tensor_dtypes(path):
     """Read shard headers without allocating weights or initializing a device."""
     from safetensors import SafetensorError, safe_open
-    for shard in sorted(path.glob("*.safetensors")):
+    for shard in _checkpoint_shards(path):
         try:
             with safe_open(shard, framework="np") as tensors:
                 for key in tensors.keys():
                     yield key, tensors.get_slice(key).get_dtype()
-        except SafetensorError as exc:
+        except (OSError, SafetensorError) as exc:
             raise SuiteError(f"cannot inspect checkpoint shard {shard}: {exc}") from exc
 
 
@@ -1982,10 +2032,12 @@ def dense_bf16_weight_count(config, tensors):
 def has_fp8_weights(path, *, expected=None):
     """Use both the quantization declaration and the actual stored dtypes."""
     config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+    fp8 = _declares_fp8(config)
     if expected == "w8a8":
+        if fp8:
+            raise SuiteError("expected w8a8 weights, found an FP8 weight declaration")
         _check_w8a8(config, _tensor_dtypes(path))
         return False
-    fp8 = _declares_fp8(config)
     if expected is None:
         return fp8 or any(dtype.startswith("F8") for _, dtype in _tensor_dtypes(path))
     seen = set()

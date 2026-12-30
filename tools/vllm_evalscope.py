@@ -540,7 +540,7 @@ def parse_args(argv=None):
                         help="Bind --verify-chat-window to the selected frontend, "
                              "its startup records and the expected graph source")
     parser.add_argument("--expected-graph-mode",
-                        choices=("FULL_AND_PIECEWISE", "PIECEWISE", "FULL"))
+                        choices=("FULL_AND_PIECEWISE", "PIECEWISE", "FULL", "FULL_DECODE_ONLY"))
     parser.add_argument("--mtp-layout", choices=(*PROFILES, *TP_EP_AXES),
                         help="Verify the single-node Python MTP layout and derive graph "
                              "coverage from the same service's Core startup records")

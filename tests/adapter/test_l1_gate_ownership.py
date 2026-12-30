@@ -62,6 +62,8 @@ def test_core_imports_are_ignored_before_both_sglang_collections(monkeypatch):
         for module in ("dsa_indexer_consumer", "hy4_sparse_indexer", "vllm_allreduce",
                        "vllm_allreduce_invariants", "vllm_allreduce_provider_inputs", "vllm_moe_aiter"):
             assert f"--ignore=tests/adapter/test_{module}.py" in args
+        assert ("tests/adapter/test_minimax31_wheel_abi_guard.py::"
+                "test_installed_core_wrapper_matches_its_native_schema") in args
         mixed = "tests/kernels/test_mla_native_plan_dynamic.py"
         assert f"--ignore={mixed}" not in args
         assert mixed + "::test_dynamic_plan_matches_native" in args

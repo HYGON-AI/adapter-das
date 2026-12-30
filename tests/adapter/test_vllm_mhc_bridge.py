@@ -361,6 +361,21 @@ def _head_seams(s, monkeypatch, arch='gfx936', mode='aiter', tilelang=True):
     return Head, ops
 
 
+def _warmup_seams(s):
+    class Kernel:
+        def register_warmup(self, *args, **kwargs):
+            calls.append(self)
+
+    calls = []
+    names = ('_HC_PRENORM_GEMM_TILELANG_KERNEL', '_MHC_PRE_BIG_FUSE_TILELANG_KERNEL',
+             '_MHC_POST_TILELANG_KERNEL', '_MHC_FUSED_TILELANG_KERNEL',
+             '_HC_HEAD_FUSED_TILELANG_KERNEL')
+    module = SimpleNamespace(**{name: Kernel() for name in names})
+    s.modules['vllm.model_executor.kernels.mhc.tilelang_kernels'] = module
+    s.modules['vllm.model_executor.warmup.jit_warmup'] = SimpleNamespace(VllmJitKernel=Kernel)
+    return tuple(vars(module).values()), Kernel(), calls
+
+
 def test_v036_gfx936_default_delayed_uses_core_native(seams, monkeypatch):
     s = seams
     _head_seams(s, monkeypatch, mode='torch')
@@ -384,7 +399,11 @@ def test_v036_gfx936_default_delayed_uses_core_native(seams, monkeypatch):
     forward_hip.__signature__ = s.m.inspect.signature(forward_native)
     monkeypatch.setattr(cls, 'forward_hip', forward_hip)
     monkeypatch.setattr(cls, 'forward_native', forward_native, raising=False)
+    tilelang, unrelated, registrations = _warmup_seams(s)
     assert s.m.install()
+    for kernel in (*tilelang, unrelated):
+        kernel.register_warmup(hidden_size=4096, hc_mult=4)
+    assert registrations == [unrelated]
     op = cls()
     args = ('residual', 'fn', 'scale', 'base', 1e-6, 1e-5, 1e-5, 2., 20)
     assert op.forward_hip(*args, x='input') is result
@@ -396,6 +415,29 @@ def test_v036_gfx936_default_delayed_uses_core_native(seams, monkeypatch):
     record.assert_called_with('residual', 'fn', 'carry', None, 'weight', 1e-5,
                               'out', 'post', 'comb', 'packed')
     s.m.require_healthy()
+
+
+def test_warmup_registration_drift_fails_before_oot_publication(seams, monkeypatch):
+    _head_seams(seams, monkeypatch, mode='aiter')
+    monkeypatch.setattr(host, '_installed_vllm_version', lambda: '0.36.0')
+    tilelang, _, _ = _warmup_seams(seams)
+    tilelang[-1].register_warmup = Mock()
+    with pytest.raises(module.MhcCompatibilityError, match='warmup'):
+        seams.m.install()
+    assert not seams.selection and not seams.calls
+
+
+def test_aiter_mhc_warmup_ownership_checked_on_reentry(seams, monkeypatch):
+    _head_seams(seams, monkeypatch, mode='aiter')
+    monkeypatch.setattr(host, '_installed_vllm_version', lambda: '0.36.0')
+    tilelang, unrelated, calls = _warmup_seams(seams)
+    assert seams.m.install()
+    for kernel in (*tilelang, unrelated):
+        kernel.register_warmup()
+    assert calls == [unrelated]
+    del tilelang[0].register_warmup
+    with pytest.raises(module.MhcCompatibilityError, match='warmup'):
+        seams.m.require_healthy()
 
 
 def test_v036_gfx936_delayed_native_abi_checked_before_publication(seams, monkeypatch):
@@ -417,7 +459,11 @@ def test_v036_gfx936_delayed_native_abi_checked_before_publication(seams, monkey
 def test_delayed_native_is_scoped_to_affected_core(seams, monkeypatch, arch, mode, tilelang, version):
     _head_seams(seams, monkeypatch, arch, mode, tilelang)
     monkeypatch.setattr(host, '_installed_vllm_version', lambda: version)
+    kernels, _, calls = _warmup_seams(seams)
     assert seams.m.install() is (mode != 'stock')
+    for kernel in kernels:
+        kernel.register_warmup()
+    assert tuple(calls) == kernels
     assert seams.mhc.MHCPreDelayedOp not in seams.selection
 
 

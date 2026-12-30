@@ -28,12 +28,14 @@ _LIBRARY = None
 def _packaged_library(module='sgl_kernel.hisparse_ops'):
     # PathFinder avoids executing sgl_kernel.__init__ and its vendor bootstrap.
     package = importlib.machinery.PathFinder.find_spec('sgl_kernel', sys.path)
-    if package is None or not package.submodule_search_locations:
-        raise RuntimeError('HiSparse native wheel is absent; build setup_hip.py first')
-    spec = importlib.machinery.PathFinder.find_spec(
-        module, package.submodule_search_locations)
-    if spec is None or spec.origin is None:
-        raise RuntimeError('HiSparse native library is absent; build setup_hip.py first')
+    locations = getattr(package, 'submodule_search_locations', None)
+    spec = importlib.machinery.PathFinder.find_spec(module, locations) if locations else None
+    if spec is None or not spec.origin:
+        raise RuntimeError(
+            f'HiSparse needs the optional native extension {module}. '
+            'Use a matching HCU kernel wheel or build with '
+            'python setup_hip.py --hisparse-only build_ext --inplace.'
+        )
     return str(Path(spec.origin).resolve())
 
 

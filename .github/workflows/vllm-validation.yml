@@ -81,6 +81,7 @@ jobs:
       CUDA_VISIBLE_DEVICES: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && (inputs.nightly || inputs.full-vllm-upstream))) && '0,1,2,3' || (inputs.suite == 'parallel' && inputs.nightly) && '0,1,2' || (startsWith(inputs.suite, 'vllm-g5-') || inputs.suite == 'vllm-preload' || inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
       RELAY_PP: ${{ inputs.nightly && '3' || '2' }}
       HCU_VLLM_MODEL_ROOT: ${{ vars.HCU_VLLM_MODEL_ROOT || '/public/opendas/DL_DATA/llm-models' }}
+      HCU_MOONCAKE_MODEL: ${{ vars.HCU_MOONCAKE_MODEL }}
       PIP_INDEX_URL: ${{ inputs.pip-index-url || vars.PIP_INDEX_URL }}
       PIP_TRUSTED_HOST: ${{ inputs.pip-trusted-host || vars.PIP_TRUSTED_HOST }}
     outputs:
@@ -220,7 +221,6 @@ jobs:
         env:
           SUITE: ${{ inputs.suite }}
           HCU_VLLM_MODEL_ID: ${{ vars.HCU_VLLM_MODEL_ID }}
-          HCU_MOONCAKE_MODEL: ${{ vars.HCU_MOONCAKE_MODEL }}
           HCU_MOONCAKE_DEVICE: ${{ vars.HCU_MOONCAKE_DEVICE }}
           UPSTREAM_TREE: ${{ steps.upstream_checkout.outputs.tree }}
           HCU_VLLM_BASELINE: ${{ vars.HCU_VLLM_BASELINE }}
@@ -367,9 +367,12 @@ jobs:
                       or value.get('status') != 'VERIFIED' or value.get('items') != {'q3-fp8': 'PASS'}):
                   value.update(verdict='FAIL', items={'q3-fp8': 'FAIL'})
                   value.setdefault('status', 'MISSING_EVIDENCE')
-          if suite == 'vllm-mooncake' and value.get('items') != {'pd': 'PASS', 'store': 'PASS'}:
-              value['verdict'] = 'FAIL'
-              value.setdefault('items', {})['incomplete-mooncake'] = 'FAIL'
+          if suite == 'vllm-mooncake':
+              from tools.vllm_model_suite import transfer_checkpoint
+              expected = os.environ.get('HCU_MOONCAKE_MODEL') or str(transfer_checkpoint(os.environ['HCU_VLLM_MODEL_ROOT']))
+              if value.get('model') != expected or value.get('items') != {'pd': 'PASS', 'store': 'PASS'}:
+                  value['verdict'] = 'FAIL'
+                  value.setdefault('items', {})['incomplete-mooncake'] = 'FAIL'
           if suite == 'vllm-numerics':
               from ci.vllm_numerics_report import complete_bf16
               if not complete_bf16(value):
@@ -399,6 +402,8 @@ jobs:
           print('models=' + json.dumps(models, separators=(',', ':')))
           if suite == 'models' and os.environ['OUTCOME'] == 'success' and value.get('verdict') != 'PASS':
               raise SystemExit('Missing or mismatched L2 model evidence')
+          if suite == 'vllm-mooncake' and os.environ['OUTCOME'] == 'success' and value.get('verdict') != 'PASS':
+              raise SystemExit('Missing or mismatched Mooncake model or phase evidence')
           if suite == 'vllm-preload' and value.get('verdict') != 'PASS':
               raise SystemExit('Missing or failed TP2 preload reuse evidence')
           if suite.startswith('vllm-pp-mtp-') and value.get('verdict') != 'PASS':

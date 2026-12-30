@@ -1427,7 +1427,9 @@ CI 中把仅安装 Adapter 的插件发现探针和已安装 Plugin 的集成测
 L1.5 的三条异常恢复用例不提供零拷贝证据。Preload 和 Mooncake 默认与 L2 共用
 `HCU_VLLM_MODEL_ROOT`。同一份权重允许平铺或按模型家族挂载，优先平铺。兼容旧工作流
 传入的本地默认根目录，其他自定义根目录严格隔离。显式模型路径优先。缺配置的目录
-直接报错，禁止换模型或借用其他轮次的报告。预检失败时保留原始原因，复测用新的输出目录。
+直接报错，禁止换模型或借用其他轮次的报告。仅当两个默认挂载都没有首选权重目录时，
+允许使用 L2 清单唯一标记 `transfer_fixture` 的共享模型。Preload 须支持 TP2，Mooncake
+须在单卡装下完整模型。按报告中的实际模型单独记账。预检失败时保留原始原因，复测用新的输出目录。
 
 ```bash
 HCU_GPU_IDS=0,1 OUTPUT_DIR=results/vllm-preload bash ci/vllm_extended.sh vllm-preload

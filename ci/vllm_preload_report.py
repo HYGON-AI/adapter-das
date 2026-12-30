@@ -58,4 +58,4 @@ def validate_reuse(root, model_root, devices):
     except (OSError, KeyError, ValueError, IndexError, TypeError, AttributeError) as error:
         return {"verdict": "FAIL", "items": {"preload-tp2-reuse": "FAIL"}, "error": str(error)}
     return {"verdict": "PASS", "items": {"preload-tp2-reuse": "PASS"},
-            "devices": report["devices"], "architectures": report["architectures"]}
+            "model": model, "devices": report["devices"], "architectures": report["architectures"]}

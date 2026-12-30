@@ -541,6 +541,50 @@ class WorkflowTests(unittest.TestCase):
                 with mock.patch.object(suite, "DEFAULT_MODEL_ROOT", other):
                     self.assertEqual(suite.transfer_checkpoint(other), local)
 
+    def test_only_default_mounts_can_use_the_declared_shared_l2_fixture(self):
+        from tools import vllm_model_suite as suite
+        with tempfile.TemporaryDirectory() as tmp:
+            shared, flat, other = (Path(tmp) / name for name in ("shared", "local", "custom"))
+            fixture = shared / "qwen3/Qwen3-32B"
+            fixture.mkdir(parents=True)
+            with mock.patch.object(suite, "DEFAULT_MODEL_ROOT", shared), \
+                    mock.patch.object(suite, "LOCAL_MODEL_ROOT", flat):
+                self.assertEqual(suite.transfer_checkpoint(flat), fixture)
+                self.assertEqual(suite.transfer_checkpoint(shared), fixture)
+                self.assertEqual(suite.transfer_checkpoint(other), other / "Qwen3-8B")
+                for marked in ([], [{"path": "one", "transfer_fixture": True}] * 2):
+                    with mock.patch.object(suite, "load_models", return_value=marked), \
+                            self.assertRaisesRegex(suite.SuiteError, "one shared"):
+                        suite.transfer_checkpoint(shared)
+                partial = flat / "Qwen3-8B"
+                partial.mkdir(parents=True)
+                self.assertEqual(suite.transfer_checkpoint(shared), partial)
+
+    def test_mooncake_summary_rejects_mixed_models_or_incomplete_phases(self):
+        steps = self.validation_steps()
+        with tempfile.TemporaryDirectory() as temp:
+            lane = "vllm-mooncake"
+            dest = Path(temp) / "results" / lane
+            dest.mkdir(parents=True)
+            env = dict(HCU_VLLM_MODEL_ROOT=temp, HCU_MOONCAKE_MODEL="")
+            checkpoint = Path(temp) / "Qwen3-8B"
+            checkpoint.mkdir()
+            report = dict(model=str(checkpoint), verdict="PASS", items={"pd": "PASS", "store": "PASS"})
+            path = dest / "summary.json"
+            path.write_text(json.dumps(report))
+            self.assertEqual(json.loads(self.summarize(steps, temp, lane, "success", **env)["summary"])["model"],
+                             str(checkpoint))
+            env["HCU_MOONCAKE_MODEL"] = "explicit-model"
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.summarize(steps, temp, lane, "success", **env)
+            report["model"] = env["HCU_MOONCAKE_MODEL"]
+            path.write_text(json.dumps(report))
+            self.summarize(steps, temp, lane, "success", **env)
+            del report["items"]["pd"]
+            path.write_text(json.dumps(report))
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.summarize(steps, temp, lane, "success", **env)
+
     def test_preload_summary_retains_the_preflight_error_without_package_inventory(self):
         from ci.vllm_preload_report import validate_reuse
         with tempfile.TemporaryDirectory() as tmp:
@@ -634,6 +678,7 @@ class WorkflowTests(unittest.TestCase):
             child = directory / "summary.json"
             child.write_text(json.dumps(report))
             summary = self.summarize(steps, temp, lane, "success", **env)
+            self.assertEqual(json.loads(summary["summary"])["model"], model)
             self.assertEqual(json.loads(summary["summary"])["items"], {"preload-tp2-reuse": "PASS"})
             self.assertEqual(validate_reuse(directory, str(Path(temp) / "wrong"), "0,1")["verdict"], "FAIL")
             with self.assertRaises(subprocess.CalledProcessError):

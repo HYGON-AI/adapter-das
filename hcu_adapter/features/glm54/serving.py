@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""vLLM 0.33 defaults for the GLM-5.4 W4A8 eight-card IPC consumers."""
+"""vLLM 0.33 defaults for the GLM-5.4 W4A8 eight-card services."""
 import os
 
-from .ifb_config import hisparse
+from .ifb_config import DIRECT, PHASE_FORMATS, hisparse
 
 from vllm.config import CompilationMode, CUDAGraphMode
 
@@ -12,6 +12,10 @@ from vllm.config import CompilationMode, CUDAGraphMode
 _PCP_KV_BYTES = (131072 + 3 * 16384 + 2048) * 106 * 640
 _DECODE_KV_BYTES = 10752 << 20
 _IFB_KV_BYTES = 8 << 30
+_PAGED_MTP_MAX_LEN = 148480
+# 106 target slots and one draft slot share the 16-token block namespace.
+_PAGED_MTP_KV_BYTES = (_PAGED_MTP_MAX_LEN + 1024) * 107 * 640
+_PAGED_MTP_MAX_STEP_TOKENS = 512
 DECODE_WIDTHS = (1, 2, 4, 8, 12, 16)
 
 
@@ -36,17 +40,30 @@ def native_widths(requests, mtp, host=False, drafts=3):
 
 
 def configure_decode_mtp(cfg):
-    """Enable standard MTP verification for the documented DP8 service only."""
-    if (cfg.load_config.load_format != "glm54_ipc"
+    """Enable standard MTP verification within the paged DP8 memory budget."""
+    if (cfg.load_config.load_format not in PHASE_FORMATS
             or getattr(cfg, "speculative_config", None) is not None
             or getattr(cfg, "kv_transfer_config", None) is not None
-            or hisparse(cfg) or cfg.model_config.max_model_len != 148480
-            or cfg.scheduler_config.max_num_seqs != 16
-            or getattr(cfg.scheduler_config, "max_num_batched_tokens", None) != 512
+            or hisparse(cfg)
             or getattr(cfg.cache_config, "enable_prefix_caching", None) is not True
             or getattr(cfg.parallel_config, "use_ubatching", False)
             or getattr(cfg, "lora_config", None) is not None):
         return
+
+    sched = cfg.scheduler_config
+    requests = sched.max_num_seqs
+    step_tokens = getattr(sched, "max_num_batched_tokens", None)
+    limit = cfg.model_config.max_model_len
+    if cfg.load_config.load_format == DIRECT:
+        # Paged MTP has full graph coverage for 1–4 or 16 sequences per rank.
+        # Stay within the original prompt scratch limit and allow four rows
+        # per sequence (one target token plus three speculative tokens).
+        if (requests not in (1, 2, 3, 4, 16) or not 0 < limit <= _PAGED_MTP_MAX_LEN
+                or step_tokens is None or not 4 * requests <= step_tokens <= _PAGED_MTP_MAX_STEP_TOKENS):
+            return
+    elif (limit, requests, step_tokens) != (_PAGED_MTP_MAX_LEN, 16, _PAGED_MTP_MAX_STEP_TOKENS):
+        return
+
     from vllm.config.speculative import SpeculativeConfig
 
     cfg.speculative_config = SpeculativeConfig(
@@ -60,6 +77,8 @@ def configure_decode_mtp(cfg):
 def configure_serving(cfg, *, pcp, ifb):
     """Apply only missing values before vLLM resolves scheduling and graphs."""
     sched, cc = cfg.scheduler_config, cfg.compilation_config
+    spec = getattr(cfg, "speculative_config", None)
+    host = hisparse(cfg)
     if not ifb:
         if sched.async_scheduling is None:
             sched.async_scheduling = False
@@ -74,22 +93,21 @@ def configure_serving(cfg, *, pcp, ifb):
                 cc.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
             if cc.cudagraph_capture_sizes is None and cc.max_cudagraph_capture_size is None:
                 cc.cudagraph_capture_sizes = native_widths(
-                    sched.max_num_seqs, getattr(cfg, "speculative_config", None) is not None, hisparse(cfg),
-                    getattr(getattr(cfg, "speculative_config", None), "num_speculative_tokens", 3))
+                    sched.max_num_seqs, spec is not None, host, getattr(spec, "num_speculative_tokens", 3))
         os.environ.setdefault("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "3600" if pcp else "1800")
 
     if cfg.cache_config.kv_cache_memory_bytes is None:
         budget = _PCP_KV_BYTES if pcp else _DECODE_KV_BYTES
-        if (not pcp and not ifb and not hisparse(cfg) and sched.max_num_seqs == 16
-                and getattr(cfg, "speculative_config", None) is not None
-                and cfg.model_config.max_model_len == 148480):
-            # 106 target slots and one MTP slot share vLLM's page namespace.
-            # Retain one full-length request plus 64 spare 16-token blocks.
-            # A larger pool crowds out the transient FP32 attention banks.
-            budget = (148480 + 1024) * 107 * 640
-        if hisparse(cfg):
+        if host:
             # One scheduler KV address space for the main model, one padded draft layer.
             budget = sched.max_num_seqs * (cfg.model_config.max_model_len + 1536) * 2 * 640
+        elif not pcp and not ifb and spec is not None:
+            # The model config has validated MTP3 by this point. Budget for
+            # its attention scratch space regardless of how MTP was selected.
+            limit = cfg.model_config.max_model_len
+            if (cfg.load_config.load_format == DIRECT and limit <= _PAGED_MTP_MAX_LEN
+                    or limit == _PAGED_MTP_MAX_LEN and sched.max_num_seqs == 16):
+                budget = _PAGED_MTP_KV_BYTES
         cfg.cache_config.kv_cache_memory_bytes = _IFB_KV_BYTES if ifb else budget
     if pcp:
         os.environ.setdefault("GPU_MAX_HW_QUEUES", "8")

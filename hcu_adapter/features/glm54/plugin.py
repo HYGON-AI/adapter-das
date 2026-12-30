@@ -43,16 +43,18 @@ class GlmServingConfig(VerifyAndUpdateConfig):
 
     @staticmethod
     def verify_and_update_config(config):
-        if config.load_config.load_format not in ("glm54_ipc", ifb_config.FORMAT):
+        fmt = config.load_config.load_format
+        ifb = fmt in ifb_config.IFB_FORMATS
+        if not ifb and fmt not in ifb_config.PHASE_FORMATS:
             return
         mode = serving_mode(config.parallel_config)
-        if config.load_config.load_format == "glm54_ipc":
+        if not ifb:
             # C4 and Decode pack different row strides into the same backing
             # allocation. Neither registered block includes the DSA index.
             if getattr(config.cache_config, "kv_offloading_size", None) is not None:
                 raise ValueError("GLM54 cannot offload packed KV and its separate DSA index")
             if getattr(config, "kv_transfer_config", None) is not None and not (
-                    mode == "dp" and ifb_config.fake_decode(config)):
+                    fmt == "glm54_ipc" and mode == "dp" and ifb_config.fake_decode(config)):
                 raise ValueError("GLM54 KV transfer cannot restore packed KV and its DSA index. "
                                  "Only Glm54DecodeBenchConnector is supported for zero-history DP benchmarks.")
             if mode == "dp":
@@ -78,11 +80,11 @@ class GlmServingConfig(VerifyAndUpdateConfig):
                         (config.model_config.max_model_len != 5120 or smoke or
                          not config.additional_config.get("glm54_hs_radix")))):
                 raise ValueError("GLM54 HiSparse needs a supported DecodeBench length with MTP, 4, 8, 12 or 16 sequences and no APC")
-        if config.load_config.load_format == "glm54_ipc" and getattr(config, "speculative_config", None) is not None:
+        if not ifb and getattr(config, "speculative_config", None) is not None:
             if mode != "dp" or config.parallel_config.use_ubatching:
-                raise ValueError("GLM54 IPC MTP needs DP8 EP8 without microbatching")
+                raise ValueError("GLM54 MTP needs DP8 EP8 without microbatching")
             ifb_config.check_spec(config.speculative_config, config)
-        if config.load_config.load_format == ifb_config.FORMAT:
+        if ifb:
             from . import ifb_chat
             ifb_config.configure(config, mode)
             config.model_config._glm54_ifb = True
@@ -94,7 +96,10 @@ class GlmServingConfig(VerifyAndUpdateConfig):
         if config.use_v2_model_runner != v2:
             raise ValueError(f"GLM54 {mode} requires Model Runner V{2 if v2 else 1}. "
                              "Unset VLLM_USE_V2_MODEL_RUNNER and restart the service.")
-        configure_serving(config, pcp=v2, ifb=config.load_config.load_format == ifb_config.FORMAT)
+        configure_serving(config, pcp=v2, ifb=ifb)
+        if fmt in (ifb_config.DIRECT, ifb_config.IFB_DIRECT):
+            from .shutdown import configure_shutdown
+            configure_shutdown()
         os.environ.setdefault("LIGHTOP_MQA_LOGITS_BETA", "1")
 
 

@@ -68,8 +68,9 @@ class GlmLoopForConditionalGeneration(nn.Module):
         cfg = vllm_config
         pc = cfg.parallel_config
         from .ipc_loader import serving_mode
-        from .ifb_config import FORMAT
-        self.ifb = cfg.load_config.load_format == FORMAT
+        from .ifb_config import DIRECT, FORMAT, IFB_FORMATS, PHASE_FORMATS
+        fmt = cfg.load_config.load_format
+        self.ifb = fmt in IFB_FORMATS
         if self.ifb:
             from vllm.distributed import get_dp_group
             from .ifb import IFBStack, make_slots
@@ -80,15 +81,14 @@ class GlmLoopForConditionalGeneration(nn.Module):
                     or cfg.cache_config.cache_dtype not in ("auto", "bfloat16")):
                 raise ValueError("GLM54 IFB expects DP8 EP8 with BF16 backing for E4M3")
             self.text = LoopText(cfg.model_config.model, get_dp_group().device_group,
-                                 get_ep_group().device_group, ipc_only=True)
+                                 get_ep_group().device_group, ipc_only=fmt == FORMAT)
             plan = slot_plan(self.text.indexers)
             # Cache daemon tensors are published under slots.<i>._{k,v}_scale.
             self.slots = make_slots(cfg, plan)
             self.model = IFBStack(vllm_config=cfg, plan=plan,
                                   names=tuple(slot.layer_name for slot in self.slots))
             return
-        ipc = cfg.load_config.load_format == "glm54_ipc"
-        mode = serving_mode(pc) if ipc else None
+        mode = serving_mode(pc) if fmt in PHASE_FORMATS else None
         self.native_dp = mode == "dp"
         self.pcp = mode == "pcp"
         self.decode_profile = decode_profile(cfg) or self.native_dp
@@ -172,7 +172,7 @@ class GlmLoopForConditionalGeneration(nn.Module):
         # read the checkpoint, even if the loader attempts a fallback.
         self.text = LoopText(
             cfg.model_config.model, group.device_group, get_ep_group().device_group,
-            ipc_only=ipc or self.decode_profile or static_ipc,
+            ipc_only=fmt == "glm54_ipc" or static_ipc or (self.decode_profile and fmt != DIRECT),
         )
         self.phased = static_ipc or self.decode_profile or os.environ.get("HCU_ADAPTER_GLM54_PHASE_PARALLEL") == "1"
         self.runner = None

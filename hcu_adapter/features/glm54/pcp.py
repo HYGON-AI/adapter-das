@@ -3,13 +3,15 @@
 from contextvars import ContextVar
 import os
 
+from .ifb_config import PHASE_FORMATS
+
 CURRENT = ContextVar("glm54_pcp_manager", default=None)
 _installed = False
 
 
 def matches(cfg):
     return (cfg.model_config.hf_config.model_type == "glm_loop"
-            and cfg.load_config.load_format == "glm54_ipc"
+            and cfg.load_config.load_format in PHASE_FORMATS
             and cfg.parallel_config.prefill_context_parallel_size == 8)
 
 

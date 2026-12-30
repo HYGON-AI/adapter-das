@@ -128,6 +128,43 @@ class TestAdapter(unittest.TestCase):
                     net.load_weights(())
                 disk.assert_not_called()
 
+                cfg.load_config.load_format = "glm54_direct"
+                direct = engine.GlmLoopForConditionalGeneration(vllm_config=cfg)
+                self.assertEqual((direct.pcp, direct.native_dp), (cp == 8, dp == 8))
+                with self.assertRaisesRegex(AssertionError, "disk access"):
+                    direct.load_weights(())
+                disk.assert_called_once_with(direct.text.path, 0)
+
+    def test_ifb_weight_source(self):
+        from types import SimpleNamespace as NS
+        from hcu_adapter.features.glm54 import engine, ifb, preload
+
+        cfg = NS(parallel_config=NS(prefill_context_parallel_size=1, data_parallel_size=8,
+                                   tensor_parallel_size=1, pipeline_parallel_size=1, enable_eplb=False,
+                                   decode_context_parallel_size=1, enable_expert_parallel=True),
+                 load_config=NS(load_format="glm54_ifb"), cache_config=NS(cache_dtype="auto"),
+                 model_config=NS(model=os.environ["MODEL"], dtype=torch.bfloat16))
+        group = NS(device_group=None)
+        with (patch.dict(os.environ, {}, clear=True),
+              patch.object(model.dist, "get_rank", return_value=5),
+              patch.object(model.dist, "get_world_size", return_value=8),
+              patch("vllm.distributed.get_dp_group", return_value=group),
+              patch.object(engine, "get_ep_group", return_value=group),
+              patch.object(preload, "use_default_08"),
+              patch.object(ifb, "make_slots", return_value=torch.nn.ModuleList()),
+              patch.object(ifb, "IFBStack", return_value=torch.nn.Identity()),
+              patch.object(model, "checkpoint_id", side_effect=AssertionError("disk access")) as disk):
+            ipc = engine.GlmLoopForConditionalGeneration(vllm_config=cfg)
+            with self.assertRaisesRegex(RuntimeError, "Checkpoint reload disabled"):
+                ipc.load_weights(())
+            disk.assert_not_called()
+            cfg.load_config.load_format = "glm54_ifb_direct"
+            direct = engine.GlmLoopForConditionalGeneration(vllm_config=cfg)
+            self.assertTrue(direct.ifb)
+            with self.assertRaisesRegex(AssertionError, "disk access"):
+                direct.load_weights(())
+            disk.assert_called_once_with(direct.text.path, 5)
+
     def test_native_ipc_sockets(self):
         import socket
         import tempfile

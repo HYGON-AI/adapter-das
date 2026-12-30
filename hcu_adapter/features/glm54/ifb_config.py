@@ -3,6 +3,10 @@
 from copy import deepcopy
 
 FORMAT = "glm54_ifb"
+DIRECT = "glm54_direct"
+IFB_DIRECT = "glm54_ifb_direct"
+IFB_FORMATS = (FORMAT, IFB_DIRECT)
+PHASE_FORMATS = ("glm54_ipc", DIRECT)
 DRAFT_ARCH = "Glm54MTPModel"
 WINDOW = 128
 SLOTS = 106

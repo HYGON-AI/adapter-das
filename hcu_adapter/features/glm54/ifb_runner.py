@@ -2,7 +2,7 @@
 """Use V1's final request order and prompt boundaries before DP graph selection."""
 from typing import NamedTuple
 
-from .ifb_config import FORMAT
+from .ifb_config import IFB_FORMATS
 
 
 class Segment(NamedTuple):
@@ -27,7 +27,7 @@ def segments(batch, scheduled, drafts):
 
 
 def matches(cfg):
-    return (cfg.load_config.load_format == FORMAT
+    return (cfg.load_config.load_format in IFB_FORMATS
             and cfg.model_config.hf_config.model_type == "glm_loop")
 
 

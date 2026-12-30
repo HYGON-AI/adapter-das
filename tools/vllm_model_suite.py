@@ -1822,26 +1822,47 @@ def compare_graphs(eager, default):
 
 def _declares_fp8(config):
     for section in (config, config.get("text_config") or {}):
-        quant = section.get("quantization_config") or {}
-        if str(quant.get("quant_method")).lower() in {"fp8", "modelopt_fp8", "fbgemm_fp8"}:
-            return True
-        for group in (quant.get("config_groups") or {}).values():
-            weights = group.get("weights") or {}
-            if weights.get("type") == "float" and weights.get("num_bits") == 8:
+        for field in ("quantization_config", "compression_config"):
+            quant = section.get(field) or {}
+            if str(quant.get("quant_method")).lower() in {"fp8", "modelopt_fp8", "fbgemm_fp8"}:
                 return True
-
+            for group in (quant.get("config_groups") or {}).values():
+                weights = group.get("weights") or {}
+                if weights.get("type") == "float" and weights.get("num_bits") == 8:
+                    return True
     return False
+
+
+def _checkpoint_shards(path):
+    """Include nested shards named by the HF index without scanning unrelated models."""
+    shards = set(path.glob("*.safetensors"))
+    index = path / "model.safetensors.index.json"
+    if index.is_file():
+        try:
+            mapping = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise SuiteError(f"cannot inspect checkpoint index {index}") from exc
+        if (not isinstance(mapping, dict) or not mapping
+                or not all(isinstance(name, str) for name in mapping.values())):
+            raise SuiteError(f"invalid weight_map in {index}")
+        for name in set(mapping.values()):
+            shard = Path(name)
+            if (shard.anchor or ".." in shard.parts or shard.suffix != ".safetensors"
+                    or not (path / shard).is_file()):
+                raise SuiteError(f"invalid or missing checkpoint shard {name!r}")
+            shards.add(path / shard)
+    return sorted(shards)
 
 
 def _tensor_dtypes(path):
     """Read shard headers without allocating weights or initializing a device."""
     from safetensors import SafetensorError, safe_open
-    for shard in sorted(path.glob("*.safetensors")):
+    for shard in _checkpoint_shards(path):
         try:
             with safe_open(shard, framework="np") as tensors:
                 for key in tensors.keys():
                     yield key, tensors.get_slice(key).get_dtype()
-        except SafetensorError as exc:
+        except (OSError, SafetensorError) as exc:
             raise SuiteError(f"cannot inspect checkpoint shard {shard}: {exc}") from exc
 
 
@@ -2011,10 +2032,12 @@ def dense_bf16_weight_count(config, tensors):
 def has_fp8_weights(path, *, expected=None):
     """Use both the quantization declaration and the actual stored dtypes."""
     config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+    fp8 = _declares_fp8(config)
     if expected == "w8a8":
+        if fp8:
+            raise SuiteError("expected w8a8 weights, found an FP8 weight declaration")
         _check_w8a8(config, _tensor_dtypes(path))
         return False
-    fp8 = _declares_fp8(config)
     if expected is None:
         return fp8 or any(dtype.startswith("F8") for _, dtype in _tensor_dtypes(path))
     seen = set()

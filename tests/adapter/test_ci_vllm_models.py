@@ -1257,6 +1257,8 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
 
             config = {"quantization_config": quant}
             self.assertFalse(check(config, other + pair))
+            with self.assertRaisesRegex(suite.SuiteError, "FP8 weight declaration"):
+                check(dict(config, compression_config={"quant_method": "fp8"}), other + pair)
             self.assertFalse(check({"text_config": config}, other + pair))
             projection = "model.layers.0.self_attn.o_proj"
             mixed = other + pair + [(projection + ".weight", "BF16")]
@@ -1571,6 +1573,38 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             header += b" " * (-len(header) % 8)
             (root / "model.safetensors").write_bytes(len(header).to_bytes(8, "little") + header + b"0")
             self.assertTrue(suite.has_fp8_weights(root))
+
+    def test_nested_fp8_shard_is_blocked_before_service_on_gfx936(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "shards").mkdir()
+            index = root / "model.safetensors.index.json"
+            name = "shards/weight.safetensors"
+            (root / "config.json").write_text('{"dtype":"bfloat16","kv_cache_dtype":"fp8_ds_mla"}')
+            index.write_text(json.dumps({"weight_map": {"a.weight": name}}))
+            for dtype in ("I8", "F8_E4M3", "F8_E5M2"):
+                header = json.dumps({"a.weight": {"dtype": dtype, "shape": [1],
+                                                  "data_offsets": [0, 1]}}).encode()
+                header += b" " * (-len(header) % 8)
+                (root / name).write_bytes(len(header).to_bytes(8, "little") + header + b"0")
+                if dtype == "I8":
+                    self.assertFalse(suite.check_placement(root, {}, 1, arches=["gfx936"]))
+                else:
+                    with self.assertRaisesRegex(suite.SuiteError, "FP8 weights require gfx938"):
+                        suite.check_placement(root, {}, 1, arches=["gfx936"])
+                    self.assertTrue(suite.check_placement(root, {}, 1, arches=["gfx938"]))
+            for invalid in ("../outside.safetensors", "missing.safetensors", None, []):
+                index.write_text(json.dumps({"weight_map": {"a.weight": invalid}}))
+                with self.assertRaises(suite.SuiteError):
+                    suite.check_placement(root, {}, 1, arches=["gfx936"])
+
+    def test_compression_config_checks_weights_independently_of_kv(self):
+        group = {"weights": {"type": "float", "num_bits": 8}}
+        config = {"text_config": {"compression_config": {"config_groups": {"linear": group}}}}
+        self.assertTrue(suite._declares_fp8(config))
+        group["weights"] = {"type": "int", "num_bits": 4}
+        config["kv_cache_dtype"] = "fp8_ds_mla"
+        self.assertFalse(suite._declares_fp8(config))
 
     def test_default_sweeps_do_not_pin_an_architecture_specific_kv_format(self):
         for path in suite.DEFAULT_MANIFEST.parent.glob("vllm*.json"):

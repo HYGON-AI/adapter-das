@@ -947,7 +947,10 @@ Qwen3-0.6B 的 PP2 和 Rust TRITON_ATTN 使用
 仍要单列评测窗口实际使用的图模式。
 在 gfx938 上用 `tests/manifests/vllm_pp_mtp_v036.json`，对 BF16 和 Channel FP8
 分别运行 `tools.vllm_model_suite` 的 `--compare-graphs`。每组预留四张卡，
-启动前核对分片头。gfx936 跳过 FP8 权重，不能由计算精度推断权重精度。
+启动前核对根目录、text_config 的量化声明和实际分片头，包括权重索引引用的子目录。
+gfx936 禁止加载 FP8 权重，不能由目录名或 BF16 计算精度推断权重精度。INT4/INT8
+模型可在已验证的稀疏 MLA 配置下使用 `fp8_ds_mla` KV。不得将该缓存选项当作 FP8
+权重放行条件。GLM5Next NoPE D512 在 gfx936 上使用 TP8、关闭 MTP，并核对 Kpool。
 
 GLM-5.3-Flash 的 Python 对照仅测文本，按上游要求将图片和视频上限设为零。
 Rust 不加该限制。两端文本通过不能推断多模态请求已通过。

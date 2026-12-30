@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""vLLM 0.33 defaults for the GLM-5.4 W4A8 eight-card IPC consumers."""
+"""vLLM 0.33 defaults for the GLM-5.4 W4A8 eight-card services."""
 import os
 
-from .ifb_config import hisparse
+from .ifb_config import PHASE_FORMATS, hisparse
 
 from vllm.config import CompilationMode, CUDAGraphMode
 
@@ -37,7 +37,7 @@ def native_widths(requests, mtp, host=False, drafts=3):
 
 def configure_decode_mtp(cfg):
     """Enable standard MTP verification for the documented DP8 service only."""
-    if (cfg.load_config.load_format != "glm54_ipc"
+    if (cfg.load_config.load_format not in PHASE_FORMATS
             or getattr(cfg, "speculative_config", None) is not None
             or getattr(cfg, "kv_transfer_config", None) is not None
             or hisparse(cfg) or cfg.model_config.max_model_len != 148480

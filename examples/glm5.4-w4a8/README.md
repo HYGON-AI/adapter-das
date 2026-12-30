@@ -1,6 +1,21 @@
 # GLM-5.4 Channel W4A8 on HCU
 
-本示例适用于 vLLM 0.33 的 GLM Loop 文本推理。单机八卡预加载一次权重，可选择 DP8EP8 混合服务（IFB）或分阶段推理。验证环境使用 DTK 26.10、PyTorch 2.13、Transformers 5.20.2 和 8 张 96 GiB HCU。
+本示例适用于 vLLM 0.33 的 GLM Loop 文本推理。单机八卡可选择 DP8EP8 混合服务（IFB）或分阶段推理。验证环境使用 DTK 26.10、PyTorch 2.13、Transformers 5.20.2 和 8 张 96 GiB HCU。
+
+## 直接启动服务
+
+安装配套的 Adapter 和 Plugin 后，将 `MODEL` 设为本地模型目录的绝对路径。在空闲的 8 张卡上运行以下命令。每次启动由各 rank 读取自己的权重分片，选择 08 专家布局，无需单独运行权重服务。
+
+```bash
+vllm serve "$MODEL" --served-model-name glm54 \
+  -dp 8 --enable-expert-parallel --api-server-count 1 --load-format glm54_ifb_direct \
+  --max-model-len 32K --max-num-seqs 8 --max-num-batched-tokens 256 \
+  --gpu-memory-utilization 0.8 \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+  --reasoning-parser glm47 --enable-auto-tool-choice --tool-call-parser glm47
+```
+
+独立 CP8EP8 Prefill 和 DP8EP8 Decode 使用 `--load-format glm54_direct`，其余参数沿用各自的服务命令。直接加载和下方的 IPC 方式二选一。IPC 启动失败时不会切换为直接加载。
 
 ## 安装和启动
 

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared, device-independent checks for GLM-5.4 launchers."""
+from functools import cache
 import os
 from pathlib import Path
 import stat
@@ -21,6 +22,19 @@ def decode_library() -> Path:
             or not callable(getattr(glm54_decode, "library_path", None))):
         raise RuntimeError(hint)
     return glm54_decode.library_path()
+
+
+@cache
+def load_kernel(name):
+    """Older Decode ABI 1 wheels lack the optional gfx938 kernel loader."""
+    try:
+        from hcu_vllm_das.parallel.glm54_decode import load_kernel as load
+    except ImportError as exc:
+        raise RuntimeError(
+            f"GLM54 {name} requires load_kernel. Upgrade hcu-vllm-das-plugin "
+            "to a gfx938 wheel with the GLM54 kernels from PR #850."
+        ) from exc
+    return load(name)
 
 
 def ipc_directory(*, producer=False):

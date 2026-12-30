@@ -17,6 +17,27 @@ def mtp_counts(base):
                  for name in ("drafts", "draft_tokens", "accepted_tokens"))
 
 
+def check_rank_consistency(base):
+    """Exercise the same greedy prompt on each DP owner, including hidden tokens."""
+    reference = None
+    for rank in range(8):
+        payload = dict(model="glm54", prompt="The capital of France is", temperature=0,
+                       max_tokens=16, return_token_ids=True, skip_special_tokens=False,
+                       cache_salt=uuid.uuid4().hex)
+        response = requests.post(base + "/v1/completions", json=payload, timeout=600,
+                                 headers={"X-Data-Parallel-Rank": str(rank)})
+        response.raise_for_status()
+        choice = response.json()["choices"][0]
+        tokens = choice.get("token_ids") or []
+        if len(tokens) != 16 or "[gMASK]" in choice["text"] or choice["finish_reason"] != "length":
+            raise AssertionError(f"Invalid completion on rank {rank}: {choice}")
+        if reference is None:
+            reference = tokens
+        elif tokens != reference:
+            raise AssertionError(f"Greedy IDs differ on rank {rank}: {tokens} vs rank 0: {reference}")
+    print("Greedy token IDs match across all eight DP ranks")
+
+
 def check_inflight(base):
     started = Event()
     done = Event()
@@ -116,6 +137,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", default="http://127.0.0.1:8000")
     url = parser.parse_args().base.rstrip("/")
+    check_rank_consistency(url)
     initial = mtp_counts(url)
     check_inflight(url)
     for use_tool in (False, True):

@@ -218,6 +218,36 @@ class IFBPagesTest(unittest.TestCase):
                  additional_kwargs={"glm54_segments": (Segment(2520, 256, 0, 0),)})
         self.assertEqual(layout(ctx, "cpu", 16)[0], [(slice(0, 256), 2520, 8)])
 
+    def test_ifb_target_uses_ordered_ep_for_slot_zero(self):
+        from hcu_adapter.features.glm54 import ifb_attention, online_ops
+        from hcu_vllm_das.parallel.glm54_decode import moe
+
+        h = torch.ones(2, 6144, dtype=torch.bfloat16)
+        expert = NS(group=None, rank=0, e=33, route=lambda x, _: (
+            torch.arange(8).expand(len(x), -1), torch.ones(len(x), 8)))
+        layer = dict(packed=None, gate_up=None, down=None, post=None)
+        state = NS(slot=0, expert=expert, weights=layer)
+        ctx = NS(no_compile_layers={"target": NS(ifb=state)}, dp_metadata=None)
+
+        def gather(out, x, group):
+            out.copy_(x.repeat(8, 1))
+
+        def exchange(out, partial, group, async_op):
+            self.assertTrue(async_op)
+            self.assertEqual(partial.shape, (16, 6144))
+            self.assertEqual(partial.dtype, torch.float32)
+            return NS(wait=lambda: out.copy_(partial))
+
+        with (patch.object(ifb_attention, "get_forward_context", return_value=ctx),
+              patch.object(ifb_attention, "project", side_effect=lambda x, *a, **kw: x),
+              patch.object(moe, "local_moe", side_effect=lambda x, *a: x),
+              patch("torch.distributed.all_gather_into_tensor", gather),
+              patch("torch.distributed.all_to_all_single", exchange),
+              patch.object(online_ops, "ordered_sum", return_value=h) as combine):
+            self.assertTrue(torch.equal(ifb_attention.experts(h, "target"), h + h))
+            received, shared = combine.call_args.args
+            self.assertTrue(torch.equal(received, shared.float().repeat(8, 1)))
+
     def test_padded_ep_rows_not_sent_to_experts(self):
         from hcu_adapter.features.glm54.online_ops import prompt_mlp
         from hcu_vllm_das.parallel.glm54_decode import moe
@@ -273,6 +303,25 @@ class IFBPagesTest(unittest.TestCase):
     def test_dynamic_dsa_length(self):
         from hcu_adapter.features.glm54.dp_sparse import _scores
         self.assertNotIn(_scores.arg_names.index("N"), _scores.constexprs)
+
+    def test_greedy_rank_check(self):
+        from check_ifb import check_rank_consistency
+
+        def reply(ids, text="ok"):
+            choice = dict(token_ids=ids, text=text, finish_reason="length")
+            return NS(raise_for_status=lambda: None, json=lambda: dict(choices=[choice]))
+
+        good = reply(list(range(16)))
+        with patch("check_ifb.requests.post", return_value=good) as post:
+            check_rank_consistency("")
+            self.assertEqual([c.kwargs["headers"]["X-Data-Parallel-Rank"] for c in post.call_args_list],
+                             list("01234567"))
+            self.assertTrue(all(c.kwargs["json"]["return_token_ids"] and
+                                not c.kwargs["json"]["skip_special_tokens"] for c in post.call_args_list))
+        for bad in (reply([1] * 16), reply([]), reply(list(range(16)), "[gMASK]")):
+            with patch("check_ifb.requests.post", side_effect=[good] * 5 + [bad]):
+                with self.assertRaisesRegex(AssertionError, "rank 5"):
+                    check_rank_consistency("")
 
     def test_chat_rejects_partial_or_incorrect_answers(self):
         from check_ifb import check_chat

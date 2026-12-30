@@ -23,9 +23,29 @@ python3 -m pip install --no-build-isolation --no-deps -e packaging/hcu-adapter
 ## 缓存约束
 
 - 使用原生 `vllm preload` 和 `ipc_cache`。每个 rank 把完成分片、打包和类型转换的权重注册为 buffer。消费者按名字重建 Python 视图，使用 `zero_copy`，不复制完整权重。KV、DSA 索引页和请求状态由消费者独立分配。IPC 只省去重复加载，启动时仍有 Python 导入、通信初始化和预热开销。
-- 默认交给 vLLM 管理每用户私有 IPC 目录。生产者、在线服务与 Graph 必须使用同一用户、同一系统临时目录和同一布局。复用已有自定义目录时，脚本各终端设置相同的 `GLM54_IPC_DIR` 绝对路径，直接运行 `vllm serve` 时通过 `--model-loader-extra-config` 的 `socket_dir` 传入同一路径，要求为本人所有、权限 0700、非符号链接。切换布局前先确认原 preload 已退出。原生加载器校验 GPU 与并行配置，插件另校验布局版本、rank、配置和索引内容、各分片文件名、大小、inode 和修改时间。服务设置 `fallback=false`，Adapter 默认禁止 `ipc_cache`、`glm54_ipc` 消费者和 FP8 Decode 配方从磁盘重读权重。未就绪或不匹配时中止启动。此检查不等于逐文件校验内容。
+- 默认交给 vLLM 管理每用户私有 IPC 目录。生产者、在线服务与 Graph 必须使用同一用户、同一系统临时目录和同一布局。复用已有自定义目录时，脚本各终端设置相同的 `GLM54_IPC_DIR` 绝对路径，`glm54_ipc` 会读取该变量，要求为本人所有、权限 0700、非符号链接。切换布局前先确认原 preload 已退出。原生加载器校验 GPU 与并行配置，插件另校验布局版本、rank、配置和索引内容、各分片文件名、大小、inode 和修改时间。服务设置 `fallback=false`，Adapter 默认禁止 `ipc_cache`、`glm54_ipc` 消费者和 FP8 Decode 配方从磁盘重读权重。未就绪或不匹配时中止启动。此检查不等于逐文件校验内容。
 - 每卡的 `GLM54 published` 与 `GLM54 IPC bound` 日志应具有相同的张量数、字节数和标识。只改 forward 或算子可以复用 preload。更改权重、并行布局、加载或打包规则时，先停止服务和 preload，更新 `hcu_adapter/features/glm54/preload.py` 的布局版本并重新预加载。禁止原地修改共享权重。
 - 可将上面各进程的标准输出和错误输出分别保存到日志，在工作区执行 `python3 check_preload.py preload.log serve1.log serve2.log` 核对同一批权重的两次映射。消费者设置 `--gpu-memory-utilization 0.80`，单卡 KV 预算固定为 8 GiB。脚本不自动清理其他进程。
+
+## DP8EP8 在线 Decode
+
+安装配套的 gfx938 Plugin 和 Adapter，确认 08 预加载已就绪。在第二个终端将 `MODEL` 设为预加载使用的模型路径，然后执行
+
+```bash
+vllm serve "$MODEL" \
+  --served-model-name glm54 \
+  --api-server-count 1 \
+  --data-parallel-size 8 \
+  --enable-expert-parallel \
+  --max-model-len 148480 \
+  --max-num-seqs 16 \
+  --max-num-batched-tokens 512 \
+  --enable-prompt-tokens-details \
+  --gpu-memory-utilization 0.8 \
+  --load-format glm54_ipc
+```
+
+服务端口为 8000。上述配置自动启用 FP8 KV、MTP3 和前缀缓存。主模型复用常驻权重，预测层从同一检查点读取。可在各 rank 的日志中查找 `GLM54 paged MTP3` 确认优化已启用。
 
 ## 基础 serve.sh 的实现与适用范围
 
@@ -46,16 +66,20 @@ python3 -m pip install --no-build-isolation --no-deps -e packaging/hcu-adapter
 vllm serve "$MODEL" --served-model-name glm54 --host 127.0.0.1 \
   -dp 8 --enable-expert-parallel --api-server-count 1 --load-format glm54_ifb \
   --max-model-len 32K --max-num-seqs 8 --max-num-batched-tokens 256 \
-  --gpu-memory-utilization 0.8 --kv-cache-memory-bytes 4G \
+  --gpu-memory-utilization 0.8 \
   --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
   --reasoning-parser glm47 --enable-auto-tool-choice --tool-call-parser glm47
 ```
 
+IFB 默认每卡分配 8 GiB KV 缓存，可用 `--kv-cache-memory-bytes` 覆盖。
+
 每个 DP 调度器将新提示、在途生成和投机验证行一起送入主模型。106 个执行层各执行一次，层内根据请求选择注意力实现，随后共同执行 EP。混批使用分段图，统一解码使用整步图。IFB 暂不支持 DBO 和大于 1 的 `--ubatch-size`。Prefill 的前 128 个位置沿用 W8A8 投影和稠密注意力。后续位置在压缩 KV 上做 BF16 稀疏 FlashMLA。前缀命中不改变分界，短尾段也不会切换为 FP8 Decode。第二轮循环的 28 层只保留 128 个位置的滑窗，按逻辑位置将窗口和第一轮历史送入同一次注意力计算。DSA 索引在 KV 池之外按物理槽独立分配，暂不支持 KV offload 和跨实例 KV 传输。
+
+IFB 主模型按固定的专家来源顺序进行 FP32 累加，避免请求换卡时因归约顺序变化而改变 BF16 舍入。
 
 排查混批时可加 `--cudagraph-metrics`，查看各 rank 的 `GLM54 IFB step` 日志。同一步中 `prompt` 和 `decode` 或 `verify` 同时非零表示实际混批。
 
-默认开启思考。单次请求可以传入 `"chat_template_kwargs":{"enable_thinking":false}`。在空闲服务上运行 `python3 check_ifb.py`，检查同卡插入请求、文本检索、思考字段、工具调用和 MTP 指标。自定义端口可传 `--base http://127.0.0.1:8054`。
+默认开启思考。单次请求可以传入 `"chat_template_kwargs":{"enable_thinking":false}`。在空闲服务上运行 `python3 check_ifb.py`，逐卡比较同一贪心补全请求的原始 token ID，并检查同卡插入请求、文本检索、思考字段、工具调用和 MTP 指标。自定义端口可传 `--base http://127.0.0.1:8054`。
 
 ## 可选的 CP8 预填充与 DP8 解码
 

@@ -7,7 +7,9 @@ from transformers import AutoConfig, PreTrainedConfig
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP, VerifyAndUpdateConfig
 
 from . import ifb_config
+from .hs_profile import LIMITS
 from .ipc_loader import serving_mode
+from .serving import configure_decode_mtp, configure_serving
 
 _ARCH = "GlmLoopForConditionalGeneration"
 
@@ -44,13 +46,47 @@ class GlmServingConfig(VerifyAndUpdateConfig):
         if config.load_config.load_format not in ("glm54_ipc", ifb_config.FORMAT):
             return
         mode = serving_mode(config.parallel_config)
+        if config.load_config.load_format == "glm54_ipc":
+            # C4 and Decode pack different row strides into the same backing
+            # allocation. Neither registered block includes the DSA index.
+            if getattr(config.cache_config, "kv_offloading_size", None) is not None:
+                raise ValueError("GLM54 cannot offload packed KV and its separate DSA index")
+            if getattr(config, "kv_transfer_config", None) is not None and not (
+                    mode == "dp" and ifb_config.fake_decode(config)):
+                raise ValueError("GLM54 KV transfer cannot restore packed KV and its DSA index. "
+                                 "Only Glm54DecodeBenchConnector is supported for zero-history DP benchmarks.")
+            if mode == "dp":
+                configure_decode_mtp(config)
+        if ifb_config.hisparse(config):
+            if config.additional_config.get("glm54_hs_radix") and not (
+                    ifb_config.fast_hisparse(config) and config.additional_config.get("glm54_hs_wide")
+                    and config.scheduler_config.max_num_seqs in (8, 12, 16)
+                    and getattr(config.speculative_config, "num_speculative_tokens", None) == 3):
+                raise ValueError("GLM54 radix profile requires wide HiSparse MTP3 and 8 owners by default (12 for 64K host, 16 for 4K device history)")
+            smoke = config.additional_config.get("glm54_real_prompt_smoke", False)
+            if smoke and (config.kv_transfer_config is not None or
+                          getattr(config.speculative_config, "rejection_sample_method", None) == "synthetic"):
+                raise ValueError("Real prompt smoke disallows synthetic speculation and KV transfer")
+            if ((not smoke and not ifb_config.fake_decode(config)) or config.load_config.load_format != "glm54_ipc"
+                    or config.speculative_config is None or config.model_config.max_model_len not in LIMITS
+                    or config.cache_config.enable_prefix_caching
+                    or config.scheduler_config.max_num_seqs not in (4, 8, 12, 16)
+                    or (config.scheduler_config.max_num_seqs == 12 and
+                        (config.model_config.max_model_len != 66560 or smoke or
+                         not config.additional_config.get("glm54_hs_radix")))
+                    or (config.scheduler_config.max_num_seqs == 16 and
+                        (config.model_config.max_model_len != 5120 or smoke or
+                         not config.additional_config.get("glm54_hs_radix")))):
+                raise ValueError("GLM54 HiSparse needs a supported DecodeBench length with MTP, 4, 8, 12 or 16 sequences and no APC")
+        if config.load_config.load_format == "glm54_ipc" and getattr(config, "speculative_config", None) is not None:
+            if mode != "dp" or config.parallel_config.use_ubatching:
+                raise ValueError("GLM54 IPC MTP needs DP8 EP8 without microbatching")
+            ifb_config.check_spec(config.speculative_config, config)
         if config.load_config.load_format == ifb_config.FORMAT:
             from . import ifb_chat
             ifb_config.configure(config, mode)
             config.model_config._glm54_ifb = True
             ifb_chat.install()
-            # Spawned workers must see this before initializing HIP graphs.
-            os.environ.setdefault("HIP_GRAPH_ACCUMULATE_DISPATCH", "0")
         v2 = mode == "pcp"
         # The vLLM 0.33 runner switch is process-wide. The CLI starts one
         # service per process and its spawned workers inherit this choice.
@@ -58,6 +94,7 @@ class GlmServingConfig(VerifyAndUpdateConfig):
         if config.use_v2_model_runner != v2:
             raise ValueError(f"GLM54 {mode} requires Model Runner V{2 if v2 else 1}. "
                              "Unset VLLM_USE_V2_MODEL_RUNNER and restart the service.")
+        configure_serving(config, pcp=v2, ifb=config.load_config.load_format == ifb_config.FORMAT)
         os.environ.setdefault("LIGHTOP_MQA_LOGITS_BETA", "1")
 
 

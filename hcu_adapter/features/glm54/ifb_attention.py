@@ -10,6 +10,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 from hcu_vllm_das.parallel.glm54_ops import project
 from . import dp_sparse
+from .hs_profile import LIMITS
 from .engine import token_pages
 from .ifb_kernels import mixed_attention
 from .ifb_pages import causal, gather_rows, page_ids, request_rows
@@ -71,9 +72,31 @@ def attention(x: torch.Tensor, positions: torch.Tensor, selected: torch.Tensor,
     row = request_rows(meta.query_start_loc, slots)
     table = meta.block_table.index_select(0, row).masked_fill(~live[:, None], 0)
     data = bank(layer)
+    upper = state.limit if ctx.cudagraph_runtime_mode == CUDAGraphMode.FULL else meta.max_seq_len
+    if (name.startswith("draft.") and getattr(state, "pieces_on", False)
+            and state.source == name and len(x) in _DRAFT_ROWS and state.limit in LIMITS
+            and state.limit - 1024 <= upper <= state.limit and table.size(1) >= state.limit // 16
+            and indices is not None and not torch.cuda.is_current_stream_capturing()):
+        from .hs_draft import local
+
+        def body(inp, p, sl, tbl, out, idx):
+            _compute(inp, p, sl, tbl, data, state, name, out, idx, idx, state.limit, None, None)
+        y, ids = local(state, x, pos, slots, table, data, body)
+        output.copy_(y)
+        indices.copy_(ids)
+        return
+    _compute(x, pos, slots, table, data, state, name, output, indices, selected, upper, ctx, row)
+
+
+def _compute(x, pos, slots, table, data, state, name, output, indices, selected, upper, ctx, row):
+    live = slots >= 0
     w = state.weights
+    project_fn = project
+    if getattr(state, "fast", False) and name.startswith("draft."):
+        from .hs_fast import draft_project
+        project_fn = draft_project
     a = F.rms_norm(x, (HIDDEN,), w["pre"], 1e-5)
-    qa, kv = project(a, w["qkv"]).split((2048, 576), -1)
+    qa, kv = project_fn(a, w["qkv"]).split((2048, 576), -1)
     qr = F.rms_norm(qa, (2048,), w["qnorm"], 1e-5)
     angle = pos.float()[:, None, None] * state.inv
     cs = angle.cos().bfloat16(), angle.sin().bfloat16()
@@ -83,9 +106,6 @@ def attention(x: torch.Tensor, positions: torch.Tensor, selected: torch.Tensor,
     torch._assert_async(keys.abs().amax() <= 448, "GLM54 IFB KV exceeds E4M3 range")
     encoded = keys.to(torch.float8_e4m3fn).view(torch.uint8).contiguous()
     _store[(len(x),)](data, encoded, slots.contiguous(), data.stride(0))
-    # max_seq_len may be a capture-time value. Full replay must never reuse
-    # a bound derived from the prompt lengths of the capture batch.
-    upper = state.limit if ctx.cudagraph_runtime_mode == CUDAGraphMode.FULL else meta.max_seq_len
     tail = None
     main, source_table = data, table
     if state.source != name:
@@ -98,15 +118,20 @@ def attention(x: torch.Tensor, positions: torch.Tensor, selected: torch.Tensor,
         if state.index is None:
             state.index = x.new_empty((len(data) + 1, 128))
         write = torch.where(live, slots, len(data))
-        state.index.index_copy_(0, write, index_key(a, cs, ix, index_features, project))
+        features = index_features
+        if getattr(state, "radix", False) and name.startswith("draft."):
+            from .hs_index import fused_features
+            features = fused_features
+        state.index.index_copy_(0, write, index_key(a, cs, ix, features, project))
         rows = causal(pos, TOP_K)
         if upper > TOP_K:
-            q, weights = index_query(a, qr, cs, ix, index_features, project)
+            q, weights = index_query(a, qr, cs, ix, features, project_fn)
             rows = dp_sparse.select(q, state.index, weights, pos, table,
-                                    state.block, rows, min(upper, state.limit), logical=True)
+                                    state.block, rows, min(upper, state.limit), logical=True,
+                                    radix=getattr(state, "radix", False))
         indices.copy_(rows)
         selected = indices
-    q = project(qr, w["qb"]).view(-1, 64, 256)
+    q = project_fn(qr, w["qb"]).view(-1, 64, 256)
     if not name.startswith("draft."):
         out = mixed_attention(ctx, q, pos, cs, state, selected, main,
                               source_table, tail, table)
@@ -121,7 +146,13 @@ def attention(x: torch.Tensor, positions: torch.Tensor, selected: torch.Tensor,
     ids = page_ids(source_table, state.block, selected[:, :count])
     out = draft_attention(query, main, ids)
     out = torch.bmm(out.transpose(0, 1), wv).transpose(0, 1).reshape(len(x), -1)
-    torch.add(x, project(out, w["out"]), out=output)
+    output_fn = project
+    if getattr(state, "pieces_on", False):
+        from .hs_words import bounded_project as output_fn
+    torch.add(x, output_fn(out, w["out"]), out=output)
+
+
+_DRAFT_ROWS = tuple(range(1, 17)) + tuple(range(20, 65, 4))
 
 
 def experts(x: torch.Tensor, name: str) -> torch.Tensor:
@@ -136,7 +167,16 @@ def experts(x: torch.Tensor, name: str) -> torch.Tensor:
     dp = ctx.dp_metadata
     width = len(h) if dp is None else int(dp.num_tokens_across_dp_cpu.max())
     padded = F.pad(h, (0, 0, 0, width - len(h)))
-    y = prompt_mlp(state.expert, padded, w, 8 * width, project, skip_zero=width >= 64)
+    expert_project = project
+    if getattr(state, "expert_graph", False):
+        from .hs_words import bounded_project as expert_project
+    if (getattr(state, "expert_graph", False) and width in _DRAFT_ROWS
+            and not torch.cuda.is_current_stream_capturing()):
+        from .hs_draft import local_mlp
+        y = local_mlp(state, padded, w, expert_project)
+    else:
+        y = prompt_mlp(state.expert, padded, w, 8 * width, expert_project,
+                       skip_zero=width >= 64, ordered=state.slot is not None)
     return x + y[:len(x)]
 
 

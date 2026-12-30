@@ -39,6 +39,9 @@ class GlmIpcLoader(IpcModelLoader):
             raise ValueError("GLM54 consumers require fallback=false")
         if self.mode != "zero_copy" or self.is_draft:
             raise ValueError("GLM54 requires zero-copy IPC without a draft model")
+        if self.socket_dir is None and self.socket_path is None:
+            from .runtime import ipc_directory
+            self.socket_dir = ipc_directory()
         self.fallback = False
 
     def load_model(self, vllm_config, model_config, prefix=""):
@@ -46,11 +49,11 @@ class GlmIpcLoader(IpcModelLoader):
 
         self.pcp = serving_mode(vllm_config.parallel_config) == "pcp"
         group = get_pcp_group() if self.pcp else get_dp_group()
-        if self.load_config.load_format == FORMAT:
+        if self.load_config.load_format == FORMAT or vllm_config.speculative_config is not None:
             if self.pcp or group.world_size != 8:
                 raise ValueError("GLM54 IFB requires DP8 EP8")
             spec = vllm_config.speculative_config
-            check_spec(spec)
+            check_spec(spec, vllm_config)
             if spec is not None and model_config is spec.draft_model_config:
                 from vllm.model_executor.model_loader.utils import initialize_model
                 if (model_config.hf_config.architectures != [DRAFT_ARCH]
@@ -62,10 +65,30 @@ class GlmIpcLoader(IpcModelLoader):
                                              prefix=prefix)
                 model.read_prediction_layer(vllm_config, model_config.model)
                 return model.eval()
-            from .ifb import bind
             self.consumer_rank = group.rank_in_group
             model = super().load_model(vllm_config, model_config, prefix)
-            bind(model)
+            if self.load_config.load_format == FORMAT:
+                from .ifb import bind
+                bind(model)
+            else:
+                # The proposer borrows embeddings and a full vocabulary projection.
+                # Keep the target on NativeDP, with its original weight and KV layout.
+                from torch import nn
+                from hcu_vllm_das.parallel.glm54_parallel import gather
+                from .preload import bind_weights
+                bind_weights(model.text)
+                model.model = nn.Module()
+                model.model.embed_tokens = nn.Embedding.from_pretrained(model.text.emb)
+                model.dp_head = gather(model.text.head, model.text.tp)
+                model.lm_head = nn.Linear(model.dp_head.shape[1], model.dp_head.shape[0],
+                                          bias=False, device="meta")
+                model.lm_head.weight = nn.Parameter(model.dp_head, requires_grad=False)
+                from .hs_profile import enabled
+                if model.hs_fast and enabled("GLM54_HS_OVER", model.tuned_bench):
+                    from .hs_words import PackedHead
+                    model.lm_head = PackedHead(model.dp_head)
+                    model.dp_head = model.lm_head.weight.detach()
+                    print(f"GLM54 tiled vocabulary rank={self.consumer_rank}", flush=True)
             return model
         if group.world_size != 8 or vllm_config.speculative_config is not None:
             raise ValueError("GLM54 requires eight IPC consumers without speculative decoding")

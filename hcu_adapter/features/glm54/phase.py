@@ -208,7 +208,14 @@ class PhaseRunner:
         print(f"rank={self.rank} GLM54 FlashMLA output finite {second=} {fields}", flush=True)
 
     def attention(self, qr, kv, cs, pos, layer, slot, selected):
-        latent = F.rms_norm(kv[:, :512], (512,), layer["knorm"], 1.e-5)
+        if getattr(self, "hs_exact", False) or getattr(self, "hs_fused", False):
+            if getattr(self, "hs_exact", False):
+                from .hs_exact import graph_norm
+            else:
+                from .hs_norm import graph_norm
+            latent = graph_norm(kv[:, :512], layer["knorm"])[1]
+        else:
+            latent = F.rms_norm(kv[:, :512], (512,), layer["knorm"], 1.e-5)
         if self.graph_mla is not None:
             self.graph_mla.kv.stage(slot, kv, latent, cs)
             q = self.project(qr, layer["qb"]).view(-1, 64, 256)
@@ -225,6 +232,8 @@ class PhaseRunner:
                 y = self.graph_mla.attention(*args)
             self.mla_calls += 1
             self.mla_windows += int(second)
+            if isinstance(y, tuple):
+                return self.graph_mla.projection.output(*y, layer["out"])
             return self.project(y, layer["out"])
         rot = rotary(kv[:, None, 512:], *cs).squeeze(1)
         local = torch.cat((latent, rot), -1)

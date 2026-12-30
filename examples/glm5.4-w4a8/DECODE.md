@@ -10,6 +10,9 @@ Upgrade the companion hcu-vllm-das-plugin **before** upgrading the Adapter.
 The 0.33.0 version string alone does not identify a compatible wheel. Fast
 Decode requires Decode ABI 1 and the packaged gfx938 library. Install a verified
 platform wheel or run the following from the plugin repository with DTK 26.10.
+Paged MTP3 also needs the `load_kernel` interface and `hs_exact` library from
+[Plugin #850](https://github.com/HYGON-AI/vllm-plugin-das/pull/850). Older
+ABI 1 wheels can lack both.
 
 ```sh
 python3 -m pip install --no-build-isolation --no-deps -e ./adapter_extension
@@ -31,13 +34,51 @@ Use the same user, temporary directory and MODEL for preload, serving and replay
 By default vLLM manages a private per-user socket directory and uses zero-copy
 loading. For an existing custom preload, export the same absolute
 `GLM54_IPC_DIR` in all launcher shells (owner-only 0700, no symlink).
-Direct vLLM commands must instead pass the matching `--weight-cache-socket-dir`
-on preload and `socket_dir` in the loader JSON on serve. Keep `fallback` false.
+The `glm54_ipc` loader uses that directory when no explicit socket is supplied.
+The legacy `ipc_cache` loader needs the matching `socket_dir` in its loader
+JSON. Keep `fallback` false.
 A preload in a different directory or with a different layout cannot be reused.
 
 Set the same MODEL in the preload shell. Run `bash preload.sh` only when the matching preload is absent and all eight devices are available. This selects the packaged 08 placement for both profiles.
 
-## Online FlashMLA
+## DP8EP8 online Decode
+
+Install the matching gfx938 Plugin and Adapter. With the 08 preload ready,
+set `MODEL` to the same checkpoint path and run the following command.
+
+```bash
+vllm serve "$MODEL" \
+  --served-model-name glm54 \
+  --api-server-count 1 \
+  --data-parallel-size 8 \
+  --enable-expert-parallel \
+  --max-model-len 148480 \
+  --max-num-seqs 16 \
+  --max-num-batched-tokens 512 \
+  --enable-prompt-tokens-details \
+  --gpu-memory-utilization 0.8 \
+  --load-format glm54_ipc
+```
+
+The service uses port 8000. It maps target weights by IPC and reads just the
+prediction layer (78) from the same checkpoint. This DP8 configuration enables
+standard MTP3 verification with paged FP8 KV, prefix caching, fused RMSNorm,
+paired index transforms and shared expert overlap. It captures 4, 8, 16, 32 and
+64 query rows per rank. Each request can contribute up to four rows. The
+16-sequence limit is a scheduling ceiling. Available KV pages limit actual
+concurrency for long histories.
+
+Check the eight IPC identities and the `GLM54 paged MTP3` messages. Repeating
+a 513-token prompt with the same fresh cache salt on the same rank should
+report 0 then 512 cached tokens. The explicit DecodeBench connector uses
+separate history and kernel layouts and is never selected for ordinary traffic.
+
+Run this service independently of PCP. The two services pack KV with different
+row strides and keep DSA keys outside the registered blocks. GLM54 rejects
+generic KV transfer and offloading. The dedicated `Glm54DecodeBenchConnector`
+only initializes zero history for benchmarks.
+
+## Legacy TP8 online FlashMLA
 
 Run `bash serve_fp8.sh` in this example directory. The vLLM entry uses `--additional-config '{"glm54_decode":{"profile":"fp8_flashmla"}}'`. The profile loads the plugin's packaged library and enforces IPC-only weights, including when launched directly. This default profile requires no extra build.
 

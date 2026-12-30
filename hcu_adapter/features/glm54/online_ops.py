@@ -163,25 +163,34 @@ def row_quant(x, swiglu=False):
     return quant(x, swiglu, tile, 4)
 
 
+# Stress-tested small Decode widths. Keep the original branch if the
+# installed runtime does not expose the exact zero-workspace solution.
+SMALL_PLANS = {
+    (4, 6144, 2048): 27155,
+}
+
+
 class Projection:
     def __init__(self, rank):
         self.rank = rank
         self.solutions = {}
+        self.hs_tuned = False
+        self.hs_small = False
 
     def __call__(self, x, pair, *, swiglu=False):
         shape = tuple(pair[0].shape)
+        if self.hs_tuned and len(x) == 32 and not swiglu:
+            if shape == (2624, 6144):
+                return self.output(*row_quant(x), pair)
+            if shape == (16384, 2048):
+                return split_mm(*row_quant(x), pair, (64, 128, 1, 2, 32))
+            if shape == (4096, 6144):
+                return split_mm(*row_quant(x), pair, (32, 256, 2, 2, 32))
         if shape == (2624, 6144):
             return split_mm(*row_quant(x), pair, (64, 256, 4, 4) if len(x) <= 4 else (32, 256, 2, 2))
         if shape in ((6144, 16384), (6144, 2048)):
             q, r = row_quant(x, swiglu=swiglu)
-            key = (len(x), shape)
-            if key not in self.solutions:
-                self.solutions[key] = 27220 in native_plans(q, r, *pair)
-                if self.rank == 0:
-                    print(f"Lt 27220 {key} available={self.solutions[key]}", flush=True)
-            if self.solutions[key]:
-                return lt(q, r, *pair, 27220)
-            return split_mm(q, r, pair, (32, 256, 2, 2))
+            return self.output(q, r, pair)
         if not swiglu and shape in ((16384, 2048), (4096, 6144)):
             if len(x) == 1 and shape == (4096, 6144):
                 return dense.project(x, pair)
@@ -189,6 +198,24 @@ class Projection:
             return split_mm(*row_quant(x), pair, config)
         # Preserve native Lt choices and the single-row GEMV for the other projections.
         return dense.project(x, pair, swiglu=swiglu)
+
+    def output(self, q, r, pair):
+        shape = tuple(pair[0].shape)
+        key = (len(q), shape)
+        if key not in self.solutions:
+            plans = native_plans(q, r, *pair)
+            tuned = self.hs_tuned and len(q) == 32
+            best = {(2624, 6144): 27222, (6144, 16384): 27228, (6144, 2048): 27285}
+            requested = best.get(shape) if tuned else 27220
+            if self.hs_small:
+                requested = SMALL_PLANS.get((len(q), *shape), requested)
+            alt = 27220 if shape[0] == 6144 and 27220 in plans else None
+            self.solutions[key] = requested if requested in plans else alt
+            if self.rank == 0 or tuned:
+                print(f"GLM54 Lt rank={self.rank} {key} solution={self.solutions[key]}", flush=True)
+        if self.solutions[key] is not None:
+            return lt(q, r, *pair, self.solutions[key])
+        return split_mm(q, r, pair, (32, 256, 2, 2))
 
 
 @triton.jit
@@ -384,11 +411,21 @@ def merge_wire(
     tl.store(Out + row * H + cols, value)
 
 
-def scheduled_products(x, scale, live, packed, expected):
+def scheduled_products(x, scale, live, packed, expected, *, tuned=False):
     import deepgemm as dg
 
     w1, w2, s1, s2 = packed
-    gate_schedule = {"MODE": 1161, "PERSISTENT_MULTIPLIER": 8}
+    gate_schedule = {"MODE": 1321 if tuned else 1161, "PERSISTENT_MULTIPLIER": 8}
+    down_schedule = None
+    # expected is ceil(local verify rows / 4) for the eight-rank MTP3 graph.
+    if tuned and len(live)==33:
+        if expected==1 and x.size(1)==128:
+            gate_schedule = down_schedule = {"MODE":1162,"PERSISTENT_MULTIPLIER":8}
+        elif expected==12 and x.size(1)==384:
+            gate_schedule = down_schedule = {"MODE":1322,"PERSISTENT_MULTIPLIER":4}
+        elif expected==16 and x.size(1)==512:
+            gate_schedule = {"MODE":1642,"PERSISTENT_MULTIPLIER":12}
+            down_schedule = {"MODE":1642,"PERSISTENT_MULTIPLIER":4}
     up = x.new_empty((*x.shape[:2], w1.size(1)), dtype=torch.bfloat16)
     dg.m_grouped_w4a8_gemm_nt_masked_hipc(
         (x, scale),
@@ -398,7 +435,11 @@ def scheduled_products(x, scale, live, packed, expected):
         expected,
         config=gate_schedule,
     )
-    q, r = glm54_ops.quant(up, swiglu=True, counts=live)
+    if tuned and up.shape in ((33, 256, 4096), (33, 128, 4096), (33, 384, 4096), (33, 512, 4096)) and live.shape == (33,) and live.is_contiguous():
+        from .hs_live import quant
+        q, r = quant(up, live, p=256, w=4)
+    else:
+        q, r = glm54_ops.quant(up, swiglu=True, counts=live)
     down = x.new_empty((*x.shape[:2], w2.size(1)), dtype=torch.bfloat16)
     dg.m_grouped_w4a8_gemm_nt_masked_hipc(
         (q, r.unsqueeze(-1)),
@@ -406,21 +447,29 @@ def scheduled_products(x, scale, live, packed, expected):
         down,
         live,
         expected,
+        config=down_schedule,
     )
     return down
 
 
 
-def expert_partial(expert, h, layer, project, local, transport, permutations):
+def expert_partial(expert, h, layer, project, local, transport, permutations, *, shared_stream=None, split_shared=False, early_shared=False):
     rows = len(h)
     tile = 256 if rows <= 2 else 512 if rows <= 8 else 1024 if rows <= 12 else 2048
     message = packet(h, layer, local=local, tile=tile, permutations=permutations)
     gathered = message.new_empty((rows * 8, PACKET))
+    if shared_stream is not None:
+        shared_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(shared_stream):
+            shared_up = project(h, layer["gate_up"])
+            if not split_shared or early_shared:
+                common = project(shared_up, layer["down"], swiglu=True)
     if transport is None:
         work = dist.all_gather_into_tensor(gathered, message, group=expert.group, async_op=True)
     else:
         transport.packet(message, True)
-    common = project(project(h, layer["gate_up"]), layer["down"], swiglu=True)
+    if shared_stream is None:
+        common = project(project(h, layer["gate_up"]), layer["down"], swiglu=True)
     if transport is None:
         work.wait()
     else:
@@ -437,8 +486,16 @@ def expert_partial(expert, h, layer, project, local, transport, permutations):
     pack_wire[(total * TOP,)](
         gathered, words, floats, indices, live, a, scale, first, expert.e, cap, HIDDEN, TOP, PACKET
     )
-    down = scheduled_products(a, scale, live, layer["packed"], max(1, (total + 31) // 32))
+    down = scheduled_products(a, scale, live, layer["packed"], max(1, (total + 31) // 32),
+                              tuned=split_shared)
+    if split_shared and not early_shared:
+        # Share Gate/Up with dispatch. Release Down alongside return writes.
+        shared_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(shared_stream):
+            common = project(shared_up, layer["down"], swiglu=True)
     if transport is not None:
+        if shared_stream is not None:
+            return transport.merge(down, words, indices, common, shared_stream=shared_stream), None
         return transport.merge(down, words, indices, common), None
     partial = h.new_empty((total, HIDDEN), dtype=torch.float32)
     merge_wire[(total, 24)](
@@ -458,10 +515,31 @@ def expert_partial(expert, h, layer, project, local, transport, permutations):
     return partial, common
 
 
-def prompt_mlp(expert, h, layer, valid, project, layout=None, *, skip_zero=False):
+@triton.jit
+def _ordered_sum(Received, Shared, Output, N: tl.constexpr):
+    # Reproduce the single-request rank-0 FP32 addition order measured on
+    # the gfx938 eight-card reference. Keep it fixed across DP migrations.
+    i = tl.program_id(0) * 256 + tl.arange(0, 256)
+    acc = tl.load(Received + N + i)
+    for source in tl.static_range(7):
+        rank = (3, 2, 4, 6, 5, 7, 0)[source]
+        acc += tl.load(Received + rank * N + i)
+    tl.store(Output + i, acc + tl.load(Shared + i).to(tl.float32))
+
+
+def ordered_sum(received, shared):
+    """Combine eight source-major FP32 partials with the local shared expert."""
+    out = torch.empty_like(shared)
+    _ordered_sum[(out.numel() // 256,)](received, shared, out, out.numel())
+    return out
+
+
+def prompt_mlp(expert, h, layer, valid, project, layout=None, *, skip_zero=False, ordered=False):
     """Bound masked-GEMM scratch while keeping CP, routing and reduction intact."""
     from hcu_vllm_das.parallel.glm54_decode.moe import local_moe
 
+    if ordered and layout is not None:
+        raise ValueError("Ordered IFB reduction requires rank-major rows")
     gathered = h.new_empty((8 * len(h), 6144))
     dist.all_gather_into_tensor(gathered, h.contiguous(), group=expert.group)
     x = gathered[:valid] if layout is None else gathered.index_select(0, layout.live)
@@ -480,10 +558,19 @@ def prompt_mlp(expert, h, layer, valid, project, layout=None, *, skip_zero=False
             partial[rows].copy_(values)
         else:
             partial.index_copy_(0, layout.dest[rows], values)
-    routed = partial.new_empty((rows_out // 8, 6144))
-    work = dist.reduce_scatter_tensor(routed, partial, group=expert.group, async_op=True)
+    if ordered:
+        # IFB sends a request to any DP rank. RCCL reduce-scatter varies the
+        # FP32 sum order with the destination, which can change BF16 rounding.
+        # Receive each source separately and use the decode reduction order.
+        received = torch.empty_like(partial)
+        work = dist.all_to_all_single(received, partial, group=expert.group, async_op=True)
+    else:
+        routed = partial.new_empty((rows_out // 8, 6144))
+        work = dist.reduce_scatter_tensor(routed, partial, group=expert.group, async_op=True)
     common = project(project(h, layer["gate_up"]), layer["down"], swiglu=True)
     work.wait()
+    if ordered:
+        return ordered_sum(received, common)
     if layout is not None:
         from hcu_vllm_das.parallel.glm54_parallel import gather
         routed = gather(routed, expert.group).index_select(0, layout.owned)

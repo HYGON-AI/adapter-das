@@ -268,6 +268,8 @@ D 端按 DP + EP + DeepEP LL 启动，分别保留带图指标的单次启动日
 默认卡号、默认后端和重复的草稿配置。若必须偏离官方行为，列明复现方法、
 影响范围、对照结果和退出条件。缺少依据时不得把绕行参数写入默认路径。
 Rust 对照组只切换 `VLLM_USE_RUST_FRONTEND=1`，核对实际前端与忽略项。
+Python 和 Rust 均以本轮进程、监听端口、`/health` 成功及 `/v1/models` 返回的目标模型
+共同判定就绪。不要等待特定前端的启动日志。就绪后分别记录请求、图调度和精度。
 单独验证 Rust 与 Attention 的组合时，用同一权重分别测试 TRITON_ATTN 和
 FLASH_ATTN 的 eager 与默认图模式。用 EngineCore 或 Worker 的语言层表确认实际
 后端。视觉层、包导入和启动参数都不能代替语言层证据。区分图捕获与请求分派。
@@ -2175,7 +2177,8 @@ modify vLLM's shared installation.
 ### v0.36 HiSparse registration and capacity
 
 - Validate the four Core cache schemas and HIP dispatch before enabling HiSparse. Never load the legacy fragment into a Core 0.36 process, including when the Core wheel is incomplete.
-- For QSA, ask Core to check the shared memory requirement before graph capture. Exercise a small Core case and the 10752-slot, 4 × 2051 union on a 64 KiB HCU. Only the latter needs the HCU global hash resolver in its own namespace. Keep Core gather and test changing resident and host rows on replay.
+- For QSA, ask Core to check the shared memory requirement before graph capture. Exercise a small Core case and the 10752-slot, 4 × 2051 union on a 64 KiB HCU. Only the latter needs the HCU global hash resolver in its own namespace. Use Core gather with the Core resolver. With the private resolver use the paired compact gather when available. Test changing resident and host rows on replay.
+- Check the actual installed `sgl_kernel.hisparse_private` extension only when Core rejects the requested union for shared memory. The legacy `hisparse_ops` file alone cannot serve that case. Keep ordinary vLLM independent of this optional provider. In a matching DTK build checkout use `python setup_hip.py --hisparse-only build_ext --inplace` for an isolated retest. Verify the loaded artifact in a fresh process, then rerun the full Plugin device tier without reducing the union or skipping tests.
 - Run the CPU provider tests and build both native fragments. Check installed wheels in fresh processes, including the disabled-op path. A valid schema alone cannot certify numerical results or device launch capacity.
 
 ### Cross-node Mooncake evidence

@@ -73,9 +73,15 @@ def test_hcu_device_identity_and_cu_geometry():
 def test_sgl_kernel_rope_fp4_fake_quant_dispatch_and_extremes():
     import sgl_kernel
 
-    if not torch._C._dispatch_has_kernel_for_dispatch_key(
-        "sgl_kernel::rope_fp4_fake_quant", "CUDA"
-    ):
+    try:
+        dispatched = torch._C._dispatch_has_kernel_for_dispatch_key(
+            "sgl_kernel::rope_fp4_fake_quant", "CUDA"
+        )
+    except RuntimeError:
+        # torch raises for an operator the wheel never registered (the Python wrapper in
+        # sgl_kernel.elementwise exists, the native op does not): same case as below.
+        dispatched = False
+    if not dispatched:
         pytest.skip("vendor sgl_kernel::rope_fp4_fake_quant HIP symbol absent in this wheel")
 
     assert hasattr(sgl_kernel, "rope_fp4_fake_quant")

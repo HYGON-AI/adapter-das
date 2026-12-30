@@ -13,10 +13,16 @@ import triton.language as tl
 from hcu_adapter.infra import hcu_env
 from hcu_adapter.kernels import fp4_staging_triton
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(),
-    reason="requires an HCU gfx946 GPU device",
-)
+def _on_gfx946() -> bool:
+    try:
+        return torch.cuda.is_available() and hcu_env.arch_name() == "gfx946"
+    except Exception:
+        return False
+
+
+# Every probe below drives gfx946-only vendor paths; on the other HCU arches they
+# fail instead of exercising anything, so the whole module skips there.
+pytestmark = pytest.mark.skipif(not _on_gfx946(), reason="requires an HCU gfx946 GPU device")
 
 # DeepSeek-V4.1-Flash-1214 text_config (ModelScope config.json verified 2026-12-28)
 H = 5120

@@ -1463,6 +1463,12 @@ TP8 gfx938 仅在 Core 支持显式 provider 时使用 LightOp，否则与 gfx93
 CPU 契约不是设备、Graph、并发或完整精度验收。各候选历史服务结果、截断与
 配套 Core/native 交付限制仍以本分支已有验证文档为准，不因本次修复自动转绿。
 
+vLLM 的 OOT 算子替换要同时核对模型构造时登记的 JIT 内核和运行时分派。
+只在替换覆盖全部相关入口后排除原实现的预热。保留无关内核、原生模式、总开关和实际编译错误。
+用构造器登记路径复现，验证不同输入的图回放。gfx936 上安装 0.36 后用
+`python -P tests/tools/_probe_vllm_mhc_warmup.py` 对照 Core Torch 的 mHC 数值。
+单卡算子验证和多卡整模结果分别记录。
+
 vLLM 0.33 的 LL BF16 CuteDSL router kernel 只具备 CUDA 后端资格。旧 Core 的独立预热入口可能因 HCU 的 capability 和可导入的 CUDA 绑定包误选该 JIT。宿主兼容在 `bridges/vllm_cutedsl_router.py` 收口，只修正已核对函数的可用性，保留 cached callable aliases，不修改共享 vendor cache、全局设备能力或其他 warmup。未知/已修复接口保留 Core 原实现，真实 Qwen3 MoE FULL_AND_PIECEWISE 四门用于验收。
 
 vLLM 0.33 的 HCU Sleep 兼容逻辑位于 `bridges/vllm_sleep.py`，由 Adapter

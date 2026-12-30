@@ -98,6 +98,14 @@ class Worker(OfficialWorker):
 
             qualify_after_model_load(self.vllm_config, self.device)
 
+    def shutdown(self) -> None:
+        from hcu_adapter.bridges.vllm_model_runner import release_runner_graphs
+
+        try:
+            release_runner_graphs(getattr(self, "model_runner", None))
+        finally:
+            super().shutdown()
+
     def _check_graph_dispatch(self) -> None:
         if not self.vllm_config.model_config.enforce_eager:
             check_graph_providers()

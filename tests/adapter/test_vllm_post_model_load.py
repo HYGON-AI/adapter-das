@@ -124,6 +124,64 @@ def test_installed_target_methods_match_checkout():
     assert inspect.signature(Worker.load_model) == inspect.signature(gpu_worker.Worker.load_model)
 
 
+def test_worker_shutdown_still_runs_core_teardown_after_release_error(monkeypatch):
+    from hcu_adapter.bridges import vllm_model_runner
+
+    teardown = Mock()
+    monkeypatch.setattr(gpu_worker.Worker, "shutdown", teardown)
+    monkeypatch.setattr(vllm_model_runner, "release_runner_graphs", Mock(side_effect=RuntimeError("sync")))
+    with pytest.raises(RuntimeError, match="sync"):
+        object.__new__(Worker).shutdown()
+    teardown.assert_called_once()
+
+
+@pytest.mark.parametrize("owners", [None, (), ("target",), ("draft",), ("target", "draft")])
+def test_worker_shutdown_releases_live_core_graphs_before_super(monkeypatch, owners):
+    try:
+        from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
+    except ImportError as exc:
+        if exc.name != "vllm.v1.worker.gpu.cudagraph_utils":
+            raise
+        pytest.skip("Core has no CudaGraphManager")
+
+    calls = []
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: calls.append("sync"))
+    monkeypatch.setattr(gpu_worker.Worker, "shutdown", lambda self: calls.append("super"))
+    worker = object.__new__(Worker)
+    if owners is None:
+        worker.shutdown()
+        assert calls == ["super"]
+        return
+
+    release = CudaGraphManager.release_graphs
+
+    def record(self):
+        calls.append(self.owner)
+        release(self)
+
+    monkeypatch.setattr(CudaGraphManager, "release_graphs", record)
+
+    def manager(name):
+        obj = object.__new__(CudaGraphManager)
+        obj.owner = name
+        obj.graphs = {0: object()} if name in owners else {}
+        obj.breakable_cg_runner = None
+        return obj
+
+    target, draft = manager("target"), manager("draft")
+    foreign = NS(graphs={0: object()}, release_graphs=Mock())
+    speculator = NS(aux=draft, alias=target) if "draft" in owners else None
+    worker.model_runner = NS(primary=target, other=foreign, missing=None, speculator=speculator)
+    worker.shutdown()
+    if owners:
+        assert calls[0] == "sync" and calls[-1] == "super"
+        assert sorted(calls[1:-1]) == sorted(owners)
+    else:
+        assert calls == ["super"]
+    foreign.release_graphs.assert_not_called()
+    assert not target.graphs and not draft.graphs
+
+
 @pytest.mark.parametrize("choice", ["auto", host.OFFICIAL_MODEL_LOAD_WORKER, host.POST_MODEL_LOAD_WORKER, "foreign.Worker"])
 @pytest.mark.parametrize("backend", ["uni", "mp", "ray", "external_launcher", "contract.Executor", None])
 def test_platform_super_first_known_only_and_idempotent(monkeypatch, choice, backend):

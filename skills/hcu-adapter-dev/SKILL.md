@@ -2236,6 +2236,11 @@ modify vLLM's shared installation.
 - For V4 sparse decode, check which rows the selected kernel actually rotates. A requested fusion flag alone cannot establish coverage. Compare the final attention output with Core's standalone inverse rotation at one row and at a multi-request verification batch. Run `tests/kernels/test_mla_sparse_decode.py::test_native_v4_decode_inverse_rope` on gfx936 and gfx938.
 - Keep the correction local to the V4 caller that handles the unrotated suffix. Preserve native fused stores and shared operator bindings. Recheck the upstream return contract on each upgrade and retire the workaround when generic stores handle rotation. Verify both the global switch and `HCU_DISABLE_OPS=vllm_inverse_rope` in fresh processes.
 
+### Captured collectives at shutdown
+
+- Check termination on each node. A zero API return code or reclaimed memory cannot certify graceful Worker exit. Search for forced process termination and resource tracker warnings, including on the API node.
+- For an RCCL finalize stall compare a plain reduction, a replay followed by graph release, and the same replay holding the graph alive. Keep the same ranks and shutdown order. Use Core's `CudaGraphManager.release_graphs()` on live target and draft managers before process-group teardown. Preserve Core cleanup on failure. Do not substitute a longer timeout for a graph-lifetime fix.
+
 ### Cross-node Mooncake evidence
 
 - Check the active HCA, link layer, source route and GID on each host before serving. Test RDMA read and write in both directions inside the intended containers. A RoCEv2 port uses Ethernet even when verbs reports transport IB.

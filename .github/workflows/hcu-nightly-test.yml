@@ -339,6 +339,27 @@ jobs:
             || { echo "::error::$up 下没有 test/registered/attention/unittests"; exit 1; }
           echo "HCU_UP_TREE=$up" >> "$GITHUB_ENV"
 
+      # CoverageModel 全量回归：nightly 拉取 coverage-model-das 并跑四个模式
+      # （reference/native/auto/fp8_e4m3），PR 只跑 reference/auto/fp8_e4m3。
+      - name: Fetch coverage-model-das
+        timeout-minutes: 10
+        env:
+          COVERAGE_MODEL_REPO_URL: ${{ vars.COVERAGE_MODEL_REPO_URL }}
+          COVERAGE_MODEL_REF: ${{ vars.COVERAGE_MODEL_REF || 'main' }}
+        run: |
+          set -euo pipefail
+          [ -n "$COVERAGE_MODEL_REPO_URL" ] || { echo "::error::缺少仓库变量 COVERAGE_MODEL_REPO_URL"; exit 1; }
+          checkout="$RUNNER_TEMP/coverage-model-das"
+          rm -rf "$checkout"
+          ok=0
+          for i in 1 2 3; do
+            if git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$COVERAGE_MODEL_REF" "$COVERAGE_MODEL_REPO_URL" "$checkout"; then ok=1; break; fi
+            echo "coverage-model clone attempt $i failed"; rm -rf "$checkout"; sleep 30
+          done
+          [ "$ok" = 1 ] || { echo "::error::拉取 coverage-model-das 失败：$COVERAGE_MODEL_REPO_URL @ $COVERAGE_MODEL_REF"; exit 1; }
+          echo "coverage-model checkout: $checkout (ref=$COVERAGE_MODEL_REF, HEAD=$(git -C "$checkout" rev-parse HEAD))"
+          python3 "$checkout/check_checkout.py"
+
       # W4-3: kernels 段在能 import pytest-xdist 时铺到 4 个 worker；镜像里没有它，门就串行跑
       # 那一段（慢约 250s，"L1: WARN pytest-xdist absent"）。尽力而为：钉住镜像的 pytest，
       # 装不上只损失速度——门自己会降级，不算失败。
@@ -363,6 +384,10 @@ jobs:
       - name: L1.5 gate (ci/l1_gpu_gate.sh)
         # 容器里只有分到的那张卡，编号固定为 0
         # tee 留一份给下面的 Summary 解析；pipefail 保证脚本失败不被 tee 的成功掩盖
+        env:
+          L1_COVERAGE_ROOT: ${{ vars.L1_COVERAGE_ROOT || format('{0}/coverage-model-das', runner.temp) }}
+          ZA_MODEL: ${{ vars.L1_COVERAGE_MODEL || '/public/opendas/DL_DATA/coverage-model/hf' }}
+          L1_COVERAGE_MODES: reference native auto fp8_e4m3
         run: |
           set -o pipefail
           bash ci/install_node.sh
@@ -387,7 +412,7 @@ jobs:
           # 早先只收 l15_*/gates/vendor，这三个段红了不进明细 —— job 是 ❌，
           # 卡片下半截却写"全部通过（N 项）"。
           pat = re.compile(
-              r"^L1: (gate \S+|l0|cpu|hip_graph_leak|kernels|l15_\w+|gates|vendor) (PASS|FAIL)\b"
+              r"^L1: (gate \S+|l0|cpu|coverage_model|hip_graph_leak|kernels|l15_\w+|gates|vendor) (PASS|FAIL)\b"
           )
           for line in lines:
               m = pat.match(line)
@@ -411,6 +436,7 @@ jobs:
         run: |
           mkdir -p l15-logs
           cp /tmp/l1_*.log /tmp/hcu_jit_progress.*.log l15-logs/ 2>/dev/null || true
+          cp "$RUNNER_TEMP/coverage-model-das/logs/"*.log l15-logs/ 2>/dev/null || true
 
       - name: Upload logs
         if: always()

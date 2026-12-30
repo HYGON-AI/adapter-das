@@ -474,13 +474,38 @@ jobs:
           fi
           python3 -m tools.l1_affected select --base "$base" --explain --out "$RUNNER_TEMP/l1_affected.txt"
 
+      # CoverageModel 的启动、CPU 基线比对和算子标记检查都在独立仓库
+      # HYGON-AI/coverage-model-das 里；每次 PR 先拉取固定深度的一份，再交给
+      # ci/coverage_model_smoke.py 依次跑 reference/auto/fp8_e4m3：
+      # 分别覆盖纯 BF16、混合量化 BF16 KV、混合量化 FP8 KV。native 留给 nightly
+      # 全量回归（L1_COVERAGE_MODES 四个模式）。L1_COVERAGE_ROOT 可覆盖克隆目录。
+      - name: Fetch coverage-model-das
+        timeout-minutes: 10
+        env:
+          COVERAGE_MODEL_REPO_URL: ${{ vars.COVERAGE_MODEL_REPO_URL }}
+          COVERAGE_MODEL_REF: ${{ vars.COVERAGE_MODEL_REF || 'main' }}
+        run: |
+          set -euo pipefail
+          [ -n "$COVERAGE_MODEL_REPO_URL" ] || { echo "::error::缺少仓库变量 COVERAGE_MODEL_REPO_URL"; exit 1; }
+          checkout="$RUNNER_TEMP/coverage-model-das"
+          rm -rf "$checkout"
+          ok=0
+          for i in 1 2 3; do
+            if git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$COVERAGE_MODEL_REF" "$COVERAGE_MODEL_REPO_URL" "$checkout"; then ok=1; break; fi
+            echo "coverage-model clone attempt $i failed"; rm -rf "$checkout"; sleep 30
+          done
+          [ "$ok" = 1 ] || { echo "::error::拉取 coverage-model-das 失败：$COVERAGE_MODEL_REPO_URL @ $COVERAGE_MODEL_REF"; exit 1; }
+          echo "coverage-model checkout: $checkout (ref=$COVERAGE_MODEL_REF, HEAD=$(git -C "$checkout" rev-parse HEAD))"
+          python3 "$checkout/check_checkout.py"
+
       - name: L1 GPU gate (ci/l1_gpu_gate.sh)
         # 脚本内各段超时之和（×2）约 3.7h（含 l15_upstream 60min + l15_mech 40min
         # + manifest collect 30min）；暖缓存时全车 ~20-30 分钟，上限只裁剪冷容器
         timeout-minutes: 300
         env:
-          L1_COVERAGE_ROOT: ${{ vars.L1_COVERAGE_ROOT || '/public/home/zhangang/za_coverage_model' }}
-          ZA_MODEL: ${{ vars.L1_COVERAGE_MODEL || '/public/home/zhangang/coverage-model/hf' }}
+          L1_COVERAGE_ROOT: ${{ vars.L1_COVERAGE_ROOT || format('{0}/coverage-model-das', runner.temp) }}
+          ZA_MODEL: ${{ vars.L1_COVERAGE_MODEL || '/public/opendas/DL_DATA/coverage-model/hf' }}
+          L1_COVERAGE_MODES: reference auto fp8_e4m3
           # 上一步的选集；文件不存在时 kernels 段跑全量（与 nightly 相同）
           L1_AFFECTED_FILE: ${{ runner.temp }}/l1_affected.txt
         # 容器里只有分到的那张卡，编号固定为 0；直接传 0，跳过 rocm-smi 的空闲卡探测。
@@ -493,6 +518,7 @@ jobs:
         run: |
           mkdir -p l1-logs
           cp /tmp/l1_*.log /tmp/hcu_jit_progress.*.log l1-logs/ 2>/dev/null || true
+          cp "$RUNNER_TEMP/coverage-model-das/logs/"*.log l1-logs/ 2>/dev/null || true
 
       - name: Upload logs
         if: always()

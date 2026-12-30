@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """BF16 vocabulary projection with a read-only consumer-side tile layout."""
 import ctypes as ct
-from pathlib import Path
+from hcu_vllm_das.parallel.glm54_decode import load_kernel
 
 import torch
 
-_lib = ct.CDLL(str(Path(__file__).with_name("libwords.so")))
+_lib = load_kernel("words")
 _lib.project.argtypes = [ct.c_int] * 3 + [ct.c_void_p] * 4
 
 
@@ -62,4 +62,6 @@ def bounded_project(x, pair, *, swiglu=False):
     m = len(x)
     if 0 < m < 32 and m != 8 and pair[0].shape[0] == 6144:
         x = torch.nn.functional.pad(x, (0, 0, 0, (8 if m < 8 else 32) - m))
+    elif 32 < m < 64 and m != 48 and pair[0].shape[0] == 6144:
+        x = torch.nn.functional.pad(x, (0, 0, 0, (48 if m < 48 else 64) - m))
     return project(x, pair, swiglu=swiglu)[:m]

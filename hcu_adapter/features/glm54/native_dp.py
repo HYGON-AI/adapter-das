@@ -317,7 +317,7 @@ class NativeDP(PhaseRunner):
                 if len(x) not in buckets:
                     width = len(x) if getattr(self.hs, "wide", False) else min(len(x), 16)
                     buckets[len(x)] = LocalBucket(self, width, x, positions)
-                    if self.bench:
+                    if self.bench or self.mtp:
                         ipc = buckets[len(x)].transport is not None
                         print(f"GLM54 NativeDP rank={self.rank} width={len(x)} ipc={ipc} mtp={self.mtp}", flush=True)
                 return self._run_bucket(buckets[len(x)], x, positions, self._query_table(meta, slots), slots)
@@ -395,14 +395,17 @@ class NativeDP(PhaseRunner):
 
     @staticmethod
     def _run_bucket(bucket, x, positions, table, slots):
-        if len(x) <= 16 or (len(x) == bucket.width and len(x) in (24, 32, 48) and getattr(bucket.runner.hs, "wide", False)):
+        if len(x) <= 16 or (len(x) == bucket.width and len(x) in (24, 32, 48, 64) and getattr(bucket.runner.hs, "wide", False)):
             return bucket.forward(x, positions, table, slots)
-        # Both waves are recorded in the same vLLM FULL graph. They execute in
+        # All waves are recorded in the same vLLM FULL graph. They execute in
         # causal order, with a common EP schedule even when a DP rank is idle.
-        if len(x) != 32 or bucket.width != 16 or bucket.runner.hs is None:
-            raise ValueError("Invalid HiSparse verify width")
+        # Ordinary paged KV retains real APC ownership across all waves.
+        paged = bucket.runner.hs is None
+        if (bucket.width != 16 or (paged and not getattr(bucket.runner, "mtp", False))
+                or len(x) not in ((32, 48, 64) if paged else (32,))):
+            raise ValueError("Invalid GLM54 verify width")
         return torch.cat([bucket.forward(x[i:i+16], positions[i:i+16], table[i:i+16], slots[i:i+16])
-                          for i in (0, 16)])
+                          for i in range(0, len(x), 16)])
 
     def single_step(self, x, positions, meta, slots, ids, owners):
         # A one-token suffix after an APC hit goes through FlashMLA in a

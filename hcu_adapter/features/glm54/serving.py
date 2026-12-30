@@ -22,11 +22,39 @@ def native_widths(requests, mtp, host=False, drafts=3):
     if mtp and drafts != 3:
         raise ValueError("Unsupported GLM54 MTP depth or batch")
     step = 4 if mtp else 1
+    if host and mtp and requests == 12:
+        return [4, 8, 12, 16, 32, 48]
+    if mtp and requests == 16:
+        # Paged verification reuses a 16-row wave. Capturing every intermediate
+        # width pins extra graph memory needed by real 512-token prompt chunks.
+        return [4, 8, 12, 16, 32, 48, 64] if host else [4, 8, 16, 32, 64]
     if host and mtp and requests == 8:
         return [4, 8, 12, 16, 32]
     if mtp and requests > 4:
-        raise ValueError("GLM54 MTP3 supports at most four sequences per DP rank")
+        raise ValueError("Unsupported GLM54 MTP3 sequences per DP rank")
     return [n for n in DECODE_WIDTHS if n % step == 0 and n <= requests * step]
+
+
+def configure_decode_mtp(cfg):
+    """Enable standard MTP verification for the documented DP8 service only."""
+    if (cfg.load_config.load_format != "glm54_ipc"
+            or getattr(cfg, "speculative_config", None) is not None
+            or getattr(cfg, "kv_transfer_config", None) is not None
+            or hisparse(cfg) or cfg.model_config.max_model_len != 148480
+            or cfg.scheduler_config.max_num_seqs != 16
+            or getattr(cfg.scheduler_config, "max_num_batched_tokens", None) != 512
+            or getattr(cfg.cache_config, "enable_prefix_caching", None) is not True
+            or getattr(cfg.parallel_config, "use_ubatching", False)
+            or getattr(cfg, "lora_config", None) is not None):
+        return
+    from vllm.config.speculative import SpeculativeConfig
+
+    cfg.speculative_config = SpeculativeConfig(
+        target_model_config=cfg.model_config,
+        target_parallel_config=cfg.parallel_config,
+        method="mtp", num_speculative_tokens=3,
+        use_local_argmax_reduction=True,
+    )
 
 
 def configure_serving(cfg, *, pcp, ifb):
@@ -52,9 +80,16 @@ def configure_serving(cfg, *, pcp, ifb):
 
     if cfg.cache_config.kv_cache_memory_bytes is None:
         budget = _PCP_KV_BYTES if pcp else _DECODE_KV_BYTES
+        if (not pcp and not ifb and not hisparse(cfg) and sched.max_num_seqs == 16
+                and getattr(cfg, "speculative_config", None) is not None
+                and cfg.model_config.max_model_len == 148480):
+            # 106 target slots and one MTP slot share vLLM's page namespace.
+            # Retain one full-length request plus 64 spare 16-token blocks.
+            # A larger pool crowds out the transient FP32 attention banks.
+            budget = (148480 + 1024) * 107 * 640
         if hisparse(cfg):
             # One scheduler KV address space for the main model, one padded draft layer.
-            budget = sched.max_num_seqs * 150016 * 2 * 640
+            budget = sched.max_num_seqs * (cfg.model_config.max_model_len + 1536) * 2 * 640
         cfg.cache_config.kv_cache_memory_bytes = _IFB_KV_BYTES if ifb else budget
     if pcp:
         os.environ.setdefault("GPU_MAX_HW_QUEUES", "8")

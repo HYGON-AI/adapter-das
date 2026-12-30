@@ -7,8 +7,9 @@ from transformers import AutoConfig, PreTrainedConfig
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP, VerifyAndUpdateConfig
 
 from . import ifb_config
+from .hs_profile import LIMITS
 from .ipc_loader import serving_mode
-from .serving import configure_serving
+from .serving import configure_decode_mtp, configure_serving
 
 _ARCH = "GlmLoopForConditionalGeneration"
 
@@ -45,21 +46,29 @@ class GlmServingConfig(VerifyAndUpdateConfig):
         if config.load_config.load_format not in ("glm54_ipc", ifb_config.FORMAT):
             return
         mode = serving_mode(config.parallel_config)
+        if mode == "dp":
+            configure_decode_mtp(config)
         if ifb_config.hisparse(config):
             if config.additional_config.get("glm54_hs_radix") and not (
                     ifb_config.fast_hisparse(config) and config.additional_config.get("glm54_hs_wide")
-                    and config.scheduler_config.max_num_seqs == 8
+                    and config.scheduler_config.max_num_seqs in (8, 12, 16)
                     and getattr(config.speculative_config, "num_speculative_tokens", None) == 3):
-                raise ValueError("GLM54 radix profile requires wide HiSparse MTP3 and eight owners")
+                raise ValueError("GLM54 radix profile requires wide HiSparse MTP3 and 8 owners by default (12 for 64K host, 16 for 4K device history)")
             smoke = config.additional_config.get("glm54_real_prompt_smoke", False)
             if smoke and (config.kv_transfer_config is not None or
                           getattr(config.speculative_config, "rejection_sample_method", None) == "synthetic"):
                 raise ValueError("Real prompt smoke disallows synthetic speculation and KV transfer")
             if ((not smoke and not ifb_config.fake_decode(config)) or config.load_config.load_format != "glm54_ipc"
-                    or config.speculative_config is None or config.model_config.max_model_len != 148480
+                    or config.speculative_config is None or config.model_config.max_model_len not in LIMITS
                     or config.cache_config.enable_prefix_caching
-                    or config.scheduler_config.max_num_seqs not in (4, 8)):
-                raise ValueError("GLM54 HiSparse needs 144K DecodeBench with MTP, 4 or 8 sequences and no APC")
+                    or config.scheduler_config.max_num_seqs not in (4, 8, 12, 16)
+                    or (config.scheduler_config.max_num_seqs == 12 and
+                        (config.model_config.max_model_len != 66560 or smoke or
+                         not config.additional_config.get("glm54_hs_radix")))
+                    or (config.scheduler_config.max_num_seqs == 16 and
+                        (config.model_config.max_model_len != 5120 or smoke or
+                         not config.additional_config.get("glm54_hs_radix")))):
+                raise ValueError("GLM54 HiSparse needs a supported DecodeBench length with MTP, 4, 8, 12 or 16 sequences and no APC")
         if ifb_config.fake_decode(config):
             if mode != "dp" or config.cache_config.kv_offloading_size is not None:
                 raise ValueError("Decode benchmarks require local DP8 EP8 KV")

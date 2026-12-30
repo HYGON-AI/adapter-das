@@ -138,7 +138,9 @@ class GlmLoopForConditionalGeneration(nn.Module):
             self.hs_hip = bool((cfg.additional_config or {}).get("glm54_hs_hip", False))
             self.hs_lock = bool((cfg.additional_config or {}).get("glm54_hs_lock", False))
             self.hs_count = cfg.scheduler_config.max_num_seqs if hisparse(cfg) else 0
+            from .hs_profile import tuned_bench
             self.fake_decode = fake_decode(cfg)
+            self.tuned_bench = tuned_bench(cfg)
             self.dp_limit = cfg.model_config.max_model_len
             self.dp_head = None
             group = get_dp_group()
@@ -247,10 +249,13 @@ class GlmLoopForConditionalGeneration(nn.Module):
                                                  hip=self.hs_hip, wide=self.hs_wide,
                                                  verify=max(self.dp_widths) // self.hs_count)
                     self.runner.hs.radix = self.hs_radix
-                    if os.environ.get("GLM54_DSA10") == "1":
+                    from .hs_profile import enabled
+                    self.runner.hs.over = enabled("GLM54_HS_OVER", self.tuned_bench)
+                    self.runner.hs.compact = enabled("GLM54_HS_MLA_COMPACT", self.tuned_bench)
+                    if enabled("GLM54_DSA10", self.tuned_bench):
                         from .hs_dsa10 import install as install_dsa10
                         install_dsa10(self.runner)
-                    if self.hs_radix and self.hs_wide and self.hs_fast and max(self.dp_widths) == 32:
+                    if self.hs_radix and self.hs_wide and self.hs_fast and max(self.dp_widths) in (32, 48, 64):
                         from .hs_balance import install
                         install(self.runner)
                     self.slots[0].glm54_hs = self.runner.hs

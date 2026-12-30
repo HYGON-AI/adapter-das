@@ -48,10 +48,10 @@ class Glm54MTPModel(nn.Module):
         self.slot.ifb.fast = fast_hisparse(cfg)
         self.slot.ifb.radix = self.slot.ifb.fast and bool(cfg.additional_config.get("glm54_hs_radix"))
         if self.slot.ifb.fast:
-            import os
-            # Both are opt-in. All EP peers must use the same expert graph policy.
-            self.slot.ifb.pieces_on = os.getenv("GLM54_MTP_ATTN_GRAPH") == "1"
-            self.slot.ifb.expert_graph = os.getenv("GLM54_MTP_EXPERT_GRAPH") == "1"
+            from .hs_profile import enabled, tuned_bench
+            tuned = tuned_bench(cfg)
+            self.slot.ifb.pieces_on = enabled("GLM54_MTP_ATTN_GRAPH", tuned)
+            self.slot.ifb.expert_graph = enabled("GLM54_MTP_EXPERT_GRAPH", tuned)
             print(f"GLM54 fast draft rank={dp.rank_in_group} split_k=2,1,1", flush=True)
         print(f"GLM54 MTP rank={dp.rank_in_group} layer={DRAFT} tensors={len(reader.loaded)}", flush=True)
 

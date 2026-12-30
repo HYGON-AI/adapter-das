@@ -10,6 +10,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 from hcu_vllm_das.parallel.glm54_ops import project
 from . import dp_sparse
+from .hs_profile import LIMITS
 from .engine import token_pages
 from .ifb_kernels import mixed_attention
 from .ifb_pages import causal, gather_rows, page_ids, request_rows
@@ -73,8 +74,8 @@ def attention(x: torch.Tensor, positions: torch.Tensor, selected: torch.Tensor,
     data = bank(layer)
     upper = state.limit if ctx.cudagraph_runtime_mode == CUDAGraphMode.FULL else meta.max_seq_len
     if (name.startswith("draft.") and getattr(state, "pieces_on", False)
-            and state.source == name and len(x) in (8, 32) and state.limit == 148480
-            and 147456 <= upper <= state.limit and table.size(1) >= 9280
+            and state.source == name and len(x) in _DRAFT_ROWS and state.limit in LIMITS
+            and state.limit - 1024 <= upper <= state.limit and table.size(1) >= state.limit // 16
             and indices is not None and not torch.cuda.is_current_stream_capturing()):
         from .hs_draft import local
 
@@ -151,6 +152,9 @@ def _compute(x, pos, slots, table, data, state, name, output, indices, selected,
     torch.add(x, output_fn(out, w["out"]), out=output)
 
 
+_DRAFT_ROWS = tuple(range(1, 17)) + tuple(range(20, 65, 4))
+
+
 def experts(x: torch.Tensor, name: str) -> torch.Tensor:
     ctx = get_forward_context()
     state = ctx.no_compile_layers[name].ifb
@@ -166,7 +170,7 @@ def experts(x: torch.Tensor, name: str) -> torch.Tensor:
     expert_project = project
     if getattr(state, "expert_graph", False):
         from .hs_words import bounded_project as expert_project
-    if (getattr(state, "expert_graph", False) and width in (8, 32)
+    if (getattr(state, "expert_graph", False) and width in _DRAFT_ROWS
             and not torch.cuda.is_current_stream_capturing()):
         from .hs_draft import local_mlp
         y = local_mlp(state, padded, w, expert_project)

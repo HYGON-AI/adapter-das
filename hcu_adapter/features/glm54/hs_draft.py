@@ -4,9 +4,10 @@ import torch
 
 
 class Piece:
-    def __init__(self, args):
+    def __init__(self, args, stream, pool):
         self.inputs = tuple(torch.empty_like(x, memory_format=torch.contiguous_format) for x in args)
-        self.stream = torch.cuda.Stream()
+        self.stream = stream
+        self.pool = pool
         self.step = 0
         self.graph = None
 
@@ -28,7 +29,7 @@ class Piece:
             parent = torch.cuda.current_stream()
             self.stream.wait_stream(parent)
             with torch.cuda.stream(self.stream):
-                self.graph.capture_begin(capture_error_mode="thread_local")
+                self.graph.capture_begin(pool=self.pool, capture_error_mode="thread_local")
                 self.out = fn(*self.inputs)
                 self.graph.capture_end()
             parent.wait_stream(self.stream)
@@ -40,9 +41,17 @@ class Piece:
 def run(state, name, fn, *args, pointers=()):
     if not hasattr(state, "pieces"):
         state.pieces = {}
+        # Local pieces of one kind never execute concurrently. Persistent
+        # inputs and outputs are separate, only freed scratch is recyclable.
+        # In particular the route output stays live across RCCL, so the
+        # shared branch never borrows the route pool.
+        state.piece_pools = {}
+        state.piece_stream = torch.cuda.Stream()
     key = name, tuple((t.shape, t.dtype, t.device) for t in args), pointers
     if key not in state.pieces:
-        state.pieces[key] = Piece(args)
+        if name not in state.piece_pools:
+            state.piece_pools[name] = torch.cuda.graph_pool_handle()
+        state.pieces[key] = Piece(args, state.piece_stream, state.piece_pools[name])
     return state.pieces[key](fn, args, f"{name} m={len(args[0])} rank={state.expert.rank}")
 
 

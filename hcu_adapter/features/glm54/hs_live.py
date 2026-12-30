@@ -17,27 +17,28 @@ def _apply(X,Q,S,row):
     tl.store(S+row,step)
 
 @triton.jit
-def _rows(X,Q,S,C,P:tl.constexpr):
+def _rows(X,Q,S,C,P:tl.constexpr,CAP:tl.constexpr):
     i=tl.program_id(0)
     e=i%33
     n=tl.load(C+e)
     for j in range(i//33,n,P):
-        _apply(X,Q,S,e*256+j)
+        _apply(X,Q,S,e*CAP+j)
 
 @triton.jit
-def _flat(X,Q,S,C,P:tl.constexpr):
+def _flat(X,Q,S,C,P:tl.constexpr,CAP:tl.constexpr):
     i=tl.program_id(0)
     e=tl.arange(0,64)
     n=tl.load(C+e,e<33,0)
     end=tl.cumsum(n,0)
     for j in range(i,tl.sum(n,0),P):
-        row=tl.sum(tl.where((j>=end-n)&(j<end),e*256+j-end+n,0),0)
+        row=tl.sum(tl.where((j>=end-n)&(j<end),e*CAP+j-end+n,0),0)
         _apply(X,Q,S,row)
 
 def quant(x,c,p=512,w=2,flat=True):
-    assert x.shape==(33,256,4096) and x.is_contiguous() and x.dtype==torch.bfloat16 and c.shape==(33,) and c.is_contiguous()
-    q=x.new_empty((33,256,2048),dtype=torch.int8)
-    s=x.new_empty((33,256),dtype=torch.float32)
-    if flat:_flat[(p,)](x,q,s,c,p,num_warps=w,enable_fp_fusion=False)
-    else:_rows[(p*33,)](x,q,s,c,p,num_warps=w,enable_fp_fusion=False)
+    cap=x.size(1)
+    assert cap in (128,256,384,512) and x.shape==(33,cap,4096) and x.is_contiguous() and x.dtype==torch.bfloat16 and c.shape==(33,) and c.is_contiguous()
+    q=x.new_empty((33,cap,2048),dtype=torch.int8)
+    s=x.new_empty((33,cap),dtype=torch.float32)
+    if flat:_flat[(p,)](x,q,s,c,p,cap,num_warps=w,enable_fp_fusion=False)
+    else:_rows[(p*33,)](x,q,s,c,p,cap,num_warps=w,enable_fp_fusion=False)
     return q,s

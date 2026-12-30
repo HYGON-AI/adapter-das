@@ -5,6 +5,7 @@ import triton
 import triton.language as tl
 
 from .model import TOP_K
+from .hs_profile import LIMITS, draft_pitch
 from .hs_dsa10 import offset as packed_offset
 
 
@@ -33,24 +34,24 @@ def _scores(Query, Page, Weight, Table, Positions, Scores,
 
 def select(q, page, weights, positions, table, block, dense, limit, *, logical=False, owners=None, radix=False, transpose=False, packed_update=None):
     """Keep the workspace linear in context, without expanding all 32 heads."""
-    use_radix = radix and 147456 <= limit <= 148480 and len(q) in (8, 16, 32)
+    use_radix = radix and draft_pitch(limit) and (owners is not None or len(q) in (8, 16, 32, 48, 64))
     # Eager draft length grows at every token. Keep the radix specialization
     # fixed while _scores still masks page reads to the true length and position.
-    pitch = 148480 if use_radix and owners is None else 0
-    direct = use_radix and transpose and owners is not None and len(q) == 32 and limit == 148480
+    pitch = draft_pitch(limit) if use_radix and owners is None else 0
+    direct = use_radix and transpose and owners is not None and len(q) in range(4, 65 if limit==5120 else 49 if limit==66560 else 33, 4) and limit in LIMITS
     scores = torch.empty((len(q), pitch or limit), device=q.device, dtype=torch.float32)
     if not direct:
         scores.fill_(-torch.inf)
     args = (q.contiguous(), page, weights.contiguous(), table, positions, scores)
     if packed_update is not None:
-        if not (radix and transpose and owners is not None and block == 16 and limit == 148480):
+        if not (direct and block == 16):
             raise RuntimeError("Packed target pages require the HiSparse MTP3 selector")
         from .hs_dsa10 import update_score
         update_score(*args, owners, *packed_update)
     if direct:
         if packed_update is None:
             from .hs_scan import scan
-            scan[(limit // 64, 8)](*args, owners, table.stride(0), limit, block, False, False, num_warps=4)
+            scan[(limit // 64, len(q) // 4)](*args, owners, table.stride(0), limit, block, False, False, num_warps=4)
     elif owners is not None and len(q) in (32, 48):
         from .hs_index import joint
         joint[(triton.cdiv(limit, 64), 8)](*args, owners, table.stride(0), limit, block,

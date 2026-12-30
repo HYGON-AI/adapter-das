@@ -197,3 +197,26 @@ def test_radix_refuses_unsafe_input():
         select_ids(None, b=65536)
     with pytest.raises(AssertionError):
         select_ids(torch.empty((32, 2048), dtype=torch.float16))
+
+
+@pytest.mark.parametrize("width", (32, 48, 64))
+def test_paged_mtp_waves(width):
+    from hcu_adapter.features.glm54.native_dp import NativeDP
+
+    calls = []
+    def forward(x, pos, table, slots):
+        assert len(x) == 16
+        calls.append((pos.clone(), table.clone(), slots.clone()))
+        return x + 1
+
+    bucket = NS(width=16, runner=NS(hs=None, mtp=True), forward=forward)
+    x = torch.arange(width)
+    rows = (x // 4)[:, None]
+    for live in (0, width - 3, width):
+        calls.clear()
+        slots = x.masked_fill(x >= live, -1)
+        y = NativeDP._run_bucket(bucket, x, x + PREFIX, rows, slots)
+        assert torch.equal(y, x + 1)
+        assert len(calls) == width // 16
+        for parts, original in zip(zip(*calls), (x + PREFIX, rows, slots)):
+            assert torch.equal(torch.cat(parts), original)

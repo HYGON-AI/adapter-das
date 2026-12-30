@@ -39,7 +39,7 @@ def _quant_from_peak(Y, Peak, Codes, Scale):
 
 
 def wv_codes(x, wv):
-    if (x.shape not in ((16, 64, 512), (32, 64, 512), (48, 64, 512)) or wv.shape != (64, 512, 256)
+    if (x.shape not in ((16, 64, 512), (32, 64, 512), (48, 64, 512), (64, 64, 512)) or wv.shape != (64, 512, 256)
             or not x.is_contiguous() or not wv.is_contiguous()
             or x.dtype != torch.bfloat16 or wv.dtype != x.dtype):
         raise ValueError("Unexpected HiSparse W_V layout")

@@ -208,8 +208,11 @@ class PhaseRunner:
         print(f"rank={self.rank} GLM54 FlashMLA output finite {second=} {fields}", flush=True)
 
     def attention(self, qr, kv, cs, pos, layer, slot, selected):
-        if getattr(self, "hs_fused", False):
-            from .hs_norm import graph_norm
+        if getattr(self, "hs_exact", False) or getattr(self, "hs_fused", False):
+            if getattr(self, "hs_exact", False):
+                from .hs_exact import graph_norm
+            else:
+                from .hs_norm import graph_norm
             latent = graph_norm(kv[:, :512], layer["knorm"])[1]
         else:
             latent = F.rms_norm(kv[:, :512], (512,), layer["knorm"], 1.e-5)

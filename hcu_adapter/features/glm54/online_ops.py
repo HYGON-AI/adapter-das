@@ -163,11 +163,19 @@ def row_quant(x, swiglu=False):
     return quant(x, swiglu, tile, 4)
 
 
+# Stress-tested small Decode widths. Keep the original branch if the
+# installed runtime does not expose the exact zero-workspace solution.
+SMALL_PLANS = {
+    (4, 6144, 2048): 27155,
+}
+
+
 class Projection:
     def __init__(self, rank):
         self.rank = rank
         self.solutions = {}
         self.hs_tuned = False
+        self.hs_small = False
 
     def __call__(self, x, pair, *, swiglu=False):
         shape = tuple(pair[0].shape)
@@ -199,6 +207,8 @@ class Projection:
             tuned = self.hs_tuned and len(q) == 32
             best = {(2624, 6144): 27222, (6144, 16384): 27228, (6144, 2048): 27285}
             requested = best.get(shape) if tuned else 27220
+            if self.hs_small:
+                requested = SMALL_PLANS.get((len(q), *shape), requested)
             alt = 27220 if shape[0] == 6144 and 27220 in plans else None
             self.solutions[key] = requested if requested in plans else alt
             if self.rank == 0 or tuned:
@@ -406,6 +416,16 @@ def scheduled_products(x, scale, live, packed, expected, *, tuned=False):
 
     w1, w2, s1, s2 = packed
     gate_schedule = {"MODE": 1321 if tuned else 1161, "PERSISTENT_MULTIPLIER": 8}
+    down_schedule = None
+    # expected is ceil(local verify rows / 4) for the eight-rank MTP3 graph.
+    if tuned and len(live)==33:
+        if expected==1 and x.size(1)==128:
+            gate_schedule = down_schedule = {"MODE":1162,"PERSISTENT_MULTIPLIER":8}
+        elif expected==12 and x.size(1)==384:
+            gate_schedule = down_schedule = {"MODE":1322,"PERSISTENT_MULTIPLIER":4}
+        elif expected==16 and x.size(1)==512:
+            gate_schedule = {"MODE":1642,"PERSISTENT_MULTIPLIER":12}
+            down_schedule = {"MODE":1642,"PERSISTENT_MULTIPLIER":4}
     up = x.new_empty((*x.shape[:2], w1.size(1)), dtype=torch.bfloat16)
     dg.m_grouped_w4a8_gemm_nt_masked_hipc(
         (x, scale),
@@ -415,7 +435,7 @@ def scheduled_products(x, scale, live, packed, expected, *, tuned=False):
         expected,
         config=gate_schedule,
     )
-    if tuned and up.shape == (33, 256, 4096) and live.shape == (33,) and live.is_contiguous():
+    if tuned and up.shape in ((33, 256, 4096), (33, 128, 4096), (33, 384, 4096), (33, 512, 4096)) and live.shape == (33,) and live.is_contiguous():
         from .hs_live import quant
         q, r = quant(up, live, p=256, w=4)
     else:
@@ -427,6 +447,7 @@ def scheduled_products(x, scale, live, packed, expected, *, tuned=False):
         down,
         live,
         expected,
+        config=down_schedule,
     )
     return down
 

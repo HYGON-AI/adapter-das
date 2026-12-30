@@ -54,7 +54,8 @@ class Glm54DecodeBenchConnector(DecodeBenchConnector):
         self.telemetry = None
         if hisparse(cfg):
             from .hs_cache import Owners
-            self.owners = Owners(cfg.scheduler_config.max_num_seqs)
+            from .hs_profile import history_stride
+            self.owners = Owners(cfg.scheduler_config.max_num_seqs, history_stride(cfg.model_config.max_model_len) - 1)
 
     def build_connector_meta(self, scheduler_output):
         meta = super().build_connector_meta(scheduler_output)

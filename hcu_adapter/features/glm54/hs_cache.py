@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Online request-owned HiSparse storage for GLM's 144K DecodeBench workload.
+"""Online request-owned HiSparse storage for GLM's DecodeBench workload.
 
 The connector owns immutable, independently backed history. DSA stays paged
 in vLLM order. A worker can reorder, retire and refill individual requests.
@@ -11,6 +11,7 @@ import triton.language as tl
 from hcu_vllm_das.parallel.minimax31_hisparse import MappedHostStorage
 
 from .hs_numa import coordinated_history
+from .hs_profile import history_stride
 
 PREFIX = 147455   # The anchor at 147455 is computed, not imported.
 STRIDE = 147456
@@ -21,7 +22,8 @@ TOP = 2048
 
 class Owners:
     """Scheduler-side leases, independent of input batch rows and graph padding."""
-    def __init__(self, count):
+    def __init__(self, count, prefix=PREFIX):
+        self.prefix = prefix
         self.count = count
         self.live = {}
 
@@ -30,8 +32,8 @@ class Owners:
         free = sorted(set(range(self.count)) - set(live.values()), reverse=True)
         allocated = {}
         for key, (groups, tokens) in fills.items():
-            if tokens != PREFIX or not free or key in live or len(groups) != 1 or not groups[0]:
-                raise ValueError("Invalid or repeated 144K HiSparse request")
+            if tokens != self.prefix or not free or key in live or len(groups) != 1 or not groups[0]:
+                raise ValueError("Invalid or repeated HiSparse request")
             allocated[key] = live[key] = free.pop()
         self.live = live
         return allocated
@@ -145,8 +147,8 @@ class SparseStore:
         self.tail_size = 1024 + verify
         self.ring = 128 + verify
         pad = self.full_width if wide else 16
-        if wide and (not fast or count != 8):
-            raise ValueError("wide HiSparse requires fast kernels and 8 owners")
+        if wide and (not fast or count not in (8,12,16)):
+            raise ValueError("wide HiSparse requires fast kernels and 8 owners by default (16 for 4K device history)")
         self.wide = wide
         if hip and lock:
             raise ValueError("choose only one history pinning mode")
@@ -156,11 +158,21 @@ class SparseStore:
         # Short real prompts compute all rows and write the first 16 to USERPTR.
         # A separate consumer is required so benchmark history remains immutable.
         self.real = real
-        self.prefix = 16 if real else PREFIX
+        self.stride = 128 if real else history_stride(runner.limit)
+        self.prefix = 16 if real else self.stride - 1
+        from .hs_profile import enabled
+        short = self.stride == 4096 and fast and wide and verify == 4 and not lock
+        self.device_history = not real and enabled("GLM54_KV_DEVICE", short)
+        if self.device_history and (self.stride > 65536 or lock):
+            raise ValueError("Device history exceeds the tested upper bound or requests host locking")
+        self.direct = self.device_history and fast and wide and verify == 4
+        if count==12 and not (wide and fast and verify==4 and not self.device_history and self.stride==65536):
+            raise ValueError("12 owners require 64K host history")
+        if count==16 and not (self.direct and self.stride==4096):
+            raise ValueError("16 owners require short device-resident MTP3 histories")
         self.count = count
         self.keys = runner.index_pages
         device = runner.text.emb.device
-        self.stride = 128 if real else STRIDE
         # Graphs retain the address of the device-side pointer table. No
         # dummy row can read Host, and real rows require registration first.
         self.pointers = torch.zeros(78, device=device, dtype=torch.long)
@@ -168,11 +180,11 @@ class SparseStore:
         self.directory = torch.full((runner.capacity // runner.block,), -1,
                                     dtype=torch.long, device=device)
         self.side = torch.zeros(count, dtype=torch.int32, device=device)
-        self.hot = torch.empty((78, count, 2, TOP, 576), dtype=torch.uint8, device=device)
+        self.hot = torch.empty((0 if self.direct else 78, count, 2, TOP, 576), dtype=torch.uint8, device=device)
         self.tail = torch.zeros((78, count * self.tail_size + pad, 576), dtype=torch.uint8, device=device)
         self.swa = torch.zeros((28, count * self.ring + pad, 576), dtype=torch.uint8, device=device)
         self.previous = torch.full((len(self.keys), count, TOP), -1, dtype=torch.int32, device=device)
-        self.reverse = torch.zeros((len(self.keys), count, PREFIX), dtype=torch.int32, device=device)
+        self.reverse = torch.zeros((len(self.keys), count, self.prefix), dtype=torch.int32, device=device)
         self.key_group = {id(p): i for i, p in enumerate(self.keys.values())}
         self.cols = torch.arange(-127, 1, device=device)
         self.full_count = torch.zeros(1, dtype=torch.long, device=device)
@@ -183,6 +195,12 @@ class SparseStore:
             return
         count = self.count
         nbytes = count * self.stride * 576
+        if self.device_history:
+            self.main = torch.zeros((78, count, self.stride, 576), dtype=torch.uint8,
+                                    device=self.pointers.device)
+            self.pointers.copy_(torch.arange(78, device=self.pointers.device) * nbytes + self.main.data_ptr())
+            print(f"GLM54 device history rank={runner.rank} owners={count} bytes={self.main.nbytes}", flush=True)
+            return
         with coordinated_history(runner):
             shape = (78, count, self.stride, 576)
             if self.hip:
@@ -236,7 +254,7 @@ class SparseWave:
         self.pos = pos
         self.tail_size = getattr(store, "tail_size", TAIL)
         ring = getattr(store, "ring", RING)
-        low = 0 if self.real else PREFIX
+        low = 0 if self.real else self.prefix
         torch._assert_async((~live | ((lane >= 0) & (pos >= low) & (pos < self.prefix + self.tail_size))).all(),
                             "Unexpected HiSparse slot or position")
         self.owner = lane.contiguous()
@@ -256,6 +274,8 @@ class SparseWave:
 
     def lookup(self, page, selected):
         s = self.s
+        if getattr(s, "direct", False):
+            return selected
         group = s.key_group[id(page)]
         old, rev = s.previous[group], s.reverse[group]
         if self.real:
@@ -265,8 +285,8 @@ class SparseWave:
             saved = selected
         match = torch.empty_like(selected, dtype=torch.int32)
         grid = (TOP // 256, len(selected))
-        _match[grid](saved, self.owner, old, rev, match, PREFIX, TOP)
-        _remember[grid](saved, self.owner, self.first, old, rev, PREFIX, TOP)
+        _match[grid](saved, self.owner, old, rev, match, self.prefix, TOP)
+        _remember[grid](saved, self.owner, self.first, old, rev, self.prefix, TOP)
         self.matches[id(selected)] = match
         if group == 0:
             s.matches[0].add_((match >= 0).sum())
@@ -288,8 +308,11 @@ class SparseWave:
         join = second and not self.real and getattr(s, "fast", False)
         width = TOP + 128 if join else TOP
         output = current.new_empty((len(selected), width, 576))
-        if (not self.real and getattr(s, "over", False) and (join or not second)
-                and self.prefix == PREFIX and self.stride == STRIDE and self.tail_size == TAIL):
+        if getattr(s, "direct", False):
+            from .hs_over import device_read
+            device_read(s, self, slot, bank, selected, output, join)
+        elif (not self.real and getattr(s, "over", False) and (join or not second)
+                and self.prefix == self.stride - 1 and self.tail_size == TAIL):
             from .hs_over import read
             read(s, self, slot, bank, selected, output, join)
         else:
@@ -309,4 +332,6 @@ class SparseWave:
         return output
 
     def finish(self):
+        if getattr(self.s, "direct", False):
+            return
         _flip[(len(self.owner),)](self.owner, self.first, self.s.side)

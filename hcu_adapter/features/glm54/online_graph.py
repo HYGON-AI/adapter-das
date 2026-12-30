@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Online Decode on eight DP ranks using scheduler-owned KV slots."""
 import copy
-import os
 
 import torch
 import torch.distributed as dist
@@ -105,7 +104,7 @@ class DecodeBucket:
         self.width = width
         # DTK uses one Q scale per call. Independent streams preserve the
         # request-local scales, the batch order and the exact MLA algorithm.
-        lanes = {1: 1, 2: 1, 4: 1, 8: 4, 12: 4, 16: 4, 32: 4, 6: 2, 24: 4, 48: 4}[width]
+        lanes = {1: 1, 2: 1, 4: 1, 8: 4, 12: 4, 16: 4, 32: 4, 6: 2, 24: 4, 48: 4, 64: 4}[width]
         self.streams = [torch.cuda.Stream() for _ in range(lanes - 1)]
         r.phase = Phase(r.dp, False, 8 * width, r.rank)
         r.phase.decode = True
@@ -113,21 +112,41 @@ class DecodeBucket:
         r.use_hot = r.capture_draft = False
         r.graph_mla = self
         self.projection = Projection(r.rank)
-        self.hs_fast = getattr(getattr(r, "hs", None), "fast", False) and width in (16, 32, 48)
-        r.hs_fused = self.hs_fast and width in (32, 48) and getattr(r.hs, "wide", False)
+        self.hs_fast = getattr(getattr(r, "hs", None), "fast", False) and width in (16, 32, 48, 64)
+        r.hs_fused = self.hs_fast and width in (32, 48, 64) and getattr(r.hs, "wide", False)
         self.projection.hs_tuned = r.hs_fused and getattr(r.hs, "radix", False)
         if self.projection.hs_tuned:
-            print(f"GLM54 radix rank={r.rank} rows={width} expert=1321 shared={'early' if width == 32 else 'split'}", flush=True)
+            print(f"GLM54 radix rank={r.rank} rows={width} expert=1321 shared=split", flush=True)
         self.row_mla = None
-        if (r.hs_fused and getattr(r, "native_dp", False) and r.sparse_dp
-                and not r.hs.real and os.getenv("GLM54_HS_MLA_COMPACT") == "1"):
+        # These kernels only depend on the live rows. They do not assume a
+        # synthetic prefix, constant attention length or exclusive KV owner.
+        paged_mtp = (getattr(r, "native_dp", False) and getattr(r, "mtp", False)
+                     and r.hs is None and r.sparse_dp and not r.bench)
+        small = width in (4, 8, 12, 16) and (
+            paged_mtp or getattr(getattr(r, "hs", None), "dsa10", False))
+        if paged_mtp:
+            print(f"GLM54 paged MTP3 rank={r.rank} rows={width} "
+                  "norm=exact hadamard=paired ep=split kv=fp8", flush=True)
+        r.hs_exact = (small or width in (48,64) and r.hs_fused and getattr(r.hs,"dsa10",False))
+        if r.hs_exact:
+            print(f"GLM54 norm rank={r.rank} rows={width} kernel=hs_exact",flush=True)
+        self.projection.hs_small = small
+        r.hs_paired = small or r.hs_fused
+        self.split_ep = small or self.projection.hs_tuned
+        if self.split_ep and not self.streams:
+            self.streams.append(torch.cuda.Stream())
+        self.early_ep = False  # Shared down follows routed W4A8 after the active-only quantizer.
+        if self.split_ep:
+            print(f"GLM54 EP rank={r.rank} rows={width} early={self.early_ep} tuned=True", flush=True)
+        if ((r.hs_fused or small) and getattr(r, "native_dp", False) and r.sparse_dp
+                and r.hs is not None and not r.hs.real and r.hs.compact):
             # Fake 144K history enforces pos >= PREFIX for all live rows.
             # Invalid lanes read an all-zero KV bank in hs_cache._read.
             from .hs_mla_compact import Batch
             self.row_mla = (Batch(width, TOP_K), Batch(width, TOP_K + 128))
         if r.hs_fused:
             print(f"GLM54 tuned rank={r.rank} rows={width} compact={self.row_mla is not None} "
-                  f"hadamard=paired score=packed{width // 8} norm=fused real={r.hs.real}", flush=True)
+                  f"hadamard=paired score=packed{width // 8} norm={'exact' if r.hs_exact else 'fused'} real={r.hs.real}", flush=True)
         if self.hs_fast:
             print(f"GLM54 fast wave rank={r.rank} rows={width} joint={6 if width == 48 else 4} tile=64 wv=128 shared=aux", flush=True)
         r.verified = set()
@@ -149,15 +168,14 @@ class DecodeBucket:
         self.seen = set()
         # Last operation so that an earlier scratch allocation cannot leak IPC.
         if width >= 4:
-            if getattr(r, "hs", None) is not None:
+            if paged_mtp or getattr(r, "hs", None) is not None:
                 from .hs_ep import SparseIPC as IpcTransport
             else:
                 from .ep_ipc_bench import IpcTransport
-            if width == 32 and getattr(r, "hs", None) is not None:
-                if os.environ.get("GLM54_HS_OVER") == "1":
+            if (small or width == 32 or (width in (48,64) and getattr(getattr(r,"hs",None),"dsa10",False))) and getattr(r, "hs", None) is not None:
+                if r.hs.over:
                     from .hs_over import Mailbox as IpcTransport
-                    r.hs.over = True
-            if width in (6, 24, 32, 48):
+            if width in (6, 24, 32, 48, 64):
                 from .hs_ep import WideArena
                 self.transport = IpcTransport(WideArena(width), r.expert.group, width)
             else:
@@ -210,9 +228,9 @@ class DecodeBucket:
             return r.project(r.project(h, layer["gate_up"]), layer["down"], swiglu=True)
         partial, shared = expert_partial(
             expert, h, layer, r.project, self.local_live, self.transport, self.permutations,
-            shared_stream=self.streams[0] if self.hs_fast else None,
-            split_shared=self.projection.hs_tuned,
-            early_shared=self.projection.hs_tuned and len(h) == 32,
+            shared_stream=self.streams[0] if self.hs_fast or self.split_ep else None,
+            split_shared=self.split_ep,
+            early_shared=self.early_ep,
         )
         if shared is None:
             return partial
@@ -228,7 +246,7 @@ class DecodeBucket:
     def attention(self, q, packed, main, window, slot, cs):
         mla = self.runner.flashmla
         wk, wv = packed
-        if (self.row_mla is not None and self.width == 32
+        if (self.row_mla is not None and self.width in (4, 8, 12, 16, 32, 48, 64)
                 and getattr(self.runner.hs, "over", False)):
             from .hs_query import query as fused_query
             query, scales = fused_query(q, wk, cs)

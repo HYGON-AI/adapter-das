@@ -39,6 +39,9 @@ class GlmIpcLoader(IpcModelLoader):
             raise ValueError("GLM54 consumers require fallback=false")
         if self.mode != "zero_copy" or self.is_draft:
             raise ValueError("GLM54 requires zero-copy IPC without a draft model")
+        if self.socket_dir is None and self.socket_path is None:
+            from .runtime import ipc_directory
+            self.socket_dir = ipc_directory()
         self.fallback = False
 
     def load_model(self, vllm_config, model_config, prefix=""):
@@ -80,8 +83,8 @@ class GlmIpcLoader(IpcModelLoader):
                 model.lm_head = nn.Linear(model.dp_head.shape[1], model.dp_head.shape[0],
                                           bias=False, device="meta")
                 model.lm_head.weight = nn.Parameter(model.dp_head, requires_grad=False)
-                import os
-                if os.environ.get("GLM54_HS_OVER") == "1" and model.hs_fast:
+                from .hs_profile import enabled
+                if model.hs_fast and enabled("GLM54_HS_OVER", model.tuned_bench):
                     from .hs_words import PackedHead
                     model.lm_head = PackedHead(model.dp_head)
                     model.dp_head = model.lm_head.weight.detach()

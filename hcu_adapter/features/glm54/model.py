@@ -294,10 +294,15 @@ class LoopText(nn.Module):
     def forward(self, x, pos, cache, index_cache=None, *, phase=None):
         angle = pos.float()[:, None, None] * self.inv
         cs = angle.cos().bfloat16(), angle.sin().bfloat16()
-        fused = getattr(phase, "hs_fused", False)
-        if fused:
+        exact = getattr(phase, "hs_exact", False)
+        fused = exact or getattr(phase, "hs_fused", False)
+        paired = getattr(phase, "hs_paired", fused)
+        if paired:
             from .hs_index import paired_history
-            from .hs_norm import graph_norm
+            if exact:
+                from .hs_exact import graph_norm
+            else:
+                from .hs_norm import graph_norm
         shared_indices, first = None, {}
         for slot in range(106):
             if slot in (26, 54):
@@ -328,7 +333,7 @@ class LoopText(nn.Module):
                             extra["project"] = phase.project
                         if suffix is not None:
                             extra["features"] = phase.c4.index_features
-                        select_fn = paired_history if fused else select_history
+                        select_fn = paired_history if paired else select_history
                         shared_indices = select_fn(a, q, cs, pos, layer["index"], index_cache, slot, **extra)
                 selected = shared_indices
                 if 26 <= slot < 54:

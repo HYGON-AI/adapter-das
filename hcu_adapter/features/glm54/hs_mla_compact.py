@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""gfx938 FlashMLA, 32 or 48 rows. Keep compact FP8 probabilities, not FP32 partial outputs."""
+"""gfx938 FlashMLA, 4 to 48 rows. Keep compact FP8 probabilities, not FP32 partial outputs."""
 import torch
 import triton
 import triton.language as tl
@@ -117,7 +117,7 @@ class Batch:
         self.dev = torch.cuda.current_device()
         if torch.cuda.get_device_properties(self.dev).gcnArchName.split(':')[0] != "gfx938":
             raise RuntimeError("compact FlashMLA requires gfx938")
-        if m not in (32, 48) or length not in (2048, 2176):
+        if m not in (4, 8, 12, 16, 32, 48, 64) or length not in (2048, 2176):
             raise ValueError("unsupported FlashMLA shape")
         self.m = m
         self.length = length

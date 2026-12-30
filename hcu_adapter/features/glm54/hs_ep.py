@@ -82,7 +82,7 @@ def _send_wide(Data, Peers, Rank, N: tl.constexpr, WORDS: tl.constexpr):
 class SparseIPC(IpcTransport):
     """The next packet rendezvous also protects the previous return reads."""
     def __init__(self, lib, group, width):
-        if (width not in (4, 6, 8, 12, 16, 24, 32, 48) or lib.bs64_ipc_rows() != width or
+        if (width not in (4, 6, 8, 12, 16, 24, 32, 48, 64) or lib.bs64_ipc_rows() != width or
                 lib.bs64_ipc_bytes() != 256 + RANKS * width * (4 * HIDDEN + PACKET)):
             raise ValueError("Unexpected GLM IPC arena layout")
         super().__init__(lib, group, width)

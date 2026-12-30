@@ -210,7 +210,7 @@ class DecodeBucket:
         if (r.mla_calls, r.mla_windows) != (106, 28):
             raise RuntimeError("incomplete online graph capture")
         if getattr(r, "native_dp", False):
-            if r.sparse_dp:
+            if r.sparse_dp or r.mtp:
                 torch._assert_async(self.kv.valid.all(), "dense KV exceeds E4M3 range")
             else:
                 self.kv.commit_local(self.write)

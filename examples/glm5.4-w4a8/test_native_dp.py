@@ -66,6 +66,81 @@ class ServingDefaultsTest(unittest.TestCase):
                 self.assertNotIn("VLLM_ALLOW_LONG_MAX_MODEL_LEN", os.environ)
                 GlmServingConfig.verify_and_update_config(cfg)
 
+    def test_ipc_requires_local_kv(self):
+        from hcu_adapter.features.glm54.plugin import GlmServingConfig
+
+        bench = SimpleNamespace(kv_connector="Glm54DecodeBenchConnector",
+                                kv_connector_module_path="hcu_adapter.features.glm54.decode_bench")
+        for cp, dp in ((8, 1), (1, 8)):
+            for transfer in (SimpleNamespace(kv_connector="NixlConnector"),
+                             SimpleNamespace(kv_connector="DecodeBenchConnector"),
+                             SimpleNamespace(kv_connector=bench.kv_connector,
+                                             kv_connector_module_path="other")):
+                cfg = self.config(cp, dp)
+                cfg.kv_transfer_config = transfer
+                with self.subTest(cp=cp, transfer=transfer), self.assertRaisesRegex(ValueError, "DSA index"):
+                    GlmServingConfig.verify_and_update_config(cfg)
+            for transfer in (None, bench):
+                cfg = self.config(cp, dp)
+                cfg.kv_transfer_config = transfer
+                cfg.cache_config.kv_offloading_size = 1
+                with self.assertRaisesRegex(ValueError, "offload"):
+                    GlmServingConfig.verify_and_update_config(cfg)
+        cfg = self.config(8, 1)
+        cfg.kv_transfer_config = bench
+        with self.assertRaisesRegex(ValueError, "zero-history DP"):
+            GlmServingConfig.verify_and_update_config(cfg)
+        with patch.dict(os.environ, {}, clear=True):
+            cfg = self.config(1, 8)
+            cfg.kv_transfer_config = bench
+            cfg.cache_config.enable_prefix_caching = False
+            GlmServingConfig.verify_and_update_config(cfg)
+            self.assertIsNone(getattr(cfg, "speculative_config", None))
+
+    def test_paged_mtp_checks_exact_kernel_before_capture(self):
+        from hcu_adapter.features.glm54.ifb_config import DRAFT_ARCH
+        from hcu_adapter.features.glm54.plugin import GlmServingConfig
+
+        cfg = self.config(1, 8)
+        cfg.lora_config = None
+        cfg.model_config.model = "."
+        cfg.model_config.dtype = torch.bfloat16
+        cfg.parallel_config.use_ubatching = False
+        cfg.cache_config.cache_dtype = "auto"
+        cfg.scheduler_config.max_num_seqs = 4
+        cfg.compilation_config.cudagraph_num_of_warmups = 1
+        draft = SimpleNamespace(hf_config=SimpleNamespace(architectures=[DRAFT_ARCH]))
+        cfg.speculative_config = SimpleNamespace(method="mtp", num_speculative_tokens=3,
+                                                 draft_load_config=None, draft_model_config=draft)
+        with (patch.dict(os.environ, {}, clear=True),
+              patch("pathlib.Path.read_text", return_value='{"text_config":{"max_position_embeddings":148480}}'),
+              patch("hcu_adapter.features.glm54.runtime.load_kernel") as load):
+            cfg.model_config.max_model_len = 2048
+            GlmServingConfig.verify_and_update_config(cfg)
+            self.assertEqual(native_dp.check(cfg), (4, 8, 12, 16))
+            load.assert_not_called()
+            cfg.model_config.max_model_len = 2049
+            native_dp.check(cfg)
+            load.assert_called_once_with("hs_exact")
+
+    def test_legacy_plugin_imports_dp_and_ifb(self):
+        # A clean interpreter prevents already imported DP modules from masking
+        # a module-level dependency on the new GLM54 kernel loader.
+        import subprocess
+        import sys
+
+        subprocess.run([sys.executable, "-c", """
+from hcu_vllm_das.parallel import glm54_decode
+vars(glm54_decode).pop("load_kernel", None)
+from hcu_adapter.features.glm54 import native_dp, ifb, runtime
+try:
+    runtime.load_kernel("hs_exact")
+except RuntimeError as exc:
+    assert "Upgrade hcu-vllm-das-plugin" in str(exc) and "hs_exact" in str(exc)
+else:
+    raise AssertionError("accepted a plugin without load_kernel")
+"""], check=True)
+
     def test_phase_defaults_and_graph_buckets(self):
         from vllm.config import CompilationMode, CUDAGraphMode
         from hcu_adapter.features.glm54.plugin import GlmServingConfig

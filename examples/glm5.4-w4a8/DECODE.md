@@ -10,6 +10,9 @@ Upgrade the companion hcu-vllm-das-plugin **before** upgrading the Adapter.
 The 0.33.0 version string alone does not identify a compatible wheel. Fast
 Decode requires Decode ABI 1 and the packaged gfx938 library. Install a verified
 platform wheel or run the following from the plugin repository with DTK 26.10.
+Paged MTP3 also needs the `load_kernel` interface and `hs_exact` library from
+[Plugin #850](https://github.com/HYGON-AI/vllm-plugin-das/pull/850). Older
+ABI 1 wheels can lack both.
 
 ```sh
 python3 -m pip install --no-build-isolation --no-deps -e ./adapter_extension
@@ -69,6 +72,11 @@ Check the eight IPC identities and the `GLM54 paged MTP3` messages. Repeating
 a 513-token prompt with the same fresh cache salt on the same rank should
 report 0 then 512 cached tokens. The explicit DecodeBench connector uses
 separate history and kernel layouts and is never selected for ordinary traffic.
+
+Run this service independently of PCP. The two services pack KV with different
+row strides and keep DSA keys outside the registered blocks. GLM54 rejects
+generic KV transfer and offloading. The dedicated `Glm54DecodeBenchConnector`
+only initializes zero history for benchmarks.
 
 ## Legacy TP8 online FlashMLA
 

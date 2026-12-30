@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """gfx938 only. The packed format applies to the full lifetime of a target index page."""
 import ctypes as ct
-from hcu_vllm_das.parallel.glm54_decode import load_kernel
 
 import torch
 import triton
 import triton.language as tl
 
 from .hs_profile import LIMITS
+from .runtime import load_kernel
 
 _lib = None
 

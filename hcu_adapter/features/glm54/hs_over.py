@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Long-history Decode. The HIP kernels use the same stream as the parent graph."""
 import ctypes as ct
-from hcu_vllm_das.parallel.glm54_decode import load_kernel
 
 import torch
 import torch.distributed as dist
@@ -9,6 +8,7 @@ import triton
 import triton.language as tl
 
 from .hs_ep import SparseIPC, _read_packets
+from .runtime import load_kernel
 
 read_lib = load_kernel("hsread")
 read_lib.hs_read_v2.argtypes = [ct.c_int] * 5 + [ct.c_void_p] * 12

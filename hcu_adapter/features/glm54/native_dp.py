@@ -18,7 +18,7 @@ from .online_graph import DecodeBucket
 from .online_ops import prompt_mlp
 from .phase import PhaseRunner, expand
 from .serving import native_widths
-from .ifb_config import check_spec, hisparse
+from .ifb_config import check_spec, fake_decode, hisparse
 from .ifb_pages import request_rows
 
 
@@ -46,6 +46,10 @@ def check(cfg):
             or max(widths) != cfg.scheduler_config.max_num_seqs * (drafts + 1 if mtp else 1)
             or cc.cudagraph_num_of_warmups < 1):
         raise ValueError("GLM54 DP requires FULL_DECODE_ONLY and matching warmed capture sizes")
+    if mtp and cfg.model_config.max_model_len > TOP_K and not hisparse(cfg) and not fake_decode(cfg):
+        # Resolve the exact RMSNorm library before binding weights or capturing graphs.
+        from .runtime import load_kernel
+        load_kernel("hs_exact")
     return widths
 
 
@@ -88,12 +92,15 @@ class LocalBucket(DecodeBucket):
         return self._step()
 
     def read_kv(self, main, window, slot):
+        if self.runner.hs is not None:
+            return self.wave.gather(slot, self.kv.current[:, slot], self.selected)
+        if self.runner.sparse_dp or self.runner.mtp:
+            # Later verification rows read earlier proposals from the page.
+            # Publish this layer before either causal gather, including SWA.
+            page = self.runner.kv_page(slot)
+            page.data.index_copy_(0, self.write, self.kv.current[:, slot])
         if not self.runner.sparse_dp:
             return super().read_kv(main, window, slot)
-        if getattr(self.runner, "hs", None) is not None:
-            return self.wave.gather(slot, self.kv.current[:, slot], self.selected)
-        page = self.runner.kv_page(slot)
-        page.data.index_copy_(0, self.write, self.kv.current[:, slot])
         return dp_sparse.read(main, window, self.selected, self.window, self.position)
 
 

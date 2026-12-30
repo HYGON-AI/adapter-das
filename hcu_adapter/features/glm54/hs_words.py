@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """BF16 vocabulary projection with a read-only consumer-side tile layout."""
 import ctypes as ct
-from hcu_vllm_das.parallel.glm54_decode import load_kernel
 
 import torch
+
+from .runtime import load_kernel
 
 _lib = load_kernel("words")
 _lib.project.argtypes = [ct.c_int] * 3 + [ct.c_void_p] * 4

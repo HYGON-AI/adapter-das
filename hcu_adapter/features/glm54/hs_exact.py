@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """gfx938 RMSNorm for the BF16 GLM Decode layers, matching DTK's 4x64 reduction."""
 import ctypes as ct
-from hcu_vllm_das.parallel.glm54_decode import load_kernel
+
 import torch
 from torch.nn import functional as F
-_lib=None
+
+from .runtime import load_kernel
+
+_lib = None
+
 
 def graph_norm(x,weight,delta=None):
     global _lib

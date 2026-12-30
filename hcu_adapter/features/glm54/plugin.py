@@ -46,8 +46,17 @@ class GlmServingConfig(VerifyAndUpdateConfig):
         if config.load_config.load_format not in ("glm54_ipc", ifb_config.FORMAT):
             return
         mode = serving_mode(config.parallel_config)
-        if mode == "dp":
-            configure_decode_mtp(config)
+        if config.load_config.load_format == "glm54_ipc":
+            # C4 and Decode pack different row strides into the same backing
+            # allocation. Neither registered block includes the DSA index.
+            if getattr(config.cache_config, "kv_offloading_size", None) is not None:
+                raise ValueError("GLM54 cannot offload packed KV and its separate DSA index")
+            if getattr(config, "kv_transfer_config", None) is not None and not (
+                    mode == "dp" and ifb_config.fake_decode(config)):
+                raise ValueError("GLM54 KV transfer cannot restore packed KV and its DSA index. "
+                                 "Only Glm54DecodeBenchConnector is supported for zero-history DP benchmarks.")
+            if mode == "dp":
+                configure_decode_mtp(config)
         if ifb_config.hisparse(config):
             if config.additional_config.get("glm54_hs_radix") and not (
                     ifb_config.fast_hisparse(config) and config.additional_config.get("glm54_hs_wide")
@@ -69,11 +78,6 @@ class GlmServingConfig(VerifyAndUpdateConfig):
                         (config.model_config.max_model_len != 5120 or smoke or
                          not config.additional_config.get("glm54_hs_radix")))):
                 raise ValueError("GLM54 HiSparse needs a supported DecodeBench length with MTP, 4, 8, 12 or 16 sequences and no APC")
-        if ifb_config.fake_decode(config):
-            if mode != "dp" or config.cache_config.kv_offloading_size is not None:
-                raise ValueError("Decode benchmarks require local DP8 EP8 KV")
-        elif getattr(getattr(config, "kv_transfer_config", None), "kv_connector", None) == "DecodeBenchConnector":
-            raise ValueError("GLM54 requires Glm54DecodeBenchConnector for packed KV and DSA")
         if config.load_config.load_format == "glm54_ipc" and getattr(config, "speculative_config", None) is not None:
             if mode != "dp" or config.parallel_config.use_ubatching:
                 raise ValueError("GLM54 IPC MTP needs DP8 EP8 without microbatching")

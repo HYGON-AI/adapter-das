@@ -85,6 +85,12 @@ class Worker(OfficialWorker):
         with set_current_vllm_config(self.vllm_config):
             _check_optimized_owners()
         super().load_model(load_dummy_weights=load_dummy_weights)
+        model = getattr(self.vllm_config, "model_config", None)
+        hf = getattr(model, "hf_text_config", None)
+        if getattr(hf, "model_type", None) == "deepseek_v4":
+            from hcu_adapter.features.dsa import v4_decode_rope
+
+            v4_decode_rope.install()
         with set_current_vllm_config(self.vllm_config):
             _check_optimized_owners()
             dispatch_post_model_load(self, load_dummy_weights=load_dummy_weights)

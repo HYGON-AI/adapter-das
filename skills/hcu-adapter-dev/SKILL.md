@@ -2231,6 +2231,11 @@ modify vLLM's shared installation.
 - Check the actual installed `sgl_kernel.hisparse_private` extension only when Core rejects the requested union for shared memory. The legacy `hisparse_ops` file alone cannot serve that case. Keep ordinary vLLM independent of this optional provider. In a matching DTK build checkout use `python setup_hip.py --hisparse-only build_ext --inplace` for an isolated retest. Verify the loaded artifact in a fresh process, then rerun the full Plugin device tier without reducing the union or skipping tests.
 - Run the CPU provider tests and build both native fragments. Check installed wheels in fresh processes, including the disabled-op path. A valid schema alone cannot certify numerical results or device launch capacity.
 
+### Verify inverse RoPE at the decode boundary
+
+- For V4 sparse decode, check which rows the selected kernel actually rotates. A requested fusion flag alone cannot establish coverage. Compare the final attention output with Core's standalone inverse rotation at one row and at a multi-request verification batch. Run `tests/kernels/test_mla_sparse_decode.py::test_native_v4_decode_inverse_rope` on gfx936 and gfx938.
+- Keep the correction local to the V4 caller that handles the unrotated suffix. Preserve native fused stores and shared operator bindings. Recheck the upstream return contract on each upgrade and retire the workaround when generic stores handle rotation. Verify both the global switch and `HCU_DISABLE_OPS=vllm_inverse_rope` in fresh processes.
+
 ### Cross-node Mooncake evidence
 
 - Check the active HCA, link layer, source route and GID on each host before serving. Test RDMA read and write in both directions inside the intended containers. A RoCEv2 port uses Ethernet even when verbs reports transport IB.

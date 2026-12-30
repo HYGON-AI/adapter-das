@@ -435,13 +435,73 @@ def test_decode_writeback_honors_negative_views_and_empty_rows(heads, monkeypatc
 
 
 @pytest.fixture
-def native_provider():
+def native_hcu():
     if not torch.cuda.is_available() or torch.version.hip is None:
         pytest.skip('requires native HCU; CPU doubles do not qualify vendor decode')
-    if torch.cuda.get_device_properties(0).gcnArchName.split(':')[0] not in ('gfx936', 'gfx938'):
+    device = torch.device('cuda', torch.cuda.current_device())
+    if torch.cuda.get_device_properties(device).gcnArchName.split(':')[0] not in ('gfx936', 'gfx938'):
         pytest.skip('packed decode candidate requires gfx936/gfx938')
+    return device
+
+
+@pytest.fixture
+def native_provider(native_hcu):
     from flash_mla.flash_mla_interface import flash_mla_with_kvcache, get_mla_metadata
     return flash_mla_with_kvcache, get_mla_metadata
+
+
+@pytest.mark.parametrize('rows', [1, 32])
+def test_native_v4_decode_inverse_rope(native_hcu, rows, monkeypatch):
+    from hcu_adapter.features.dsa import v4_decode_rope
+    from vllm.models.deepseek_v4.amd import rocm
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as ops
+
+    # One SWA slot per query, with the packed page's scales after all data.
+    # Its single value has probability one. Every tail pair (1, 0) must
+    # become (0, -1) exactly once, including a full 8 x 4 verification batch.
+    q = torch.zeros((rows, 8, 512), device=native_hcu, dtype=torch.bfloat16)
+    cache = torch.zeros((1, 256, 584), device=native_hcu, dtype=torch.uint8)
+    data = cache.view(-1)[:256 * 576].view(256, 576)
+    data[:, 448:].view(torch.bfloat16)[:, ::2] = 1
+    cache.view(-1)[256 * 576:] = 127
+    positions = torch.ones(rows, device=native_hcu, dtype=torch.int64)
+    cs = torch.zeros((2, 64), device=native_hcu, dtype=torch.float32)
+    cs[0, :32] = 1
+    cs[1, 32:] = 1
+    slots = torch.arange(rows, device=native_hcu, dtype=torch.int32)
+    expected = torch.zeros_like(q)
+    expected[..., 449::2] = -1
+
+    def check(decode, request_fusion):
+        out = torch.full_like(q, float('nan'))
+        rotated = decode(
+            q=q, kv_cache=None, swa_k_cache=cache, swa_only=True,
+            topk_indices=None, topk_lens=None, swa_indices=slots[:, None],
+            swa_lens=torch.ones_like(slots), swa_ragged_indices=slots,
+            swa_ragged_indptr=torch.arange(rows + 1, device=native_hcu, dtype=torch.int32),
+            topk_ragged_indices=None, topk_ragged_indptr=None, attn_sink=None,
+            scale=1.0, head_dim=512, nope_head_dim=448, rope_head_dim=64, output=out,
+            inv_rope_positions=positions if request_fusion else None,
+            inv_rope_cos_sin_cache=cs if request_fusion else None,
+        )
+        assert type(rotated) is int and 0 <= rotated <= rows
+        if not request_fusion:
+            assert rotated == 0
+        # Mirror forward_mqa, which trusts the rotated prefix returned by decode.
+        ops.rocm_inverse_rope_rows_(out[rotated:], positions[rotated:], cs, 64)
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    original = ops.rocm_sparse_attn_decode
+    previous = rocm.rocm_sparse_attn_decode
+    check(original, False)
+    with monkeypatch.context() as patch:
+        patch.setattr(rocm, 'rocm_sparse_attn_decode', original)
+        patch.delenv('HCU_DISABLE_OPS', raising=False)
+        patch.delenv('VLLM_HCU_USE_CUSTOM_OPS', raising=False)
+        assert v4_decode_rope.install()
+        assert ops.rocm_sparse_attn_decode is original
+        check(rocm.rocm_sparse_attn_decode, True)
+    assert rocm.rocm_sparse_attn_decode is previous
 
 
 @pytest.mark.parametrize('heads', [64, 128])

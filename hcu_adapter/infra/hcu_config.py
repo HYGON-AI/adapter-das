@@ -136,10 +136,10 @@ BACKEND_CATALOG = {
     },
     "vllm_inverse_rope": {
         "var": None,
-        "summary": "Plugin HCU inverse GPT-J RoPE on V41 PCP BF16 attention output",
+        "summary": "Inverse RoPE for V4 ragged decode and V4.1 PCP attention output",
         "backends": {
             "stock": {"status": "candidate", "note": "Original Core inverse RoPE"},
-            "hcu": {"status": "candidate", "note": "Default on eligible gfx938 native eager V4.1 PCP; 64-dimension tail"},
+            "hcu": {"status": "candidate", "note": "Core standalone rotation on V4 generic ragged decode, Plugin rotation on eligible gfx938 native eager V4.1 PCP"},
         },
     },
     "hook_alias_propagation": {

@@ -7,7 +7,8 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ## 海光 HCU 升级到 vLLM 0.36
 
-- CI 按实际宿主划分。真实 Core ABI 用例归 vLLM，核对 SGLang 普通和独立进程两处收集以及 vLLM 的唯一执行归属。SGLang 镜像允许未安装 vLLM，若已安装，桥接错误和扩展导入失败必须报错。
+- 验收 FULL_DECODE_ONLY 时，Python 首张新增聚合表可能包含窗口前的调度，后续完整表必须独立证明 FULL。Rust 逐次日志按实际进程验收。主干和草稿的后端证据要来自语言层，不能用视觉层的 FLASH_ATTN 代替 QSA。
+- CI 按实际宿主划分。真实 Core ABI 用例归 vLLM，核对 SGLang 普通和独立进程两处收集以及 vLLM 的唯一执行归属。SGLang 启动只检验自身路由。历史 wrapper 使用本地 fixture，不依赖已安装的 vLLM。
 
 - 禁止按模型名或卡号强行指定注意力后端。保留用户显式选择，让 Core 验证真实层参数。
   稀疏 MLA 的自动选择只在提供者已注册、总开关及算子开关开启、Core 认可层配置时

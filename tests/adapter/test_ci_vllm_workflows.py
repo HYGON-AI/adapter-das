@@ -159,6 +159,7 @@ class WorkflowTests(unittest.TestCase):
         stub = 'python3() { printf "%s\\n" "$@"; }\n'
         for model in ("q38-27b-bf16", "q38-27b-prefix", "q38-27b-int8",
                       "q38-27b-bf16-fa", "q38-27b-int8-fa",
+                      "q36-27b-bf16-fa", "q36-27b-int8-fa", "q36-35b-a3b-bf16-fa",
                       "q4-ple-w4a8", "q4-ple-w8a8", "q38-next-int8",
                       "q4-ple-w4a8-tp-aiter", "q4-ple-w8a8-tp-aiter", "q4-ple-fp8-tp-aiter",
                       "q38-next-int8-tp-aiter", "q38-next-fp8-tp-aiter"):

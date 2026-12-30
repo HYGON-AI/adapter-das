@@ -957,12 +957,13 @@ def auto_fit_evidence(models, name, log):
     return {"requested": -1, "served": lengths[0], "decisions": decisions}
 
 
-def _core_graph_rows(log):
+def _core_graph_rows(log, *, boundary_rows=None):
     """Only accept contiguous stats rows from a single API server."""
     server = re.compile(r"\(APIServer(?:_\d+)? pid=(\d+)\)")
     logger = re.compile(r"\[(?:[\w/]+/)?(\w+\.py):\d+\][ \t]*")
     marker = "**CUDAGraph Stats:**"
     pending = active = False
+    table = 0
     sources = set()
     rows = []
     for line in log.splitlines():
@@ -980,6 +981,7 @@ def _core_graph_rows(log):
                 return []
             sources.add(source)
             active, pending = pending, False
+            table += 1
         elif active:
             # Core prefixes every line, including blank lines, with its logger.
             # Strip only a logger prefix. A layer dump can contain, for
@@ -988,7 +990,10 @@ def _core_graph_rows(log):
             if body.startswith("|") or re.match(r"[-+]?\d+\s*\|", body):
                 if foreign or source not in sources:
                     return []
-                rows.append(body)
+                if table == 1 and boundary_rows is not None:
+                    boundary_rows.append(body)
+                else:
+                    rows.append(body)
             elif body:
                 active = False
         if len(sources) > 1:
@@ -1067,9 +1072,23 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
         raise SuiteError("mixed or incomplete graph statistics sources")
     modes = re.findall(r"- Mode: (?:CUDAGraphMode\.)?([A-Z_]+)", log)
     counts = dict.fromkeys(("FULL", "PIECEWISE", "NONE"), 0)
-    rows = _worker_graph_rows(log, output_rank=output_rank) if worker_tables else _core_graph_rows(log)
+    # Core buffers observations until log(). A table printed after the
+    # snapshot may still contain dispatches from before it. Atomic Rust
+    # worker records have no such aggregation boundary.
+    boundary = [] if previous_log is not None and expected_mode == "FULL_DECODE_ONLY" else None
+    rows = (_worker_graph_rows(log, output_rank=output_rank) if worker_tables
+            else _core_graph_rows(log, boundary_rows=boundary))
     batches = Counter()
     invalid = False
+    excluded = Counter()
+    for row in boundary or ():
+        try:
+            parsed = parse_graph_row(row)
+        except ValueError:
+            invalid = True
+            continue
+        if parsed is not None:
+            excluded[parsed[0]] += parsed[3]
     for row in rows:
         try:
             parsed = parse_graph_row(row)
@@ -1096,6 +1115,11 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
         raise SuiteError("unsupported graph mode")
     used = {key for key in ("FULL", "PIECEWISE") if counts[key] > 0}
     issues = []
+    if boundary is not None and not worker_tables:
+        if not excluded:
+            issues.append("no complete boundary table")
+        if excluded["PIECEWISE"]:
+            issues.append("unexpected PIECEWISE dispatch at window boundary")
     if invalid:
         issues.append("invalid graph statistics row")
     if not captured:
@@ -1108,6 +1132,8 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
     for mode in sorted(used - expected[expected_mode]):
         issues.append(f"unexpected {mode} dispatch")
     result = {"captured": captured, "modes": sorted(set(modes)), "dispatches": counts}
+    if excluded:
+        result["excluded_boundary_dispatches"] = dict(excluded)
     result["batches"] = [
         dict(mode=mode, tokens=tokens, padded=padded, count=count)
         for (mode, tokens, padded), count in sorted(batches.items()) if count

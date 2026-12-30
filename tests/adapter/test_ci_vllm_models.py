@@ -1302,6 +1302,8 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         cases = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_qwen_mtp_v036.json"))
         self.assertEqual({case["tp"] for case in cases}, {2, 4})
         self.assertTrue(any(c["path"].startswith("Qwen4-") for c in cases))
+        self.assertLessEqual({"q36-27b-bf16-fa", "q36-27b-int8-fa", "q36-35b-a3b-bf16-fa",
+                              "q38-27b-bf16-fa", "q38-27b-int8-fa"}, {c["id"] for c in cases})
         for case in cases:
             cmd = suite.server_argv(case, case["path"], 8000, "test")
             self.assertEqual(cmd[cmd.index("--max-num-seqs") + 1], "64")
@@ -1326,7 +1328,7 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             self.assertEqual(case["mtp"], 3)
             self.assertEqual(json.loads(cmd[cmd.index("--speculative-config") + 1]),
                              {"method": "mtp", "num_speculative_tokens": 3})
-            if case["id"] in ("q38-27b-bf16-fa", "q38-27b-int8-fa"):
+            if case["id"].endswith("-fa"):
                 self.assertTrue(case["verify_mtp_attention"])
                 self.assertTrue(case["explicit_only"])
                 self.assertEqual(cmd.count("--attention-backend"), 1)

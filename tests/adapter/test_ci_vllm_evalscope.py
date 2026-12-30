@@ -27,7 +27,7 @@ def test_full_decode_only_eval_window(tmp_path, monkeypatch, capsys, mode, dispa
     capture = "Graph capturing finished in 4 secs, took 0.5 GiB\n"
     prior = "- Mode: FULL_DECODE_ONLY\n**CUDAGraph Stats:**\n| 1 | 1 | 0 | FULL | 3 |\n"
     before.write_text(capture + prior)
-    after.write_text(capture + prior + f"- Mode: {mode}\n**CUDAGraph Stats:**\n"
+    after.write_text(capture + prior + prior + f"- Mode: {mode}\n**CUDAGraph Stats:**\n"
                      f"| 1 | 1 | 0 | {dispatch} | 2 |\n| 9 | 9 | 0 | NONE | 1 |\n")
     monkeypatch.setattr("sys.argv", [
         "check", str(tmp_path), "--model", "/models/model",
@@ -43,6 +43,23 @@ def test_full_decode_only_eval_window(tmp_path, monkeypatch, capsys, mode, dispa
     report = json.loads(capsys.readouterr().out)["graphs"]
     assert report["dispatches"] == {"FULL": 2, "PIECEWISE": 0, "NONE": 1}
     assert report["verdict"] == "PASS"
+    assert report["excluded_boundary_dispatches"] == {"FULL": 3}
+
+
+@pytest.mark.parametrize("extra", ["", "| 1 | 1 | 0 | NONE | 32 |", "| malformed |"])
+def test_buffered_full_never_proves_current_decode(extra):
+    from tools.vllm_model_suite import graph_evidence
+
+    start = "Graph capturing finished in 4 secs\n"
+    header = "- Mode: FULL_DECODE_ONLY\n**CUDAGraph Stats:**\n"
+    stale = header + "| 1 | 1 | 0 | FULL | 1 |\n| 9 | 9 | 0 | NONE | 32 |\n"
+    if extra == "| malformed |":
+        stale += extra + "\n" + header + "| 1 | 1 | 0 | FULL | 2 |\n"
+    elif extra:
+        stale += header + extra + "\n"
+    result = graph_evidence(start + stale, previous_log=start, expected_mode="FULL_DECODE_ONLY")
+    assert result["verdict"] == "FAIL"
+    assert result["excluded_boundary_dispatches"] == {"FULL": 1, "NONE": 32}
 
 
 @pytest.mark.parametrize("fault", [

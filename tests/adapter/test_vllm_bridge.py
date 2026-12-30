@@ -598,6 +598,31 @@ def test_hcu_platform_defaults_to_triton_and_routes_flash_to_plugin(
         sparse_mla_selector,
         20,
     )
+    # A short prefix on sparse MLA can use Core's dense context projection.
+    # Install the dtype guard only after Core resolves our backend.
+    from hcu_adapter.bridges import vllm_sparse_flashmla as sparse
+
+    with monkeypatch.context() as local:
+        local.setattr(sparse, "require_available", lambda: None)
+        local.setattr(sparse, "sparse_default", lambda cfg, cls: "FLASHMLA_SPARSE")
+        for requested, version, backend, expected in (
+            ("FLASHMLA_SPARSE", "0.36.0", sparse.BACKEND, True),
+            (None, "0.36.0+dtk2610", sparse.BACKEND, True),
+            ("FLASHMLA_SPARSE", "0.33.0", sparse.BACKEND, False),
+            ("FLASHMLA_SPARSE", "0.36.0", "foreign", False),
+        ):
+            mla = SimpleNamespace(_get_kv_b_proj_input_dtype=lambda proj, fp8: proj.weight.dtype)
+            local.setitem(sys.modules, "vllm.model_executor.layers.attention", SimpleNamespace(mla_attention=mla))
+            local.setattr(bridge, "_installed_vllm_version", lambda version=version: version)
+
+            def resolve(cls, selected, config, heads, backend=backend):
+                assert selected == "FLASHMLA_SPARSE"
+                return backend
+
+            local.setattr(RocmPlatform, "get_attn_backend_cls", classmethod(resolve))
+            assert platform.get_attn_backend_cls(requested, sparse_mla_selector, 20) == backend
+            assert getattr(mla._get_kv_b_proj_input_dtype, "_hcu_w8a8_prefill", False) is expected
+
     assert platform.get_attn_backend_cls("EXPLICIT", selector, 16) == (
         "EXPLICIT",
         selector,

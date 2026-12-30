@@ -752,18 +752,24 @@ def _hcu_platform_class() -> type:
                 attn_selector_config,
                 num_heads,
             )
-            if (backend == "vllm.v1.attention.backends.mla.triton_mla.TritonMLABackend"
-                    and uses_mla and not uses_sparse):
+            triton_mla = (uses_mla and not uses_sparse
+                          and backend == "vllm.v1.attention.backends.mla.triton_mla.TritonMLABackend")
+            sparse_mla = False
+            if uses_mla and uses_sparse:
+                from .vllm_sparse_flashmla import BACKEND as sparse_backend
+
+                sparse_mla = backend == sparse_backend
+            if triton_mla or sparse_mla:
                 version = _installed_vllm_version()
                 if version and Version(version).release[:2] == (0, 36):
-                    # Explicit and auto-selected Triton use the same Core prefix
-                    # projection, even when optional HCU kernels are disabled.
+                    # Short sparse prefixes also use Core's dense MHA path.
+                    # Only the W8A8 projection should quantize its input.
                     from .vllm_mla_prefill_dtype import install_w8a8_prefill_proj_dtype
 
                     install_w8a8_prefill_proj_dtype()
                     # Core caches this class across engine configs. Decide whether
                     # to split MTP rows when building each KV group.
-                    if (getattr(attn_selector_config, "use_dcp", False)
+                    if (triton_mla and getattr(attn_selector_config, "use_dcp", False)
                             and not getattr(attn_selector_config, "use_pcp", False)):
                         return "hcu_adapter.bridges.vllm_dcp_mtp.HcuTritonMLABackend"
             if (

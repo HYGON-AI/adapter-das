@@ -176,7 +176,8 @@ def audit(args, result, prompts, start, end):
     chats = _chat_window(delta, len(rows), check_source=True)
     if chats["verdict"] != "PASS":
         raise ValueError("unverified chat window")
-    graphs = graph_evidence(log1, previous_log=log0)
+    graphs = graph_evidence(log1, previous_log=log0, expected_mode=args.expected_graph_mode,
+                            exclude_buffered_table=True)
     _check_frontend(args.frontend, log0, delta, chats, graphs, decode_window=window,
                     require_active_decode_engines=True)
     result["graphs"] = graphs
@@ -246,6 +247,8 @@ def main():
     parser.add_argument("--server-log", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--frontend", choices=("python", "rust"), default="python")
+    parser.add_argument("--expected-graph-mode", default="FULL_AND_PIECEWISE",
+                        choices=("FULL_AND_PIECEWISE", "PIECEWISE", "FULL", "FULL_DECODE_ONLY"))
     parser.add_argument("--draft-width", type=int)
     parser.add_argument("--input-tokens", type=int, default=120000)
     parser.add_argument("--max-tokens", type=int, default=4096)

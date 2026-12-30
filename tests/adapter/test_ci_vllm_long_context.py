@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 from tools import vllm_long_context as lc
 
@@ -32,6 +33,49 @@ class LongContextTests(unittest.TestCase):
         self.assertEqual(first[0].splitlines()[:-1], second[0].splitlines()[:-1])
         with self.assertRaises(ValueError):
             lc.ledger(lambda _: 1, 4096)
+
+    def test_expected_graph_mode_requires_current_window_dispatch(self):
+        prompts = [[1, 2], [1, 3], [1, 4], [1, 4], [1, 4]]
+        rows = [dict(case=case, hits=hits, prompt=2, generated=2, correct=True,
+                     finish="stop", reasoning=True)
+                for case, hits in zip(lc.CASES, (0, 0, 1, 1, 0), strict=True)]
+        full = "| 1 | 1 | 0 | FULL | 2 |\n"
+        mixed = full + "| 5 | 8 | 3 | PIECEWISE | 1 |\n"
+        decode = "FULL_DECODE_ONLY"
+        default = "FULL_AND_PIECEWISE"
+        for index, (expected, logged, current, passed) in enumerate((
+            (None, default, mixed, True),
+            (None, default, full, False),
+            (None, decode, full, False),
+            (decode, decode, full, True),
+            (decode, decode, "| 1 | 1 | 0 | NONE | 1 |\n", False),
+            (decode, decode, "", False),
+            (decode, default, full, False),
+        )):
+            header = f"- Mode: {logged}\n**CUDAGraph Stats:**\n"
+            before = "Graph capturing finished in 4 secs\n" + header + full
+            after = before + header + full + (header + current if current else "")
+            out = self.args.out / str(index)
+            argv = ["probe", "--model", "demo", "--server-log", "server.log", "--out", str(out)]
+            if expected:
+                argv += ["--expected-graph-mode", expected]
+
+            def replay(args, start=before, end=after):
+                result = {"requests": rows}
+                lc.finish(args, result, prompts, (b"", start), lambda _: (b"", end))
+                return result
+
+            with (self.subTest(expected=expected, logged=logged, current=current), patch("sys.argv", argv),
+                  patch.multiple(lc, run=replay, verify_pair=Mock(return_value="run"),
+                                 probe=Mock(request_window=Mock(return_value={})),
+                                 counters=Mock(side_effect=[(0, 0), (2, 10)]), _check_frontend=Mock(),
+                                 _chat_window=Mock(return_value={"verdict": "PASS"}))):
+                with self.assertRaises(SystemExit) as exit_code:
+                    lc.main()
+                self.assertEqual(exit_code.exception.code, int(not passed))
+                report = json.loads((out / "result.json").read_text())["graphs"]
+                self.assertEqual(report["verdict"], "PASS" if passed else "FAIL")
+                self.assertEqual(report["excluded_boundary_dispatches"], {"FULL": 2})
 
     def test_device_fault_keeps_failed_request_records(self):
         def offline(phase):

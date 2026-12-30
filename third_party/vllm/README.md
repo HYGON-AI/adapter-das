@@ -94,12 +94,12 @@ vLLM 构建先产出带戳的 `linux_x86_64` wheel。manylinux 修复是独立�
 此参数去掉 Adapter、配套内核和 vLLM wheel 的时间与提交后缀；Rust 前端与 vLLM
 共用 DTK 和 PyTorch 版本标签。
 
-没有 GitHub Actions 时，在已按 workflow 安装好 DTK 和 torch 的 Linux 容器、仓库根目录，
+没有 GitHub Actions 时，在已按 workflow 安装好 DTK、torch 和 AICC 的 Linux 容器、仓库根目录，
 先生成并导出外部 `DAS_BUILD_STAMP`，再运行
 `bash third_party/vllm/build_wheel.sh`（`VLLM_AMDGPU_TARGETS` 可覆盖，默认五个
 hcu.patch 支持的架构）。脚本从 `/opt/dtk/.info/rocm_version` 探测 DTK 版本、从当前
-Python 导入 torch 探测 torch 版本，不安装 DTK/torch，也不生成 `DAS_BUILD_STAMP`；
-它安装 AICC、Rust 1.95.0 和构建依赖，
+Python 导入 torch 探测 torch 版本并检查 AICC，不安装 DTK/torch/AICC，也不生成
+`DAS_BUILD_STAMP`；它安装 Rust 1.95.0 和构建依赖，
 配置 rsproxy-sparse Cargo 源并调用 `third_party/vllm/build.py` 产出 raw vLLM
 wheel，不构建 adapter/sgl-kernel，也不做系统相关的 manylinux 修复。
 Rocky 8 上脚本发现缺少 Perl 模块时会自动安装 `perl-core`/`perl-Time-Piece`；

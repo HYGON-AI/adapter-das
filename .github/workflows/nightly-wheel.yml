@@ -131,6 +131,14 @@ jobs:
         run: |
           echo "DAS_BUILD_STAMP=$(date +%y%m%d%H%M).g$(git -C "$GITHUB_WORKSPACE" rev-parse --short=6 HEAD)" >> "$GITHUB_ENV"
 
+      # AI LLVM/AICC 22 仅在需要构建 vLLM 时安装；build_wheel.sh 只做存在性检查。
+      - name: Install AICC
+        if: steps.vllm_changes.outputs.build_vllm == '1'
+        run: |
+          wget -q "${RESOURCE_SERVER_URL}/ai_cc/Nightly/hcu_llvm_installer.sh" -O /tmp/hcu_llvm_installer.sh
+          bash /tmp/hcu_llvm_installer.sh
+          rm -f /tmp/hcu_llvm_installer.sh
+
       # AMDGPU_TARGETS 由基础镜像/runner 环境提供，setup_hip.py 会为其中
       # 每个目标生成 --offload-arch；--no-stamp/时间戳由 build.sh 统一管理。
       # vLLM 由 build_wheel.sh 用 hcu.patch 支持的默认五架构；sgl-kernel/adapter

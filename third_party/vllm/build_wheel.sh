@@ -9,7 +9,7 @@
 #
 # Required (supplied by the workflow):
 #   DAS_BUILD_STAMP         generated outside this script, shared by all wheels
-#   torch                   preinstalled by the workflow
+#   DTK/torch/AICC          preinstalled by the workflow; this script only checks them
 #
 # Optional:
 #   REPO_ROOT=/path/to/adapter-das
@@ -73,13 +73,10 @@ python3 -c 'import torch; assert torch.version.hip' >/dev/null 2>&1 || {
   exit 1
 }
 
-# --- AICC / AI LLVM 22 ---
-if [[ ! -x /opt/dtk/aillvm/bin/clang++ ]]; then
-  wget -q "${RESOURCE_SERVER_URL}/ai_cc/Nightly/hcu_llvm_installer.sh" -O /tmp/hcu_llvm_installer.sh
-  # 安装器内部自己用 yes 管道驱动 .run 安装；外层再套 yes 会在 pipefail 下
-  # 因 SIGPIPE 误报失败，且安装器不读 stdin 时可能阻塞。
-  bash /tmp/hcu_llvm_installer.sh
-  rm -f /tmp/hcu_llvm_installer.sh
+# --- AICC / AI LLVM 22 (installed by the workflow) ---
+if [[ ! -x "$DTK_ROOT/aillvm/bin/clang++" ]]; then
+  echo "AICC/AI LLVM not found at $DTK_ROOT/aillvm/bin/clang++; install it before build_wheel.sh" >&2
+  exit 1
 fi
 
 # OpenSSL vendored build (vLLM Rust frontend) uses several Perl core modules

@@ -711,9 +711,12 @@ token 到达的先后顺序，再查通信超时。禁止通过关闭图或把�
 升级 Core 时先复查上游 #52179 和 #72920，原生调度通过以上回归后移除
 0.36 的 SyncPPScheduler。自定义调度器、异步和总开关关闭时保留原行为。
 
-L1.5 的 PR 作业保留单卡。夜测用 `tools.vllm_upstream_matrix` 在四张已分配的卡上
-并行跑两个单卡分片和独立的 TP2 preload。按清单核对每个节点、回退开关、上游提交和
-运行环境。单组 observe 返回 0 也可能有失败，夜测按汇总的 verdict 判定。
+L1.5 的 PR 标签和默认手动任务保留单卡。完整复测时在 `pr-hcu-test.yml` 手动选择
+`lane=vllm` 或 `lane=all`，填写 `pr-number` 并勾选 `full-vllm-upstream`。留空 PR 号则
+验证所选分支。沿用 PR 的 L0、提交、源码树及本轮构建 wheel 校验，只有夜测下载夜测产物。
+完整复测和夜测均用 `tools.vllm_upstream_matrix` 在四张已分配的卡上并行跑两个单卡分片
+和独立的 `facebook/opt-125m` TP2 preload。按清单核对每个节点、回退开关、上游提交和
+运行环境。单组 observe 返回 0 也可能有失败，完整矩阵按汇总的 verdict 判定。
 分片预检失败时，汇总必须保留分片名和原始错误。缺少上游提交或运行环境记录仍判失败，避免缺字段异常覆盖预检原因。
 使用调度器分配的物理卡号。只对 TP2 preload 进程组按两卡 PCI 拓扑选择容器允许的
 本地 CPU。核对 summary.json 的 preload_cpu_affinity，inherit 表示沿用原绑定。
@@ -1336,6 +1339,9 @@ PyNCCL 的实际调用、上下界数值及改变输入后的图重放。前两�
 - 整模精度按同一版本、同一服务的 EvalScope HumanEval/0–31 单独记录。启动探针
   和重复问答只计为冒烟测试。多机 mp 关停逐节点核对 Worker 退出、日志与显存，
   任一节点升级到 SIGKILL 即判退出失败，即使各节点主进程都返回 0。
+  多机 mp 先确认请求排空，再同步通知各节点的父进程。远端 Worker 收到父进程退出通知后仍卡在 RPC 时，
+  用真实 MessageQueue 的回环连接复现空闲取消，分别检查消息接收、显式超时和无数据唤醒。
+  同时核对主节点和 headless 节点的 Worker 退出、显存回落及 TCPStore 日志，不放宽退出上限。
 5. `--max-model-len -1` 和 `auto` 由官方做容量适配。普通启动可省略长度。专项验证分别覆盖完整上下文可容纳、受限 KV 池缩短、可扩展 KV 预热后二次计算。核对引擎决策、`/v1/models` 的最终正整数和长请求。用 Adapter 的 `python -m tools.vllm_model_suite --manifest tests/manifests/vllm_autofit_v036.json --model-root /models --out results/autofit`，只在缩短用例中单独施加 2 GiB KV 上限。
 
 6. 运行 L2 前同时核对 CLI 路径、脚本实际使用的 Python 和 wheel 来源。复制虚拟环境会留下旧解释器路径。将不匹配的结果单独记录并重跑。

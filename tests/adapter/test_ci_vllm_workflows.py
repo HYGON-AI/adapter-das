@@ -398,17 +398,54 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotIn("vllm-build", jobs[jid]["needs"])
             self.assertIn("sglang-ref", jobs[jid]["needs"])
 
-    def test_only_nightly_upstream_reserves_four_devices_and_includes_preload(self):
+    def test_full_upstream_dispatch_keeps_pr_build_and_nightly_trust_separate(self):
         import yaml
 
-        job = yaml.safe_load((ROOT / ".github/workflows/vllm-validation.yml").read_text())["jobs"]["validate"]
-        for expr in (job["runs-on"], job["env"]["HIP_VISIBLE_DEVICES"], job["env"]["CUDA_VISIBLE_DEVICES"]):
-            self.assertIn("inputs.suite == 'upstream' && inputs.nightly", expr)
-        gate = next(s for s in job["steps"] if s.get("id") == "upstream_gate")
-        self.assertIn("inputs.nightly", gate["env"]["NIGHTLY"])
-        nightly, pr = gate["run"].split("else")
-        self.assertIn('tools.vllm_upstream_matrix --devices "$HIP_VISIBLE_DEVICES"', nightly)
-        self.assertIn("tools.vllm_upstream_gate", pr)
+        workflows = ROOT / ".github/workflows"
+        pr = yaml.safe_load((workflows / "pr-hcu-test.yml").read_text(encoding="utf-8"))
+        validation = yaml.safe_load((workflows / "vllm-validation.yml").read_text(encoding="utf-8"))
+        flag = "full-vllm-upstream"
+        for workflow, event in ((pr, "workflow_dispatch"), (validation, "workflow_call")):
+            option = workflow.get("on", workflow.get(True))[event]["inputs"][flag]
+            self.assertEqual(option["type"], "boolean")
+            self.assertIs(option["default"], False)
+        caller = pr["jobs"]["vllm-l15"]
+        self.assertIn("inputs.lane == 'vllm' || inputs.lane == 'all'", caller["if"])
+        self.assertEqual(caller["with"][flag],
+                         "${{ github.event_name == 'workflow_dispatch' && inputs.full-vllm-upstream }}")
+        self.assertNotIn(flag, pr["jobs"]["vllm-extended"]["with"])
+        self.assertNotIn("nightly", caller["with"])
+        self.assertEqual(caller["with"]["wheel-dir"], "${{ needs.build.outputs.wheel_dir }}")
+        job = validation["jobs"]["validate"]
+        condition = "inputs.suite == 'upstream' && (inputs.nightly || inputs.full-vllm-upstream)"
+        self.assertIn(condition, job["runs-on"])
+        for mask in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
+            self.assertIn(condition + ")) && '0,1,2,3'", job["env"][mask])
+        download = next(s for s in job["steps"] if s.get("uses") == "actions/download-artifact@v4")
+        self.assertEqual(download["if"], "inputs.nightly && inputs.wheel-artifact != ''")
+        install = next(s for s in job["steps"] if "WHEEL_DIR" in s.get("env", {}))
+        self.assertEqual(install["env"]["NIGHTLY"], "${{ inputs.nightly && '1' || '0' }}")
+
+    @unittest.skipUnless(shutil.which("bash"), "requires Bash")
+    def test_upstream_runs_one_controller_and_propagates_its_status(self):
+        gate = next(s for s in self.validation_steps() if s.get("id") == "upstream_gate")
+        self.assertEqual(gate["env"]["NIGHTLY"], "${{ inputs.nightly && '1' || '0' }}")
+        self.assertEqual(gate["env"]["FULL_UPSTREAM"], "${{ inputs.full-vllm-upstream && '1' || '0' }}")
+        stub = 'python3() { printf "%s\\n" "$@"; return 17; }\n'
+        for nightly, full in (("0", "0"), ("0", "1"), ("1", "0")):
+            with self.subTest(nightly=nightly, full=full):
+                matrix = nightly == "1" or full == "1"
+                mask = "0,1,2,3" if matrix else "0"
+                env = dict(os.environ, NIGHTLY=nightly, FULL_UPSTREAM=full, HIP_VISIBLE_DEVICES=mask,
+                           UPSTREAM_TREE="src", HCU_VLLM_MODEL_ROOT="model root", UPSTREAM_ROOT="out")
+                result = subprocess.run(["bash", "-eu", "-c", stub + gate["run"]], env=env,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 17, result.stderr)
+                controller = (["tools.vllm_upstream_matrix", "--devices", mask] if matrix
+                              else ["tools.vllm_upstream_gate"])
+                self.assertEqual(result.stdout.splitlines(), [
+                    "-m", *controller, "--up-tree", "src", "--model-root", "model root", "--out", "out/vllm-l15",
+                ])
 
     def test_parallel_suite_reserves_pair_and_never_replaces_single_card_l2(self):
         import yaml
@@ -1120,6 +1157,14 @@ class WorkflowTests(unittest.TestCase):
                 current = {"verdict": state, "items": {"activation": state}}
                 report, _ = self.upstream_summary("success", "success", "failure", current)
                 self.assertEqual(report, {"verdict": "FAIL", "items": current["items"]})
+
+    def test_upstream_summary_includes_the_tp2_group(self):
+        for state, gate in (("PASS", "success"), ("FAIL", "failure")):
+            with self.subTest(state=state):
+                current = {"verdict": state, "items": {"activation": "PASS", "preload-tp2": state}}
+                report, detail = self.upstream_summary("success", "success", gate, current)
+                self.assertEqual(report, current)
+                self.assertIn("全部通过（2 项）" if state == "PASS" else "1/2 通过；失败：preload-tp2", detail)
 
     def test_upstream_missing_attempt_root_still_reports_setup_failure(self):
         with tempfile.TemporaryDirectory() as temp:

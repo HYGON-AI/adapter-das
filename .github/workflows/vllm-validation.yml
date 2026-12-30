@@ -15,6 +15,9 @@ on:
       nightly:
         type: boolean
         default: false
+      full-vllm-upstream:
+        type: boolean
+        default: false
       wheel-artifact:
         type: string
         default: ''
@@ -65,7 +68,7 @@ jobs:
     name: vLLM ${{ inputs.suite == 'models' && 'L2 e2e models' || inputs.suite == 'upstream' && 'L1.5 upstream gate' || inputs.suite }}
     # Map each manual KV or G5 suite name to a reserved runner for that
     # architecture. G5 requires two devices, even on the fallback runner.
-    runs-on: ${{ (github.event_name == 'workflow_dispatch' && (startsWith(inputs.suite, 'vllm-kv-') || startsWith(inputs.suite, 'vllm-g5-')) && fromJSON(vars.HCU_VLLM_KV_RUNNERS || '{}')[inputs.suite]) || ((startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) || startsWith(inputs.suite, 'vllm-g5-') || inputs.suite == 'vllm-preload' || inputs.suite == 'vllm-mooncake' || inputs.suite == 'models' || inputs.suite == 'vllm-comm' || inputs.suite == 'parallel') && 'hygon-bw1100-4card' || 'hygon-bw1100-1card' }}
+    runs-on: ${{ (github.event_name == 'workflow_dispatch' && (startsWith(inputs.suite, 'vllm-kv-') || startsWith(inputs.suite, 'vllm-g5-')) && fromJSON(vars.HCU_VLLM_KV_RUNNERS || '{}')[inputs.suite]) || ((startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && (inputs.nightly || inputs.full-vllm-upstream))) || startsWith(inputs.suite, 'vllm-g5-') || inputs.suite == 'vllm-preload' || inputs.suite == 'vllm-mooncake' || inputs.suite == 'models' || inputs.suite == 'vllm-comm' || inputs.suite == 'parallel') && 'hygon-bw1100-4card' || 'hygon-bw1100-1card' }}
     timeout-minutes: 240
     container:
       image: ${{ inputs.image }}
@@ -74,8 +77,8 @@ jobs:
         shell: bash
     env:
       HCU_ADAPTER_HOST: none
-      HIP_VISIBLE_DEVICES: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) && '0,1,2,3' || (inputs.suite == 'parallel' && inputs.nightly) && '0,1,2' || (startsWith(inputs.suite, 'vllm-g5-') || inputs.suite == 'vllm-preload' || inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
-      CUDA_VISIBLE_DEVICES: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) && '0,1,2,3' || (inputs.suite == 'parallel' && inputs.nightly) && '0,1,2' || (startsWith(inputs.suite, 'vllm-g5-') || inputs.suite == 'vllm-preload' || inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
+      HIP_VISIBLE_DEVICES: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && (inputs.nightly || inputs.full-vllm-upstream))) && '0,1,2,3' || (inputs.suite == 'parallel' && inputs.nightly) && '0,1,2' || (startsWith(inputs.suite, 'vllm-g5-') || inputs.suite == 'vllm-preload' || inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
+      CUDA_VISIBLE_DEVICES: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && (inputs.nightly || inputs.full-vllm-upstream))) && '0,1,2,3' || (inputs.suite == 'parallel' && inputs.nightly) && '0,1,2' || (startsWith(inputs.suite, 'vllm-g5-') || inputs.suite == 'vllm-preload' || inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
       RELAY_PP: ${{ inputs.nightly && '3' || '2' }}
       HCU_VLLM_MODEL_ROOT: ${{ vars.HCU_VLLM_MODEL_ROOT || (inputs.suite == 'vllm-preload' && '/models') || '/public/opendas/DL_DATA/llm-models' }}
       PIP_INDEX_URL: ${{ inputs.pip-index-url || vars.PIP_INDEX_URL }}
@@ -240,9 +243,10 @@ jobs:
         env:
           UPSTREAM_TREE: ${{ steps.upstream_checkout.outputs.tree }}
           NIGHTLY: ${{ inputs.nightly && '1' || '0' }}
+          FULL_UPSTREAM: ${{ inputs.full-vllm-upstream && '1' || '0' }}
         run: |
           args=(--up-tree "$UPSTREAM_TREE" --model-root "$HCU_VLLM_MODEL_ROOT" --out "${UPSTREAM_ROOT:?}/vllm-l15")
-          if [[ "$NIGHTLY" == 1 ]]; then
+          if [[ "$NIGHTLY" == 1 || "$FULL_UPSTREAM" == 1 ]]; then
             python3 -m tools.vllm_upstream_matrix --devices "$HIP_VISIBLE_DEVICES" "${args[@]}"
           else
             python3 -m tools.vllm_upstream_gate "${args[@]}"

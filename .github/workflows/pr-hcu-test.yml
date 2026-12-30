@@ -31,6 +31,10 @@ on:
             type: boolean
             required: false
             default: false
+        full-vllm-upstream:
+            description: 'vllm 或 all 车道用四卡跑完整 L1.5，含 OPT TP2 preload'
+            type: boolean
+            default: false
 permissions:
   contents: read
 
@@ -725,6 +729,7 @@ jobs:
       image: ${{ needs.image.outputs.vllm_image }}
       ref: ${{ github.event.pull_request.merge_commit_sha || (github.event.pull_request.number && format('refs/pull/{0}/merge', github.event.pull_request.number)) || (inputs.pr-number != '' && format('refs/pull/{0}/merge', inputs.pr-number)) || github.sha }}
       suite: upstream
+      full-vllm-upstream: ${{ github.event_name == 'workflow_dispatch' && inputs.full-vllm-upstream }}
       wheel-dir: ${{ needs.build.outputs.wheel_dir }}
       source-tree: ${{ needs.build.outputs.source_tree }}
       source-commit: ${{ needs.build.outputs.source_commit }}

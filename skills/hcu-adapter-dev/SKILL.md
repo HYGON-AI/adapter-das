@@ -498,6 +498,14 @@ VLLM_BATCH_INVARIANT=1 python -m tools.vllm_batch_probe "$MODEL" --tensor-parall
 单独调整 rms_norm 或 fused_add_rms_norm 时仅配合 `--compare-graphs --probe-logprobs`，
 诊断结果单列。禁止依靠修改全局默认或加模型特例掩盖原始差异。
 
+每次升级 vLLM 时，Daily 镜像版本和仓库只从 `ci/line_card.json` 中的
+`targets.vllm` 读取，注册中心取 `HARBOR_SITE`。通过
+`python3 -ISB ci/vllm_runtime_check.py --image` 生成完整三段版本的发布标签。
+禁止把某次的完整镜像、日期、版本、摘要或机器本地缓存写成工作流默认值。
+与 Plugin 同步核查发布版本和仓库。跨卡验证时记录当轮不可变摘要，
+升级后重新解析，并用模拟的新版本测试选镜像逻辑。验证镜像中的 Core 版本和
+导入来源，现有依赖匹配时不重复安装。解析或校验失败时不得自动改用旧镜像。
+
 手动 G5 选用已包含两条入口和配套工作流的 ref，`pr-number` 仅指定待测合并提交。
 构建和 G5 共用镜像，L0 独立运行。用受信镜像摘要固定 `HCU_VLLM_CI_IMAGE`，记录
 对应的 Plugin 提交，确认 DTK 构建环境、无卡构建的 `AMDGPU_TARGETS` 和 wheel 共享目录。

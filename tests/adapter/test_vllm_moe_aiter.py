@@ -254,21 +254,32 @@ def test_bf16_ep_contract(arch, monkeypatch, ep4_method, size, experts, hidden, 
         return True, None
 
     monkeypatch.setattr(bridge, "_raw_layout_support", record_layout)
-    if arch == "gfx938" and (size, experts, hidden, width, topk) != (2, 128, 2048, 768, 8):
+    if arch == "gfx938" and (size, experts, hidden, width, topk) not in (
+        (2, 128, 2048, 768, 8), (8, 128, 4096, 1536, 8),
+    ):
+        assert not provider.supports_pre_processed_weights_for_config(moe)
         assert not provider.supports_config(moe)[0]
+        assert not calls
         return
+    assert provider.supports_pre_processed_weights_for_config(moe)
     assert provider.supports_config(moe) == (True, None)
     assert calls[0][3:7] == (experts // size, hidden, width, topk)
     assert calls[0][-1] == experts + 1
     for change in (dict(in_dtype=torch.float16), dict(moe_backend="auto"),
                    dict(activation=MoEActivation.GELU), dict(experts_per_token=8 if topk == 10 else 10),
                    dict(num_local_experts=1)):
-        assert not provider.supports_config(replace(moe, **change))[0]
+        other_moe = replace(moe, **change)
+        assert not provider.supports_pre_processed_weights_for_config(other_moe)
+        assert not provider.supports_config(other_moe)[0]
     for change in (dict(ep_rank=size), dict(ep_rank=-1), dict(enable_eplb=True),
-                   dict(dp_size=2), dict(all2all_backend="passthrough")):
+                   dict(dp_size=2), dict(tp_size=2), dict(pcp_size=2), dict(sp_size=2),
+                   dict(all2all_backend="passthrough")):
         other = replace(parallel, **change)
         assert not provider.requires_expert_mask(experts, hidden, width, topk, other)
     assert not provider.requires_expert_mask(experts, hidden, width + 128, topk, parallel)
+    if arch == "gfx938":
+        wrong_group = replace(parallel, ep_size=8 if size == 2 else 2, ep_rank=0)
+        assert not provider.requires_expert_mask(experts, hidden, width, topk, wrong_group)
     assert len(calls) == 1
 
 
@@ -371,6 +382,10 @@ def test_oot_preprocessed_admission_is_config_specific(monkeypatch, ep4_method):
     )
     method = core.UnquantizedFusedMoEMethod
     assert method(target).supports_pre_processed_weights
+    parallel = replace(target.moe_parallel_config, ep_size=8, ep_rank=7,
+                       all2all_backend="allgather_reducescatter")
+    ep8 = method(replace(target, moe_parallel_config=parallel, num_local_experts=16))
+    assert ep8.supports_pre_processed_weights and ep8._hcu_ep_mask
     assert not method(config()).supports_pre_processed_weights
 
 

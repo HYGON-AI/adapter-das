@@ -27,6 +27,14 @@ das_hcu_aiter_ep4 method. Without either, explicit AITER reports the
 missing expert_mask and auto continues backend selection. Only the
 paired method admits preprocessed weights for the validated EP4 shapes.
 
+The gfx938 Qwen3-235B EP8 profile requires explicit AITER and BF16 gated
+SiLU with 128 experts, 16 local experts, H4096, I1536 and top-8 routing.
+Core partitions whole experts across the eight ranks. Each expert group
+has TP/DP/PCP/SP set to one, uses allgather_reducescatter and disables EPLB.
+Keep the 129-entry mask including its final sentinel for both the vendor
+layout query and execution. The existing OOT method restores the same
+mask for strict IPC. This profile leaves non-EP tensor parallelism unchanged.
+
 On gfx936 the EP profiles are exact tuples. Attention may still use TP2 or
 TP8; TP/DP/PCP/SP inside the expert group must all be one. Require explicit
 AITER, BF16 gated SiLU, equal expert partitions, no EPLB and

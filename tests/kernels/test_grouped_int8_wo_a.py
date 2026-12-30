@@ -6,6 +6,7 @@ import triton
 
 from hcu_adapter.kernels.grouped_int8_wo_a_triton import (
     _apply,
+    _grouped_int8_wo_a_mm,
     _quantize_grouped_wo_a,
     grouped_int8_wo_a,
     supported,
@@ -15,6 +16,36 @@ pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is None,
     reason="requires an HCU GPU",
 )
+
+
+@torch.inference_mode()
+def test_continuation_lengths_reuse_compiled_kernels(monkeypatch):
+    """Two PCP8 tails with the same layout and tiles should only change the grid."""
+    def record_launches(kernel):
+        run = kernel.run
+        launches = []
+
+        def record(*args, **kwargs):
+            compiled = run(*args, **kwargs)
+            launches.append(compiled)
+            return compiled
+
+        monkeypatch.setattr(kernel, "run", record)
+        return launches
+
+    quant = record_launches(_quantize_grouped_wo_a)
+    mm = record_launches(_grouped_int8_wo_a_mm)
+    torch.manual_seed(1214)
+    g, k, n = 8, 4096, 1024
+    x = torch.randn((3392, g, k), device="cuda", dtype=torch.bfloat16)
+    w = torch.randint(-128, 128, (g*n, k), device="cuda", dtype=torch.int8).T
+    ws = torch.rand((g*n, 1), device="cuda") * .001
+    short = _apply(x[:1024], w, ws, g, n)
+    long = _apply(x, w, ws, g, n)
+    for launches in (quant, mm):
+        assert len(launches) == 2
+        assert launches[0] is not None and launches[0] is launches[1]
+    torch.testing.assert_close(short, long[:1024], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("m,g,k,n", [

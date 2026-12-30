@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""Private MTP KV sizing on SGLang 1.0.0 (upstream #59892)."""
+"""Private MTP KV sizing on SGLang 1.0.x (upstream #59892)."""
 
 import sys
 from types import SimpleNamespace as NS
@@ -78,6 +78,15 @@ def test_bundled_mtp_matches_explicit_draft(host):
     explicit = _run(host)
     assert bundled.eagle_draft_num_layers == explicit.eagle_draft_num_layers == 1
     assert bundled.draft_kv_num_layers == 1
+
+
+def test_bundled_mtp_on_v101(host, monkeypatch):
+    # v1.0.1 sizes a path-less pool off the target config exactly as v1.0.0 does.
+    monkeypatch.setattr(sys.modules["sglang.version"], "__version__", "1.0.1")
+    bridge._install_mtp_kv_budget(host)
+    result = _run(host, swa=(0, 2))
+    assert result.eagle_draft_num_layers == 1
+    assert result.eagle_draft_swa_num_layers == 2
 
 
 @pytest.mark.parametrize("compressed, expected", [(False, 2), (True, None)])

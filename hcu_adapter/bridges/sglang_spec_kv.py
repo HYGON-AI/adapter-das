@@ -15,7 +15,11 @@ _AUX_MODULE = "sglang.srt.model_executor.model_runner_components.spec_aux_hidden
 
 
 def _install_mtp_kv_budget(module):
-    """Backport sgl-project/sglang#59892 for SGLang 1.0.0 private draft pools."""
+    """Backport sgl-project/sglang#59892 for the SGLang 1.0.x private draft pools.
+
+    v1.0.1 resolves a path-less pool exactly as v1.0.0 does (off the target
+    config, giving up when it reports no NEXTN depth), so both lines take it.
+    """
     from sglang.version import __version__
 
     from hcu_adapter.infra import registry
@@ -23,7 +27,7 @@ def _install_mtp_kv_budget(module):
 
     original = getattr(module, "_resolve_eagle_aux_hidden_state", None)
     if (
-        __version__.partition("+")[0] != "1.0.0"
+        __version__.partition("+")[0] not in ("1.0.0", "1.0.1")
         or op_disabled("mtp_kv_budget")
         or original is None
         or getattr(original, "_hcu_mtp_kv_budget", False)

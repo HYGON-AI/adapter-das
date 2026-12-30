@@ -389,6 +389,70 @@ def test_oot_preprocessed_admission_is_config_specific(monkeypatch, ep4_method):
     assert not method(config()).supports_pre_processed_weights
 
 
+def test_tp8_raw_ipc_without_expert_mask(monkeypatch, ep4_method):
+    from vllm.model_executor import utils
+    from vllm.model_executor.layers.fused_moe import unquantized_fused_moe_method as core
+
+    provider = HcuUnquantizedAiterCompatibility("gfx938")
+    monkeypatch.setattr(core.CustomOp, "dispatch_forward", lambda self, **kwargs: None)
+    monkeypatch.setattr(
+        core, "select_unquantized_moe_backend",
+        lambda **kwargs: (core.UnquantizedMoeBackend.AITER, object),
+    )
+    monkeypatch.setattr(
+        core.current_platform, "get_unquantized_aiter_moe_compatibility", lambda: provider,
+    )
+    calls = []
+    monkeypatch.setattr(
+        bridge, "_raw_layout_support", lambda *args: calls.append(args) or (True, None),
+    )
+    parallel = replace(FusedMoEParallelConfig.make_no_parallel(), tp_size=8, tp_rank=7)
+    moe = config(
+        num_experts=128, num_logical_experts=128, num_local_experts=128, experts_per_token=8,
+        hidden_dim=4096, intermediate_size=1536, moe_parallel_config=parallel,
+    )
+    method = core.UnquantizedFusedMoEMethod
+    selected = method(moe)
+    assert selected.supports_pre_processed_weights and not selected._hcu_ep_mask
+    assert not provider.requires_expert_mask(128, 4096, 192, 8, parallel)
+    assert calls[0][3:] == (128, 4096, 192, 8, "silu", None)
+    for change in (dict(in_dtype=torch.float16), dict(moe_backend="auto"),
+                   dict(activation=MoEActivation.GELU), dict(experts_per_token=10),
+                   dict(num_local_experts=16), dict(intermediate_size=2048), dict(hidden_dim=3072)):
+        assert not method(replace(moe, **change)).supports_pre_processed_weights
+    for change in (dict(tp_rank=-1), dict(tp_rank=8), dict(tp_size=4), dict(dp_size=2),
+                   dict(pcp_size=2), dict(sp_size=2), dict(enable_eplb=True)):
+        other = replace(parallel, **change)
+        assert not method(replace(moe, moe_parallel_config=other)).supports_pre_processed_weights
+    assert not HcuUnquantizedAiterCompatibility("gfx936")._supports_tp8_raw_ipc(moe)
+    assert len(calls) == 1
+    monkeypatch.setattr(bridge, "_raw_layout_support", lambda *args: (False, "no raw layout"))
+    with pytest.raises(ValueError, match="no raw layout"):
+        method(moe)
+
+    # Exercise Core's preprocessed path up to kernel creation without GPU allocations.
+    monkeypatch.setattr(utils, "is_weights_pre_processed", lambda: True)
+    monkeypatch.setattr(core, "is_weights_pre_processed", lambda: True, raising=False)
+    layer = torch.nn.Module()
+    w1 = layer.w13_weight = torch.empty((128, 384, 4096), device="meta", dtype=torch.bfloat16)
+    w2 = layer.w2_weight = torch.empty((128, 4096, 192), device="meta", dtype=torch.bfloat16)
+    bound = []
+    monkeypatch.setattr(ep4_method, "_init_moe_kernel",
+                        lambda self, layer: bound.append((layer.w13_weight, layer.w2_weight)))
+    selected.process_weights_after_loading(layer)
+    assert len(bound) == 1 and bound[0][0] is w1 and bound[0][1] is w2
+    strided = w1.transpose(1, 2).contiguous().transpose(1, 2)
+    for invalid in (w1.half(), w1[:, :192], strided):
+        layer.w13_weight = invalid
+        with pytest.raises(ValueError, match="canonical"):
+            selected.process_weights_after_loading(layer)
+    layer.w13_weight = w1
+    w2.is_shuffled = True
+    with pytest.raises(ValueError, match="raw weight layout"):
+        selected.process_weights_after_loading(layer)
+    assert len(bound) == 1
+
+
 def test_core_accepts_legacy_preprocessed_capability(monkeypatch):
     from types import SimpleNamespace
     from vllm.model_executor.layers.fused_moe import unquantized_fused_moe_method as core

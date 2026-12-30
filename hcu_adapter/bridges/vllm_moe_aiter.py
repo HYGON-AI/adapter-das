@@ -217,6 +217,22 @@ class HcuUnquantizedAiterCompatibility:
             moe.intermediate_size_per_partition, moe.experts_per_token, parallel,
         ) and moe.num_local_experts == moe.num_logical_experts // parallel.ep_size
 
+    def _supports_tp8_raw_ipc(self, moe):
+        """Qwen3-VL-235B partitions channels across TP ranks, without an EP mask."""
+        from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+        p = moe.moe_parallel_config
+        return (
+            self.architecture == "gfx938" and moe.moe_backend == "aiter"
+            and moe.in_dtype == torch.bfloat16 and moe.activation == MoEActivation.SILU
+            and not p.use_ep and not p.enable_eplb and p.ep_size == 1 and p.ep_rank == 0
+            and p.tp_size == 8 and 0 <= p.tp_rank < 8
+            and p.dp_size == p.pcp_size == p.sp_size == 1
+            and moe.num_experts == moe.num_logical_experts == moe.num_local_experts == 128
+            and moe.hidden_dim == 4096 and moe.intermediate_size_per_partition == 192
+            and moe.experts_per_token == 8
+        )
+
     def supports_config(self, moe_config):
         from vllm import envs
         from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -436,17 +452,35 @@ def _ipc_method(core):
         def __init__(self, moe):
             super().__init__(moe)
             self._hcu_ep_mask = False
+            self._hcu_tp8_ipc = False
             if self.unquantized_backend != core.UnquantizedMoeBackend.AITER:
                 return
             provider = core.current_platform.get_unquantized_aiter_moe_compatibility()
             if not isinstance(provider, HcuUnquantizedAiterCompatibility):
                 return
-            if provider.supports_pre_processed_weights_for_config(self.moe):
+            ep_mask = provider.supports_pre_processed_weights_for_config(self.moe)
+            self._hcu_tp8_ipc = provider._supports_tp8_raw_ipc(self.moe)
+            if ep_mask or self._hcu_tp8_ipc:
                 supported, reason = provider.supports_config(self.moe)
                 if not supported:
                     raise ValueError(reason)
                 self.supports_pre_processed_weights = True
-                self._hcu_ep_mask = True
+                self._hcu_ep_mask = ep_mask
+
+        def process_weights_after_loading(self, layer):
+            if self._hcu_tp8_ipc:
+                from vllm.model_executor.utils import is_weights_pre_processed
+
+                if is_weights_pre_processed():
+                    # Core rebuilds the local kernel without converting mapped weights.
+                    w1, w2 = layer.w13_weight, layer.w2_weight
+                    HcuUnquantizedAiterCompatibility._validate_raw_weights(w1, w2)
+                    if (w1.shape != (128, 384, 4096) or w2.shape != (128, 4096, 192)
+                            or w1.dtype != torch.bfloat16 or w2.dtype != torch.bfloat16
+                            or not w1.is_contiguous() or not w2.is_contiguous()
+                            or w1.device != w2.device):
+                        raise ValueError("HCU AITER TP8 IPC requires canonical BF16 expert shards")
+            return super().process_weights_after_loading(layer)
 
         def create_weights(self, layer, *args, **kwargs):
             super().create_weights(layer, *args, **kwargs)

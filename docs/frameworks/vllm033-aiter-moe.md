@@ -35,6 +35,11 @@ Keep the 129-entry mask including its final sentinel for both the vendor
 layout query and execution. The existing OOT method restores the same
 mask for strict IPC. This profile leaves non-EP tensor parallelism unchanged.
 
+The gfx938 Qwen3-VL-235B non-EP TP8 profile keeps 128 experts on each rank.
+The local intermediate width is 192. The explicit BF16 SiLU AITER path checks
+the raw layout with no expert mask, then Core binds the mapped W13 and W2
+shards without another weight conversion. The TP reduction remains in Core.
+
 On gfx936 the EP profiles are exact tuples. Attention may still use TP2 or
 TP8; TP/DP/PCP/SP inside the expert group must all be one. Require explicit
 AITER, BF16 gated SiLU, equal expert partitions, no EPLB and

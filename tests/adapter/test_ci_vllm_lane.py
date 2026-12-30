@@ -80,6 +80,11 @@ def test_sglang_transfers_keep_one_applicable_core_owner(arch, monkeypatch):
     assert native_owners.isdisjoint(targets)
     assert "tests/adapter/test_dsa_indexer_consumer.py" in targets
     assert "tests/adapter/test_hy4_sparse_indexer.py" in targets
+    # Both historical wrappers are local fixtures; only the installed ABI needs Core.
+    minimax = "tests/adapter/test_minimax31_wheel_abi_guard.py"
+    assert [t for t in targets if t.partition("::")[0] == minimax] == [
+        minimax + "::test_installed_core_wrapper_matches_its_native_schema"
+    ]
     assert ("tests/kernels/test_mla_inverse_rope_tiles.py" in targets) == (arch == "gfx938")
     assert vllm_lane.MLA + "::test_inplace_selector_updates_within_one_forward" in targets
     assert vllm_lane.MLA + "::test_native_decode_graph_fresh_plans" not in targets

@@ -1087,7 +1087,10 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
             raise SuiteError("invalid worker dispatch statistics")
         counts[mode] += count
         batches[mode, actual, padded] += count
+    # Core FULL_DECODE_ONLY captures decode and leaves mixed batches eager.
+    # NONE is legal, but cannot by itself establish a graph replay.
     expected = {"FULL_AND_PIECEWISE": {"FULL", "PIECEWISE"},
+                "FULL_DECODE_ONLY": {"FULL"},
                 "PIECEWISE": {"PIECEWISE"}, "FULL": {"FULL"}}
     if expected_mode not in expected:
         raise SuiteError("unsupported graph mode")

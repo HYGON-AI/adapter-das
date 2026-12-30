@@ -12,6 +12,39 @@ import pytest
 from tools.vllm_evalscope import inspect_run
 
 
+@pytest.mark.parametrize("mode,dispatch,valid", [
+    ("FULL_DECODE_ONLY", "FULL", True),
+    ("FULL_DECODE_ONLY", "NONE", False),
+    ("FULL_DECODE_ONLY", "PIECEWISE", False),
+    ("FULL", "FULL", False),
+    ("FULL_AND_PIECEWISE", "FULL", False),
+])
+def test_full_decode_only_eval_window(tmp_path, monkeypatch, capsys, mode, dispatch, valid):
+    from tools.vllm_evalscope import main
+
+    make_run(tmp_path)
+    before, after = tmp_path / "start.log", tmp_path / "end.log"
+    capture = "Graph capturing finished in 4 secs, took 0.5 GiB\n"
+    prior = "- Mode: FULL_DECODE_ONLY\n**CUDAGraph Stats:**\n| 1 | 1 | 0 | FULL | 3 |\n"
+    before.write_text(capture + prior)
+    after.write_text(capture + prior + f"- Mode: {mode}\n**CUDAGraph Stats:**\n"
+                     f"| 1 | 1 | 0 | {dispatch} | 2 |\n| 9 | 9 | 0 | NONE | 1 |\n")
+    monkeypatch.setattr("sys.argv", [
+        "check", str(tmp_path), "--model", "/models/model",
+        "--graph-logs", str(before), str(after), "--expected-graph-mode", "FULL_DECODE_ONLY",
+    ])
+    if not valid:
+        with pytest.raises(ValueError, match="graph"):
+            main()
+        return
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 1  # The independent truncation check still fails.
+    report = json.loads(capsys.readouterr().out)["graphs"]
+    assert report["dispatches"] == {"FULL": 2, "PIECEWISE": 0, "NONE": 1}
+    assert report["verdict"] == "PASS"
+
+
 @pytest.mark.parametrize("fault", [
     None, "old_only", "rotated", "recapture", "wrong_mode", "full", "padding", "no_capture",
 ])

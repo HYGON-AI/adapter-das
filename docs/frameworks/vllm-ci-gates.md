@@ -621,6 +621,11 @@ allgather_reducescatter。后两项都要检查每个解码引擎。指标中每
 只有同一服务在窗口开始前明确记录 Core 的 PCP 限制，才按 PIECEWISE 验收。
 此时无需再传 `--expected-graph-mode`。该检查不用于分离的 P/D 服务。
 
+独立 EvalScope 评测支持 `--expected-graph-mode FULL_DECODE_ONLY`。
+仅当服务实际选择了这个模式时使用，例如 [Ling-3.3-flash 官方配方](https://recipes.vllm.ai/inclusionAI/Ling-3.3-flash)。
+需在相同服务的评测窗口内观察到 FULL。允许出现 NONE，只有 NONE、混入 PIECEWISE
+或只在窗口前观察到 FULL 均无法通过。该检查仅证明图调度，权重精度和稀疏选点另验。
+
 单机 Python 还可以检查 PP 或 DCP 与 TP、EP、MTP3 的组合。保留上面的
 日志、指标和评测参数，只替换 `--mtp-layout` 所在行。例如四卡的两种布局如下。
 

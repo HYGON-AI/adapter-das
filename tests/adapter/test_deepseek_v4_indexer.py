@@ -184,6 +184,7 @@ def test_glm_and_c4_accept_the_same_core(monkeypatch):
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as official
 
     original = official.rocm_aiter_sparse_attn_indexer
+    original_profile = official._USE_FUSED_PAGED_MQA_LOGITS
     registrations = []
     scorers = {}
     bind_native = glm_sparse_indexer.bind_native
@@ -209,6 +210,8 @@ def test_glm_and_c4_accept_the_same_core(monkeypatch):
     assert len(registrations) == len(expected) + 1
     assert registrations[-1][0][0] == glm_sparse_indexer.OP_NAME
     assert official.rocm_aiter_sparse_attn_indexer is original
+    assert official._USE_FUSED_PAGED_MQA_LOGITS is original_profile
+    assert scorers["_USE_FUSED_PAGED_MQA_LOGITS"] is True
     monkeypatch.setattr(official, 'fp8_mqa_logits_torch', lambda *args: 'glm-prefill')
     query = NS(shape=(2, 32, 128))
     keys = NS(shape=(2, 128))

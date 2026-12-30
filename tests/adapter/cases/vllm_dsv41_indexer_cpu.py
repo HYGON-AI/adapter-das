@@ -70,6 +70,26 @@ def reference_decode(q,logical,scale,weights,lens,tables,maxlen):
     return out,limits
 
 
+@pytest.mark.parametrize("per_step", [False, True])
+def test_shared_shuffle_mtp_workspace(per_step):
+    from hcu_adapter.kernels.shuffle_mqa_logits_triton import paged_logits
+
+    cache, logical, scales = pack(7)
+    q = torch.randint(-3, 4, (2, 4, HEADS, D)).to(rocm.FP8_DTYPE)
+    weights = torch.arange(8 * HEADS).view(8, HEADS).float()
+    tables = torch.tensor([[2, 1], [3, 0]], dtype=torch.int32)
+    lens = torch.tensor([[1, 1, 2, 2], [15, 16, 18, 19]] if per_step else [2, 19],
+                        dtype=torch.int32)
+    expected, _ = reference_decode(q, logical, scales, weights, lens, tables, 32)
+    out = torch.full((8, 32), float("nan"))
+    assert paged_logits(q, cache, weights, lens, tables, 32, out=out) is out
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+    with pytest.raises(ValueError, match="workspace"):
+        paged_logits(q, cache, weights, lens, tables, 32, out=out.T)
+    with pytest.raises(ValueError, match="length"):
+        paged_logits(q, cache, weights, lens[:, None, None], tables, 32, out=out)
+
+
 def test_decode_200():
     for seed in range(200):
         cache,logical,scales=pack(seed);g=torch.Generator().manual_seed(seed+999)

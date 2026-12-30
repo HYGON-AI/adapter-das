@@ -30,7 +30,7 @@ def _register(dispatch_key):
         LayerNameType, _encode_layer_name, _resolve_layer_name, direct_register_custom_op,
     )
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as core
-    from .glm_shuffle_mqa_logits import paged_logits
+    from hcu_adapter.kernels.shuffle_mqa_logits_triton import paged_logits
 
     if hasattr(torch.ops.vllm, OP_NAME):
         raise RuntimeError("GLM DSA Torch operator already has an owner")
@@ -53,19 +53,15 @@ def _register(dispatch_key):
             raise RuntimeError("GLM DSA requires local SHUFFLE indexer cache")
         if compress_ratio != 1:
             raise RuntimeError("GLM DSA requires compress_ratio=1")
-        if q.shape[1] != 1:
-            if not has_layout:
-                # In Core 0.36 the direct Triton entry assumes block-flat K.
-                # Its public dispatcher owns SHUFFLE and per-draft lengths.
-                return core.rocm_fp8_paged_mqa_logits(
-                    q, cache, weights, lengths, tables, schedule, max_model_len,
-                    compress_ratio=1, cache_layout=cache_layout, dcp_world_size=1,
-                )
+        if has_layout and q.shape[1] != 1:
             return core.rocm_fp8_paged_mqa_logits_triton(
                 q, cache, weights, lengths, tables, max_model_len,
                 cache_layout="SHUFFLE",
             )
-        return paged_logits(q[:, 0], cache, weights, lengths.reshape(-1), tables, max_model_len)
+        # Core 0.36's direct Triton entry only reads block-flat keys.
+        # Reduce heads inside the SHUFFLE scorer for both decode and MTP.
+        workspace = core._decode_logits_workspace(q.shape[0] * q.shape[1], max_model_len)
+        return paged_logits(q, cache, weights, lengths, tables, max_model_len, out=workspace)
 
     source = inspect.unwrap(core.rocm_aiter_sparse_attn_indexer)
     from hcu_adapter.features.dsa.sparse_indexer_abi import require_indexer_abi, require_prefill_abi
@@ -77,10 +73,15 @@ def _register(dispatch_key):
         raise RuntimeError("GLM DSA ROCm indexer scoring calls changed")
     # The private callable keeps official K insertion, gather, profiling and
     # top-k. Its scorer substitutions belong only to this Adapter op.
-    native = bind_native(source, {
+    substitutions = {
         "rocm_fp8_mqa_logits": prefill_logits,
         "rocm_fp8_paged_mqa_logits": decode_logits,
-    })
+    }
+    # Match Core's profile to this scorer only. Other indexers may still
+    # require a [heads, rows, width] intermediate for a two-stage reduction.
+    if "_USE_FUSED_PAGED_MQA_LOGITS" in source.__code__.co_names:
+        substitutions["_USE_FUSED_PAGED_MQA_LOGITS"] = True
+    native = bind_native(source, substitutions)
 
     @eager_break_during_capture
     def indexer(

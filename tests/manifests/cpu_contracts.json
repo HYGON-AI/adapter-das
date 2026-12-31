@@ -35,6 +35,7 @@
   "tests/adapter/test_ci_vllm_pd_bundle.py",
   "tests/adapter/test_ci_vllm_prefix.py",
   "tests/adapter/test_ci_vllm_preload_reuse.py",
+  "tests/adapter/test_ci_vllm_runtime_origin.py",
   "tests/adapter/test_ci_vllm_simulation.py",
   "tests/adapter/test_ci_vllm_tp_reduction.py",
   "tests/adapter/test_ci_vllm_upstream.py",

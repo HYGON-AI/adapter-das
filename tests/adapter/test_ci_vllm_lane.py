@@ -117,6 +117,24 @@ def test_transfer_manifest_rejects_missing_or_ambiguous_targets(tmp_path, entry)
         vllm_lane.host_inventory(tmp_path, [])
 
 
+@pytest.mark.parametrize("host,plugins,isolated", [
+    (("none", "explicit"), "none", True),
+    (("none", "config"), "none", False),
+    (("auto", "default"), "none", False),
+    (("vllm", "explicit"), "none", False),
+    (("none", "explicit"), "hcu_adapter", False),
+])
+def test_native_requires_explicit_isolation(monkeypatch, host, plugins, isolated):
+    from hcu_adapter.infra import hcu_env
+
+    monkeypatch.setattr(hcu_env, "resolve", lambda name: host)
+    monkeypatch.setenv("VLLM_PLUGINS", plugins)
+    monkeypatch.delenv("VLLM_TARGET_ROOT", raising=False)
+    message = "missing vLLM source" if isolated else "requires a clean interpreter"
+    with pytest.raises(RuntimeError, match=message):
+        vllm_lane.run_native(vllm_lane.GLM)
+
+
 def test_installed_036_native_inventory(tmp_path, monkeypatch, capsys):
     version = "0.36.0+dtk2610"
     monkeypatch.setattr(vllm_lane, "_hcu_arch", lambda: pytest.fail("unexpected device probe"))

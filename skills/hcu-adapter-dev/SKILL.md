@@ -7,6 +7,9 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ## 海光 HCU 升级到 vLLM 0.36
 
+- 新增或改名 `tests/adapter` 文件时，同一提交更新 `tests/manifests/cpu_contracts.json`。
+  无卡用例列入 `cpu`，需设备的列入 `gpu` 并写明原因。提交前用候选文件集执行
+  `python ci/l0_gate.py` 和对应测试，确认实际收集，不能把跳过计为通过。
 - 每台机器、每个容器、每次换包或复用环境，先从远端核对两仓目标提交和修复所在分支。
   分开记录验证工具、Core、Adapter、Plugin 的版本。报告 MR 结论前复查远端，
   若提交前移，保留原提交结果并复测新版本。基线、候选补丁和正式 MR 分开记账。

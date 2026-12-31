@@ -34,6 +34,15 @@ _RUST_POST = re.compile(
     RUST_ACCESS_PREFIX + rf'method=POST uri="{_URL}" version=HTTP/\d+(?:\.\d+)? '
     r'status=([0-9]{3}) latency=\S+'
 )
+# A cold Rust frontend may initialize its request pool inside the first POST
+# span. Bind this notice to the same PID without counting it as a response.
+_RUST_POOL_NOTICE = re.compile(
+    r'\(RustFrontend pid=([1-9]\d*)\)\s+INFO\s+[\d:., -]+'
+    r'\[(?:src/server/src/)?runtime\.rs:\d+\] '
+    rf'request\{{method=POST uri={_GENERATION} version=HTTP/\d+(?:\.\d+)?\}}: '
+    r'capping request runtime worker threads, set VLLM_RS_REQUEST_WORKER_THREADS '
+    r'to override available_parallelism=\d+ capped_worker_threads=\d+'
+)
 
 
 def _chat_window(log_delta, expected, *, check_source=False):
@@ -44,6 +53,9 @@ def _chat_window(log_delta, expected, *, check_source=False):
         if "POST" not in line or not re.search(_GENERATION + r'(?=[/?\s"]|$)', line):
             continue
         if RUST_HTTP_TRACE.fullmatch(line.strip()):
+            continue
+        if notice := _RUST_POOL_NOTICE.fullmatch(line.strip()):
+            sources.add(("rust", notice.group(1)))
             continue
         if "method=POST" in line or "access_log.rs:" in line:
             match = _RUST_POST.fullmatch(line.strip())

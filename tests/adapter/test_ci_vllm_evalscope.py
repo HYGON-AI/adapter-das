@@ -1799,6 +1799,22 @@ def test_rust_debug_capture_and_evaluate_32_chats(tmp_path, monkeypatch):
     assert report["graphs"]["source"] == "worker_dispatch"
 
 
+@pytest.mark.parametrize("module", ["runtime.rs", "src/server/src/runtime.rs"])
+def test_first_rust_request_can_initialize_workers(module):
+    from tools.vllm_evalscope import _chat_window
+
+    notice = (f"(RustFrontend pid=832898) INFO 12-31 15:45:59 [{module}:48] "
+              "request{method=POST uri=/v1/chat/completions version=HTTP/1.1}: "
+              "capping request runtime worker threads, set VLLM_RS_REQUEST_WORKER_THREADS "
+              "to override available_parallelism=176 capped_worker_threads=32\n")
+    chats = _RUST_CHAT * 32
+    assert _chat_window(notice + chats, 32)["verdict"] == "PASS"
+    assert _chat_window(notice + _RUST_CHAT * 31, 32)["verdict"] == "FAIL"
+    for invalid in (notice.replace("832898", "832899"), notice.replace(module, "other.rs"),
+                    notice.rstrip() + " status=500\n", notice.rstrip() + " " + _RUST_CHAT):
+        assert _chat_window(invalid + chats, 32)["verdict"] == "FAIL"
+
+
 def test_debug_span_cannot_replace_access_or_hide_bad_source():
     from tools.vllm_evalscope import _chat_window
     from tools.vllm_metric_window import _begin

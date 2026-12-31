@@ -33,7 +33,7 @@ from tools.hcu_ci_preflight import RELEASE_RECHECKS, require_idle
 from tools.vllm_upstream_gate import write_json
 from tools.vllm_gate_process import install_sigterm_handler, terminate_owned_group
 from tools.vllm_output_diagnostics import truncation_status
-from tools.vllm_parallel_profile import graph_output_rank, worker_dispatches
+from tools.vllm_parallel_profile import graph_output_rank, strip_log_colors, worker_dispatches
 from tools.vllm_runtime_versions import check_versions
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -650,7 +650,7 @@ def _attention_evidence(log, expected, *, mtp, dense=False, kv="auto", dense_mla
     tagged = False
     packed = kv == "fp8_ds_mla"
     kind = "MTP" if mtp else "dense" if dense else "language"
-    for worker, backend, dtype, paths in table.findall(re.sub(r"\x1b\[[0-9;]*m", "", log)):
+    for worker, backend, dtype, paths in table.findall(strip_log_colors(log)):
         if not worker and (mtp or dense):
             if (packed or dense_mla) and layer.search(paths):
                 raise SuiteError(f"{kind} attention requires a worker identity for MLA")
@@ -722,7 +722,7 @@ def _aiter_inventory(log, configs, case, served_path):
     worker_name = "Worker_TP0" if case["tp"] > 1 else "EngineCore"
     owner = role = None
     selected = {}
-    for line in re.sub(r"\x1b\[[0-9;]*m", "", log).splitlines():
+    for line in strip_log_colors(log).splitlines():
         header = re.search(r"Backends selected for (\w+) \((.+)\):$", line)
         if not header and not re.search(r"\bmoe\s*\|", line):
             continue
@@ -759,7 +759,7 @@ def _kv_allocation_evidence(case, log):
     expected = case.get("expected_kv_allocation")
     if expected is None and "extensible_kv" not in case:
         return {}
-    lines = re.sub(r"\x1b\[[0-9;]*m", "", log).splitlines()
+    lines = strip_log_colors(log).splitlines()
     extensions = [s for s in lines if "Extended KV cache to" in s]
     reasons = [s for s in lines if "Disabling the extensible KV cache:" in s]
     if expected == "address_fallback":
@@ -1076,35 +1076,38 @@ def _worker_graph_rows(log, *, output_rank=None):
 def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None, output_rank=None,
                    exclude_buffered_table=False):
     """Parse Core's runtime table. Startup flags and capture alone are insufficient."""
+    if previous_log is not None and (not previous_log or not log.startswith(previous_log)):
+        raise SuiteError("graph logs do not belong to the same append-only run")
+    # Use original offsets for the window. ANSI escapes count towards the raw prefix.
+    full_log = strip_log_colors(log)
     capture = "Graph capturing finished in "
-    captured = capture in log
+    captured = capture in full_log
+    if previous_log is None:
+        log = full_log
+    else:
+        log = strip_log_colors(log[len(previous_log):])
+        if capture not in strip_log_colors(previous_log) or capture in log:
+            raise SuiteError("graph window requires a stable, already captured service")
     # Core can narrow the graph mode inside each worker after the API
     # process has already recorded its requested mode. Keep the worker
     # decision as evidence even when it precedes the measured interval.
     adjustments = set(re.findall(
         r"CUDAGraphMode\.([A-Z_]+) is not supported with ([\w.]+) backend "
         r"\(support: AttentionCGSupport\.NEVER\); setting cudagraph_mode=(PIECEWISE|NONE)\b",
-        log,
+        full_log,
     ))
     # The API table can retain the original mode when the loaded model
     # has no piecewise capture path. Record Core's decision independently.
     adjustments.update(
         (requested, "Core", resolved)
         for requested, resolved in re.findall(
-            r"\[compilation\.py:\d+\] Cudagraph mode (FULL_AND_PIECEWISE|PIECEWISE) "
+            r"\[(?:config/)?compilation\.py:\d+\] Cudagraph mode (FULL_AND_PIECEWISE|PIECEWISE) "
             r"requires piecewise capture, but the loaded model provides neither a "
             r"compiled submodule nor breakable CUDA graphs\. Overriding to "
             r"(FULL_DECODE_ONLY|NONE)\.",
-            log,
+            full_log,
         )
     )
-    if previous_log is not None:
-        if not previous_log or not log.startswith(previous_log):
-            raise SuiteError("graph logs do not belong to the same append-only run")
-        log = log[len(previous_log):]
-        if capture not in previous_log or capture in log:
-            raise SuiteError("graph window requires a stable, already captured service")
-    log = re.sub(r"\x1b\[[0-9;]*m", "", log)
     worker_tables = log.count("HCU worker dispatch dp=")
     if worker_tables and worker_tables != log.count("**CUDAGraph Stats:**"):
         raise SuiteError("mixed or incomplete graph statistics sources")
@@ -1374,14 +1377,14 @@ def _pcp_restriction(log, command):
         return None
     reason = ("Prefill context parallel (PCP) is enabled, which is incompatible with full CUDA graphs. "
               "Overriding cudagraph_mode to PIECEWISE.")
-    clean = re.sub(r"\x1b\[[0-9;]*m", "", log)
+    clean = strip_log_colors(log)
     server = r"\(APIServer(?:_\d+)? pid=(\d+)\) "
     # Rust emits the decision from MainProcess and the dispatch table from
     # the worker extension. These are different processes by design.
     worker_stats = "tools.vllm_graph_worker.GraphDispatchWorker" in command
     logger = r"\(MainProcess pid=(\d+)\) " if worker_stats else server
     warnings = set(re.findall(
-        rf"^(?:{logger})?WARNING .*\[rocm\.py:\d+\] {re.escape(reason)}\s*$", clean, re.MULTILINE))
+        rf"^(?:{logger})?WARNING .*\[(?:platforms/)?rocm\.py:\d+\] {re.escape(reason)}\s*$", clean, re.MULTILINE))
     tables = set(re.findall(rf"^{server}.*\*\*CUDAGraph Stats:\*\*", clean, re.MULTILINE))
     if worker_stats and (tables or "HCU worker dispatch " not in clean):
         return None

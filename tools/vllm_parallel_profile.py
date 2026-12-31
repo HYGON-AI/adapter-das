@@ -44,6 +44,11 @@ _ATTENTION_FIELDS = frozenset("""
 """.split())
 
 
+def strip_log_colors(text):
+    """Normalize Core formatter colors only after checking raw snapshot identity."""
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+
 def _hisparse_config(node):
     """Decode only Core 0.36's nested HiSparseConfig repr, never invoke it."""
     if isinstance(node, ast.Constant) and node.value is None:
@@ -231,7 +236,7 @@ def worker_dispatches(before, delta):
     """Reject detached rows, restarts and non-output ranks even without metrics."""
     if not before.endswith("\n") or not delta.endswith("\n"):
         raise ValueError("incomplete graph worker log record")
-    before, delta = (re.sub(r"\x1b\[[0-9;]*m", "", log) for log in (before, delta))
+    before, delta = (strip_log_colors(log) for log in (before, delta))
     worker = r"^(\((?:Worker|EngineCore)\w* pid=\d+\)) "
     record = (worker + r"INFO [\d:., -]+\[vllm_graph_worker\.py:\d+\] "
               r"HCU worker dispatch dp=(\d+) rank=(\d+) - Mode: \S+ \*\*CUDAGraph Stats:\*\* "
@@ -365,7 +370,7 @@ def check_tp_ep_layout(before, after, model, layout, size, tp, width):
 def tp_process_group(log, tp, *, ep, pp=1, dcp=1, delta=""):
     """Bind the single EngineCore to its actual TP workers and optional EP suffixes."""
     world = tp * pp
-    start, delta = (re.sub(r"\x1b\[[0-9;]*m", "", text) for text in (log, delta))
+    start, delta = (strip_log_colors(text) for text in (log, delta))
     init = "Initializing a V1 LLM engine"
     if init in delta or " is assigned as DP rank " in delta:
         raise ValueError("engine or process group restarted in parallel window")
@@ -498,7 +503,7 @@ def resolve_graph_mode(before, after, layout, size):
 
     if not before or not after.startswith(before):
         raise ValueError("parallel window requires an append-only server log")
-    delta = after[len(before):]
+    delta = strip_log_colors(after[len(before):])
     if re.search(r"\[startup\.py:\d+\] non-default args:", delta):
         raise ValueError("unexpected server startup in parallel window")
     manager = None if layout in TP_EP_AXES else PROFILES[layout][2]

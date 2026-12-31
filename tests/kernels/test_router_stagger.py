@@ -103,10 +103,11 @@ def test_sqrtsoftplus_negative_logits_preserve_native_zero_ties(renormalize):
 @pytest.mark.parametrize('m', [5, 6, 7, 11, 12, 13])
 @torch.inference_mode()
 def test_decode_gate_dispatch_device(monkeypatch, m):
-    """Check both Triton launches even on CPU-only CI."""
+    """Check the Gate and mapped Top-6 launches even on CPU-only CI."""
     from contextlib import contextmanager
     from unittest.mock import MagicMock
 
+    from hcu_adapter.kernels import fused_topk_bias_384_triton as topk
     from hcu_adapter.kernels import router_stagger_triton as gate
 
     current = torch.device('cuda:0')
@@ -137,6 +138,24 @@ def test_decode_gate_dispatch_device(monkeypatch, m):
         assert launches == [target, target]
         assert result is x.new_empty.return_value
         assert current == torch.device('cuda:0')
+
+        result.shape, result.device = (m, 384), target
+        mapping = MagicMock(spec=torch.Tensor, device=target, dtype=torch.int32, shape=(384,))
+        mapping.is_neg.return_value = False
+        mapping.is_contiguous.return_value = True
+        monkeypatch.setattr(topk, 'supported_topk_384_k6', lambda *args, **kwargs: True)
+        kernel = MagicMock()
+        kernel.__getitem__.return_value = record
+        monkeypatch.setattr(topk, '_topk_bias_384_k6_64x6_kernel', kernel)
+        monkeypatch.setattr(torch, 'empty', record)
+        topk.fused_topk_bias_384_k6(result, None, logical_to_physical=mapping)
+        assert launches == [target] * 5  # Gate x2, output allocations x2, Top-6
+        assert current == torch.device('cuda:0')
+        kernel.__getitem__.return_value = MagicMock(side_effect=RuntimeError('routing failed'))
+        with pytest.raises(RuntimeError, match='routing failed'):
+            topk.fused_topk_bias_384_k6(result, None, logical_to_physical=mapping)
+        assert current == torch.device('cuda:0')
+
         gate._decode_gate_reduce.__getitem__.return_value = MagicMock(
             side_effect=RuntimeError('reduction failed'))
         with pytest.raises(RuntimeError, match='reduction failed'):
@@ -156,6 +175,8 @@ def _require_gfx938(index):
 @pytest.mark.parametrize('m', [6, 12])
 @torch.inference_mode()
 def test_decode_gate_peer_device_nondefault_stream(m):
+    from hcu_adapter.kernels.fused_topk_bias_384_triton import fused_topk_bias_384_k6
+
     _require_gfx938(1)
     device = torch.device('cuda:1')
     stream = torch.cuda.Stream(device=device)
@@ -163,10 +184,20 @@ def test_decode_gate_peer_device_nondefault_stream(m):
     with torch.cuda.device(device), torch.cuda.stream(stream):
         x = torch.randn(m, 5120, dtype=torch.bfloat16, device=device, generator=rng) * .1
         w = torch.randn(384, 5120, dtype=torch.bfloat16, device=device, generator=rng) * .014
+        bias = torch.randn(384, device=device, generator=rng)
+        mapping = torch.randperm(384, dtype=torch.int32, device=device, generator=rng)
+        padding = torch.arange(m, device=device) == m - 1
         with torch.cuda.device(0):
             actual = project_decode(x, w)
             assert torch.cuda.current_device() == 0
+            weights, ids = fused_topk_bias_384_k6(
+                actual, bias, is_padding=padding, logical_to_physical=mapping)
+            assert torch.cuda.current_device() == 0
         assert actual.device == device and actual.dtype == torch.float32
+        ref_weights, logical = fused_topk_bias_384_k6(actual, bias, is_padding=padding)
+        expected = torch.where(padding[:, None], -1, mapping[logical.long()])
+        torch.testing.assert_close(ids, expected, rtol=0, atol=0)
+        torch.testing.assert_close(weights, ref_weights, rtol=0, atol=0)
         reference = torch.mm(x, w.T, out_dtype=torch.float32)
         torch.testing.assert_close(actual, reference, atol=2e-6, rtol=1e-5)
 

@@ -410,35 +410,36 @@ def fused_topk_bias_384_k6(
 
     out_idx_dtype = torch.int32 if indices_dtype is None else indices_dtype
     num_tokens = gating_output.shape[0]
-    topk_weights = torch.empty(
-        (num_tokens, _TOPK), dtype=torch.float32, device=gating_output.device
-    )
-    topk_ids = torch.empty(
-        (num_tokens, _TOPK), dtype=out_idx_dtype, device=gating_output.device
-    )
-    if num_tokens == 0:
-        return topk_weights, topk_ids
+    with torch.cuda.device(gating_output.device):
+        topk_weights = torch.empty(
+            (num_tokens, _TOPK), dtype=torch.float32, device=gating_output.device
+        )
+        topk_ids = torch.empty(
+            (num_tokens, _TOPK), dtype=out_idx_dtype, device=gating_output.device
+        )
+        if num_tokens == 0:
+            return topk_weights, topk_ids
 
-    has_vl = bias_vl is not None and image_sentinel_lo > 0
-    _topk_bias_384_k6_64x6_kernel[(num_tokens,)](
-        gating_output,
-        e_score_correction_bias,
-        is_padding,
-        input_ids if has_vl else None,
-        bias_vl if has_vl else None,
-        int(image_sentinel_lo),
-        topk_weights,
-        topk_ids,
-        logical_to_physical,
-        float(routed_scaling_factor),
-        SCORING_MODE=_SCORING_MODES[scoring_func],
-        RENORM=bool(renormalize),
-        HAS_BIAS=e_score_correction_bias is not None,
-        HAS_PADDING=is_padding is not None,
-        HAS_VL=has_vl,
-        num_warps=1,
-        enable_fp_fusion=False,
-    )
+        has_vl = bias_vl is not None and image_sentinel_lo > 0
+        _topk_bias_384_k6_64x6_kernel[(num_tokens,)](
+            gating_output,
+            e_score_correction_bias,
+            is_padding,
+            input_ids if has_vl else None,
+            bias_vl if has_vl else None,
+            int(image_sentinel_lo),
+            topk_weights,
+            topk_ids,
+            logical_to_physical,
+            float(routed_scaling_factor),
+            SCORING_MODE=_SCORING_MODES[scoring_func],
+            RENORM=bool(renormalize),
+            HAS_BIAS=e_score_correction_bias is not None,
+            HAS_PADDING=is_padding is not None,
+            HAS_VL=has_vl,
+            num_warps=1,
+            enable_fp_fusion=False,
+        )
     return topk_weights, topk_ids
 
 

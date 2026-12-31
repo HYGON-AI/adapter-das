@@ -96,9 +96,11 @@ def project_decode(a, w):
     if not _compatible(a, w) or a.shape[0] not in (6, 12):
         return None
     m = a.shape[0]
-    y = a.new_empty((m, 384), dtype=torch.float32)
-    partials = y.new_empty((20, m, 384))
-    _decode_gate_partials[(24, 20)](a, w, partials, m, num_warps=1,
-                                    num_stages=1, matrix_instr_nonkdim=16)
-    _decode_gate_reduce[(m * 6,)](partials, y, m * 384, num_warps=1)
+    # Triton launches on the current device and its current stream.
+    with torch.cuda.device(a.device):
+        y = a.new_empty((m, 384), dtype=torch.float32)
+        partials = y.new_empty((20, m, 384))
+        _decode_gate_partials[(24, 20)](a, w, partials, m, num_warps=1,
+                                        num_stages=1, matrix_instr_nonkdim=16)
+        _decode_gate_reduce[(m * 6,)](partials, y, m * 384, num_warps=1)
     return y

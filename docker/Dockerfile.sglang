@@ -12,6 +12,9 @@
 # adapter 与内核两张 wheel 由 packaging/build.sh 构建后上传到 nightly 归档；
 # 镜像侧直接按 dist 名安装 hcu-adapter，sgl-kernel 由它的 == 互锁依赖自动组队。
 #
+# 本发版线封版：HCU 相关 Python 包由 docker/requirements-rc.txt 钉死，
+# AICC 与 blas 也按封版镜像中的实装版本安装；通用第三方依赖仍由 adapter extras 解析。
+#
 # 用法：
 #   docker build -f docker/Dockerfile.sglang \
 #     --build-arg BASE_IMAGE=192.0.2.152:5000/hcu/base/dtk:26.10-ubuntu22.04-py3.12 \
@@ -34,6 +37,15 @@ SHELL ["/bin/bash", "-c"]
 ARG PYPI_URL
 ARG RESOURCE_SERVER_URL
 
+# 封版版本（取自 1.0.0-ubuntu22.04-dtk2610-py3.12-20261230-2204 镜像的
+# /opt/dtk/hcu_llvm.info 与 /opt/dtk/blas_cut.info）。
+ARG AICC_VERSION=2.0.0+dtk2610.2612301846.g57c9f7
+ARG BLAS_CUT_VERSION=26.10/1222
+ARG BLAS_CUT_OS=ubuntu20.04
+
+# HCU 包封版锁（pip constraints）。构建 context 必须是仓库根目录。
+COPY docker/requirements-rc.txt /tmp/requirements-rc.txt
+
 # pip 配置（nightly 归档按基础镜像的 DTK_VERSION 拼接）。torch/triton 与 HCU vendor
 # 包都从该归档解析；torch==2.13.0 / triton==3.7.0 由 adapter wheel 的基础依赖钉死。
 RUN TRUSTED_HOST="${PYPI_URL#*://}" && TRUSTED_HOST="${TRUSTED_HOST%%/*}" && \
@@ -45,60 +57,61 @@ RUN TRUSTED_HOST="${PYPI_URL#*://}" && TRUSTED_HOST="${TRUSTED_HOST%%/*}" && \
     > ~/.pip/pip.conf && \
     pip install --ignore-installed --no-cache-dir blinker
 
-# AICC 编译器（脚本自动检测基础镜像的 DTK 版本；成功后写入 /opt/dtk/hcu_llvm.info，
+# AICC 编译器（按封版版本安装；成功后写入 /opt/dtk/hcu_llvm.info，
 # triton HCU 后端所需的 aillvm 由它安装）
 RUN wget -q "${RESOURCE_SERVER_URL}/ai_cc/Nightly/hcu_llvm_installer.sh" -O /tmp/hcu_llvm_installer.sh && \
     chmod +x /tmp/hcu_llvm_installer.sh && \
-    bash /tmp/hcu_llvm_installer.sh && \
+    bash /tmp/hcu_llvm_installer.sh --version "${AICC_VERSION}" && \
     rm -f /tmp/hcu_llvm_installer.sh
 
-# blas cut 覆盖包（脚本自动检测基础镜像的 DTK 版本）
+# blas cut 覆盖包（按封版版本与系统包名安装）
 RUN wget -q "${RESOURCE_SERVER_URL}/Jenkins/CI_scripts/dtk_blas_cut_installer.sh" -O /tmp/dtk_blas_cut_installer.sh && \
     chmod +x /tmp/dtk_blas_cut_installer.sh && \
-    bash /tmp/dtk_blas_cut_installer.sh && \
+    bash /tmp/dtk_blas_cut_installer.sh --version "${BLAS_CUT_VERSION}" --os "${BLAS_CUT_OS}" && \
     rm -f /tmp/dtk_blas_cut_installer.sh
 
 # amdsmi（官方 sglang 的平台探测依赖；wheel 自带 libamd_smi.so）
-RUN pip install --no-cache-dir amdsmi==1.0.0+630c16a6.dirty && \
+RUN pip install --no-cache-dir -c /tmp/requirements-rc.txt amdsmi && \
     echo "export LD_LIBRARY_PATH=$(python3 -c 'import os, amdsmi; print(os.path.dirname(amdsmi.__file__))'):\$LD_LIBRARY_PATH" >> ~/.bashrc
 
 # ---- adapter 栈：按 extra 分 RUN，控制单层体积 ----
 # ADAPTER_VERSION 留空 = 取本分支 packaging/hcu-adapter/VERSION 的公共版本
-# （去掉 +hcu.<n> 本地段），不在 Dockerfile 里写死线路版本；要复现某次构建
-# 就传完整版本号（0.5.0+dtk<DTK>.torch<TORCH>.<时间>.g<commit>）。
+# （去掉 +hcu.<n> 本地段），用于声明 extras；精确构建由
+# docker/requirements-rc.txt 的 hcu-adapter 约束锁定。显式覆盖 ADAPTER_VERSION
+# 时必须与 requirements-rc.txt 保持一致，否则 pip 约束冲突会失败。
 # 构建 context 必须是仓库根目录（下面的 COPY 依赖 VERSION 文件）。
 ARG ADAPTER_VERSION=
 COPY packaging/hcu-adapter/VERSION /tmp/hcu-adapter-version
 COPY ci/line_version /tmp/line-version
 
 # 1) 先装最小的 aux 组（torchvision/torchaudio）：torch/triton 大件与同戳
-#    sgl-kernel 随 adapter 基础依赖一起落在这一层。首个 adapter 安装按线路
-#    版本钉死（PEP 440 的 ==<VERSION 公共版本> 会匹配 <版本>+dtk... 构建并取最新）；后续层
-#    不带版本号，pip 不会升级已安装的 adapter，只会补齐 extra 依赖。
+#    sgl-kernel 随 adapter 基础依赖一起落在这一层。首个 adapter 安装按线路公共版本声明，
+#    精确构建由 requirements-rc.txt 约束；后续层不带版本号，pip 不会升级已安装的
+#    adapter，只会按约束补齐 extra 依赖。
 RUN ADAPTER_BASE="$(tr -d ' \t\r\n' < /tmp/hcu-adapter-version)"; \
     ADAPTER_BASE="${ADAPTER_BASE%%+*}"; \
     [ -n "${ADAPTER_BASE}" ] || { echo "empty packaging/hcu-adapter/VERSION" >&2; exit 1; }; \
-    HCU_ADAPTER_HOST=none pip install --no-cache-dir \
+    HCU_ADAPTER_HOST=none pip install --no-cache-dir -c /tmp/requirements-rc.txt \
         "hcu-adapter[hcu-runtime-aux]==${ADAPTER_VERSION:-${ADAPTER_BASE}}"
 
 # 2) 内核组（aiter/flash_attn/deepgemm 等）
-RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
+RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir -c /tmp/requirements-rc.txt \
     "hcu-adapter[hcu-runtime-kernels]"
 
 # 3) 服务组（vllm/tilelang/lmcache/mooncake/nixl）
-RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
+RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir -c /tmp/requirements-rc.txt \
     "hcu-adapter[hcu-runtime-serve]"
 
 # 4) 官方 sglang 运行时依赖
-RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
+RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir -c /tmp/requirements-rc.txt \
     "hcu-adapter[sglang-runtime]"
 
 # 5) 扩散入口依赖
-RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
+RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir -c /tmp/requirements-rc.txt \
     "hcu-adapter[sglang-diffusion]"
 
 # 6) 收尾：hcu-runtime 自引用三个子 extra，确认整组已就位
-RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
+RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir -c /tmp/requirements-rc.txt \
     "hcu-adapter[hcu-runtime]"
 
 # 官方 sglang 零修改；--no-deps 是策略：依赖由 adapter extras 提供，避免解析 CUDA-only 包。
@@ -106,7 +119,7 @@ ARG SGLANG_INDEX_URL=https://pypi.org/simple/
 RUN LINE_VERSION="$(tr -d ' \t\r\n' < /tmp/line-version)"; \
     SGLANG_VERSION="${LINE_VERSION%%.dev*}"; \
     [ -n "${SGLANG_VERSION}" ] || { echo "empty ci/line_version" >&2; exit 1; }; \
-    HCU_ADAPTER_HOST=none pip install --no-cache-dir --no-deps \
+    HCU_ADAPTER_HOST=none pip install --no-cache-dir --no-deps -c /tmp/requirements-rc.txt \
         --index-url "${SGLANG_INDEX_URL}" \
         "sglang==${SGLANG_VERSION}"
 
@@ -119,7 +132,8 @@ ENV SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1
 # 插件版本与 ci/line_version 保持一致
 RUN LINE_VERSION="$(tr -d ' \t\r\n' < /tmp/line-version)"; \
     [ -n "${LINE_VERSION}" ] || { echo "empty ci/line_version" >&2; exit 1; }; \
-    pip install --no-cache-dir --no-deps "hcu_sglang_plugin==${LINE_VERSION}"
+    pip install --no-cache-dir --no-deps -c /tmp/requirements-rc.txt \
+        "hcu_sglang_plugin==${LINE_VERSION}"
 
 # 构建完成后移除内网 pip 源，避免运行时意外拉取内网依赖
 RUN rm -rf ~/.pip/pip.conf

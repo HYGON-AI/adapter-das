@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+#
+# release/sglang_v1.0.0 封版锁：HCU 相关 Python 包的精确版本。
+# 取值来源：10.16.1.152:5000/hcu/base_env/sglang:1.0.0-ubuntu22.04-dtk2610-py3.12-20261230-2204
+# 的 `python3 -m pip freeze`。Dockerfile.sglang 以 pip constraints（-c）消费本文件：
+# 各 hcu-adapter extra 仍负责安装与通用依赖解析，本文件只钉住 HCU/DTK 构建的包。
+# 同一封版镜像的 AICC 与 blas 定版在 Dockerfile.sglang 的 AICC_VERSION /
+# BLAS_CUT_VERSION 中；更新本文件时必须同步核对这两个版本。
+
+# ---- adapter 基础栈（hcu-runtime-aux 层）----
+hcu-adapter==0.5.0+dtk2610.torch2130.2612301236.g3e506a.sglang1.0.0
+sgl-kernel==0.5.0+dtk2610.torch2130.2612301236.g3e506a.sglang1.0.0
+torch==2.13.0+dtk2610.2612241852.g552cf7
+triton==3.7.0+dtk2610.torch2130.2612291404.gc8bb53
+torchvision==0.28.0+dtk2610.torch2130.2611262022.gcd603a
+torchaudio==2.11.0+dtk2610.torch2130.2610270916.g1da530
+amdsmi==1.0.0+630c16a6.dirty
+
+# ---- hcu-runtime-kernels ----
+aiter==0.1.9+dtk2610.torch2130.2612301222.g98df45
+boltops==0.1.0+dtk2610.2612270938.g74bb0c
+causal_conv1d==1.5.4+dtk2610.torch2130.2612161924.g120596
+deep_ep==1.1.1+dtk2610.torch2130.2612242059.gbf4846
+deepgemm==2.1.0+dtk2610.torch2130.2612302004.g36a6ce
+fastsafetensors==0.3.2+dtk2610.torch2130.2611101307.g2a321f
+flash_attn==2.8.4+dtk2610.torch2130.2612290951.gb0d7bf
+flash_kda==0.0.1+dtk2610.torch2130.2612301826.g82a40b
+flash_mla==1.2.0+dtk2610.torch2130.2612301243.gdf36b4
+lightop==0.6.0+dtk2610.torch2130.2612301204.g2d6c31
+sageattention-das==0.1.0+dtk2610.torch2130.2612141007.gc401da
+
+# ---- hcu-runtime-serve ----
+vllm==0.33.0+dtk2610.torch2130.2612071457.g3e7a4f
+tilelang==0.1.15+dtk2610.torch2130.2612251929.gef9249
+lmcache==0.5.6+dtk2610.torch2130.2612291559.g3e11e1
+mooncake-transfer-engine==0.3.14+dtk2610.2612301924.g259124
+nixl==1.3.0+dtk2610.torch2130.2611201759.g3a1311
+
+# ---- 官方 sglang 与插件 ----
+sglang==1.0.0
+hcu-sglang-plugin==1.0.0+hcu.2612301601.g9ca4d9.sglang1.0.0

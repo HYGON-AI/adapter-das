@@ -557,6 +557,8 @@ Rust 探针读取拓扑时允许编译配置中的 Core 动态形状枚举。枚
 清理完成后立即返回。沿用官方 `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS`，
 用户显式值优先。关闭 `VLLM_HCU_USE_CUSTOM_OPS` 或指定正数 `--shutdown-timeout`
 时，Adapter 不设置这个默认值。后者控制在途请求的排空时间。
+关闭可选算子后，Core 仍可能冻结 Triton 引用。退出回调只在解释器结束且已加载
+Triton、冻结堆非空时解冻，不改变推理期 GC 策略、请求排空时间或算子选型。
 
 CI 的 worker 默认等待 90 秒，控制器给服务主进程的等待上限为 150 秒。
 就绪超时或请求校验出错时，仍先通知服务主进程回收子进程。原始错误保存在

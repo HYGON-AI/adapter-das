@@ -38,3 +38,62 @@ def test_stress_native_prefill(rows, heads, width, kv_rows):
         assert kernel.try_prefill(**a, provider=flash_mla_sparse_fwd)
         contracts.assert_numerics(a['output'], expected)
         assert torch.equal(a['indices'], saved)
+
+
+@pytest.mark.parametrize("rows,heads,dim,topk", [(1, 16, 576, 128), (8, 32, 512, 2048)])
+def test_boltops_sparse_mla_replay(rows, heads, dim, topk):
+    """Direct vendor qualification, independent of the serving provider."""
+    if not torch.cuda.is_available() or torch.version.hip is None:
+        pytest.skip("requires an idle HCU")
+    if importlib.util.find_spec("boltops") is None:
+        pytest.skip("optional BoltOps package is absent")
+    from boltops.mla import flash_mla_sparse_fwd
+
+    gen = torch.Generator().manual_seed(3128)
+    scale = dim ** -0.5
+    n = topk * 2 + 67
+
+    def inputs():
+        q = torch.randn(rows, heads, dim, generator=gen, dtype=torch.bfloat16)
+        kv = torch.randn(n, 1, dim, generator=gen, dtype=torch.bfloat16)
+        ids = torch.stack([torch.randperm(n, generator=gen)[:topk] for _ in range(rows)])
+        ids[:, -2:] = -1
+        lengths = topk - torch.arange(rows, dtype=torch.int32)
+        return q, kv, ids[:, None].int(), lengths
+
+    def reference(q, kv, ids, lengths):
+        ids = ids[:, 0].long()
+        selected = kv[:, 0].float()[ids.clamp_min(0)]
+        valid = (ids >= 0) & (torch.arange(topk) < lengths[:, None])
+        logits = (q.float() @ selected.transpose(1, 2)) * scale
+        logits.masked_fill_(~valid[:, None], -torch.inf)
+        output = logits.softmax(-1) @ selected[:, :, :512]
+        return output, logits.amax(-1), logits.logsumexp(-1)
+
+    buffers = tuple(t.cuda() for t in inputs())
+
+    def run():
+        q, kv, ids, lengths = buffers
+        return flash_mla_sparse_fwd(q, kv, ids, scale, d_v=512, topk_length=lengths)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            run()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+
+    for _ in range(2):
+        batch = inputs()
+        for dest, src in zip(buffers, batch, strict=True):
+            dest.copy_(src)
+        eager = tuple(t.clone() for t in run())
+        graph.replay()
+        for out, direct, ref in zip(captured, eager, reference(*batch), strict=True):
+            torch.testing.assert_close(out, direct, atol=0, rtol=0)
+            actual = out.cpu().float()
+            torch.testing.assert_close(actual, ref, atol=0.025, rtol=0.025)
+            assert (actual - ref).norm() < 0.02 * ref.norm()

@@ -78,7 +78,7 @@ def _arm(folder, case, arch, devices, kv, version):
 
     raw = (folder / "server.log").read_bytes()
     log = raw.decode(errors="replace")
-    if suite.runtime_evidence(config, log, {}) != run["runtime"]:
+    if suite.runtime_evidence(config, log, {}, uniform_target_kv=True) != run["runtime"]:
         raise ValueError("inconsistent engine evidence")
     # In addition to runtime_evidence's language rows, these homogeneous G5
     # cases require every tagged attention row to agree, including drafts.

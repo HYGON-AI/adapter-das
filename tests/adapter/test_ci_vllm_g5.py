@@ -125,6 +125,24 @@ class PairedGate(unittest.TestCase):
                 self.assertEqual(row["probe_graph_window"]["dispatches"]["PIECEWISE"], 2)
                 self.assertEqual(row["dispatches"]["PIECEWISE"], 4)
 
+    def test_homogeneous_kv_rejects_a_single_auto_target_layer(self):
+        for arch, (kv, ids) in gate.LANES.items():
+            rc, out = self.execute(arch)
+            self.assertEqual(rc, 0)
+            for mid in ids:
+                path = out / "paired" / mid / "eager" / "server.log"
+                log = path.read_bytes()
+                row = next(line for line in log.splitlines(keepends=True) if b"attention |" in line)
+                quantized = row.replace(b"36 |", b"35 |").replace(b"[0-35]", b"[0-34]")
+                auto = row.replace(b"36 |", b"1 |").replace(b"[0-35]", b"35")
+                auto = auto.replace(f" [kv_cache={kv}]".encode(), b"")
+                path.write_bytes(log.replace(row, quantized + auto))
+            report = gate._collect(out, arch, [2, 3])
+            for row in report["cases"]:
+                with self.subTest(model=row["id"]):
+                    self.assertEqual(row["verdict"], "FAIL")
+                    self.assertIn(f"expected KV {kv}, observed auto", row["error"])
+
     def test_probe_window_rejects_warmup_and_replay_pollution(self):
         _, out = self.execute("gfx936")
         record = out / "paired" / gate.LANES["gfx936"][1][0] / "default"

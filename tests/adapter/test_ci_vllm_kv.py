@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU contracts for manual single-HCU FP8 KV qualification."""
 
+from contextlib import nullcontext
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -119,27 +121,64 @@ class KVQualificationTests(unittest.TestCase):
             self.assertIn('"$GITHUB_EVENT_NAME" == workflow_dispatch', rule)
             self.assertIn('"$NIGHTLY" == 0', rule)
 
-    def test_summary_cannot_reuse_a_pass_from_a_different_hcu(self):
+    def test_workflow_replays_both_arms_for_the_reserved_hcu(self):
         workflow = (ROOT / ".github/workflows/vllm-validation.yml").read_text(encoding="utf-8")
         block = textwrap.dedent(workflow.split("id: summary\n")[1].split("run: |\n", 1)[1]
                                .split("\n          PY\n", 1)[0])
         script = block.split("\n", 1)[1]
         lane = "vllm-kv-gfx936"
-        env = dict(os.environ, HCU_ADAPTER_HOST="none", SUITE=lane, OUTCOME="success")
-        receipt = dict(verdict="PASS", status="VERIFIED", items={"q3-fp8": "PASS"},
-                       models={"q3-fp8": {"context-limit": "PASS"}},
-                       target_arch="gfx936", observed_architectures=["gfx936"])
-        for value in (None, dict(receipt, observed_architectures=["gfx938"]), dict(receipt, models={}),
-                      dict(receipt, models={"q3-fp8": {"context-limit": "FAIL"}}), receipt):
-            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
-                dest = Path(tmp) / "results" / lane
-                if value:
-                    suite.write_json(dest / "summary.json", value)
-                result = subprocess.run([sys.executable, "-c", script], cwd=tmp, env=env,
+        env = dict(os.environ, HCU_ADAPTER_HOST="none", SUITE=lane, OUTCOME="success",
+                   PYTHONPATH=os.pathsep.join((str(ROOT), os.environ.get("PYTHONPATH", ""))))
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "results" / lane
+            env["HCU_VLLM_MODEL_ROOT"] = tmp
+
+            def check(valid=False, device="7"):
+                result = subprocess.run([sys.executable, "-c", script], cwd=tmp,
+                                        env=dict(env, HIP_VISIBLE_DEVICES=device),
                                         capture_output=True, text=True, timeout=10)
-                self.assertEqual(result.returncode == 0, value == receipt, result.stderr)
+                self.assertEqual(result.returncode == 0, valid, result.stderr)
                 summary = json.loads((dest / "workflow-summary.json").read_text())
-                self.assertEqual(summary["verdict"], "PASS" if value == receipt else "FAIL")
+                self.assertEqual(summary["verdict"], "PASS" if valid else "FAIL")
+
+            check()
+            self.check_lane("gfx936", root=tmp)
+            check(valid=True)
+            report = json.loads((dest / "summary.json").read_text())
+            for change in (dict(observed_architectures=["gfx938"]), dict(models={}),
+                           dict(models={kv.MODEL: {"context-limit": "PASS", "G5-graph": "FAIL"}}),
+                           dict(expected_kv_cache_dtype="fp8_e4m3"), dict(device=0),
+                           dict(dispatches=dict(report["dispatches"], NONE=False)),
+                           dict(dispatches={"FULL": 36, "PIECEWISE": 0, "NONE": 0})):
+                with self.subTest(change=change):
+                    suite.write_json(dest / "summary.json", dict(report, **change))
+                    check()
+            suite.write_json(dest / "summary.json", report)
+            with self.subTest(fault="different reservation"):
+                check(device="0")
+            # Same-length replacement leaves graph window offsets intact.
+            # Both model paths, both CLI invocations and both engine logs agree.
+            with self.subTest(fault="smaller model"):
+                suite.write_json(Path(tmp) / "Qwen3-4B/config.json", {})
+                paths = [dest / "paired" / kv.MODEL / arm / filename
+                         for arm in ("eager", "default") for filename in ("result.json", "server.log")]
+                originals = {p: p.read_bytes() for p in paths}
+                try:
+                    for path, raw in originals.items():
+                        path.write_bytes(raw.replace(b"Qwen3-8B", b"Qwen3-4B"))
+                    check()
+                finally:
+                    for path, raw in originals.items():
+                        path.write_bytes(raw)
+            for arm in ("eager", "default"):
+                with self.subTest(arm=arm):
+                    log = dest / "paired" / kv.MODEL / arm / "server.log"
+                    raw = log.read_bytes()
+                    log.write_bytes(raw.replace(b"fp8_e5m2", b"fp8_e4m3"))
+                    check()
+                    log.write_bytes(raw)
+            (dest / "paired" / kv.MODEL / "default" / "server.log").unlink()
+            check()
 
     @unittest.skipUnless(shutil.which("bash"), "requires Bash")
     def test_controller_uses_reserved_device_and_quotes_model_root(self):
@@ -164,7 +203,7 @@ class KVQualificationTests(unittest.TestCase):
                     self.assertEqual(args[:6], ["-m", "ci.vllm_kv_report", "--arch", "gfx936", "--device", "7"])
                     self.assertEqual(args[-2:], ["--model-root", "models with spaces"])
 
-    def check_lane(self, arch, fault=None):
+    def check_lane(self, arch, fault=None, *, root=None):
         fmt = FORMATS[arch]
         def launch(case, root, out, *, devices, startup_timeout):
             self.assertEqual((case["id"], case["kv_cache_dtype"], devices), ("q3-fp8", "fp8", [7]))
@@ -172,21 +211,25 @@ class KVQualificationTests(unittest.TestCase):
             self.assertEqual(case["attention_backend"], "FLASH_ATTN")
             alias = case["_graph_services"]["eager" if case["eager"] or fault == "same-alias" else "graph"]
             owner = "different-run" if not case["eager"] and fault == "foreign-log" else alias
-            log = (f"Initializing a V1 LLM engine dtype=torch.bfloat16, kv_cache_dtype={fmt}, "
+            checkpoint = (Path(root) / case["path"]).resolve()
+            digest = hashlib.sha256((checkpoint / "config.json").read_bytes()).hexdigest()
+            log = (f"Initializing a V1 LLM engine (v0.36.0) with config: model={str(checkpoint)!r}, "
+                   f"dtype=torch.bfloat16, kv_cache_dtype={fmt}, "
                    f"served_model_name={owner}, enable_prefix_caching=True\n")
             log += "Auto-fit max_model_len: full context fits\n"
             row = (f"(EngineCore pid=17) INFO attention | 36 | FLASH_ATTN [kv_cache={fmt}] | "
                    "model.layers.[0-35].self_attn.attn\n")
             record = dict(id=case["id"], devices=devices, architectures=[arch], fp8_weights=False, rust_requested=False,
-                          requested_kv_cache_dtype="fp8", kv_cache_dtype=fmt, model_config_sha256="same",
+                          requested_kv_cache_dtype="fp8", kv_cache_dtype=fmt, model_config_sha256=digest,
                           runtime=dict(dtype="bfloat16", kv_cache_dtype=fmt), graph_probes=[" 3", " 9"],
-                          command=suite.server_argv(case, root, 8000, alias), verdict="PASS",
+                          command=suite.server_argv(dict(case, kv_cache_dtype=fmt), checkpoint, 8000, alias),
+                          verdict="PASS",
                           gates=dict.fromkeys(suite.GATES, "PASS"),
                           responses={g: {"usage": {"prompt_tokens": 9}, "choices": ["ok"]}
                                      for g in suite.GATES[1:]})
             # A different amount of KV memory can remain after graph capture.
             length = 40960 if case["eager"] else 32768
-            record.update(served_model_name=alias, graph_services=case["_graph_services"], model_path=str(root),
+            record.update(served_model_name=alias, graph_services=case["_graph_services"], model_path=str(checkpoint),
                           context_length=dict(requested=-1, served=length,
                                               decisions=suite.auto_fit_decisions(log)),
                           context_limit=dict(model=alias, verdict="PASS", prompt_ids_verified=True,
@@ -195,6 +238,11 @@ class KVQualificationTests(unittest.TestCase):
                                              total_tokens=length, overflow_status=400,
                                              overflow_prompt_tokens=length))
             record["gates"]["context-limit"] = "PASS"
+            if fault == "wrong-command-kv":
+                command = record["command"]
+                command[command.index("--kv-cache-dtype") + 1] = "fp8_e4m3"
+            if fault == "partial-kv":
+                row += "  attention | 1 | FLASH_ATTN | model.layers.36.self_attn.attn\n"
             if case["eager"]:
                 if fault == "wrong-kv":
                     record["runtime"]["kv_cache_dtype"] = "auto"
@@ -251,10 +299,10 @@ class KVQualificationTests(unittest.TestCase):
             suite.write_json(out / "result.json", saved)
             return record
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with (tempfile.TemporaryDirectory() if root is None else nullcontext(root)) as tmp:
             root = Path(tmp)
             suite.write_json(root / "Qwen3-8B/config.json", {})
-            out = root / "output"
+            out = root / "results" / ("vllm-kv-" + arch)
             dtype = "I8" if fault == "int8" else "BF16"
             observed = ["gfx938"] if fault == "wrong-runner" else [arch]
             with patch.object(suite, "_device_arches", return_value=observed) as probe, \
@@ -266,6 +314,7 @@ class KVQualificationTests(unittest.TestCase):
             probe.assert_called_once_with({"HIP_VISIBLE_DEVICES": "7", "CUDA_VISIBLE_DEVICES": "7"})
             self.assertEqual(code, int(fault is not None))
             self.assertEqual(report["items"], {"q3-fp8": "FAIL" if fault else "PASS"})
+            self.assertEqual(kv.verify_report(out, arch, "7", root), report)
             if not fault:
                 self.assertEqual(report["dispatches"], {"FULL": 36, "PIECEWISE": 6, "NONE": 0})
             if fault in ("wrong-runner", "int8"):
@@ -284,7 +333,7 @@ class KVQualificationTests(unittest.TestCase):
     def test_reject_wrong_runner_weights_or_incomplete_pair(self):
         for fault in ("wrong-runner", "int8", "wrong-kv", "wrong-device", "no-graphs", "parity",
                       "overflow", "alias", "foreign-log", "same-alias", "old-eager", "old-default",
-                      "auto-fit", "stale-length",
+                      "auto-fit", "stale-length", "wrong-command-kv", "partial-kv",
                       "missing-window", "offset", "digest", "single-mode", "missing-g5",
                       "wrong-eager-backend", "no-eager-layer", "wrong-default-layer-kv", "wrong-default-config"):
             with self.subTest(fault=fault):

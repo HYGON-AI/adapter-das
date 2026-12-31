@@ -624,7 +624,14 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         row = ("(EngineCore pid=9) attention | 5 | FLASH_ATTN [kv_cache=fp8_e5m2] | "
                "visual.blocks.[0].attn, language_model.model.layers.[0-1, 5-6].self_attn.attn\n")
         other = "  attention | 1 | FLASH_ATTN | model.layers.7.self_attn.attn\n"
+        # Mixed caches (e.g. --kv-cache-dtype-skip-layers) keep the general
+        # contract. Uniform target KV does not constrain vision, GDN or draft.
         suite.runtime_evidence(case, base + row + other, {})
+        draft = other.replace(".self_attn.", ".mtp_block.self_attn.")
+        mixed = base.replace(" [kv_cache=fp8_e5m2]", "") + row + draft
+        suite.runtime_evidence(case, mixed, {}, uniform_target_kv=True)
+        with self.assertRaisesRegex(suite.SuiteError, "target expected KV fp8_e5m2, observed auto"):
+            suite.runtime_evidence(case, mixed + other, {}, uniform_target_kv=True)
         for invalid in ("", other, row.replace("FLASH_ATTN", "TRITON_ATTN"),
                         row + other.replace("FLASH_ATTN", "TRITON_ATTN"),
                         row + row.replace("fp8_e5m2", "fp8_e4m3"),

@@ -633,7 +633,7 @@ def _vllm_c_priorities(line, operators):
 
 
 def _attention_evidence(log, expected, *, mtp, dense=False, kv="auto", dense_mla=False,
-                        worker_pids=None):
+                        worker_pids=None, uniform_target_kv=False):
     """Check Core's language layer inventory, independent of CLI and prefill selection."""
     table = re.compile(
         r"^(?:\(((?:Worker|EngineCore)\S* pid=\d+)\)[^\r\n]*?)?[ \t]*\battention[ \t]*\|[ \t]*[1-9]\d*[ \t]*\|"
@@ -672,7 +672,9 @@ def _attention_evidence(log, expected, *, mtp, dense=False, kv="auto", dense_mla
                     expected = backend  # Auto selection must agree across every subsequent row.
             if (dense_mla or expected) and backend != expected:
                 raise SuiteError(f"{kind} attention {role} expected {expected}, observed {backend}")
-            require_tag = packed and (role == "target" or mtp)
+            # Core omits the KV tag for auto layers, including intentional skips.
+            # Only homogeneous cases opt in to checking every target row.
+            require_tag = (packed or uniform_target_kv) if role == "target" else packed and mtp
             if (dtype or require_tag) and kv != "auto" and dtype != kv:
                 raise SuiteError(f"{kind} attention {role} expected KV {kv}, observed {dtype or 'auto'}")
             if role == "target" and dtype:
@@ -800,14 +802,15 @@ def _kv_allocation_evidence(case, log):
     return {"extended_blocks": next(iter(blocks.values()))}
 
 
-def runtime_evidence(case, log, model_config, *, served_path=None):
+def runtime_evidence(case, log, model_config, *, served_path=None, uniform_target_kv=False):
     """Require evidence from the engine, not just echoed CLI flags."""
     evidence = {}
     expected = case.get("expected_dtype")
     kv = case.get("kv_cache_dtype", "auto")
     if case.get("attention_backend") or kv != "auto":
         mtp, dense = case.get("verify_mtp_attention"), case.get("verify_dense_attention")
-        observed = _attention_evidence(log, case.get("attention_backend"), mtp=mtp, dense=dense, kv=kv)
+        observed = _attention_evidence(log, case.get("attention_backend"), mtp=mtp, dense=dense,
+                                       kv=kv, uniform_target_kv=uniform_target_kv)
         if mtp or dense:
             evidence["mtp_attention" if mtp else "dense_attention"] = observed
     performance = case.get("performance_mode")

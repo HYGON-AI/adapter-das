@@ -282,7 +282,7 @@ def _generation(root, expected):
             raise ValueError("Invalid thinking_token_budget")
         actual["thinking_token_budget"] = budget
     template = extra.get("chat_template_kwargs") or {}
-    if template.get("reasoning_effort") in ("low", "medium", "high", "xhigh"):
+    if template.get("reasoning_effort") in ("low", "medium", "high", "xhigh", "max"):
         actual["reasoning_effort"] = template["reasoning_effort"]
     if type(template.get("enable_thinking")) is bool:
         actual["enable_thinking"] = template["enable_thinking"]

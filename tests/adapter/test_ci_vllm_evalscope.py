@@ -374,23 +374,25 @@ def test_missing_usage_cannot_prove_zero_budget(tmp_path):
         inspect_run(tmp_path, "/models/model", expected_generation=expected)
 
 
-def test_generation_settings(tmp_path):
+@pytest.mark.parametrize("effort", ["high", "max"])
+def test_generation_settings(tmp_path, effort):
     make_run(tmp_path)
     directory = tmp_path / "configs"
     directory.mkdir()
     config = {"seed": 0, "timeout": 1800, "retries": 0,
               "temperature": 0.6, "max_tokens": 7168, "extra_body": {
-        "chat_template_kwargs": {"reasoning_effort": "high", "enable_thinking": True},
+        "chat_template_kwargs": {"reasoning_effort": effort, "enable_thinking": True},
         "private": "omit-this-value",
     }}
     (directory / "task_config.yaml").write_text(json.dumps({
         "generation_config": config, "api_key": "omit-this-value", "seed": 42,
     }))
     report = inspect_run(tmp_path, "/models/model", expected_generation={
-        "seed": 0, "reasoning_effort": "high", "enable_thinking": True,
+        "seed": 0, "reasoning_effort": effort, "enable_thinking": True,
         "timeout": 1800, "retries": 0,
     })
     assert report["generation"]["max_tokens"] == 7168
+    assert report["generation"]["reasoning_effort"] == effort
     assert "omit-this-value" not in json.dumps(report)
     assert report["repeated_tail"] == []
     for invalid in ({"seed": 42}, {"seed": False}, {"enable_thinking": 1},

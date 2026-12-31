@@ -223,6 +223,7 @@
   "tests/kernels/test_flash_mla_sparse.py",
   "tests/kernels/test_fp8_lt_cache_signature.py",
   "tests/kernels/test_fp8_lt_device_context.py",
+  "tests/kernels/test_gfx946_probes_skip_without_triton.py",
   "tests/kernels/test_gpu_compare.py",
   "tests/kernels/test_hadamard_triton.py",
   "tests/kernels/test_humming_megamoe.py",

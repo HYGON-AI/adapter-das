@@ -7,6 +7,11 @@ from __future__ import annotations
 
 import pytest
 import torch
+
+# fp4_staging_triton imports triton at its top. Guard it first so a host without
+# triton (the Windows baseline box) skips the module instead of failing
+# collection ahead of the device gate.
+pytest.importorskip("triton")
 import triton
 
 from hcu_adapter.infra import hcu_env

@@ -7,6 +7,11 @@ from __future__ import annotations
 
 import pytest
 import torch
+
+# The @triton.jit bodies below need a real triton import. Guard it first so a
+# host without triton (the Windows baseline box) skips the module instead of
+# failing collection ahead of the gfx946 gate.
+pytest.importorskip("triton")
 import triton
 import triton.language as tl
 

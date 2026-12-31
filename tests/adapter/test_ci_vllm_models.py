@@ -1041,12 +1041,16 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         with tempfile.TemporaryDirectory() as tmp:
             vendor = Path(tmp) / "vendor"
             vendor.mkdir()
-            (vendor / "hcu_adapter.py").write_text("installed = True")
+            # Model the installed package in this fixture's own purelib.
+            # A loose hcu_adapter.py would shadow the real wheel in a venv.
+            (vendor / "hcu_adapter").mkdir()
+            (vendor / "hcu_adapter" / "__init__.py").write_text("installed = True")
             inherited = os.pathsep.join(["", str(suite.ROOT / "tools" / ".."), str(vendor)])
             for extension in ([], observer, ["--worker-extension-cls", "other.Worker"]):
                 command = ["vllm", "serve", "checkpoint", *extension]
-                server = suite.OwnedServer(command, Path(tmp) / "log", {"PYTHONPATH": inherited})
-                with patch.object(suite.subprocess, "Popen") as launch:
+                with patch.object(suite.subprocess, "Popen") as launch, \
+                        patch.object(sys, "prefix", tmp), patch("sysconfig.get_path", return_value=str(vendor)):
+                    server = suite.OwnedServer(command, Path(tmp) / "log", {"PYTHONPATH": inherited})
                     server.__enter__()
                 try:
                     child = launch.call_args.kwargs["env"]
@@ -1432,10 +1436,17 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         return "\n".join(rows)
 
     def test_pp_mtp_requires_live_ranks_and_verified_drafts(self):
-        case = {"tp": 1, "pp": 2, "mtp": 3}
-        log = ("Initializing a V1 LLM engine (v0.36.0) with config: "
-               "speculative_config=SpeculativeConfig(method='mtp', model='GLM', num_spec_tokens=3), "
-               "pipeline_parallel_size=2, dtype=torch.bfloat16\n(Worker_PP0 pid=1) INFO\n(Worker_PP1 pid=2) INFO")
+        case = next(c for c in suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_hcu_v036.json"))
+                    if c["id"] == "pp2-mtp3")
+        log = ("[startup.py:96] non-default args: {'pipeline_parallel_size': 2}\n"
+               "(EngineCore pid=3) INFO 12-27 18:11:19 [core.py:162] Initializing a V1 LLM engine "
+               "(v0.36.0) with config: speculative_config=SpeculativeConfig(method='mtp', model='GLM', "
+               "num_spec_tokens=3), tensor_parallel_size=1, pipeline_parallel_size=2, "
+               "data_parallel_size=1, decode_context_parallel_size=1, dtype=torch.bfloat16\n"
+               "(Worker pid=1) INFO 12-27 18:12:01 [parallel_state.py:2510] "
+               "rank 0 in world size 2 is assigned as DP rank 0, PP rank 0, PCP rank 0, "
+               "TP rank 0, ETP rank 0, EP rank N/A, EPLB rank N/A\n"
+               "(Worker_PP0 pid=1) INFO\n(Worker_PP1 pid=2) INFO")
         before = suite._mtp_snapshot(self._mtp_metrics(2, (2, 1, 0)), "ci-test", 3)
         metrics = self._mtp_metrics()
         after = suite._mtp_snapshot(metrics, "ci-test", 3)
@@ -1444,19 +1455,14 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         self.assertEqual(receipt["accepted_by_position"], [3, 2, 1])
         self.assertEqual(receipt["verified_by_position"], [4, 4, 4])
         self.assertEqual(receipt["pp_ranks"], [0, 1])
-        config = log.splitlines()[0] + "\n"
-        workers = "\n".join(f"(Worker_PP{pp}_TP{tp}_EP{tp} pid={100 + pp * 2 + tp}) INFO"
-                            for pp in range(2) for tp in range(2))
-        parallel = dict(case, tp=2, enable_expert_parallel=True)
-        for evidence in (workers, "DP rank 0, PP rank 0, PCP rank 0\nPP rank 1, TP rank 0",
-                         "(Worker_DP0_PP0_PCP0_TP1_DCP1_EP1 pid=1)\n(Worker_DP0_PP1_EP0 pid=2)"):
-            with self.subTest(evidence=evidence):
-                self.assertEqual(suite.mtp_evidence(parallel, config + evidence, before, after)["pp_ranks"], [0, 1])
-        for bad in (workers.replace("PP1", "PP0"), workers.replace("PP1", "PP2"),
-                    workers.replace("PP1", "PP1_BAD"), workers.replace("PP1_TP", "PP1_TPx"),
-                    workers.replace("PP1", "PP1_EP0"), workers.replace("PP1", "PP1_TP0")):
-            with self.subTest(bad=bad), self.assertRaisesRegex(suite.SuiteError, "missing pipeline ranks"):
-                suite.mtp_evidence(parallel, config + bad, before, after)
+        # A rank mentioned in a message is not a second pipeline worker.
+        for bad in (log.replace("(Worker_PP1", "logger: PP rank 1 (Worker_PP1"),
+                    log.replace("pid=2", "pid=1"), log.replace("PP1", "PP1_TP0"),
+                    log.replace("pid=3", "pid=1"), log.replace("world size 2", "world size 4"),
+                    log.replace("pipeline_parallel_size': 2", "pipeline_parallel_size': 1"),
+                    log.replace("PP1", "PP1_BAD"), log + "\n(Worker_PP1 pid=3) INFO"):
+            with self.subTest(bad=bad), self.assertRaises(suite.SuiteError):
+                suite.mtp_evidence(case, bad, before, after)
         for bad in (log.replace("PP1", "PP0"), log.replace("tokens=3", "tokens=1"),
                     log.replace("size=2", "size=1"), log.replace("'mtp'", "'draft_model'")):
             with self.assertRaises(suite.SuiteError):
@@ -1472,6 +1478,59 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         ):
             with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
                 suite.mtp_evidence(case, log, before, suite._mtp_snapshot(end, "ci-test", 3))
+
+    def test_mtp_parallel_layout_requires_the_requested_core_group(self):
+        before = suite._mtp_snapshot(self._mtp_metrics(2, (2, 1, 0)), "ci-test", 3)
+        after = suite._mtp_snapshot(self._mtp_metrics(), "ci-test", 3)
+        cases = {c["id"]: c for filename in ("vllm_hcu_v036.json", "vllm_pp_mtp_v036.json")
+                 for c in suite.load_models(suite.DEFAULT_MANIFEST.with_name(filename))}
+        # Core prints the rank assignment before renaming the workers. TP1
+        # has no _TP0 suffix. DCP partitions TP, it does not multiply world size.
+        profiles = {
+            "pcp2-ep-mtp3": ({"prefill_context_parallel_size": 2}, ("PCP0_EP0", "PCP1_EP1")),
+            "dcp2-ep-mtp3": ({"tensor_parallel_size": 2, "decode_context_parallel_size": 2},
+                             ("TP0_DCP0_EP0", "TP1_DCP1_EP1")),
+            "q36-bf16-pp2-tp2-ep-mtp3": ({"tensor_parallel_size": 2, "pipeline_parallel_size": 2},
+                                         ("PP0_TP0_EP0", "PP0_TP1_EP1", "PP1_TP0_EP0", "PP1_TP1_EP1")),
+        }
+        for mid in ("pcp2-ep-mtp3", "dcp2-ep-mtp3"):
+            profiles[mid + "-flashmla"] = profiles[mid]
+        for mid, (axes, names) in profiles.items():
+            case = cases[mid]
+            pp, dcp = case.get("pp", 1), case.get("dcp", 1)
+            args = dict(axes, enable_expert_parallel=True)
+            startup = (f"[startup.py:96] non-default args: {args!r}\n"
+                       "(EngineCore pid=60) INFO 12-27 18:11:19 [core.py:162] Initializing a V1 LLM engine "
+                       "(v0.36.0) with config: model='/m', speculative_config=SpeculativeConfig(method='mtp', "
+                       f"model='/m', num_spec_tokens=3), tensor_parallel_size={case['tp']}, "
+                       f"pipeline_parallel_size={pp}, data_parallel_size=1, decode_context_parallel_size={dcp}, "
+                       "dcp_comm_backend=ag_rs, enforce_eager=False\n"
+                       "(Worker pid=63) INFO 12-27 18:12:01 [parallel_state.py:2510] "
+                       f"rank 0 in world size {len(names)} is assigned as DP rank 0, PP rank 0, PCP rank 0, "
+                       "TP rank 0, ETP rank 0, EP rank 0, EPLB rank N/A\n")
+            workers = [f"(Worker_{name} pid={63 + i}) INFO model loaded\n" for i, name in enumerate(names)]
+            log = startup + "".join(workers)
+            with self.subTest(mid=mid):
+                got = suite.mtp_evidence(case, log + workers[0], before, after)
+                self.assertEqual(got["pp_ranks"], list(range(pp)))
+            wrong = (log.replace("True", "False"), log.replace("EP1", "EP0"),
+                     log.replace("pid=60", "pid=63"),
+                     log.replace("EP rank 0", "EP rank N/A"),
+                     log.replace("pid=63", "pid=99", 1),
+                     log.replace("pid=64", "pid=63"), log.replace(workers[-1], ""),
+                     log.replace("data_parallel_size=1", "data_parallel_size=2"),
+                     log.replace(f"decode_context_parallel_size={dcp}", f"decode_context_parallel_size={3 - dcp}"),
+                     log.replace("enforce_eager=False", "tensor_parallel_size=1"),
+                     log.replace("enforce_eager=False", "enable_expert_parallel=False"),
+                     log.replace("num_spec_tokens=3", "num_spec_tokens=1, num_spec_tokens=3"),
+                     log.replace("speculative_config=", "nested_speculative_config="),
+                     log.replace("speculative_config=", "speculative_config=None, speculative_config="),
+                     log.replace("speculative_config=", "other=Cfg(speculative_config=").replace(
+                         "3), tensor", "3)), tensor"),
+                     log.replace("PP rank 0", "PP rank 1"), log + startup)
+            for idx, bad in enumerate(wrong):
+                with self.subTest(mid=mid, mutation=idx), self.assertRaises(suite.SuiteError):
+                    suite.mtp_evidence(case, bad, before, after)
 
     def test_short_mtp_probe_checks_verification_even_without_tail_acceptance(self):
         log = ("Initializing a V1 LLM engine speculative_config=SpeculativeConfig(method='mtp', "

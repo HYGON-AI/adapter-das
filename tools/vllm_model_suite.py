@@ -1012,23 +1012,55 @@ def _mtp_snapshot(text, name, width):
     return counters
 
 
+def _mtp_parallel_ranks(case, log):
+    """Verify the requested group independently of the launch command."""
+    from tools.vllm_parallel_profile import _startup, tp_process_group
+
+    tp, pp, pcp, dcp = (case.get(axis, 1) for axis in ("tp", "pp", "pcp", "dcp"))
+    ep = case.get("enable_expert_parallel", False)
+    axes = dict(tensor_parallel_size=tp, pipeline_parallel_size=pp,
+                data_parallel_size=1, decode_context_parallel_size=dcp)
+    # Core omits PCP and EP in its engine repr. Confirm every axis using
+    # both the startup arguments and the named workers of this process group.
+    requested = dict(axes, prefill_context_parallel_size=pcp, enable_expert_parallel=ep)
+    try:
+        config, _ = tp_process_group(log, tp, ep=ep, pp=pp, pcp=pcp, dcp=dcp)
+        args = _startup(log, fields=requested)
+    except ValueError as exc:
+        raise SuiteError(str(exc)) from exc
+    fields = list(_engine_fields(config))
+    specs = [v for k, v in fields if k == "speculative_config"]
+    if len(specs) != 1 or not specs[0].startswith("SpeculativeConfig(") or not specs[0].endswith(")"):
+        raise SuiteError("missing or conflicting MTP engine configuration")
+    spec = list(_engine_fields(specs[0][len("SpeculativeConfig("):-1]))
+    if ([v for k, v in spec if k == "method"] != ["'mtp'"]
+            or [v for k, v in spec if k == "num_spec_tokens"] != [str(case["mtp"])]):
+        raise SuiteError("engine did not select the requested MTP width and method")
+    for key, value in requested.items():
+        observed = args.get(key, False if key == "enable_expert_parallel" else 1)
+        actual = [v for k, v in fields if k == key]
+        if type(observed) is not type(value) or observed != value:
+            raise SuiteError(f"unexpected MTP startup {key}")
+        if (key in axes or actual) and actual != [str(value)]:
+            raise SuiteError(f"unexpected MTP engine {key}")
+    return list(range(pp))
+
+
 def mtp_evidence(case, log, before, after):
-    """Check PP ranks and MTP activity during G2-G4, excluding warmup."""
+    """Check parallel groups and MTP activity during G2-G4, excluding warmup."""
     from tools import vllm_mooncake_probe as probe
 
     pp, width = case.get("pp", 1), case["mtp"]
+    log = strip_log_colors(log)
     lines = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
-    config = rf"speculative_config=SpeculativeConfig\(method='mtp',[^)]*\bnum_spec_tokens={width}\b"
-    if not lines or not all(re.search(config, line) and re.search(
-            rf"\bpipeline_parallel_size={pp}\b", line) for line in lines):
-        raise SuiteError("engine did not select the requested PP and MTP configuration")
-    # MultiprocExecutor appends active axes in order. A word boundary
-    # immediately after the PP rank would drop workers such as PP1_TP0_EP0.
-    worker = (r"\bWorker(?:_DP\d+)?_PP(\d+)(?:_PCP\d+)?(?:_TP\d+)?"
-              r"(?:_DCP\d+)?(?:_EP\d+)?(?=\s|\)|$)")
-    ranks = sorted({int(rank) for rank in re.findall(worker, log) + re.findall(r"\bPP rank (\d+)\b", log)})
-    if pp > 1 and ranks != list(range(pp)):
-        raise SuiteError("missing pipeline ranks")
+    ranks = []
+    if max(pp, case.get("pcp", 1), case.get("dcp", 1)) > 1:
+        ranks = _mtp_parallel_ranks(case, log)
+    else:
+        config = rf"\bspeculative_config=SpeculativeConfig\(method='mtp',[^)]*\bnum_spec_tokens={width}\b"
+        if not lines or not all(re.search(config, line) and re.search(
+                rf"\bpipeline_parallel_size={pp}\b", line) for line in lines):
+            raise SuiteError("engine did not select the requested PP and MTP configuration")
     delta = probe.speculative_deltas(before, after, width)
     if not delta[probe.ACCEPTED]:
         raise SuiteError("missing acceptance during MTP probe")

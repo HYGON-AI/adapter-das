@@ -251,6 +251,11 @@ EvalScope 对应用 `--mtp-layout ifb`。优先省略 `--all2all-backend`，仅�
 用 `--parallel-size` 指定实际 TP 组大小，`--draft-width` 指定实际草稿长度。
 仅开启 TP 时保留 `--mtp-layout tp`。不要根据 MoE 模型或 EP rank 字样推断 EP
 已开启。核对启动参数、引擎配置和同轮日志里的每个 TP、EP rank 与进程。
+L2 验收 PP、PCP、DCP 叠加 MTP 时，用同一份服务日志核对启动参数、唯一的
+EngineCore 初始化、rank 0 的实际进程组和全部 Worker 的名称与 PID。TP1 不带
+`_TP0`。总卡数为 PP × PCP × TP，DCP 在 TP 内分组，EP 编号按流水线阶段独立。
+不得用无关日志中的 rank 文本补缺，也不得用捕获日志代替本轮请求的图调度和接受计数。
+
 单机 Python 的 PP 或 DCP 叠加 TP、EP 和 MTP3 时，用 EvalScope 的
 `--mtp-layout pp` 或 `--mtp-layout dcp`，同时传布局轴大小和 `--tensor-parallel-size`。
 PP 的总卡数等于 PP × TP，DCP 在 TP 内分组，DCP 大小必须整除 TP。

@@ -415,6 +415,35 @@ def _guard_execution(body):
     return guarded
 
 
+def accepts_normal_fp8(layer):
+    """Match explicit block-flat, Core-written FP8 pages at construction.
+
+    The manager block size may differ from the kernel page size for a
+    packed cache. Only take over when all advertised kernel pages tile.
+    """
+    if getattr(layer, 'cache_layout', None) != 'NORMAL':
+        return False
+    import torch
+    from hcu_adapter.infra.hcu_env import vllm_custom_ops_allowed
+    from vllm.model_executor.layers import sparse_attn_indexer as native
+
+    if (not vllm_custom_ops_allowed() or op_disabled(OP)
+            or layer.use_fp4_cache or layer.skip_k_cache_insert
+            or layer.compress_ratio != 1 or layer.use_pcp or layer.dcp_world_size != 1
+            or layer.candidate_blocks is not None or layer.candidate_write
+            or layer.head_dim != 128 or layer.quant_block_size != layer.head_dim
+            or layer.scale_fmt != 'ue8m0' or native.mqa_logits_use_mx_scales()
+            or native.current_platform.fp8_dtype() != torch.float8_e4m3fn):
+        return False
+    cache = layer.k_cache
+    if (getattr(cache, 'head_dim', None) != layer.head_dim + 4
+            or getattr(cache, 'dtype', None) != torch.uint8):
+        return False
+    backend = getattr(cache, 'get_attn_backend', lambda: None)()
+    sizes = getattr(backend, 'get_supported_kernel_block_sizes', lambda: ())()
+    return bool(sizes) and all(isinstance(n, int) and n > 0 and n % 64 == 0 for n in sizes)
+
+
 def prepare(config=None):
     """Publish before model compilation; retain eager callers and owner checks."""
     global _state, _failure

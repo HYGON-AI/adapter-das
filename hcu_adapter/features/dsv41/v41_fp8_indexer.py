@@ -640,9 +640,12 @@ def build():
                     deepseek_v4_indexer.prepare(self, cfg)
                 if self._hcu_glm_flashmla:
                     glm_sparse_indexer.prepare(self, cfg)
-                if self._hcu_hy4:
+                self._hcu_normal_fp8 = False
+                if not (self._hcu_owned or self._hcu_glm_flashmla or self._hcu_dsv4_c4):
                     from hcu_adapter.features.dsa import hy4_sparse_indexer
-                    hy4_sparse_indexer.prepare(cfg)
+                    self._hcu_normal_fp8 = hy4_sparse_indexer.accepts_normal_fp8(self)
+                    if self._hcu_hy4 or self._hcu_normal_fp8:
+                        hy4_sparse_indexer.prepare(cfg)
                 if self._hcu_owned:
                     logger.info(
                         "HCU_V41_FP8_INDEXER_REFERENCE: graph/eager PCP1/DCP1 "
@@ -674,7 +677,7 @@ def build():
                         raise ValueError("FP4 reader must not insert a second K")
                     return self._fp4_execute(hidden_states, q_quant, weights)
                 if not self._hcu_owned:
-                    if getattr(self, '_hcu_hy4', False):
+                    if getattr(self, '_hcu_hy4', False) or getattr(self, '_hcu_normal_fp8', False):
                         from hcu_adapter.features.dsa import hy4_sparse_indexer
                         return hy4_sparse_indexer.forward(self, hidden_states, q_quant, k, weights)
                     return super().forward_hip(hidden_states, q_quant, k, weights)

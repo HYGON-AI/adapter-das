@@ -46,6 +46,50 @@ def test_non_hy4_retains_original_rocm_path(monkeypatch):
     assert calls == [(layer, *args)]
 
 
+@pytest.mark.parametrize("override,expected", [
+    ({}, True), ({"cache_layout": None}, False), ({"cache_layout": "SHUFFLE"}, False),
+    ({"use_fp4_cache": True}, False), ({"compress_ratio": 4}, False),
+    ({"skip_k_cache_insert": True}, False), ({"use_pcp": True}, False),
+    ({"dcp_world_size": 2}, False), ({"candidate_blocks": object()}, False),
+    ({"candidate_write": True}, False), ({"head_dim": 64}, False),
+    ({"quant_block_size": 32}, False), ({"scale_fmt": "mxfp8"}, False),
+    ({"k_cache": NS(head_dim=128, dtype=torch.uint8)}, False),
+    ({"sizes": [64, 32]}, False), ({"sizes": []}, False), ({"sizes": [128]}, True),
+    ({"custom_ops": False}, False), ({"disabled": True}, False), ({"mx": True}, False),
+])
+def test_normal_indexer_matches_cache_contract_at_construction(monkeypatch, override, expected):
+    from hcu_adapter.features.dsa import hy4_sparse_indexer as owner
+    from hcu_adapter.infra import hcu_env
+    from vllm.model_executor.layers import sparse_attn_indexer as native
+
+    cfg = NS(model_config=NS(hf_config=NS(model_type="fixture")))
+    monkeypatch.setattr(reference, "_resolvers",
+        {"current_config": lambda: cfg, "enabled": lambda: False})
+    monkeypatch.setattr(hcu_env, "vllm_custom_ops_allowed", lambda: override.get("custom_ops", True))
+    monkeypatch.setattr(owner, "op_disabled", lambda op: override.get("disabled", False))
+    monkeypatch.setattr(native, "mqa_logits_use_mx_scales", lambda: override.get("mx", False))
+    monkeypatch.setattr(native, "current_platform", NS(fp8_dtype=lambda: torch.float8_e4m3fn))
+    backend = NS(get_supported_kernel_block_sizes=lambda: override.get("sizes", [64]))
+    cache = NS(head_dim=132, dtype=torch.uint8, get_attn_backend=lambda: backend)
+    prepared = []
+    monkeypatch.setattr(owner, "prepare", prepared.append)
+    monkeypatch.setattr(owner, "forward", lambda *args: "normal")
+    monkeypatch.setattr(SparseAttnIndexer, "forward_hip", lambda *args: "native")
+
+    def init(layer):
+        vars(layer).update(k_cache=cache, quant_block_size=128, scale_fmt="ue8m0",
+            cache_layout="NORMAL", head_dim=128, use_pcp=False, dcp_world_size=1,
+            skip_k_cache_insert=False, compress_ratio=1, use_fp4_cache=False,
+            candidate_blocks=None, candidate_write=False)
+        vars(layer).update(override)
+
+    monkeypatch.setattr(SparseAttnIndexer, "__init__", init)
+    base, layer = make_layer()
+    base.__init__(layer)
+    assert prepared == ([cfg] if expected else [])
+    assert layer.forward_hip(None, None, None, None) == ("normal" if expected else "native")
+
+
 def test_v4_c4_routes_before_native_gfx938_rejection(monkeypatch):
     from hcu_adapter.features.dsa import deepseek_v4_indexer
 

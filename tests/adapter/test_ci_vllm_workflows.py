@@ -1102,15 +1102,23 @@ class WorkflowTests(unittest.TestCase):
                 "placements": {mid: {"devices": [0, 1]} for mid in ids}}
 
     @staticmethod
-    def parallel_runs(root, report):
+    def parallel_runs(root, report, model_root):
+        import hashlib
+
         from ci.vllm_parallel_report import MANIFEST
         from tools.vllm_model_suite import load_models, server_argv
 
         for case in load_models(MANIFEST):
             mid, tp = case["id"], case["tp"]
             ep = case.get("enable_expert_parallel", False)
-            path, alias = "/models/" + case["path"], "ci-" + mid + "-" + "b" * 32
-            run = dict(id=mid, pid=19, tp=tp, enable_expert_parallel=ep, workers=tp, devices=[0, 1],
+            checkpoint = (model_root / case["path"]).resolve()
+            checkpoint.mkdir(parents=True)
+            config = json.dumps({"_name_or_path": mid}).encode()
+            (checkpoint / "config.json").write_bytes(config)
+            path, alias = str(checkpoint), "ci-" + mid + "-" + "b" * 32
+            run = dict(id=mid, pid=19, tp=tp, enable_expert_parallel=ep, workers=tp,
+                       devices=report["placements"][mid]["devices"],
+                       model_config_sha256=hashlib.sha256(config).hexdigest(),
                        model_path=path, served_model_name=alias, command=server_argv(case, path, 8000, alias),
                        verdict="PASS", gates=report["models"][mid])
             log = ("(APIServer pid=19) INFO 12-31 00:00:00 [startup.py:96] Starting server\n"
@@ -1135,12 +1143,13 @@ class WorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             report = self.parallel_report()
-            self.parallel_runs(root, report)
+            self.parallel_runs(root, report, root / "models")
             (root / "relay.json").write_text(json.dumps(report["relay"]))
             dense, moe = report["models"]
 
-            def replay():
-                return validate_pair(self.parallel_report(), root, 3)
+            def replay(value=None):
+                return validate_pair(value or self.parallel_report(), root, 3,
+                                     model_root=root / "models", devices="0,1,2")
 
             passed = replay()
             self.assertEqual(passed["verdict"], "PASS")
@@ -1171,7 +1180,10 @@ class WorkflowTests(unittest.TestCase):
                     finally:
                         path.write_text(content)
             report["placements"][moe]["devices"] = [0]
-            self.assertEqual(validate_pair(report, root, 3)["items"][moe], "FAIL")
+            self.assertEqual(replay(report)["items"][moe], "FAIL")
+            report = self.parallel_report()
+            report["placements"][moe]["devices"] = [False, 1]
+            self.assertEqual(replay(report)["items"][moe], "FAIL")
             result_path = root / moe / "result.json"
             run = json.loads(result_path.read_text())
             run["command"].remove("--enable-expert-parallel")
@@ -1495,6 +1507,62 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(notify.overall(notify.job_results(needs), needs)[1], "red")
             self.assertNotEqual(run(extended, "vllm-observe", "0").returncode, 0)
 
+    def test_parallel_summary_checks_the_reserved_devices_and_mounted_checkpoint(self):
+        steps = self.validation_steps()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "results/vllm-parallel"
+            mount = Path(temp) / "mounted models"
+            root.mkdir(parents=True)
+            report = self.parallel_report()
+            for placement in report["placements"].values():
+                placement["devices"] = [5, 2]
+            self.parallel_runs(root, report, mount)
+            (root / "relay.json").write_text(json.dumps(report["relay"]))
+            summary = root / "summary.json"
+            summary.write_text(json.dumps(report))
+
+            def replay(mask="5,2,6"):
+                outputs = self.summarize(steps, temp, "parallel", "success", RELAY_PP="3",
+                                         HCU_VLLM_MODEL_ROOT=str(mount), HIP_VISIBLE_DEVICES=mask)
+                return json.loads(outputs["summary"])
+
+            self.assertEqual(replay()["verdict"], "PASS")
+            dense, moe = report["models"]
+            result = root / dense / "result.json"
+            log = root / dense / "server.log"
+            original, startup = result.read_text(), log.read_text()
+            for old, new in (("Qwen3-32B", "Qwen3-0.6B"), ("mounted models", "another mount")):
+                with self.subTest(replacement=new):
+                    result.write_text(original.replace(old, new))
+                    log.write_text(startup.replace(old, new))
+                    checked = replay()
+                    self.assertEqual(checked["verdict"], "FAIL")
+                    self.assertEqual(checked["items"][dense], "FAIL")
+                    self.assertEqual(checked["items"][moe], "PASS")
+            log.write_text(startup)
+            result.write_text(original)
+            config = Path(json.loads(original)["model_path"]) / "config.json"
+            saved = config.read_bytes()
+            config.write_text("{}")
+            self.assertEqual(replay()["items"][dense], "FAIL")
+            config.unlink()
+            self.assertEqual(replay()["items"][dense], "FAIL")
+            config.write_bytes(saved)
+            for mask in ("2,5,6", "5,6,2", "5,2,2", "5,2", ""):
+                with self.subTest(mask=mask):
+                    self.assertEqual(replay(mask)["verdict"], "FAIL")
+            manual = dict(RELAY_PP="2", NIGHTLY="0", HCU_VLLM_MODEL_ROOT=str(mount), HIP_VISIBLE_DEVICES="5,2")
+            (root / "relay.json").write_text(json.dumps(dict(report["relay"], pp=2)))
+            self.summarize(steps, temp, "parallel", "success", **manual)
+            report["placements"][dense]["devices"] = [5, 6]
+            summary.write_text(json.dumps(report))
+            result.write_text(json.dumps(dict(json.loads(original), devices=[5, 6])))
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.summarize(steps, temp, "parallel", "success", **manual)
+            failed = json.loads((root / "workflow-summary.json").read_text())
+            self.assertEqual(failed["items"][dense], "FAIL")
+            self.assertEqual(failed["items"]["sync-pp2"], "PASS")
+
     def test_parallel_workflow_and_card_require_all_manifest_evidence(self):
         from ci import feishu_notify as notify
         from tools.vllm_pp_relay import BATCHES, expected
@@ -1507,24 +1575,30 @@ class WorkflowTests(unittest.TestCase):
             relay = path.with_name("relay.json")
             tokens = [[expected(length) for length in batch] for batch in BATCHES]
             path.write_text(json.dumps(self.parallel_report()))
-            self.parallel_runs(path.parent, self.parallel_report())
+            mount = Path(temp) / "models"
+            self.parallel_runs(path.parent, self.parallel_report(), mount)
+
+            def summarize(depth):
+                return self.summarize(steps, temp, "parallel", "success", RELAY_PP=str(depth),
+                                      HCU_VLLM_MODEL_ROOT=str(mount),
+                                      HIP_VISIBLE_DEVICES="0,1,2" if depth == 3 else "0,1")
             for bad in (None, "{", {"pp": 3, "tokens": tokens}, {"pp": 2, "tokens": tokens[:1]},
                         {"pp": 2, "tokens": [tokens[0], tokens[1][::-1]]}):
                 if bad is not None:
                     relay.write_text(bad if isinstance(bad, str) else json.dumps(bad))
-                outputs = self.summarize(steps, temp, "parallel", "success")
+                outputs = summarize(2)
                 result = json.loads(outputs["summary"])
                 self.assertEqual(result["verdict"], "FAIL")
                 self.assertEqual(result["items"]["sync-pp2"], "FAIL")
             for depth, first, verdict in ((2, tokens[0], "FAIL"), (3, tokens[0], "PASS"),
                                           (3, [[12, 7, 19, 14, 26, 21, 33, 28]], "FAIL")):
                 relay.write_text(json.dumps({"pp": depth, "tokens": [first, tokens[1]]}))
-                outputs = self.summarize(steps, temp, "parallel", "success", RELAY_PP="3")
+                outputs = summarize(3)
                 result = json.loads(outputs["summary"])
                 self.assertEqual(result["verdict"], verdict)
                 self.assertEqual(result["items"]["sync-pp3"], verdict)
             relay.write_text(json.dumps({"pp": 2, "tokens": tokens}))
-            pair = json.loads(self.summarize(steps, temp, "parallel", "success", RELAY_PP="2")["summary"])
+            pair = json.loads(summarize(2)["summary"])
             self.assertEqual(pair["items"]["sync-pp2"], "PASS")
             self.assertNotIn("sync-pp3", pair["items"])
             self.assertEqual(pair["relay"]["pp"], 2)
@@ -1545,7 +1619,7 @@ class WorkflowTests(unittest.TestCase):
                     elif missing == "invalid":
                         report["models"][mid] = ["PASS"]
                     path.write_text(json.dumps(report))
-                    outputs = self.summarize(steps, temp, "parallel", "success", RELAY_PP="3")
+                    outputs = summarize(3)
                     result = json.loads(outputs["summary"])
                     self.assertEqual(result, json.loads(path.with_name("workflow-summary.json").read_text()))
                     self.assertEqual(result["verdict"], "FAIL" if missing else "PASS")

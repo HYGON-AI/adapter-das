@@ -305,6 +305,7 @@ jobs:
         if: always()
         env:
           SUITE: ${{ inputs.suite }}
+          NIGHTLY: ${{ inputs.nightly && '1' || '0' }}
           MODEL_IDS: ${{ inputs.models }}
           QWEN_DEVICES: ${{ steps.l2_plan.outputs.devices }}
           L2_PAIR: ${{ inputs.compare-frontends && 'frontends' || inputs.compare-graphs && 'graphs' || 'single' }}
@@ -354,7 +355,9 @@ jobs:
                   value['verdict'] = 'FAIL'
           if suite == 'parallel':
               from ci.vllm_parallel_report import validate_pair
-              value = validate_pair(value, path.parent, int(os.environ.get('RELAY_PP', '2')))
+              value = validate_pair(value, path.parent, int(os.environ.get('RELAY_PP', '2')),
+                                    model_root=os.environ.get('HCU_VLLM_MODEL_ROOT'),
+                                    devices=os.environ.get('HIP_VISIBLE_DEVICES'))
           if suite.startswith('vllm-pp-mtp-'):
               from ci.vllm_parallel_report import validate_pp_mtp
               value = validate_pp_mtp(value, path.parent, suite)
@@ -400,6 +403,8 @@ jobs:
               if set(models) == {mid}:
                   models = {request: models[mid]}
           print('models=' + json.dumps(models, separators=(',', ':')))
+          if suite == 'parallel' and os.environ['NIGHTLY'] != '1' and value.get('verdict') != 'PASS':
+              raise SystemExit('Missing or mismatched TP/EP or relay evidence')
           if suite == 'models' and os.environ['OUTCOME'] == 'success' and value.get('verdict') != 'PASS':
               raise SystemExit('Missing or mismatched L2 model evidence')
           if suite == 'vllm-mooncake' and os.environ['OUTCOME'] == 'success' and value.get('verdict') != 'PASS':

@@ -1422,7 +1422,9 @@ wait "$second" || echo "第二片失败，请检查 1.log"
 bash ci/vllm_host_lane.sh --summary
 ```
 - 在 gfx938 校验专家重放，先检查真实 ROCm 平台、Adapter DeepGEMM 桥和实际重放结果。不要伪造 NVIDIA capability，官方的 CUDA 工具链探针不能证明 HCU 后端可用。
-- L1.5 分别审查单卡、双卡报告中的 cases 和 results。0.36 当前单卡清单含 Step-5 CSA，共 22 组 233 次执行，双卡 preload 另有 3 条。单卡离线测试同时依赖 Qwen3.5-0.8B 和 opt-125m，双卡只依赖后者。分盘时按优先级重复传入 --model-root。核对 summary.json 中 local_models 的目录和来源序号，保留首轮失败和完整复跑结果。更新清单后重新统计，保留默认和强制回退两条路径。
+- L1.5 按单卡和 TP2 分别审查报告中的 `cases` 和 `results`。v0.36 单卡清单有 17 组，其中 6 组再强制回退各跑一次，合计 23 组、235 次执行、200 个不同的 pytest 节点。TP2 preload 另有 3 个独立节点。完整矩阵共 238 次执行、203 个不同节点。更新清单时按节点去重，实际通过数以本轮报告为准。
+- 单卡 `simple-kv-offload` 使用本地生成的小模型和 `TRITON_ATTN`，两项均为 eager。核对清空设备缓存后 Llama4 的 CPU 恢复命中 80 个 token、混合命中 16 个 token 及与冷请求的 logprobs，Gemma3 在并发请求和缓存替换后再次命中 128 个 token。此组只验证 CPU KV 恢复，双图回放与权重预载需分别验收。
+- 完整单卡清单依赖 Qwen3.5-0.8B 和 opt-125m，TP2 只依赖后者。分盘时按优先级重复传入 `--model-root`。核对 `summary.json` 中 `local_models` 的目录和来源序号，保留首轮失败和完整复跑结果。
 - 发布前分别记录构建用的 Git 提交、两仓 wheel、安装后的包位置、目标架构和真机结果。五个编译目标不等于五种卡都已实测。
 
 ### 新版本的 CI 顺序

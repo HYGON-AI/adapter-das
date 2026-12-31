@@ -632,35 +632,55 @@ def _vllm_c_priorities(line, operators):
     return result
 
 
+def _attention_ranges(indices):
+    """Read exact Core layer ranges. A lossy min-max (count) cannot prove coverage."""
+    if indices.startswith("["):
+        indices = indices[1:-1]
+    for part in indices.split(","):
+        match = re.fullmatch(r"(\d+)(?:-(\d+))?", part.strip())
+        if not match:
+            raise SuiteError("expected exact attention layer indices")
+        first, last = int(match[1]), int(match[2] or match[1])
+        if last < first:
+            raise SuiteError("reversed attention layer range")
+        yield first, last
+
+
 def _attention_evidence(log, expected, *, mtp, dense=False, kv="auto", dense_mla=False,
-                        worker_pids=None, uniform_target_kv=False):
+                        worker_pids=None, uniform_target_kv=False, full_attention_layers=None):
     """Check Core's language layer inventory, independent of CLI and prefill selection."""
     table = re.compile(
-        r"^(?:\(((?:Worker|EngineCore)\S* pid=\d+)\)[^\r\n]*?)?[ \t]*\battention[ \t]*\|[ \t]*[1-9]\d*[ \t]*\|"
+        r"^(?:\(((?:Worker|EngineCore)\S* pid=\d+)\)[^\r\n]*?)?[ \t]*\battention[ \t]*\|[ \t]*([1-9]\d*)[ \t]*\|"
         r"[ \t]*(\w+)(?:[ \t]+\[kv_cache=(\w+)\])?[ \t]*\|([^\r\n|]+)\r?$", re.MULTILINE,
     )
     # Core can group disjoint layer ranges (including commas) and several
     # module paths in one row. Ignore visual, GDN and sparse indexer layers.
     layer = re.compile(
-        r"(?:^|,)\s*(language_model\.)?model\.layers\.(?:\d+|\[[^\]]+\])\."
-        r"(mtp_block\.)?self_attn(?:\.attn|\.mla_attn(?:\.mla_attn)?)?(?=\s*(?:,|$))"
+        r"(?:^|,)\s*(language_model\.)?model\.layers\.(?P<indices>\d+|\[[^\]]+\])\."
+        r"(?P<draft>mtp_block\.)?self_attn(?:\.attn|\.mla_attn(?:\.mla_attn)?)?(?=\s*(?:,|$))"
     )
     workers = {}
     identities = {f"{name} pid={pid}" for name, pid in (worker_pids or {}).items()}
     tagged = False
     packed = kv == "fp8_ds_mla"
     kind = "MTP" if mtp else "dense" if dense else "language"
-    for worker, backend, dtype, paths in table.findall(strip_log_colors(log)):
+    ranges = []
+    for worker, count, backend, dtype, paths in table.findall(strip_log_colors(log)):
         if not worker and (mtp or dense):
             if (packed or dense_mla) and layer.search(paths):
                 raise SuiteError(f"{kind} attention requires a worker identity for MLA")
             continue  # The existing per-worker contracts require a process identity.
+        row_count = 0
         for match in layer.finditer(paths):
             # Both packed GLM and dense DeepSeek MLA put the target under
             # model.layers and the draft under mtp_block. Hybrid MTP uses
             # language_model to distinguish the target instead.
             hybrid_draft = mtp and not (packed or dense_mla) and not match[1]
-            role = "draft" if match[2] or hybrid_draft else "target"
+            role = "draft" if match["draft"] or hybrid_draft else "target"
+            if full_attention_layers is not None and role == "target":
+                for first, last in _attention_ranges(match["indices"]):
+                    ranges.append((first, last))
+                    row_count += last - first + 1
             if worker_pids is not None and not dense_mla and worker not in identities:
                 raise SuiteError(f"{kind} attention row belongs to an unexpected worker")
             if dense_mla:
@@ -680,6 +700,20 @@ def _attention_evidence(log, expected, *, mtp, dense=False, kv="auto", dense_mla
             if role == "target" and dtype:
                 tagged = True
             workers.setdefault(worker, {})[role] = backend
+        if row_count and row_count != int(count):
+            raise SuiteError("attention count differs from the listed layer indices")
+    if full_attention_layers is not None:
+        # A single-device inventory must not combine partial reports from other workers.
+        if len([roles for roles in workers.values() if "target" in roles]) != 1:
+            raise SuiteError("expected one complete attention inventory")
+        # Require an exact partition without expanding untrusted ranges.
+        cursor = 0
+        for first, last in sorted(ranges):
+            if first != cursor:
+                raise SuiteError(f"missing or overlapping attention layers at {cursor}")
+            cursor = last + 1
+        if cursor != full_attention_layers:
+            raise SuiteError(f"expected {full_attention_layers} attention layers, observed {cursor}")
     # Core logs once globally and omits kv_cache for layers using auto.
     # An explicit KV format must still be visible on the target itself.
     if kv != "auto" and not tagged:
@@ -838,7 +872,8 @@ def paired_engine_config(log, case, path, alias, *, version=None):
     return config
 
 
-def runtime_evidence(case, log, model_config, *, served_path=None, uniform_target_kv=False):
+def runtime_evidence(case, log, model_config, *, served_path=None, uniform_target_kv=False,
+                     full_attention_layers=None):
     """Require evidence from the engine, not just echoed CLI flags."""
     evidence = {}
     expected = case.get("expected_dtype")
@@ -846,7 +881,8 @@ def runtime_evidence(case, log, model_config, *, served_path=None, uniform_targe
     if case.get("attention_backend") or kv != "auto":
         mtp, dense = case.get("verify_mtp_attention"), case.get("verify_dense_attention")
         observed = _attention_evidence(log, case.get("attention_backend"), mtp=mtp, dense=dense,
-                                       kv=kv, uniform_target_kv=uniform_target_kv)
+                                       kv=kv, uniform_target_kv=uniform_target_kv,
+                                       full_attention_layers=full_attention_layers)
         if mtp or dense:
             evidence["mtp_attention" if mtp else "dense_attention"] = observed
     performance = case.get("performance_mode")

@@ -733,6 +733,8 @@ python -m tools.vllm_draft_preflight metrics.before --model "$SERVED_MODEL" --dr
 单卡 KV 与双卡 G5 共用引擎初始化记录校验。每臂核对唯一的 Core 初始化行，
 将模型路径、服务别名、实际 TP 和 `enforce_eager` 与该臂的预期逐项比较。
 工作流汇总时重新从预期目录读取 BF16 权重分片头并核对数量。
+单卡同质 KV 验收按检查点的文本层数，分别验证 eager 和默认图的精确层号覆盖、
+每行数量与来源。不得合并不同进程的局部表，或将此规则套用到混合注意力和 PP 分片。
 回归要保留启动参数不变，分别篡改引擎日志、报告计数、权重类型以及删除分片。
 
 遇到短文本门禁失败，先查 `finish_reason` 与 `completion_tokens`。

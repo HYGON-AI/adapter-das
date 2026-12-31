@@ -42,7 +42,12 @@ def _bf16_weights(path):
 
 
 def _verify_pair(root, arch, device, kv, case, checkpoint):
-    digest = hashlib.sha256((checkpoint / "config.json").read_bytes()).hexdigest()
+    raw_config = (checkpoint / "config.json").read_bytes()
+    digest = hashlib.sha256(raw_config).hexdigest()
+    model_config = json.loads(raw_config)
+    depth = (model_config.get("text_config") or model_config).get("num_hidden_layers")
+    if type(depth) is not int or depth <= 0:
+        raise ValueError("missing or invalid checkpoint num_hidden_layers")
     runs = []
     for arm in ("eager", "default"):
         run = json.loads((root / arm / "result.json").read_text(encoding="utf-8"))
@@ -65,7 +70,8 @@ def _verify_pair(root, arch, device, kv, case, checkpoint):
         suite.paired_engine_config(log, config, checkpoint, run["served_model_name"])
         if suite.auto_fit_decisions(log) != run["context_length"]["decisions"]:
             raise ValueError(f"{arm} auto-fit log mismatch")
-        if suite.runtime_evidence(config, log, {}, uniform_target_kv=True) != run["runtime"]:
+        if suite.runtime_evidence(config, log, model_config, uniform_target_kv=True,
+                                  full_attention_layers=depth) != run["runtime"]:
             raise ValueError(f"{arm} engine evidence mismatch")
         runs.append(run)
         if arm == "default":

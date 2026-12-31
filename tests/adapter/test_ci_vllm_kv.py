@@ -25,6 +25,11 @@ GRAPH_LOG = ("Graph capturing finished in 2 secs\n- Mode: FULL_AND_PIECEWISE\n"
              "**CUDAGraph Stats:**\n| 1 | 1 | 0 | FULL | 12 |\n| 6 | 8 | 2 | PIECEWISE | 2 |\n")
 
 
+def _attention_row(count, layers, fmt):
+    return (f"(EngineCore pid=17) INFO attention | {count} | FLASH_ATTN [kv_cache={fmt}] | "
+            f"model.layers.{layers}.self_attn.attn\n")
+
+
 def _write_weight(path, dtype):
     size = {"BF16": 2, "I8": 1}[dtype]
     header = json.dumps({"layer.q_proj.weight": {"dtype": dtype, "shape": [1, 1],
@@ -167,7 +172,7 @@ class KVQualificationTests(unittest.TestCase):
             # Same-length replacement leaves graph window offsets intact.
             # Both model paths, both CLI invocations and both engine logs agree.
             with self.subTest(fault="smaller model"):
-                suite.write_json(Path(tmp) / "Qwen3-4B/config.json", {})
+                suite.write_json(Path(tmp) / "Qwen3-4B/config.json", {"num_hidden_layers": 36})
                 _write_weight(Path(tmp) / "Qwen3-4B/model.safetensors", "BF16")
                 paths = [dest / "paired" / kv.MODEL / arm / filename
                          for arm in ("eager", "default") for filename in ("result.json", "server.log")]
@@ -212,7 +217,7 @@ class KVQualificationTests(unittest.TestCase):
                     self.assertEqual(args[:6], ["-m", "ci.vllm_kv_report", "--arch", "gfx936", "--device", "7"])
                     self.assertEqual(args[-2:], ["--model-root", "models with spaces"])
 
-    def check_lane(self, arch, fault=None, *, root=None):
+    def check_lane(self, arch, fault=None, *, root=None, layers=36):
         fmt = FORMATS[arch]
         def launch(case, root, out, *, devices, startup_timeout):
             self.assertEqual((case["id"], case["kv_cache_dtype"], devices), ("q3-fp8", "fp8", [7]))
@@ -229,8 +234,7 @@ class KVQualificationTests(unittest.TestCase):
                    f"enforce_eager={case['eager']}, kv_cache_dtype={fmt}, "
                    f"served_model_name={owner}, enable_prefix_caching=True\n")
             log += "Auto-fit max_model_len: full context fits\n"
-            row = (f"(EngineCore pid=17) INFO attention | 36 | FLASH_ATTN [kv_cache={fmt}] | "
-                   "model.layers.[0-35].self_attn.attn\n")
+            row = _attention_row(layers, f"[0-{layers - 1}]", fmt)
             record = dict(id=case["id"], devices=devices, architectures=[arch], tp=1, workers=1,
                           fp8_weights=False, rust_requested=False,
                           requested_kv_cache_dtype="fp8", kv_cache_dtype=fmt, model_config_sha256=digest,
@@ -314,7 +318,7 @@ class KVQualificationTests(unittest.TestCase):
 
         with (tempfile.TemporaryDirectory() if root is None else nullcontext(root)) as tmp:
             root = Path(tmp)
-            suite.write_json(root / "Qwen3-8B/config.json", {})
+            suite.write_json(root / "Qwen3-8B/config.json", {"num_hidden_layers": layers})
             out = root / "results" / ("vllm-kv-" + arch)
             dtype = "I8" if fault == "int8" else "BF16"
             _write_weight(root / "Qwen3-8B/model.safetensors", dtype)
@@ -343,6 +347,56 @@ class KVQualificationTests(unittest.TestCase):
         for arch in FORMATS:
             with self.subTest(arch=arch):
                 self.check_lane(arch)
+
+    def test_replay_requires_exact_attention_layer_coverage_per_arm(self):
+        def row(count, layers):
+            return _attention_row(count, layers, FORMATS["gfx936"]).encode()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.check_lane("gfx936", root=tmp)
+            out = Path(tmp) / "results/vllm-kv-gfx936"
+            for arm in ("eager", "default"):
+                path = out / "paired" / kv.MODEL / arm / "server.log"
+                original = path.read_bytes()
+                full = row(36, "[0-35]")
+                self.assertTrue(original.endswith(full))
+                # Mutate only the attention summary after the measured graph window.
+                for rows, expected in (
+                    (full, "PASS"),
+                    (row(17, "[0-16]") + row(1, "[17]") + row(18, "[18-35]"), "PASS"),
+                    (row(35, "[0-16, 18-35]") + row(1, "[17]"), "PASS"),
+                    (row(1, "[0]"), "FAIL"),
+                    (row(1, "[99]"), "FAIL"),
+                    (row(18, "[0-17]") + row(18, "[18-35]").replace(b"pid=17", b"pid=18"), "FAIL"),
+                    (row(36, "[0-35 (36)]"), "FAIL"),
+                    (full + row(1, "[0]"), "FAIL"),
+                    (row(35, "[0-16, 18-35]"), "FAIL"),
+                    (row(32, "[0-35 (32)]"), "FAIL"),
+                    (row(36, "[35-0]"), "FAIL"),
+                    (row(18, "[0-17]") + row(19, "[17-35]"), "FAIL"),
+                    (row(36, "[0-17, 17-34]"), "FAIL"),
+                    (row(35, "[0-35]"), "FAIL"),
+                    (row(36, "[1-36]"), "FAIL"),
+                ):
+                    with self.subTest(arm=arm, rows=rows):
+                        path.write_bytes(original.removesuffix(full) + rows)
+                        self.assertEqual(kv.verify_report(out, "gfx936", "7", tmp)["verdict"], expected)
+                path.write_bytes(original)
+
+    def test_replay_uses_checkpoint_layer_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.check_lane("gfx936", root=tmp, layers=5)
+            out = Path(tmp) / "results/vllm-kv-gfx936"
+            config = Path(tmp) / "Qwen3-8B/config.json"
+            for metadata in ({}, {"num_hidden_layers": 4}, {"num_hidden_layers": 6}):
+                with self.subTest(metadata=metadata):
+                    suite.write_json(config, metadata)
+                    # Refresh both hashes so a stale receipt cannot mask a coverage bug.
+                    digest = hashlib.sha256(config.read_bytes()).hexdigest()
+                    for arm in ("eager", "default"):
+                        path = out / "paired" / kv.MODEL / arm / "result.json"
+                        suite.write_json(path, dict(json.loads(path.read_text()), model_config_sha256=digest))
+                    self.assertEqual(kv.verify_report(out, "gfx936", "7", tmp)["verdict"], "FAIL")
 
     def test_replay_checks_engine_mode_and_tp_independently_of_commands(self):
         with tempfile.TemporaryDirectory() as tmp:

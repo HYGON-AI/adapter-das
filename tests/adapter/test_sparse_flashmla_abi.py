@@ -9,46 +9,44 @@ import torch
 from hcu_adapter.kernels import vllm_sparse_flashmla_dtk as kernel
 
 
+@pytest.mark.parametrize('tp,heads', [(4, 64), (8, 64), (2, 32), (8, 128)])
 @pytest.mark.parametrize('ep', [False, True])
-def test_glm5next_packed_nope_requires_qualified_layout(monkeypatch, ep):
+def test_packed_nope_requires_qualified_layout(monkeypatch, tp, heads, ep):
     from hcu_adapter.infra import hcu_env
 
     ns = SimpleNamespace
-    text = ns(model_type='glm5_next_text', kv_lora_rank=512, qk_rope_head_dim=0,
-              num_attention_heads=64, index_topk=2048, index_kpool=4, index_head_dim=128,
+    text = ns(kv_lora_rank=512, qk_rope_head_dim=0,
+              num_attention_heads=heads, index_topk=2048, index_kpool=4, index_head_dim=128,
               index_n_heads=32, index_kpool_compress=True)
-    parallel = ns(tensor_parallel_size=8, pipeline_parallel_size=1, data_parallel_size=1,
+    parallel = ns(tensor_parallel_size=tp, pipeline_parallel_size=1, data_parallel_size=1, nnodes=1,
                   prefill_context_parallel_size=1, decode_context_parallel_size=1,
                   enable_expert_parallel=ep)
     cfg = ns(model_config=ns(hf_text_config=text, dtype=torch.bfloat16),
              parallel_config=parallel, speculative_config=None,
              cache_config=ns(cache_dtype='fp8_ds_mla'),
              attention_config=ns(backend='FLASHMLA_SPARSE', hisparse_config=None))
-    enabled = kernel.supports_glm5next_packed_nope
+    enabled = kernel.supports_packed_nope
+    monkeypatch.delenv('HCU_DISABLE_OPS', raising=False)
     monkeypatch.setattr(hcu_env, 'vllm_custom_ops_allowed', lambda: True)
-    assert enabled(cfg, 'gfx936')
-    assert not enabled(None, 'gfx936')
-    assert not enabled(cfg, 'gfx938')
+    assert enabled(cfg)
+    assert not enabled(None)
+    assert not enabled(ns(model_config=ns(hf_text_config=ns(kv_lora_rank=512))))
+    text.model_type = 'other'
+    for method in ('slimquant_w4a8', 'compressed-tensors', 'hcu_channel_w4a8', 'fp8', None):
+        cfg.model_config.quantization = method
+        assert enabled(cfg)
+    assert kernel.supports_glm5next_packed_nope(cfg, 'gfx938')
     with monkeypatch.context() as patch:
-        patch.setattr(cfg.model_config, 'quantization', 'fp8', raising=False)
-        assert not enabled(cfg, 'gfx938')
-        patch.setattr(parallel, 'tensor_parallel_size', 4)
-        assert enabled(cfg, 'gfx938')
-        patch.setattr(cfg.model_config, 'quantization', 'hcu_channel_w4a8')
-        assert enabled(cfg, 'gfx938')
-        patch.setattr(cfg.model_config, 'quantization', 'compressed-tensors')
-        assert not enabled(cfg, 'gfx938')
-        patch.setattr(cfg, 'quant_config', ns(quant_format='int-quantized'), raising=False)
-        assert enabled(cfg, 'gfx938')
         patch.setattr(cfg, 'kv_transfer_config', ns(kv_role='kv_consumer'), raising=False)
-        assert not enabled(cfg, 'gfx938')
+        assert not enabled(cfg)
     for obj, attr, value in (
-        (text, 'model_type', 'glm_moe_dsa'), (text, 'qk_rope_head_dim', 64),
+        (text, 'index_head_dim', 64), (text, 'qk_rope_head_dim', 64),
         (text, 'kv_lora_rank', 448), (text, 'index_topk', 1024),
         (text, 'index_n_heads', 16), (text, 'index_kpool_compress', False),
-        (text, 'index_kpool', 1), (text, 'num_attention_heads', 128),
+        (text, 'index_kpool', 1), (text, 'num_attention_heads', heads + 1),
+        (text, 'num_attention_heads', tp * 12),
         (cfg.model_config, 'dtype', torch.float16), (cfg, 'speculative_config', object()),
-        (parallel, 'tensor_parallel_size', 4), (parallel, 'data_parallel_size', 2),
+        (parallel, 'nnodes', 2), (parallel, 'tensor_parallel_size', 1), (parallel, 'data_parallel_size', 2),
         (parallel, 'prefill_context_parallel_size', 2),
         (parallel, 'decode_context_parallel_size', 2), (parallel, 'pipeline_parallel_size', 2),
         (cfg.cache_config, 'cache_dtype', 'bfloat16'),
@@ -57,9 +55,12 @@ def test_glm5next_packed_nope_requires_qualified_layout(monkeypatch, ep):
     ):
         with monkeypatch.context() as patch:
             patch.setattr(obj, attr, value)
-            assert not enabled(cfg, 'gfx936'), attr
+            assert not enabled(cfg), attr
+    with monkeypatch.context() as patch:
+        patch.setenv('HCU_DISABLE_OPS', 'vllm_sparse_flashmla')
+        assert not enabled(cfg)
     monkeypatch.setattr(hcu_env, 'vllm_custom_ops_allowed', lambda: False)
-    assert not enabled(cfg, 'gfx936')
+    assert not enabled(cfg)
 
 
 def vendor_sparse(q, kv, indices, sm_scale, d_v=512, attn_sink=None,
@@ -299,6 +300,7 @@ def test_nope_checks_effective_layer_cache_dtype(monkeypatch, dtype):
     result = backend.supports_combination(512, *args)
     if dtype == 'fp8_ds_mla':
         assert result == 'native reason'
+        assert 'BF16' in backend.supports_combination(512, torch.float16, *args[1:])
     else:
         assert 'fp8_ds_mla' in result
 
@@ -307,7 +309,6 @@ def test_nope_checks_effective_layer_cache_dtype(monkeypatch, dtype):
 def test_cached_nope_backend_rechecks_current_config_before_native_init(monkeypatch, positional):
     import vllm.config as config
     from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseImpl as Native
-    from hcu_adapter.bridges import vllm as bridge
     from hcu_adapter.infra import hcu_env
 
     ns = SimpleNamespace
@@ -320,7 +321,6 @@ def test_cached_nope_backend_rechecks_current_config_before_native_init(monkeypa
         parallel_config=ns(tensor_parallel_size=8, pipeline_parallel_size=1, data_parallel_size=1,
                            prefill_context_parallel_size=1, decode_context_parallel_size=1))
     monkeypatch.setattr(hcu_env, 'vllm_custom_ops_allowed', lambda: True)
-    monkeypatch.setattr(bridge, 'detect_hcu', lambda: ns(architecture='gfx936'))
     monkeypatch.setattr(config, 'get_current_vllm_config', lambda: cfg)
     calls = []
     monkeypatch.setattr(Native, '__init__', lambda self, *a, **kw: calls.append((a, kw)))
@@ -342,14 +342,14 @@ def test_cached_nope_backend_rechecks_current_config_before_native_init(monkeypa
             with pytest.raises(ValueError, match='D512'):
                 build(512)
     cfg.speculative_config = ns(method='mtp', num_speculative_tokens=3, enable_adaptive_verification=False)
-    with pytest.raises(ValueError, match='gfx936.*without MTP'):
+    with pytest.raises(ValueError, match='D512.*without MTP'):
         build(512)
     build(576)
     assert len(calls) == 2
 
 
 @pytest.mark.parametrize("role,pcp,dp", [("kv_producer", 8, 1), ("kv_consumer", 1, 8)])
-def test_glm5next_gfx938_pd(monkeypatch, role, pcp, dp):
+def test_packed_nope_pd(monkeypatch, role, pcp, dp):
     from hcu_adapter.bridges import vllm as bridge
     from hcu_adapter.infra import hcu_env
     from vllm import config
@@ -373,8 +373,14 @@ def test_glm5next_gfx938_pd(monkeypatch, role, pcp, dp):
              cache_config=ns(cache_dtype="fp8_ds_mla"), attention_config=ns(hisparse_config=None),
              speculative_config=ns(method="mtp", num_speculative_tokens=3),
              kv_transfer_config=transfer)
+    assert not kernel.supports_packed_nope(cfg)
     assert kernel.supports_glm5next_packed_nope(cfg, "gfx938")
+    assert not kernel.supports_glm5next_packed_nope(cfg, "gfx936")
     for obj, key, value in [(cfg.model_config, "quantization", "compressed-tensors"),
+                            (cfg.kernel_config, "moe_backend", "auto"),
+                            (pc, "all2all_backend", "allgather_reducescatter"),
+                            (text, "n_routed_experts", 256),
+                            (cfg.speculative_config, "num_speculative_tokens", 1),
                             (pc, "data_parallel_size", 4), (text, "kv_lora_rank", 448),
                             (cfg.cache_config, "cache_dtype", "auto"),
                             (cfg.kv_transfer_config, "kv_connector", "other")]:
@@ -393,7 +399,7 @@ def test_glm5next_gfx938_pd(monkeypatch, role, pcp, dp):
         impl(head_size=512, kv_cache_dtype="auto")
     assert "without MTP" not in str(error.value)
     pc.data_parallel_size = 4
-    with pytest.raises(ValueError, match="gfx938.*P/D"):
+    with pytest.raises(ValueError, match="D512.*P/D"):
         impl(head_size=512, kv_cache_dtype="fp8_ds_mla")
 
 

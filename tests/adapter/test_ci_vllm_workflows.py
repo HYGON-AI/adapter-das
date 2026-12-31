@@ -275,7 +275,28 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("未执行", card)
         self.assertEqual(notify.overall(notify.job_results(needs), needs)[1], "red")
 
-    def test_default_nightly_l2_requires_the_manifest_gates_and_both_arms(self):
+    def test_manual_pr_l2_uses_the_shared_manifest_and_pr_wheel(self):
+        import yaml
+
+        directory = ROOT / ".github/workflows"
+        pr = yaml.safe_load((directory / "pr-hcu-test.yml").read_text(encoding="utf-8"))
+        events = pr.get("on", pr.get(True))
+        self.assertIn("vllm-l2", events["workflow_dispatch"]["inputs"]["lane"]["options"])
+        job = pr["jobs"]["vllm-extended"]
+        self.assertIn("github.event_name == 'workflow_dispatch'", job["if"])
+        self.assertIn('"vllm-l2"', job["if"])
+        self.assertEqual(job["with"]["suite"], "${{ inputs.lane == 'vllm-l2' && 'models' || inputs.lane }}")
+        self.assertEqual(job["with"]["ref"], "${{ needs.build.outputs.source_commit }}")
+        self.assertEqual(job["with"]["wheel-dir"], "${{ needs.build.outputs.wheel_dir }}")
+        self.assertNotIn("nightly", job["with"])
+        self.assertNotIn("models", job["with"])
+        validation = yaml.safe_load((directory / "vllm-validation.yml").read_text(encoding="utf-8"))
+        inputs = validation.get("on", validation.get(True))["workflow_call"]["inputs"]
+        self.assertIs(inputs["compare-graphs"]["default"], True)
+        manifest = json.loads((ROOT / "tests/manifests/vllm_l2_models.json").read_text(encoding="utf-8"))
+        self.assertEqual(inputs["models"]["default"].split(), [case["id"] for case in manifest["models"]])
+
+    def test_default_l2_requires_the_manifest_gates_and_both_arms(self):
         from ci.vllm_l2_report import check_summary
 
         ids = "q25-05b q3-32b q3-30b-a3b"
@@ -302,9 +323,15 @@ class WorkflowTests(unittest.TestCase):
             p = Path(temp) / "results/vllm-l2/summary.json"
             p.parent.mkdir(parents=True)
             p.write_text(json.dumps(report))
-            outputs = self.summarize(self.validation_steps(), temp, "models", "success",
-                                     MODEL_IDS=ids, L2_PAIR="graphs", NIGHTLY="1")
-            self.assertEqual(json.loads(outputs["summary"]), report)
+            steps = self.validation_steps()
+            for nightly in ("0", "1"):
+                env = dict(MODEL_IDS=ids, L2_PAIR="graphs", NIGHTLY=nightly)
+                p.write_text(json.dumps(report))
+                outputs = self.summarize(steps, temp, "models", "success", **env)
+                self.assertEqual(json.loads(outputs["summary"]), report)
+                p.write_text(json.dumps(dict(report, probe_logprobs=False)))
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.summarize(steps, temp, "models", "success", **env)
         report["placements"]["q3-32b"]["default"]["devices"] = [1]
         self.assertFalse(check_summary(report, ids, ""))
         report["placements"]["q3-32b"]["default"]["devices"] = [0]
@@ -344,16 +371,16 @@ class WorkflowTests(unittest.TestCase):
             outputs = self.summarize(steps, temp, "models", "failure", MODEL_IDS=model + ":rust", QWEN_DEVICES="0,1")
             self.assertEqual(json.loads(outputs["summary"])["verdict"], "FAIL")
 
-    def test_only_nightly_graph_pairs_replay_logprobs(self):
+    def test_pr_and_nightly_graph_pairs_replay_logprobs(self):
         import yaml
 
         workflow = yaml.safe_load((ROOT / ".github/workflows/vllm-validation.yml").read_text(encoding="utf-8"))
         step = next(s for s in workflow["jobs"]["validate"]["steps"]
                     if s.get("name") == "vLLM L2 real server suite")
-        self.assertEqual(step["env"]["NIGHTLY"], "${{ inputs.nightly && '1' || '0' }}")
+        self.assertNotIn("NIGHTLY", step["env"])
         for nightly, graph, frontend, expected in (
             ("1", "true", "false", ["--compare-graphs", "--probe-logprobs"]),
-            ("0", "true", "false", ["--compare-graphs"]),
+            ("0", "true", "false", ["--compare-graphs", "--probe-logprobs"]),
             ("1", "true", "true", ["--compare-frontends"]),
             ("1", "false", "false", []),
         ):
@@ -398,17 +425,54 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotIn("vllm-build", jobs[jid]["needs"])
             self.assertIn("sglang-ref", jobs[jid]["needs"])
 
-    def test_only_nightly_upstream_reserves_four_devices_and_includes_preload(self):
+    def test_full_upstream_dispatch_keeps_pr_build_and_nightly_trust_separate(self):
         import yaml
 
-        job = yaml.safe_load((ROOT / ".github/workflows/vllm-validation.yml").read_text())["jobs"]["validate"]
-        for expr in (job["runs-on"], job["env"]["HIP_VISIBLE_DEVICES"], job["env"]["CUDA_VISIBLE_DEVICES"]):
-            self.assertIn("inputs.suite == 'upstream' && inputs.nightly", expr)
-        gate = next(s for s in job["steps"] if s.get("id") == "upstream_gate")
-        self.assertIn("inputs.nightly", gate["env"]["NIGHTLY"])
-        nightly, pr = gate["run"].split("else")
-        self.assertIn('tools.vllm_upstream_matrix --devices "$HIP_VISIBLE_DEVICES"', nightly)
-        self.assertIn("tools.vllm_upstream_gate", pr)
+        workflows = ROOT / ".github/workflows"
+        pr = yaml.safe_load((workflows / "pr-hcu-test.yml").read_text(encoding="utf-8"))
+        validation = yaml.safe_load((workflows / "vllm-validation.yml").read_text(encoding="utf-8"))
+        flag = "full-vllm-upstream"
+        for workflow, event in ((pr, "workflow_dispatch"), (validation, "workflow_call")):
+            option = workflow.get("on", workflow.get(True))[event]["inputs"][flag]
+            self.assertEqual(option["type"], "boolean")
+            self.assertIs(option["default"], False)
+        caller = pr["jobs"]["vllm-l15"]
+        self.assertIn("inputs.lane == 'vllm' || inputs.lane == 'all'", caller["if"])
+        self.assertEqual(caller["with"][flag],
+                         "${{ github.event_name == 'workflow_dispatch' && inputs.full-vllm-upstream }}")
+        self.assertNotIn(flag, pr["jobs"]["vllm-extended"]["with"])
+        self.assertNotIn("nightly", caller["with"])
+        self.assertEqual(caller["with"]["wheel-dir"], "${{ needs.build.outputs.wheel_dir }}")
+        job = validation["jobs"]["validate"]
+        condition = "inputs.suite == 'upstream' && (inputs.nightly || inputs.full-vllm-upstream)"
+        self.assertIn(condition, job["runs-on"])
+        for mask in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
+            self.assertIn(condition + ")) && '0,1,2,3'", job["env"][mask])
+        download = next(s for s in job["steps"] if s.get("uses") == "actions/download-artifact@v4")
+        self.assertEqual(download["if"], "inputs.nightly && inputs.wheel-artifact != ''")
+        install = next(s for s in job["steps"] if "WHEEL_DIR" in s.get("env", {}))
+        self.assertEqual(install["env"]["NIGHTLY"], "${{ inputs.nightly && '1' || '0' }}")
+
+    @unittest.skipUnless(shutil.which("bash"), "requires Bash")
+    def test_upstream_runs_one_controller_and_propagates_its_status(self):
+        gate = next(s for s in self.validation_steps() if s.get("id") == "upstream_gate")
+        self.assertEqual(gate["env"]["NIGHTLY"], "${{ inputs.nightly && '1' || '0' }}")
+        self.assertEqual(gate["env"]["FULL_UPSTREAM"], "${{ inputs.full-vllm-upstream && '1' || '0' }}")
+        stub = 'python3() { printf "%s\\n" "$@"; return 17; }\n'
+        for nightly, full in (("0", "0"), ("0", "1"), ("1", "0")):
+            with self.subTest(nightly=nightly, full=full):
+                matrix = nightly == "1" or full == "1"
+                mask = "0,1,2,3" if matrix else "0"
+                env = dict(os.environ, NIGHTLY=nightly, FULL_UPSTREAM=full, HIP_VISIBLE_DEVICES=mask,
+                           UPSTREAM_TREE="src", HCU_VLLM_MODEL_ROOT="model root", UPSTREAM_ROOT="out")
+                result = subprocess.run(["bash", "-eu", "-c", stub + gate["run"]], env=env,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 17, result.stderr)
+                controller = (["tools.vllm_upstream_matrix", "--devices", mask] if matrix
+                              else ["tools.vllm_upstream_gate"])
+                self.assertEqual(result.stdout.splitlines(), [
+                    "-m", *controller, "--up-tree", "src", "--model-root", "model root", "--out", "out/vllm-l15",
+                ])
 
     def test_parallel_suite_reserves_pair_and_never_replaces_single_card_l2(self):
         import yaml
@@ -447,10 +511,95 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("'hygon-bw1100-4card'", job["runs-on"])
         for key in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
             self.assertRegex(job["env"][key], r"inputs.suite == 'vllm-preload'[^)]*\) && '0,1'")
-        self.assertIn("inputs.suite == 'vllm-preload' && '/models'", job["env"]["HCU_VLLM_MODEL_ROOT"])
+        self.assertNotIn("inputs.suite", job["env"]["HCU_VLLM_MODEL_ROOT"])
         check = next(s for s in job["steps"] if s.get("name") == "Validate suite and reserved device")
         self.assertIn('vllm-preload) [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$NIGHTLY" == 0 ]]',
                       check["run"])
+
+    def test_transfer_checkpoint_uses_the_same_named_model_under_the_reserved_root(self):
+        from tools import vllm_model_suite as suite
+        with tempfile.TemporaryDirectory() as tmp:
+            shared = Path(tmp) / "shared mount"
+            flat = Path(tmp) / "local"
+            nested = shared / "qwen3" / "Qwen3-8B"
+            nested.mkdir(parents=True)
+            (nested / "config.json").touch()
+            with mock.patch.object(suite, "DEFAULT_MODEL_ROOT", shared), \
+                    mock.patch.object(suite, "LOCAL_MODEL_ROOT", flat):
+                self.assertEqual(suite.transfer_checkpoint(shared), nested)
+                self.assertEqual(suite.transfer_checkpoint(flat), nested)
+                # An explicitly configured root must never borrow another mount.
+                other = Path(tmp) / "custom"
+                self.assertEqual(suite.transfer_checkpoint(other), other / "Qwen3-8B")
+                # Do not silently substitute a different copy for a broken local model.
+                local = flat / "Qwen3-8B"
+                local.mkdir(parents=True)
+                (local / "model.safetensors").touch()
+                self.assertEqual(suite.transfer_checkpoint(flat), local)
+                (local / "config.json").touch()
+                self.assertEqual(suite.transfer_checkpoint(flat), local)
+                self.assertEqual(suite.transfer_checkpoint(shared), nested)
+                with mock.patch.object(suite, "DEFAULT_MODEL_ROOT", other):
+                    self.assertEqual(suite.transfer_checkpoint(other), local)
+
+    def test_empty_mount_placeholder_cannot_shadow_a_nested_checkpoint(self):
+        from tools import vllm_model_suite as suite
+        with tempfile.TemporaryDirectory() as tmp:
+            shared, flat = Path(tmp) / "shared", Path(tmp) / "flat"
+            placeholder = shared / "Qwen3-8B"
+            placeholder.mkdir(parents=True)
+            nested = shared / "qwen3/Qwen3-8B"
+            nested.mkdir(parents=True)
+            (nested / "config.json").touch()
+            with mock.patch.object(suite, "DEFAULT_MODEL_ROOT", shared), \
+                    mock.patch.object(suite, "LOCAL_MODEL_ROOT", flat):
+                self.assertEqual(suite.transfer_checkpoint(flat), nested)
+                self.assertEqual(suite.transfer_checkpoint(shared), nested)
+                (nested / "config.json").unlink()
+                (shared / "qwen3/Qwen3-32B").mkdir()
+                self.assertEqual(suite.transfer_checkpoint(shared), placeholder)
+                self.assertEqual(suite.transfer_checkpoint(flat), flat / "Qwen3-8B")
+                if os.name != "nt":
+                    flat.mkdir()
+                    link = flat / "Qwen3-8B"
+                    link.symlink_to(flat / "missing")
+                    (nested / "config.json").touch()
+                    self.assertEqual(suite.transfer_checkpoint(flat), link)
+
+    def test_mooncake_summary_rejects_mixed_models_or_incomplete_phases(self):
+        steps = self.validation_steps()
+        with tempfile.TemporaryDirectory() as temp:
+            lane = "vllm-mooncake"
+            dest = Path(temp) / "results" / lane
+            dest.mkdir(parents=True)
+            env = dict(HCU_VLLM_MODEL_ROOT=temp, HCU_MOONCAKE_MODEL="")
+            checkpoint = Path(temp) / "Qwen3-8B"
+            checkpoint.mkdir()
+            report = dict(model=str(checkpoint), verdict="PASS", items={"pd": "PASS", "store": "PASS"})
+            path = dest / "summary.json"
+            path.write_text(json.dumps(report))
+            self.assertEqual(json.loads(self.summarize(steps, temp, lane, "success", **env)["summary"])["model"],
+                             str(checkpoint))
+            env["HCU_MOONCAKE_MODEL"] = "explicit-model"
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.summarize(steps, temp, lane, "success", **env)
+            report["model"] = env["HCU_MOONCAKE_MODEL"]
+            path.write_text(json.dumps(report))
+            self.summarize(steps, temp, lane, "success", **env)
+            del report["items"]["pd"]
+            path.write_text(json.dumps(report))
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.summarize(steps, temp, lane, "success", **env)
+
+    def test_preload_summary_retains_the_preflight_error_without_package_inventory(self):
+        from ci.vllm_preload_report import validate_reuse
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            error = "local model config.json required"
+            (root / "summary.json").write_text(json.dumps({"verdict": "FAIL", "error": error}))
+            result = validate_reuse(root, tmp, "0,1")
+            self.assertEqual(result["verdict"], "FAIL")
+            self.assertIn(error, result["error"])
 
     @unittest.skipUnless(shutil.which("bash"), "requires Bash")
     def test_preload_controller_consumes_preparation_and_preserves_failure(self):
@@ -460,7 +609,7 @@ class WorkflowTests(unittest.TestCase):
           [[ "$2" == tools.vllm_preload_reuse && "$3" == --devices && "$4" == 2,3 ]]
           [[ "$HIP_VISIBLE_DEVICES" == 2,3 && "$CUDA_VISIBLE_DEVICES" == 2,3 ]]
           [[ -z "${HCU_ADAPTER_HOST:-}" && -z "${VLLM_PLUGINS:-}" ]]
-          [[ "$5" == --model && "$6" == "/mounted models/Qwen3-8B" ]]
+          [[ "$5" == --model-root && "$6" == "/mounted models" ]]
           [[ "$7" == --out && "$8" == "$OUTPUT_DIR/reuse" && -d "$8" && -z "$(ls -A "$8")" ]]
           if [[ "$RESULT" == missing ]]; then return 0; fi
           echo '{}' > "$8/summary.json"
@@ -491,13 +640,16 @@ class WorkflowTests(unittest.TestCase):
 
         steps = self.validation_steps()
         lane = "vllm-preload"
-        env = dict(HCU_VLLM_MODEL_ROOT="/models", HIP_VISIBLE_DEVICES="0,1")
         with tempfile.TemporaryDirectory() as temp:
+            mount = (Path(temp) / "test models").as_posix()
+            env = dict(HCU_VLLM_MODEL_ROOT=mount, HIP_VISIBLE_DEVICES="0,1")
             root = Path(temp) / "results" / lane
             directory = root / "reuse"
             directory.mkdir(parents=True)
             sockets = ["/tmp/pc/a.sock", "/tmp/pc/b.sock"]
-            model = "/models/Qwen3-8B"
+            model = f"{mount}/qwen3/Qwen3-8B"
+            Path(model).mkdir(parents=True)
+            (Path(model) / "config.json").touch()
             common = [model, "-tp", "2", "--dtype", "bfloat16"]
             daemon = dict(command=["vllm", "preload", "--model", *common, "--weight-cache-socket-dir", "/tmp/pc"],
                           pid=100, exit_code=143, identities=[[1, 2, 3], [1, 3, 4]])
@@ -532,7 +684,9 @@ class WorkflowTests(unittest.TestCase):
             child = directory / "summary.json"
             child.write_text(json.dumps(report))
             summary = self.summarize(steps, temp, lane, "success", **env)
+            self.assertEqual(json.loads(summary["summary"])["model"], model)
             self.assertEqual(json.loads(summary["summary"])["items"], {"preload-tp2-reuse": "PASS"})
+            self.assertEqual(validate_reuse(directory, str(Path(temp) / "wrong"), "0,1")["verdict"], "FAIL")
             with self.assertRaises(subprocess.CalledProcessError):
                 self.summarize(steps, temp, lane, "failure", **env)
             for fault in ("fallback", "wrong-rank", "missing-client", "wrong-devices", "wrong-answer",
@@ -572,7 +726,7 @@ class WorkflowTests(unittest.TestCase):
                 if fault == "missing-summary":
                     child.unlink()
                 with self.subTest(fault=fault):
-                    self.assertEqual(validate_reuse(directory, "/models", "0,1")["verdict"], "FAIL")
+                    self.assertEqual(validate_reuse(directory, mount, "0,1")["verdict"], "FAIL")
             child.write_text(json.dumps(report))
             for filename, before, after in (
                 ("client2.log", "ipc-pc-2", "ipc-pc-1"),
@@ -581,7 +735,7 @@ class WorkflowTests(unittest.TestCase):
                 ("client2.log", "8012", "8011"),
                 ("client2.log", "load_format=ipc_cache", "load_format=auto"),
                 ("client2.log", "False", "True"),
-                ("client2.log", "model='/models", "model='/other"),
+                ("client2.log", f"model='{model}'", "model='/other'"),
                 ("client2.log", "dtype=torch.bfloat16", "dtype=torch.float16"),
                 ("client2.log", "sharing", "sharing\nnanobind: leaked 4 instances!"),
                 ("daemon.log", "sent 430", "sent 0"),
@@ -593,7 +747,7 @@ class WorkflowTests(unittest.TestCase):
                 with self.subTest(filename=filename, before=before):
                     self.assertIn(before, good)
                     path.write_text(good.replace(before, after, 1))
-                    self.assertEqual(validate_reuse(directory, "/models", "0,1")["verdict"], "FAIL")
+                    self.assertEqual(validate_reuse(directory, mount, "0,1")["verdict"], "FAIL")
                 path.write_text(good)
             (directory / "client2.log").unlink()
             with self.assertRaises(subprocess.CalledProcessError):
@@ -944,7 +1098,99 @@ class WorkflowTests(unittest.TestCase):
         ids = ("q3-32b-tp2", "q3-30b-a3b-ep2")
         return {"verdict": "PASS", "items": dict.fromkeys((*ids, "sync-pp3"), "PASS"),
                 "relay": {"pp": 3, "tokens": [[expected(n) for n in batch] for batch in BATCHES]},
-                "models": {mid: dict.fromkeys((k for k, _ in notify.GATES), "PASS") for mid in ids}}
+                "models": {mid: dict.fromkeys((k for k, _ in notify.GATES), "PASS") for mid in ids},
+                "placements": {mid: {"devices": [0, 1]} for mid in ids}}
+
+    @staticmethod
+    def parallel_runs(root, report, model_root):
+        import hashlib
+
+        from ci.vllm_parallel_report import MANIFEST
+        from tools.vllm_model_suite import load_models, server_argv
+
+        for case in load_models(MANIFEST):
+            mid, tp = case["id"], case["tp"]
+            ep = case.get("enable_expert_parallel", False)
+            checkpoint = (model_root / case["path"]).resolve()
+            checkpoint.mkdir(parents=True)
+            config = json.dumps({"_name_or_path": mid}).encode()
+            (checkpoint / "config.json").write_bytes(config)
+            path, alias = str(checkpoint), "ci-" + mid + "-" + "b" * 32
+            run = dict(id=mid, pid=19, tp=tp, enable_expert_parallel=ep, workers=tp,
+                       devices=report["placements"][mid]["devices"],
+                       model_config_sha256=hashlib.sha256(config).hexdigest(),
+                       model_path=path, served_model_name=alias, command=server_argv(case, path, 8000, alias),
+                       verdict="PASS", gates=report["models"][mid])
+            log = ("(APIServer pid=19) INFO 12-31 00:00:00 [startup.py:96] Starting server\n"
+                   "(EngineCore pid=20) INFO 12-31 00:00:01 [core.py:162] Initializing a V1 LLM engine "
+                   f"(v0.36.0+dtk2610) with config: model={path!r}, speculative_config=None, "
+                   f"tensor_parallel_size={tp}, pipeline_parallel_size=1, data_parallel_size=1, "
+                   f"decode_context_parallel_size=1, dcp_comm_backend=ag_rs, served_model_name={alias}, "
+                   "enable_prefix_caching=True\n"
+                   "(Worker pid=31) INFO 12-31 00:00:04 [parallel_state.py:2510] "
+                   f"rank 0 in world size {tp} is assigned as DP rank 0, PP rank 0, PCP rank 0, "
+                   f"TP rank 0, ETP rank 0, EP rank {'0' if ep else 'N/A'}, EPLB rank N/A\n")
+            for rank in range(tp):
+                suffix = f"_EP{rank}" if ep else ""
+                log += f"(Worker_TP{rank}{suffix} pid={31 + rank}) INFO Loading model\n"
+            (root / mid).mkdir()
+            (root / mid / "result.json").write_text(json.dumps(run))
+            (root / mid / "server.log").write_text(log)
+
+    def test_parallel_report_requires_real_tp_and_ep_groups(self):
+        from ci.vllm_parallel_report import validate_pair
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = self.parallel_report()
+            self.parallel_runs(root, report, root / "models")
+            (root / "relay.json").write_text(json.dumps(report["relay"]))
+            dense, moe = report["models"]
+
+            def replay(value=None):
+                return validate_pair(value or self.parallel_report(), root, 3,
+                                     model_root=root / "models", devices="0,1,2")
+
+            passed = replay()
+            self.assertEqual(passed["verdict"], "PASS")
+            self.assertEqual(passed["process_groups"][moe]["worker_pids"],
+                             {"Worker_TP0_EP0": 31, "Worker_TP1_EP1": 32})
+            for mid, old, new in (
+                (dense, "tensor_parallel_size=2", "tensor_parallel_size=1"),
+                (dense, "Worker_TP1", "Worker"),
+                (dense, "Worker_TP0", "Worker_TP0_EP0"),
+                (dense, "APIServer pid=19", "APIServer pid=17"),
+                (moe, "world size 2", "world size 1"),
+                (moe, "_EP1", ""),
+                (moe, "_EP1", "_EP0"),
+                (moe, "EP rank 0", "EP rank N/A"),
+                (moe, "pid=32", "pid=31"),
+                (moe, "Worker pid=31", "Worker pid=32"),
+                (moe, "served_model_name=ci-", "served_model_name=other-"),
+            ):
+                with self.subTest(mid=mid, old=old, new=new):
+                    path = root / mid / "server.log"
+                    content = path.read_text()
+                    self.assertIn(old, content)
+                    path.write_text(content.replace(old, new))
+                    try:
+                        failed = replay()
+                        self.assertEqual(failed["verdict"], "FAIL")
+                        self.assertEqual(failed["items"][mid], "FAIL")
+                    finally:
+                        path.write_text(content)
+            report["placements"][moe]["devices"] = [0]
+            self.assertEqual(replay(report)["items"][moe], "FAIL")
+            report = self.parallel_report()
+            report["placements"][moe]["devices"] = [False, 1]
+            self.assertEqual(replay(report)["items"][moe], "FAIL")
+            result_path = root / moe / "result.json"
+            run = json.loads(result_path.read_text())
+            run["command"].remove("--enable-expert-parallel")
+            result_path.write_text(json.dumps(run))
+            self.assertEqual(replay()["items"][moe], "FAIL")
+            (root / dense / "server.log").unlink()
+            self.assertEqual(replay()["items"][dense], "FAIL")
 
     @staticmethod
     def validation_steps():
@@ -1040,6 +1286,14 @@ class WorkflowTests(unittest.TestCase):
                 current = {"verdict": state, "items": {"activation": state}}
                 report, _ = self.upstream_summary("success", "success", "failure", current)
                 self.assertEqual(report, {"verdict": "FAIL", "items": current["items"]})
+
+    def test_upstream_summary_includes_the_tp2_group(self):
+        for state, gate in (("PASS", "success"), ("FAIL", "failure")):
+            with self.subTest(state=state):
+                current = {"verdict": state, "items": {"activation": "PASS", "preload-tp2": state}}
+                report, detail = self.upstream_summary("success", "success", gate, current)
+                self.assertEqual(report, current)
+                self.assertIn("全部通过（2 项）" if state == "PASS" else "1/2 通过；失败：preload-tp2", detail)
 
     def test_upstream_missing_attempt_root_still_reports_setup_failure(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1253,6 +1507,62 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(notify.overall(notify.job_results(needs), needs)[1], "red")
             self.assertNotEqual(run(extended, "vllm-observe", "0").returncode, 0)
 
+    def test_parallel_summary_checks_the_reserved_devices_and_mounted_checkpoint(self):
+        steps = self.validation_steps()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "results/vllm-parallel"
+            mount = Path(temp) / "mounted models"
+            root.mkdir(parents=True)
+            report = self.parallel_report()
+            for placement in report["placements"].values():
+                placement["devices"] = [5, 2]
+            self.parallel_runs(root, report, mount)
+            (root / "relay.json").write_text(json.dumps(report["relay"]))
+            summary = root / "summary.json"
+            summary.write_text(json.dumps(report))
+
+            def replay(mask="5,2,6"):
+                outputs = self.summarize(steps, temp, "parallel", "success", RELAY_PP="3",
+                                         HCU_VLLM_MODEL_ROOT=str(mount), HIP_VISIBLE_DEVICES=mask)
+                return json.loads(outputs["summary"])
+
+            self.assertEqual(replay()["verdict"], "PASS")
+            dense, moe = report["models"]
+            result = root / dense / "result.json"
+            log = root / dense / "server.log"
+            original, startup = result.read_text(), log.read_text()
+            for old, new in (("Qwen3-32B", "Qwen3-0.6B"), ("mounted models", "another mount")):
+                with self.subTest(replacement=new):
+                    result.write_text(original.replace(old, new))
+                    log.write_text(startup.replace(old, new))
+                    checked = replay()
+                    self.assertEqual(checked["verdict"], "FAIL")
+                    self.assertEqual(checked["items"][dense], "FAIL")
+                    self.assertEqual(checked["items"][moe], "PASS")
+            log.write_text(startup)
+            result.write_text(original)
+            config = Path(json.loads(original)["model_path"]) / "config.json"
+            saved = config.read_bytes()
+            config.write_text("{}")
+            self.assertEqual(replay()["items"][dense], "FAIL")
+            config.unlink()
+            self.assertEqual(replay()["items"][dense], "FAIL")
+            config.write_bytes(saved)
+            for mask in ("2,5,6", "5,6,2", "5,2,2", "5,2", ""):
+                with self.subTest(mask=mask):
+                    self.assertEqual(replay(mask)["verdict"], "FAIL")
+            manual = dict(RELAY_PP="2", NIGHTLY="0", HCU_VLLM_MODEL_ROOT=str(mount), HIP_VISIBLE_DEVICES="5,2")
+            (root / "relay.json").write_text(json.dumps(dict(report["relay"], pp=2)))
+            self.summarize(steps, temp, "parallel", "success", **manual)
+            report["placements"][dense]["devices"] = [5, 6]
+            summary.write_text(json.dumps(report))
+            result.write_text(json.dumps(dict(json.loads(original), devices=[5, 6])))
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.summarize(steps, temp, "parallel", "success", **manual)
+            failed = json.loads((root / "workflow-summary.json").read_text())
+            self.assertEqual(failed["items"][dense], "FAIL")
+            self.assertEqual(failed["items"]["sync-pp2"], "PASS")
+
     def test_parallel_workflow_and_card_require_all_manifest_evidence(self):
         from ci import feishu_notify as notify
         from tools.vllm_pp_relay import BATCHES, expected
@@ -1265,23 +1575,30 @@ class WorkflowTests(unittest.TestCase):
             relay = path.with_name("relay.json")
             tokens = [[expected(length) for length in batch] for batch in BATCHES]
             path.write_text(json.dumps(self.parallel_report()))
+            mount = Path(temp) / "models"
+            self.parallel_runs(path.parent, self.parallel_report(), mount)
+
+            def summarize(depth):
+                return self.summarize(steps, temp, "parallel", "success", RELAY_PP=str(depth),
+                                      HCU_VLLM_MODEL_ROOT=str(mount),
+                                      HIP_VISIBLE_DEVICES="0,1,2" if depth == 3 else "0,1")
             for bad in (None, "{", {"pp": 3, "tokens": tokens}, {"pp": 2, "tokens": tokens[:1]},
                         {"pp": 2, "tokens": [tokens[0], tokens[1][::-1]]}):
                 if bad is not None:
                     relay.write_text(bad if isinstance(bad, str) else json.dumps(bad))
-                outputs = self.summarize(steps, temp, "parallel", "success")
+                outputs = summarize(2)
                 result = json.loads(outputs["summary"])
                 self.assertEqual(result["verdict"], "FAIL")
                 self.assertEqual(result["items"]["sync-pp2"], "FAIL")
             for depth, first, verdict in ((2, tokens[0], "FAIL"), (3, tokens[0], "PASS"),
                                           (3, [[12, 7, 19, 14, 26, 21, 33, 28]], "FAIL")):
                 relay.write_text(json.dumps({"pp": depth, "tokens": [first, tokens[1]]}))
-                outputs = self.summarize(steps, temp, "parallel", "success", RELAY_PP="3")
+                outputs = summarize(3)
                 result = json.loads(outputs["summary"])
                 self.assertEqual(result["verdict"], verdict)
                 self.assertEqual(result["items"]["sync-pp3"], verdict)
             relay.write_text(json.dumps({"pp": 2, "tokens": tokens}))
-            pair = json.loads(self.summarize(steps, temp, "parallel", "success", RELAY_PP="2")["summary"])
+            pair = json.loads(summarize(2)["summary"])
             self.assertEqual(pair["items"]["sync-pp2"], "PASS")
             self.assertNotIn("sync-pp3", pair["items"])
             self.assertEqual(pair["relay"]["pp"], 2)
@@ -1302,7 +1619,7 @@ class WorkflowTests(unittest.TestCase):
                     elif missing == "invalid":
                         report["models"][mid] = ["PASS"]
                     path.write_text(json.dumps(report))
-                    outputs = self.summarize(steps, temp, "parallel", "success", RELAY_PP="3")
+                    outputs = summarize(3)
                     result = json.loads(outputs["summary"])
                     self.assertEqual(result, json.loads(path.with_name("workflow-summary.json").read_text()))
                     self.assertEqual(result["verdict"], "FAIL" if missing else "PASS")
@@ -1325,8 +1642,7 @@ class WorkflowTests(unittest.TestCase):
         import yaml
 
         job = yaml.safe_load((ROOT / ".github/workflows/vllm-validation.yml").read_text())["jobs"]["validate"]
-        self.assertIn("vars.HCU_VLLM_MODEL_ROOT || (inputs.suite == 'vllm-preload' && '/models')"
-                      " || '/public/opendas/DL_DATA/llm-models'",
+        self.assertIn("vars.HCU_VLLM_MODEL_ROOT || '/public/opendas/DL_DATA/llm-models'",
                       job["env"]["HCU_VLLM_MODEL_ROOT"])
         steps = {s["id"]: s for s in job["steps"] if "id" in s}
         models = next(s for s in job["steps"] if s.get("if") == "inputs.suite == 'models'")

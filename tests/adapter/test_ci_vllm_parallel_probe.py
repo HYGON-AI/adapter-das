@@ -203,6 +203,13 @@ def test_independent_layouts(layout, axis, backend, manager, engines):
         probe.check_layout(log + log, "m", layout, 8, 3)
 
 
+def test_colored_late_pcp_override_cannot_lower_the_graph_requirement():
+    before = "Graph capturing finished in 7 secs\n"
+    delta = "Overriding cudagraph_mode to \x1b[90mPIECEWISE\x1b[0m.\n"
+    with pytest.raises(ValueError, match="late PCP"):
+        probe.resolve_graph_mode(before, before + delta, "pcp", 2)
+
+
 @pytest.mark.parametrize("backend", [None, "auto", "allgather_reducescatter"])
 def test_ifb_requires_resolved_manager_independent_of_moe(backend):
     options = dict(data_parallel_size=4, enable_expert_parallel=True)

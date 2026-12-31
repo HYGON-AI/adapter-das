@@ -237,9 +237,10 @@ def test_draft_keeps_packed_flashmla_backend(monkeypatch, explicit):
     assert original.attention_config.backend == "FLASHMLA_SPARSE"
 
 
+@pytest.mark.parametrize("arch", ["gfx936", "gfx938"])
 @pytest.mark.parametrize("family", ["glm_moe_dsa", "deepseek_mtp"])
-@pytest.mark.parametrize("quant", ["hcu_channel_w4a8", "compressed-tensors"])
-def test_packed_glm_dsa_uses_the_same_indexer_for_target_and_draft(monkeypatch, family, quant):
+@pytest.mark.parametrize("quant", ["hcu_channel_w4a8", "compressed-tensors", "slimquant_w4a8"])
+def test_packed_glm_dsa_uses_the_same_indexer_for_target_and_draft(monkeypatch, family, quant, arch):
     from hcu_adapter.bridges import vllm
     from hcu_adapter.features.dsa import glm_sparse_indexer as indexer
     from hcu_adapter.infra import hcu_env
@@ -253,13 +254,15 @@ def test_packed_glm_dsa_uses_the_same_indexer_for_target_and_draft(monkeypatch, 
              attention_config=NS(backend=NS(name="FLASHMLA_SPARSE"), hisparse_config=None),
              cache_config=NS(cache_dtype="fp8_ds_mla"),
              speculative_config=NS(target_model_config=target))
-    monkeypatch.setattr(vllm, "detect_hcu", lambda: NS(detected=True, architecture="gfx938"))
+    device = NS(detected=True, architecture=arch)
+    monkeypatch.setattr(vllm, "detect_hcu", lambda: device)
     monkeypatch.setattr(hcu_env, "vllm_custom_ops_allowed", lambda: True)
     assert indexer.matches(cfg)
     parallel.prefill_context_parallel_size = 8
     assert indexer.matches(cfg)
-    if quant == "compressed-tensors":
+    if quant in ("compressed-tensors", "slimquant_w4a8"):
         for obj, key, value in (
+            (cfg, "quant_config", None),
             (cfg.quant_config, "quant_format", "float-quantized"),
             (cfg.attention_config, "backend", "TRITON_MLA"),
             (cfg.attention_config, "hisparse_config", object()),
@@ -271,6 +274,7 @@ def test_packed_glm_dsa_uses_the_same_indexer_for_target_and_draft(monkeypatch, 
     for obj, key, value in (
         (text, "index_topk", 1024), (text, "index_head_dim", 64),
         (text, "index_n_heads", 16), (model, "quantization", "fp8"),
+        (device, "architecture", "gfx928"), (model, "quantization", "slimquant_w8a8"),
 
         (parallel, "decode_context_parallel_size", 2),
         (text if family == "glm_moe_dsa" else target.hf_config, "model_type", "deepseek_v32"),
@@ -282,13 +286,13 @@ def test_packed_glm_dsa_uses_the_same_indexer_for_target_and_draft(monkeypatch, 
     assert not indexer.matches(cfg)
 
 
-@pytest.mark.parametrize("quant", ["hcu_channel_w4a8", "compressed-tensors"])
+@pytest.mark.parametrize("quant", ["hcu_channel_w4a8", "compressed-tensors", "slimquant_w4a8"])
 def test_packed_glm_pcp_prepare_requires_core_k_insert(monkeypatch, quant):
     from hcu_adapter.features.dsa import glm_sparse_indexer as indexer
 
     cfg = config()
     cfg.model_config.quantization = quant
-    if quant == "compressed-tensors":
+    if quant in ("compressed-tensors", "slimquant_w4a8"):
         cfg.quant_config = NS(quant_format="int-quantized")
     cfg.parallel_config.prefill_context_parallel_size = 8
     cfg.compilation_config = NS(splitting_ops=[], use_inductor_graph_partition=False)

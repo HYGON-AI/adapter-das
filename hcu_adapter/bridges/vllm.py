@@ -338,8 +338,21 @@ def _configure_indexer_kv_dtype(vllm_config) -> None:
     )
 
 
+def _is_bench_serve_client() -> bool:
+    import sys
+
+    return sys.argv[1:3] == ["bench", "serve"] and Path(sys.argv[0]).name == "vllm"
+
+
 def install() -> None:
-    """Defer vLLM activation to its official plugin discovery lifecycle."""
+    """Defer all runtime activation to vLLM's official plugin discovery."""
+    # The HTTP benchmark freezes its own heap without starting EngineCore.
+    # Bootstrap has checked HIP. Use PCI identity even when all cards are hidden.
+    if not _is_bench_serve_client() or not _has_hygon_pci_device():
+        return
+    version = _installed_vllm_version()
+    if is_supported_vllm_version(version) and Version(version).release[:2] == (0, 36):
+        _register_vllm_gc_cleanup()
 
 
 def _rocr_physical_ids(mask: str) -> list[int]:
@@ -752,18 +765,24 @@ def _hcu_platform_class() -> type:
                 attn_selector_config,
                 num_heads,
             )
-            if (backend == "vllm.v1.attention.backends.mla.triton_mla.TritonMLABackend"
-                    and uses_mla and not uses_sparse):
+            triton_mla = (uses_mla and not uses_sparse
+                          and backend == "vllm.v1.attention.backends.mla.triton_mla.TritonMLABackend")
+            sparse_mla = False
+            if uses_mla and uses_sparse:
+                from .vllm_sparse_flashmla import BACKEND as sparse_backend
+
+                sparse_mla = backend == sparse_backend
+            if triton_mla or sparse_mla:
                 version = _installed_vllm_version()
                 if version and Version(version).release[:2] == (0, 36):
-                    # Explicit and auto-selected Triton use the same Core prefix
-                    # projection, even when optional HCU kernels are disabled.
+                    # Short sparse prefixes also use Core's dense MHA path.
+                    # Only the W8A8 projection should quantize its input.
                     from .vllm_mla_prefill_dtype import install_w8a8_prefill_proj_dtype
 
                     install_w8a8_prefill_proj_dtype()
                     # Core caches this class across engine configs. Decide whether
                     # to split MTP rows when building each KV group.
-                    if (getattr(attn_selector_config, "use_dcp", False)
+                    if (triton_mla and getattr(attn_selector_config, "use_dcp", False)
                             and not getattr(attn_selector_config, "use_pcp", False)):
                         return "hcu_adapter.bridges.vllm_dcp_mtp.HcuTritonMLABackend"
             if (
@@ -839,18 +858,18 @@ def _register_vllm_gc_cleanup() -> None:
 
     if sys.argv[1:2] == ["preload"] or not hcu_env.vllm_custom_ops_allowed():
         return
-    serving = sys.argv[1:2] == ["serve"]
+    cli = sys.argv[1:2] == ["serve"] or _is_bench_serve_client()
 
     def thaw_triton_heap() -> None:
         # Offline LLM also runs V1 EngineCore, which can refreeze the heap
         # after shutdown. It may load after the runtime plugin was activated.
         # Do not import Core here or change GC during inference.
-        if not serving and "vllm.v1.engine.core" not in sys.modules:
+        if not cli and "vllm.v1.engine.core" not in sys.modules:
             return
         if "triton._C.libtriton" in sys.modules and gc.get_freeze_count():
             gc.unfreeze()
 
-    atexit.register(thaw_triton_heap)
+    _RUNTIME_ACTIONS.run_once("vllm-gc-cleanup", lambda: atexit.register(thaw_triton_heap))
 
 
 def hcu_runtime_plugin() -> None:
@@ -876,6 +895,7 @@ def hcu_runtime_plugin() -> None:
         _ensure_hcu_platform_selected()
         configure_vllm_hip_runtime_path()
         _require_vllm_hip_runtime_abi()
+        preload_launcher = False
         if Version(vllm_version).release[:2] == (0, 36):
             import sys
             from . import vllm_batch_invariant, vllm_gemm
@@ -884,9 +904,10 @@ def hcu_runtime_plugin() -> None:
             vllm_batch_invariant.prepare_flash_attention()
             vllm_gemm.register()
             if sys.argv[1:2] == ["preload"]:
-                from .vllm_preload import install_native_preload
+                from .vllm_preload import install_native_preload, is_preload_launcher
 
                 install_native_preload()
+                preload_launcher = is_preload_launcher()
         if vllm_version.split(".")[:2] == ["0", "33"]:
             from hcu_adapter.bridges.vllm_audio import install as install_audio_wav_fallback
 
@@ -907,19 +928,23 @@ def hcu_runtime_plugin() -> None:
         from hcu_adapter.bridges.vllm_fp8 import install as install_fp8_fallback
 
         install_fp8_fallback()
-        from hcu_adapter.bridges.vllm_scaled_mm import install as install_scaled_mm
+        # The coordinator only supervises spawn children. Loading LightOp here
+        # also makes it unregister all its HIP kernels after the ranks exit.
+        if not preload_launcher:
+            from hcu_adapter.bridges.vllm_scaled_mm import install as install_scaled_mm
 
-        install_scaled_mm()
+            install_scaled_mm()
         if Version(vllm_version).release[:2] == (0, 36):
-            from . import vllm_empty_linear
+            from . import vllm_empty_linear, vllm_remote_worker
 
             vllm_empty_linear.install()
+            vllm_remote_worker.install()
             vllm_batch_invariant.install()
         if Version(vllm_version).release[:2] == (0, 33):
             from hcu_adapter.bridges.vllm_cutedsl_router import install as install_cutedsl_router
 
             install_cutedsl_router()
-        if Version(vllm_version).release[:2] in ((0, 33), (0, 36)):
+        if not preload_launcher and Version(vllm_version).release[:2] in ((0, 33), (0, 36)):
             from hcu_adapter.bridges.vllm_input_quant_lightop import (
                 install as install_input_quant_lightop,
             )

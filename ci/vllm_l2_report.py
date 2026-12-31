@@ -35,7 +35,7 @@ def _matches_placement(case, arm, reserved):
     return True
 
 
-def check_summary(report, request, devices, *, pair="graphs", nightly=True):
+def check_summary(report, request, devices, *, pair="graphs"):
     """Require the selected mode even if a stale report claims success."""
     manifest = DEFAULT_MANIFEST
     selected = request.split()
@@ -72,11 +72,9 @@ def check_summary(report, request, devices, *, pair="graphs", nightly=True):
         placement = report["placements"][mid]
         if pair == "graphs":
             arms = {"eager", "default"}
-            required.add("G5-graph")
-            if nightly:
-                if report.get("probe_logprobs") is not True:
-                    return False
-                required.add("probe-logprobs")
+            if report.get("probe_logprobs") is not True:
+                return False
+            required.update(("G5-graph", "probe-logprobs"))
         elif pair == "frontends":
             arms = {"python", "rust"}
         elif pair == "single":

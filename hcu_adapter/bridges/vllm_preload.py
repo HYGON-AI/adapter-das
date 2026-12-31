@@ -10,6 +10,19 @@ from hcu_adapter.infra import registry
 _FACTORY: Callable | None = None
 
 
+def is_preload_launcher() -> bool:
+    """Only the native CLI coordinator has no weights or linear kernels to run."""
+    import multiprocessing
+    import sys
+    from pathlib import Path
+
+    if sys.argv[1:2] != ["preload"] or multiprocessing.parent_process() is not None:
+        return False
+    spec = getattr(sys.modules.get("__main__"), "__spec__", None)
+    return (Path(sys.argv[0]).name == "vllm"
+            or getattr(spec, "name", None) == "vllm.entrypoints.cli.main")
+
+
 def check_provider(factory):
     from vllm.preload import daemon
 

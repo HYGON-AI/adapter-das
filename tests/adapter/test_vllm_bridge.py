@@ -363,6 +363,41 @@ def test_runtime_plugin_runs_guards_then_extensions_once_and_keeps_reports(
     assert bridge.extension_reports() == (report,)
 
 
+@pytest.mark.parametrize("executable, command, module, child, launcher", [
+    ("/bin/vllm", "preload", None, False, True),
+    ("main.py", "preload", "vllm.entrypoints.cli.main", False, True),
+    ("/bin/vllm", "preload", None, True, False),
+    ("main.py", "preload", "vllm.entrypoints.cli.main", True, False),
+    ("app.py", "preload", None, False, False),
+    ("/bin/vllm", "serve", None, False, False),
+])
+def test_runtime_linear_ops_only_deferred_in_preload_launcher(
+    monkeypatch, executable, command, module, child, launcher,
+):
+    import multiprocessing
+    from hcu_adapter.bridges import vllm_preload
+
+    calls = []
+    _stub_runtime_owners(monkeypatch, calls)
+    monkeypatch.setattr(sys, "argv", [executable, command, "--model", "example"])
+    monkeypatch.setattr(sys.modules["__main__"], "__spec__", SimpleNamespace(name=module))
+    monkeypatch.setattr(multiprocessing, "parent_process", lambda: object() if child else None)
+    monkeypatch.setattr(bridge, "_RUNTIME_ACTIONS", bridge.ProcessLocalActions())
+    monkeypatch.setattr(bridge, "detect_hcu", lambda: bridge.HcuDetection(True, "gfx936", ""))
+    monkeypatch.setattr(bridge, "_ensure_vllm_compatible", lambda: "0.36.0")
+    monkeypatch.setattr(bridge, "_ensure_hcu_platform_selected", lambda: None)
+    monkeypatch.setattr(bridge, "configure_vllm_hip_runtime_path", lambda: None)
+    monkeypatch.setattr(bridge, "_require_vllm_hip_runtime_abi", lambda: None)
+    monkeypatch.setattr(bridge, "_installed_adapter_version", lambda: "0.1.0")
+    monkeypatch.setattr(bridge, "activate_extensions", lambda *a, **kw: ())
+    monkeypatch.setattr(vllm_preload, "install_native_preload", lambda: calls.append("preload"))
+    bridge.hcu_runtime_plugin()
+    assert ("preload" in calls) == (command == "preload")
+    assert "gemm" in calls and "empty-linear" in calls
+    for op in ("scaled-mm", "input-fp8", "input-int8"):
+        assert calls.count(op) == int(not launcher)
+
+
 def test_runtime_plugin_records_required_reports_before_latching(monkeypatch):
     report = ExtensionReport(
         "required",
@@ -563,6 +598,31 @@ def test_hcu_platform_defaults_to_triton_and_routes_flash_to_plugin(
         sparse_mla_selector,
         20,
     )
+    # A short prefix on sparse MLA can use Core's dense context projection.
+    # Install the dtype guard only after Core resolves our backend.
+    from hcu_adapter.bridges import vllm_sparse_flashmla as sparse
+
+    with monkeypatch.context() as local:
+        local.setattr(sparse, "require_available", lambda: None)
+        local.setattr(sparse, "sparse_default", lambda cfg, cls: "FLASHMLA_SPARSE")
+        for requested, version, backend, expected in (
+            ("FLASHMLA_SPARSE", "0.36.0", sparse.BACKEND, True),
+            (None, "0.36.0+dtk2610", sparse.BACKEND, True),
+            ("FLASHMLA_SPARSE", "0.33.0", sparse.BACKEND, False),
+            ("FLASHMLA_SPARSE", "0.36.0", "foreign", False),
+        ):
+            mla = SimpleNamespace(_get_kv_b_proj_input_dtype=lambda proj, fp8: proj.weight.dtype)
+            local.setitem(sys.modules, "vllm.model_executor.layers.attention", SimpleNamespace(mla_attention=mla))
+            local.setattr(bridge, "_installed_vllm_version", lambda version=version: version)
+
+            def resolve(cls, selected, config, heads, backend=backend):
+                assert selected == "FLASHMLA_SPARSE"
+                return backend
+
+            local.setattr(RocmPlatform, "get_attn_backend_cls", classmethod(resolve))
+            assert platform.get_attn_backend_cls(requested, sparse_mla_selector, 20) == backend
+            assert getattr(mla._get_kv_b_proj_input_dtype, "_hcu_w8a8_prefill", False) is expected
+
     assert platform.get_attn_backend_cls("EXPLICIT", selector, 16) == (
         "EXPLICIT",
         selector,

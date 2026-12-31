@@ -58,6 +58,19 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(result["verdict"], "FAIL")
         self.assertEqual(result["items"]["preload-tp2"], "FAIL")
 
+    def test_preflight_failure_preserves_the_worker_diagnostic(self):
+        message = "install tblib for vLLM L1.5 with python -m pip install --no-deps tblib"
+        gate.write_json(self.root / "part0" / "summary.json", {
+            "verdict": "FAIL", "error": message, "items": {}, "cases": {},
+        })
+        self.codes["part0"] = 1
+        result = self.summary()
+        self.assertEqual(result["verdict"], "FAIL")
+        self.assertEqual(result["errors"], {"part0": message})
+        for case, _ in gate.trials(self.jobs["part0"][1]["cases"], {}):
+            self.assertEqual(result["items"][case["id"]], "FAIL")
+        self.assertEqual(result["items"]["preload-tp2"], "PASS")
+
     def test_green_exit_does_not_hide_drift_or_skips(self):
         path = self.root / "part0" / "summary.json"
         original = path.read_text()

@@ -1904,6 +1904,8 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             return suite._service_graph_metrics(text, command)
 
         evidence = observe(log)
+        debug = log.replace("[rocm.py:1188]", "\x1b[90m[platforms/rocm.py:1188]\x1b[0m")
+        self.assertEqual(observe(debug), evidence)
         diagnostic = evidence.pop("pcp_restriction")
         self.assertEqual(evidence, suite.graph_evidence(log))
         self.assertEqual(evidence["verdict"], "FAIL")
@@ -1951,6 +1953,60 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         self.assertEqual(suite.graph_evidence(start + pw, expected_mode="PIECEWISE")["verdict"], "PASS")
         disabled = start.replace("mode=PIECEWISE", "mode=NONE")
         self.assertEqual(suite.graph_evidence(disabled + pw, expected_mode="PIECEWISE")["verdict"], "FAIL")
+
+    def test_graph_window_rejects_conflicting_worker_capture_fallback(self):
+        warning = ("[compilation.py:1656] Cudagraph mode FULL_AND_PIECEWISE requires "
+                   "piecewise capture, but the loaded model provides neither a compiled "
+                   "submodule nor breakable CUDA graphs. Overriding to FULL_DECODE_ONLY.\n")
+        capture = "Graph capturing finished in 7 secs\n"
+        start = warning * 2 + capture
+        table = ("- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
+                 "| 4 | 4 | 0 | FULL | 32 |\n| 8 | 8 | 0 | PIECEWISE | 1 |\n")
+        # Even if both kinds of dispatch appear, the Worker rejected the mode.
+        report = suite.graph_evidence(start + table, previous_log=start)
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(report["worker_adjustments"], [
+            dict(requested="FULL_AND_PIECEWISE", backend="Core", resolved="FULL_DECODE_ONLY")
+        ])
+        self.assertEqual(report["coverage_issues"], [
+            "Core changed FULL_AND_PIECEWISE to FULL_DECODE_ONLY"
+        ])
+        clean = suite.graph_evidence(capture + table, previous_log=capture)
+        self.assertEqual(clean["verdict"], "PASS")
+        self.assertNotIn("worker_adjustments", clean)
+
+    def test_core_graph_override_survives_colored_and_debug_logs(self):
+        capture = "Graph capturing finished in 7 secs\n"
+        table = ("- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
+                 "| 4 | 4 | 0 | FULL | 32 |\n| 8 | 8 | 0 | PIECEWISE | 1 |\n")
+        message = ("Cudagraph mode FULL_AND_PIECEWISE requires piecewise capture, "
+                   "but the loaded model provides neither a compiled submodule nor "
+                   "breakable CUDA graphs. Overriding to FULL_DECODE_ONLY.\n")
+        for filename in ("compilation.py", "config/compilation.py"):
+            for color in (False, True):
+                source = f"[{filename}:1656]"
+                if color:
+                    source = f"\x1b[90m{source}\x1b[0m"
+                prefix = f"(Worker_TP0 pid=52) WARNING 12-31 10:12:13 {source} "
+                start = prefix + message + capture
+                for window in (False, True):
+                    with self.subTest(filename=filename, color=color, window=window):
+                        report = suite.graph_evidence(start + table, previous_log=start if window else None)
+                        self.assertEqual(report["verdict"], "FAIL")
+                        self.assertEqual(report["worker_adjustments"], [
+                            dict(requested="FULL_AND_PIECEWISE", backend="Core", resolved="FULL_DECODE_ONLY")
+                        ])
+                        control = prefix.replace(filename, "other/compilation.py") + message + capture
+                        clean = suite.graph_evidence(control + table, previous_log=control if window else None)
+                        self.assertEqual(clean["verdict"], "PASS")
+                        self.assertNotIn("worker_adjustments", clean)
+                receipt = suite.probe_graph_window(start.encode(), (start + table).encode())
+                self.assertEqual(receipt["verdict"], "FAIL")
+                self.assertEqual(receipt["start_byte"], len(start.encode()))
+                self.assertEqual(receipt["worker_adjustments"][0]["resolved"], "FULL_DECODE_ONLY")
+        # A visually identical prefix from a different recording is still invalid.
+        with self.assertRaisesRegex(suite.SuiteError, "append-only"):
+            suite.graph_evidence(start + table, previous_log=start.replace("\x1b[0m", ""))
 
     def test_graph_frontend_applies_to_both_arms_without_overriding_pinned_cases(self):
         manifest = suite.DEFAULT_MANIFEST.with_name("vllm_qwen_mtp_v036.json")

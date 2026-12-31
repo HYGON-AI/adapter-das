@@ -77,11 +77,18 @@ def _raw_layout_support(
     return True, None
 
 
+def _uses_raw_experts():
+    from packaging.version import Version
+    from hcu_adapter.bridges.vllm import _installed_vllm_version
+
+    return Version(_installed_vllm_version() or "0").release[:2] == (0, 36)
+
+
 @lru_cache(maxsize=1)
 def _compatibility_for_process(pid):
     from hcu_adapter.infra import hcu_env
 
-    return HcuUnquantizedAiterCompatibility(hcu_env.arch_name())
+    return HcuUnquantizedAiterCompatibility(hcu_env.arch_name(), raw_experts=_uses_raw_experts())
 
 
 def get_compatibility():
@@ -157,34 +164,43 @@ class HcuUnquantizedAiterCompatibility:
 
     supports_pre_processed_weights = False
 
-    def __init__(self, architecture: str):
+    def __init__(self, architecture: str, *, raw_experts=True):
         self.architecture = architecture
+        self.raw_experts = raw_experts
 
     def requires_expert_mask(self, num_experts, hidden_size, intermediate_size, topk, parallel):
+        """Validate the static EP partition before querying the installed router."""
+        if (not parallel.use_ep or parallel.enable_eplb
+                or parallel.ep_size <= 1 or not 0 <= parallel.ep_rank < parallel.ep_size
+                or num_experts % parallel.ep_size or not 0 < topk <= num_experts
+                or min(hidden_size, intermediate_size) <= 0
+                or (parallel.tp_size, parallel.dp_size, parallel.pcp_size, parallel.sp_size)
+                != (1, 1, 1, 1)):
+            return False
+        if self.architecture == "gfx936":
+            if parallel.all2all_backend != "allgather_reducescatter":
+                return False
+            # The raw BF16 provider consumes the same global mask for every
+            # equal shard. supports_config checks padding and queries the
+            # actual (local E, global E, H, N, topk) before any weight conversion.
+            if self.raw_experts:
+                return parallel.ep_size in (2, 4, 8)
+            # Earlier Core platform providers own their kernel and layout.
+            # Preserve the qualified legacy IPC cases on that seam.
+            return (parallel.ep_size, num_experts, hidden_size, intermediate_size, topk) in (
+                (2, 128, 2048, 768, 8),
+                (2, 256, 2048, 512, 8),
+                (8, 256, 3072, 1536, 8),
+                (8, 256, 3072, 1024, 8),
+                (8, 128, 4096, 1536, 8),
+                (8, 512, 2560, 640, 10),
+            )
+        # gfx938 uses a different vendor mask ABI (includes the sentinel).
         if self.architecture == "gfx938" and parallel.ep_size == 2:
             return (
-                parallel.use_ep and 0 <= parallel.ep_rank < 2
-                and (num_experts, hidden_size, intermediate_size, topk) in (
+                (num_experts, hidden_size, intermediate_size, topk) in (
                     (128, 2048, 768, 8), (256, 2048, 512, 8),
                 )
-                and parallel.tp_size == parallel.dp_size == parallel.pcp_size == parallel.sp_size == 1
-                and not parallel.enable_eplb
-                and parallel.all2all_backend == "allgather_reducescatter"
-            )
-        if self.architecture == "gfx936":
-            return (
-                parallel.use_ep
-                and (parallel.ep_size, num_experts, hidden_size, intermediate_size, topk) in (
-                    (2, 128, 2048, 768, 8),
-                    (2, 256, 2048, 512, 8),
-                    (8, 256, 3072, 1536, 8),
-                    (8, 256, 3072, 1024, 8),
-                    (8, 128, 4096, 1536, 8),
-                    (8, 512, 2560, 640, 10),
-                )
-                and 0 <= parallel.ep_rank < parallel.ep_size
-                and parallel.tp_size == parallel.dp_size == parallel.pcp_size == parallel.sp_size == 1
-                and not parallel.enable_eplb
                 and parallel.all2all_backend == "allgather_reducescatter"
             )
         return (
@@ -194,10 +210,7 @@ class HcuUnquantizedAiterCompatibility:
                 (256, 3072, 1024),
             )
             and topk == 8
-            and parallel.use_ep
             and parallel.ep_size == 4
-            and parallel.dp_size == parallel.pcp_size == parallel.sp_size == 1
-            and not parallel.enable_eplb
         )
 
     def supports_pre_processed_weights_for_config(self, moe):
@@ -234,7 +247,12 @@ class HcuUnquantizedAiterCompatibility:
         p = m.moe_parallel_config
         ep_supported = self.supports_pre_processed_weights_for_config(m)
         if (p.use_ep and not ep_supported) or p.enable_eplb or p.dp_size != 1 or p.pcp_size != 1:
-            return False, "HCU AITER EP/EPLB/DP/PCP is not validated"
+            return False, (
+                f"HCU AITER unsupported MoE partition: arch={self.architecture}, "
+                f"EP={p.ep_size}, DP={p.dp_size}, PCP={p.pcp_size}, EPLB={p.enable_eplb}, "
+                f"experts={m.num_logical_experts}, local={m.num_local_experts}, "
+                f"backend={m.moe_backend}, all2all={p.all2all_backend}"
+            )
         if p.use_ep:
             # Core builds the mask for gated activations only when its global
             # AITER gate is active. Explicit backend selection bypasses that gate.
@@ -495,6 +513,21 @@ def _ipc_method(core, *, use_raw_experts=False):
                 self._init_moe_kernel(layer)
 
         def create_weights(self, layer, *args, **kwargs):
+            # Core 0.36 records this policy on RoutedExperts, not FusedMoEConfig.
+            if self._hcu_raw is not None and getattr(layer, "apply_router_weight_on_input", False):
+                if self.moe.moe_backend != "auto":
+                    raise ValueError("HCU AITER router-weight-on-input is unsupported")
+                # Auto would retry AITER under the same environment flags. Ask
+                # Core for its Triton variant without changing sibling layers.
+                from copy import copy
+
+                fallback = copy(self.moe)
+                fallback.moe_backend = "triton"
+                self.unquantized_backend, self.experts_cls = core.select_unquantized_moe_backend(
+                    moe_config=fallback,
+                )
+                self._hcu_raw = None
+                self._hcu_ep_mask = False
             super().create_weights(layer, *args, **kwargs)
             if self._hcu_ep_mask:
                 _install_expert_mask(layer, self.moe)
@@ -540,11 +573,7 @@ def install_ipc_method():
     if _IPC_METHOD is not None:
         return
     original = core.UnquantizedFusedMoEMethod
-    from packaging.version import Version
-    from hcu_adapter.bridges.vllm import _installed_vllm_version
-
-    release = Version(_installed_vllm_version() or "0").release[:2]
-    replacement = _ipc_method(core, use_raw_experts=release == (0, 36))
+    replacement = _ipc_method(core, use_raw_experts=_uses_raw_experts())
     original.register_oot(replacement)
     # The OOT registry indexes by class name, but CustomOp.enabled() and
     # compilation statistics use the public operator name.

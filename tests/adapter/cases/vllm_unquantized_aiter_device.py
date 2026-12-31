@@ -30,6 +30,8 @@ def test_raw_experts_eager_and_changed_input_graph(
 )
 @pytest.mark.parametrize("size,geometry", (
     (2, (256, 2048, 512, 8)),
+    (4, (256, 2048, 512, 8)),
+    (4, (64, 1024, 384, 4)),
     (8, (256, 3072, 1024, 8)),
     (8, (128, 4096, 1536, 8)),
     (8, (512, 2560, 640, 10)),
@@ -85,6 +87,11 @@ def _check_experts(monkeypatch, dtype, activation_name, geometry, ep_size=1, ep_
     )
     provider = get_compatibility()
     assert provider.architecture == arch
+    if ep_size == 4 and not provider.raw_experts:
+        # The legacy platform provider has no gfx936 EP4 mask contract.
+        assert not provider.supports_pre_processed_weights_for_config(config)
+        assert not provider.supports_config(config)[0]
+        return
     assert provider.supports_config(config) == (True, None)
     provider.prepare()
     torch.manual_seed(931)

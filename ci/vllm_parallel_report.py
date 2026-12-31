@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Validate the two-device L2 and manual four-device MTP reports."""
 
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -59,9 +60,68 @@ def valid_relay(relay, depth):
     return True
 
 
-def validate_pair(report, root, depth=2):
+def _tp_evidence(root, case, report, model_root, reservation, depth):
+    """Bind the launch and log to the mounted manifest checkpoint and preflight mask."""
+    from tools.hcu_ci_preflight import _ids
+    from tools.vllm_model_suite import launch_matches
+    from tools.vllm_parallel_profile import tp_process_group
+
+    mid, tp = case["id"], case["tp"]
+    ep = case.get("enable_expert_parallel", False)
+    run = json.loads((root / mid / "result.json").read_text(encoding="utf-8"))
+    # run_case uses the first TP devices. The remaining rank is for the PP3 relay.
+    reserved = list(map(int, _ids(reservation or "")))
+    if len(reserved) != depth or len(reserved) < tp:
+        raise ValueError("inconsistent TP/EP reservation")
+    expected = reserved[:tp]
+    if (run["id"] != mid or run["verdict"] != "PASS" or run["gates"] != report["models"][mid]
+            or run["tp"] != tp or run["workers"] != tp or run["enable_expert_parallel"] is not ep
+            or any(ids != expected or any(type(d) is not int for d in ids)
+                   for ids in (run["devices"], report["placements"][mid]["devices"]))):
+        raise ValueError("inconsistent TP/EP result or device placement")
+    if not model_root:
+        raise ValueError("missing TP/EP model root")
+    mount = Path(model_root).resolve()
+    checkpoint = (mount / case["path"]).resolve()
+    path = str(checkpoint)
+    config_file = checkpoint / "config.json"
+    if (not checkpoint.is_relative_to(mount) or run["model_path"] != path
+            or not config_file.is_file()
+            or run["model_config_sha256"] != hashlib.sha256(config_file.read_bytes()).hexdigest()):
+        raise ValueError("inconsistent TP/EP checkpoint")
+    alias, command = run["served_model_name"], run["command"]
+    if (not isinstance(command, list) or "--port" not in command
+            or not re.fullmatch(r"ci-" + re.escape(mid) + r"-[0-9a-f]{32}", alias)
+            or not launch_matches(case, command, path, command[command.index("--port") + 1], alias)):
+        raise ValueError("inconsistent TP/EP launch")
+    log = (root / mid / "server.log").read_text(encoding="utf-8", errors="replace")
+    config, groups = tp_process_group(log, tp, ep=ep)
+    launchers = set(re.findall(r"\(APIServer(?:_\d+)? pid=([1-9]\d*)\)", log))
+    if (type(run["pid"]) is not int or launchers != {str(run["pid"])}
+            or run["pid"] in (groups["engine_pid"], *groups["worker_pids"].values())):
+        raise ValueError("missing or conflicting TP/EP launcher PID")
+    if (not config.startswith(f"model={path!r}, ")
+            or re.findall(r", served_model_name=([^,]+)", config) != [alias]
+            or re.findall(r", tensor_parallel_size=(\d+), pipeline_parallel_size=(\d+), "
+                          r"data_parallel_size=(\d+), decode_context_parallel_size=(\d+),", config)
+            != [(str(tp), "1", "1", "1")]):
+        raise ValueError("TP/EP engine does not match the served model and layout")
+    return dict(groups, launcher_pid=run["pid"])
+
+
+def validate_pair(report, root, depth=2, *, model_root, devices):
     """Require token IDs from this attempt alongside real TP and EP model checks."""
     report = validate(report)
+    report["process_groups"] = {}
+    for case in json.loads(MANIFEST.read_text(encoding="utf-8"))["models"]:
+        mid = case["id"]
+        if report["items"][mid] != "PASS":
+            continue
+        try:
+            report["process_groups"][mid] = _tp_evidence(root, case, report, model_root, devices, depth)
+        except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+            report["items"][mid] = report["verdict"] = "FAIL"
+            report.setdefault("failed_checks", {})[mid] = [f"TP/EP: {exc}"]
     report.pop("relay", None)
     for key in ("sync-pp2", "sync-pp3"):
         report["items"].pop(key, None)

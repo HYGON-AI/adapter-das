@@ -160,9 +160,13 @@ def main():
     parser.add_argument("--devices", required=True)
     parser.add_argument("--upstream", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--model", required=True)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--model")
+    source.add_argument("--model-root", type=Path, default=suite.LOCAL_MODEL_ROOT)
     parser.add_argument("--device", default="", help="Mooncake RDMA device (auto if omitted)")
     args = parser.parse_args()
+    if args.model is None:
+        args.model = str(suite.transfer_checkpoint(args.model_root))
     try:
         args.devices = _ids(args.devices)
     except ValueError as exc:

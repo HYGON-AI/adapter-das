@@ -79,15 +79,18 @@ case "$1" in
     # Keep the controller's empty output directory separate from the reservation.
     mkdir "$OUTPUT_DIR/reuse"
     python3 -m tools.vllm_preload_reuse --devices "$HCU_GPU_IDS" \
-      --model "${HCU_VLLM_MODEL_ROOT:-/models}/Qwen3-8B" --out "$OUTPUT_DIR/reuse"
+      "${model_args[@]}" --out "$OUTPUT_DIR/reuse"
     [[ -s "$OUTPUT_DIR/reuse/summary.json" ]] || exit 1
     exit 0
     ;;
   vllm-mooncake)
     unset HCU_ADAPTER_HOST VLLM_PLUGINS
+    if [[ -n "${HCU_MOONCAKE_MODEL:-}" ]]; then
+      model_args=(--model "$HCU_MOONCAKE_MODEL")
+    fi
     python3 -m tools.vllm_mooncake_ci --out "$OUTPUT_DIR" --devices "$HCU_GPU_IDS" \
       --upstream "${UPSTREAM_TREE:?pinned upstream checkout is required}" \
-      --model "${HCU_MOONCAKE_MODEL:-/models/Qwen3-8B}" --device "${HCU_MOONCAKE_DEVICE:-}"
+      "${model_args[@]}" --device "${HCU_MOONCAKE_DEVICE:-}"
     exit 0
     ;;
   vllm-comm)

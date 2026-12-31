@@ -202,6 +202,15 @@ class HcuDSV41Int8LinearMethod(CompressedTensorsLinearMethod):
         if prod(shape[:-1]) != 0:
             return super().apply(layer, x, bias)
 
+        scheme = getattr(layer, "scheme", None)
+        kernel = getattr(scheme, "kernel", None)
+        if type(kernel).__name__ == "HummingInt8LinearKernel":
+            local_n = (
+                layer.output_size
+                if isinstance(layer, ReplicatedLinear)
+                else layer.output_size_per_partition
+            )
+            return torch.empty((*shape[:-1], local_n), dtype=x.dtype, device=x.device)
         witness = getattr(layer, "_hcu_int8_empty_witness", None)
         if getattr(layer, "_hcu_int8_empty_state", None) != "ready" or witness is None:
             raise RuntimeError("empty CT INT8 requires successful audited native postprocess")

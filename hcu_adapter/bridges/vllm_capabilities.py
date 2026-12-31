@@ -50,3 +50,53 @@ def uses_gpu_model_runner(config):
     from vllm.config import VllmConfig
 
     return isinstance(config, VllmConfig)
+
+
+def is_fp8_weight_dtype(weight_dtype) -> bool:
+    """Return True when *weight_dtype* denotes an 8-bit floating-point weight."""
+    if weight_dtype is None:
+        return False
+    name = str(weight_dtype).lower()
+    return "float8" in name or "fp8" in name
+
+
+def supports_humming_fp8_weights(arch: str | None) -> bool:
+    """Return whether *arch* supports native FP8 weight MMAC in Humming.
+
+    Never restricts by a static Humming-only architecture list: consults
+    `humming.tune.hcu.hcu_heuristics_map` when already loaded, otherwise falls
+    back to the hardware FP8 E4M3 capability table (`FP8_KV_DTYPE`).
+    """
+    if not isinstance(arch, str) or not arch.startswith("gfx"):
+        return False
+    import sys
+
+    hcu_tune = sys.modules.get("humming.tune.hcu")
+    humming_dtypes = sys.modules.get("humming.dtypes")
+    if hcu_tune is not None and humming_dtypes is not None:
+        heuristics = getattr(hcu_tune, "hcu_heuristics_map", None)
+        policy = heuristics.get(arch) if isinstance(heuristics, dict) else None
+        if policy is not None and hasattr(policy, "use_fp8_mmac"):
+            e4m3 = getattr(humming_dtypes, "float8e4m3", None)
+            if e4m3 is not None:
+                return bool(policy.use_fp8_mmac(e4m3, e4m3))
+    kv_dtype = FP8_KV_DTYPE.get(arch)
+    if kv_dtype is not None:
+        return kv_dtype == "fp8_e4m3"
+    return True
+
+
+def use_local_humming(arch, backend, *, weight_dtype=None) -> bool:
+    """Architecture-agnostic eligibility check for explicit HCU Humming backends."""
+    if not isinstance(arch, str) or not arch.startswith("gfx"):
+        return False
+    if backend != "humming":
+        return False
+    if is_fp8_weight_dtype(weight_dtype) and not supports_humming_fp8_weights(arch):
+        return False
+    from hcu_adapter.infra import hcu_env, kill_switch
+
+    return (
+        hcu_env.vllm_custom_ops_allowed()
+        and not kill_switch.op_disabled("vllm_humming")
+    )

@@ -53,6 +53,7 @@ def _stub_runtime_owners(monkeypatch, calls=None, *, preserve=()):
         ('vllm_pcp', 'install', 'pcp'),
         ('vllm_minimax_abi', 'install', 'minimax-abi'),
         ('vllm_minimax_sparse', 'install', 'minimax-sparse'),
+        ('vllm_humming', 'install', 'humming'),
     ):
         if name in preserve:
             continue
@@ -353,7 +354,7 @@ def test_runtime_plugin_runs_guards_then_extensions_once_and_keeps_reports(
         *(["prepare-fa", "gemm"] if version == "0.36.0" else []),
         "tokenizer", "deep-gemm", "deep-ep",
         "fp8", "scaled-mm",
-        *(["empty-linear", "batch-invariant"] if version == "0.36.0" else []),
+        *(["empty-linear", "batch-invariant", "humming"] if version == "0.36.0" else []),
         *(["cutedsl-router"] if version == "0.33.0" else []),
         *(["input-fp8", "input-int8"] if version in ("0.33.0", "0.36.0") else []),
         "allreduce", "mhc", "indexer", "sparse-flashmla", "prefill", "decode", "pcp", "minimax-abi", "minimax-sparse",

@@ -19,6 +19,23 @@ PROBE = ["probe", "--model", "fixture", "--prefill", "8000", "--decode", "8001",
          "--proxy", "8002"]
 
 
+@pytest.mark.parametrize("name", probe.TRANSFER_COUNTERS)
+def test_transfer_counts_require_whole_units(name):
+    key = f'vllm:{name}{{source="external_kv_transfer"}}'
+    assert probe.metrics(f"{key} 1.2e2")[name] == 120
+    with pytest.raises(ValueError, match="non-integral"):
+        probe.metrics(f"{key} 0.1")
+
+
+def test_rdma_counter_width(tmp_path):
+    port = tmp_path / "port_rcv_data"
+    port.write_text(str(2**64 - 1))
+    assert probe.read_rdma_bytes(port) == (2**64 - 1) * 4
+    port.write_text(str(2**64))
+    with pytest.raises(ValueError, match="RDMA"):
+        probe.read_rdma_bytes(port)
+
+
 @pytest.mark.parametrize("fault", [None, "legacy", "split", "start", "delta", "end", "missing_inf"])
 def test_request_histogram_is_cumulative_per_engine_and_window(fault):
     def scrape(after):

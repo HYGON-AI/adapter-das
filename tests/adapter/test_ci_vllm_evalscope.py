@@ -1712,7 +1712,7 @@ def test_layerwise_rejects_detached_rdma_files(tmp_path, option):
 
 @pytest.mark.parametrize("fault", [
     "missing", "duplicate", "phase", "round", "device", "role", "port", "same_node",
-    "reboot", "reset", "insufficient", "changed_after_capture",
+    "reboot", "reset", "insufficient", "overflow", "changed_after_capture",
 ])
 def test_layerwise_rejects_unbound_rdma(tmp_path, monkeypatch, fault):
     from tools import vllm_evalscope as suite
@@ -1740,6 +1740,8 @@ def test_layerwise_rejects_unbound_rdma(tmp_path, monkeypatch, fault):
                 header[7] = "3" * 64
             elif fault == "insufficient":
                 header[8] = "49"  # 196 bytes cannot cover a 200-byte transfer
+            elif fault == "overflow":
+                header[8] = str(2**64)
             elif fault == "changed_after_capture":
                 header[8] = "101"
         elif fault == "reset":

@@ -55,6 +55,10 @@ def _read_port(data, phase, run):
     """Read the one reserved Prometheus comment covered by the HTTP digest."""
     if _RDMA not in data:
         return None
+    if __package__:
+        from tools.vllm_mooncake_probe import parse_rdma_counter
+    else:
+        from vllm_mooncake_probe import parse_rdma_counter
     header = data.partition(b"\n")[0]
     match = re.fullmatch(
         _RDMA + rb"(before|after) ([0-9a-f]{32}) (prefill|decode) "
@@ -62,7 +66,7 @@ def _read_port(data, phase, run):
     if not match or data.count(_RDMA) != 1 or match.groups()[:2] != (phase.encode(), run.encode()):
         raise ValueError("malformed, duplicate or mismatched RDMA metric window")
     side, device, port, node, raw = (field.decode("ascii") for field in match.groups()[2:])
-    return _PortSample(side, device, int(port), node, int(raw))
+    return _PortSample(side, device, int(port), node, parse_rdma_counter(raw))
 
 
 def rdma_pair(before, after, run):

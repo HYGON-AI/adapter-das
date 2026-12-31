@@ -1796,6 +1796,100 @@ def _frontend_logs(frontend, *, dp=1, topology=True):
     return startup, access, graph
 
 
+def _debug_paths(log):
+    for path in ("entrypoints/common/startup.py", "entrypoints/launchers/frontend_selection.py",
+                 "v1/utils.py", "v1/worker/gpu/model_runner.py", "v1/engine/core.py",
+                 "distributed/parallel_state.py", "compilation/cuda_graph.py",
+                 "src/server/src/middleware/access_log.rs"):
+        log = log.replace(f"[{path.split('/')[-1]}:", f"\x1b[2m[{path}:\x1b[0m")
+    return log
+
+
+def _rust_debug_request(method, uri):
+    prefix = ("(RustFrontend pid=832898) \x1b[34mDEBUG\x1b[0m 12-31 15:29:15 "
+              "[/root/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/tower-http-0.6.8/src/trace/")
+    span = f"request{{method={method} uri={uri} version=HTTP/1.1}}: "
+    latency = 0 if method == "GET" else 3568
+    trace = (prefix + "on_request.rs:80] " + span + "started processing request\n"
+             + prefix + "on_response.rs:114] " + span
+             + f"finished processing request latency={latency} ms status=200\n")
+    info = _debug_paths(_RUST_CHAT.replace("POST", method).replace("/v1/chat/completions", uri))
+    return trace, info
+
+
+def test_rust_debug_capture_and_evaluate_32_chats(tmp_path, monkeypatch):
+    from io import BytesIO
+    from urllib.response import addinfourl
+
+    from tools import vllm_evalscope as suite, vllm_metric_window as metrics
+
+    samples = SpeculativeWindowTests()
+    make_run(tmp_path, model=samples.model, complete=True)
+    startup, _, rows = _frontend_logs("rust", topology=False)
+    log = tmp_path / "server.log"
+    log.write_text(_debug_paths(_tp_ep_startup(samples.model, "tp-ep", tp=4) + startup))
+    scrapes = iter(samples.positions(drafts=1 + 7 * i, accepted=(3 * i, 2 * i, i))
+                   + _finished(samples.model, 0, 1 + 32 * i) for i in range(2))
+
+    def fetch(url, timeout):
+        path = url.removeprefix("http://127.0.0.1:8000")
+        if path == "/metrics":
+            data = next(scrapes).encode()
+        else:
+            trace, info = _rust_debug_request("GET", path)
+            log.write_text(log.read_text() + trace + info + "later message\n")
+            data = b"{}"
+        return addinfourl(BytesIO(data), {}, url, 200)
+
+    monkeypatch.setattr(metrics.urllib.request, "build_opener", lambda *_: Mock(open=fetch))
+    flags = ["--server-log", str(log), "--out", str(tmp_path)]
+    metrics.main(["before", *flags])
+    log.write_text(log.read_text() + "".join(_rust_debug_request("POST", "/v1/chat/completions")) * 32 + rows)
+    metrics.main(["after", *flags])
+    before, after = tmp_path / "evalgraph.before", tmp_path / "evalgraph.after"
+    assert before.read_text().endswith("latency=2.73210537s\n")
+    assert after.read_text().endswith("latency=2.73210537s\n")
+    args = suite.parse_args([
+        str(tmp_path), "--model", samples.model, "--graph-logs", str(before), str(after),
+        "--expected-graph-mode", "FULL_AND_PIECEWISE", "--verify-chat-window", "--expected-frontend", "rust",
+        "--speculative-metrics", str(tmp_path / "eval.before"), str(tmp_path / "eval.after"),
+        "--draft-width", "3", "--require-all-draft-positions",
+    ])
+    report = suite.validate(args)
+    assert suite.passed(args, report)
+    assert report["chat_window"]["requests"] == 32
+    assert report["graphs"]["source"] == "worker_dispatch"
+
+
+def test_debug_span_cannot_replace_access_or_hide_bad_source():
+    from tools.vllm_evalscope import _chat_window
+    from tools.vllm_metric_window import _begin
+
+    traces, chat = _rust_debug_request("POST", "/v1/chat/completions")
+    uri = f"/v1/models?hcu_metric=before.{'a' * 32}.{hashlib.sha256(b'').hexdigest()}"
+    markers, info = _rust_debug_request("GET", uri)
+    assert _chat_window(traces * 32, 32)["verdict"] == "FAIL"
+    for invalid in (markers, info + markers):
+        with pytest.raises(ValueError, match="missing before"):
+            _begin(invalid, b"")
+    for old, new in (("src/server/", "src/other/"), ("RustFrontend", "Worker"),
+                     ("status=200", "status=bad")):
+        assert _chat_window(chat * 32 + chat.replace(old, new), 32)["verdict"] == "FAIL"
+        with pytest.raises(ValueError, match="malformed metric"):
+            _begin(markers + info.replace(old, new), b"")
+
+
+def test_python_debug_table_requires_core_source():
+    from tools.vllm_evalscope import _chat_window, _check_frontend
+
+    startup, chat, rows = _frontend_logs("python")
+    delta = chat * 32 + _debug_paths(rows)
+    window = _chat_window(delta, 32, check_source=True)
+    _check_frontend("python", _debug_paths(startup), delta, window, {})
+    with pytest.raises(ValueError, match="graph table"):
+        _check_frontend("python", _debug_paths(startup), delta.replace("compilation/", "other/"), window, {})
+
+
 def _tp_ep_startup(model, layout, tp=2, *, aliases=None, spec=None):
     options = dict(model=model, tensor_parallel_size=tp, enable_expert_parallel=True, cudagraph_metrics=True)
     options.update(spec or dict(speculative_config=dict(method="mtp", num_speculative_tokens=3)))
@@ -1884,6 +1978,7 @@ def test_tp_ep_layout_is_not_pure_tp_and_rejects_new_processes():
     log = _tp_ep_startup("m", "tp-ep", tp=4)
     evidence = check_tp_ep_layout(log, log, "m", "tp-ep", 4, None, 3)
     assert evidence["world_size"] == 4
+    assert check_tp_ep_layout(_debug_paths(log), _debug_paths(log), "m", "tp-ep", 4, None, 3) == evidence
     with pytest.raises(ValueError, match="expert parallel"):
         check_layout(log, "m", "tp", 4, 3)
     for change in ("(Worker_TP3_EP3 pid=92) INFO decode\n", "(Worker_TP4_EP4 pid=67) INFO decode\n",

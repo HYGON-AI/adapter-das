@@ -856,8 +856,11 @@ def _register_vllm_gc_cleanup() -> None:
 
     from hcu_adapter.infra import hcu_env
 
-    if sys.argv[1:2] == ["preload"] or not hcu_env.vllm_custom_ops_allowed():
+    if sys.argv[1:2] == ["preload"]:
         return
+    # Validate the switch even for a standalone bench client. Core freezes
+    # Triton objects with either backend, so exit cleanup must run for both.
+    hcu_env.vllm_custom_ops_allowed()
     cli = sys.argv[1:2] == ["serve"] or _is_bench_serve_client()
 
     def thaw_triton_heap() -> None:

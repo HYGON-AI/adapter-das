@@ -105,7 +105,8 @@ def configure_extensible_allocator(worker):
 
     After sizing the cache Core caps the torch pool. Switching to a separate
     expandable pool under this cap strands the free blocks from graph capture.
-    On gfx936 the transition also breaks batched HIP radix sort during sampling.
+    This can fail during shared-expert projections on gfx928 or batched
+    HIP radix sort during sampling on gfx936.
     Use Core's explicit-setting guard in the worker, preserving user choices.
     This protects allocations made by stock operators too. Only optional
     tuning (configure_vmm_budget) follows the custom operator switch.
@@ -118,7 +119,7 @@ def configure_extensible_allocator(worker):
     from vllm.device_allocator import alloc_conf
 
     props = torch.cuda.get_device_properties(worker.device)
-    if getattr(props, "gcnArchName", "").split(":")[0] not in {"gfx936", "gfx938"}:
+    if getattr(props, "gcnArchName", "").split(":")[0] not in {"gfx928", "gfx936", "gfx938"}:
         return
     conf = alloc_conf.alloc_conf_from_env()
     flag = alloc_conf.EXPANDABLE_SEGMENTS

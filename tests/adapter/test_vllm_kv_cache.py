@@ -169,20 +169,18 @@ assert r.localize_kv_cache_config(None, cache) is cache
 
 @pytest.mark.parametrize("master", ["0", "1"])
 @pytest.mark.parametrize("arch,conf,live,enabled,should_set", [
-    ("gfx938", "", False, True, True),
-    ("gfx936", "", False, True, True),
-    ("gfx938", "max_split_size_mb:256", False, True, True),
-    ("gfx936", "max_split_size_mb:256", False, True, True),
-    ("gfx938", "expandable_segments:True", False, True, False),
-    ("gfx938", "expandable_segments:False", False, True, False),
-    ("gfx936", "expandable_segments:True", False, True, False),
-    ("gfx936", "", False, False, False),
-    ("gfx928", "", False, True, False),
+    *((arch, *case) for arch in ("gfx928", "gfx936", "gfx938") for case in (
+        ("", False, True, True),
+        ("max_split_size_mb:256", False, True, True),
+        ("expandable_segments:True", False, True, False),
+        ("expandable_segments:False", False, True, False),
+        ("", True, True, False),
+        ("", None, True, False),
+        ("", False, False, False),
+    )),
     ("gfx92a", "", False, True, False),
     ("gfx946", "", False, True, False),
-    ("gfx938", "", True, True, False),
-    ("gfx938", "", None, True, False),
-    ("gfx938", "", False, False, False),
+    ("unknown", "", False, True, False),
 ])
 def test_extensible_allocator_guard(monkeypatch, arch, conf, live, enabled, master, should_set):
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)

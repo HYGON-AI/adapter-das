@@ -380,6 +380,7 @@
   "tests/kernels/test_vllm_deepgemm_mqa.py": "requires gfx938 E4M3FN prefill and graph replay or explicit fallback on another HCU",
   "tests/kernels/test_vllm_deepgemm_paged_mqa.py": "requires gfx936/gfx938 non-MX FP8 page64 DeepGEMM and graph replay or explicit fallback on another HCU",
   "tests/kernels/test_vllm_grouped_fp8.py": "requires Triton and device execution for FP8 grouped GEMMs and graph replay",
+  "tests/kernels/test_vllm_paged_mqa_aiter.py": "requires HCU paged MQA graph replay with AITER or the Core Triton launcher",
   "tests/kernels/test_vllm_paged_mqa_mask.py": "no card: every test skips without a device",
   "tests/kernels/test_vllm_prefill_mqa_lightop.py": "requires HIP, gfx938 native FP8 numerics and Graph replay or explicit device rejection on other HCU targets",
   "tests/kernels/test_w4a16_moe_deepgemm.py": "no card: every test skips without a device",

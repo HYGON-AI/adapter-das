@@ -64,6 +64,7 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
   `HCU_ADAPTER_HOST=none python3 -I ci/vllm_runtime_check.py`。构建成功只证明 Adapter
   产物可用，Core 环境错误单独报告。
 - 仅 L1 宿主发现测试隔离 Plugin 的已安装入口，L1.5、模型、精度及通信保留 Plugin。
+  手动复测 L1 保留仓库文档（含 `docs/env-vars.md`），按目标工作流设置超时倍率，整轮独立汇总。
   SGLang 两个测试段移交依赖 Core 的用例时，混合文件精确到测试函数，必须验证
   `tools.vllm_lane` 的实际执行清单、原生参数组和各卡型归属。保留失败与缺报告判定。
 
@@ -169,6 +170,8 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
   不凭 shape 推测字节布局，分别验证空行、跨页、页跨度、无效列和输出所有权。
   分开记录配置选择与实际执行。DeepGEMM 成功返回才计为命中，回退需给出原因与
   接收调用的实现。Triton 接口仍可转交 Torch，不能仅凭接口名判定设备内核。
+  分页 MQA 在 L1 覆盖连续页和共享大跨度页。分别核实 eager、捕获时的真实入口，
+  回放要变更查询、权重、有效长度和页表，逐次对照数值，不能把回退记成 AITER 命中。
   分别测试首次命中、首次回退、异常和图捕获，禁止在捕获期间补记执行结果。
 - 服务命令默认省略 `speculative-config` 中的 `moe_backend`，让 MTP 继承主干配置。
   主干指定了后端时，先核对草稿的实际权重与后端兼容性。只有需要独立选路时才写

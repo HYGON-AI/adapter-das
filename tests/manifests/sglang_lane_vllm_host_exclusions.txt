@@ -40,6 +40,7 @@ ignore tests/adapter/test_vllm_allreduce.py
 ignore tests/adapter/test_vllm_allreduce_invariants.py
 ignore tests/adapter/test_vllm_allreduce_provider_inputs.py
 ignore tests/adapter/test_vllm_moe_aiter.py
+ignore tests/kernels/test_vllm_paged_mqa_aiter.py
 ignore tests/kernels/test_mla_inverse_rope_tiles.py
 
 # Mixed suites: transfer only functions using real Core or its registered ops.

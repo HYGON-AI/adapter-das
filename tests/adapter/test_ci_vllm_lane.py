@@ -40,6 +40,7 @@ def test_device_inventory():
     assert "tests/kernels/test_vllm_deepgemm_mqa.py" in files
     assert "tests/kernels/test_vllm_deepgemm_paged_mqa.py" in files
     assert "tests/adapter/test_paged_deepgemm_cpu.py" in doc["cpu"]
+    assert "tests/kernels/test_vllm_paged_mqa_aiter.py" in files
     assert "tests/kernels/test_vllm_paged_mqa_mask.py" in files
     assert "tests/kernels/test_vllm_prefill_mqa_lightop.py" in files
     assert not set(files).intersection(doc["cpu"])

@@ -1453,6 +1453,28 @@ python -m tools.vllm_model_suite dcp2-ep-mtp3 --manifest tests/manifests/vllm_hc
 按 TP × PP × PCP 计算进程数，DCP 复用 TP 组并要求整除。保留上游关于 KV 头、注意力后端和模型的限制。
 对照服务日志确认实际层后端、各 rank 和草稿接受量。另行记录 HumanEval 结果，不能用短请求替代。
 
+### MR 实测版本预检
+
+每个节点都在实际服务环境里执行，使用与服务相同的解释器、工作目录和搜索路径。
+先核对 `command -v vllm` 及其首行解释器。将 `A_SHA`、`P_SHA` 设为已确认包含目标
+修复的两仓完整提交号，`A_SRC`、`P_SRC` 指向从对应提交 `git archive` 解出的两个干净目录。
+`A_WHL`、`P_WHL` 是安装时用的两个 wheel 的绝对路径。预检失败就停止该组。
+
+```bash
+set -e
+command -v vllm
+head -n 1 "$(command -v vllm)"
+python "$A_SRC/tools/vllm_runtime_versions.py" \
+  --adapter-source "$A_SRC" --adapter-commit "$A_SHA" --adapter-wheel "$A_WHL" \
+  --plugin-source "$P_SRC" --plugin-commit "$P_SHA" --plugin-wheel "$P_WHL" \
+  > runtime-origin.json
+```
+
+预检比对归档、wheel 和安装目录的 Python 文件，核对导入路径、分发版本和已有的
+提交戳，记录 wheel 摘要、Core 路径和版本。归档与提交的对应关系由构建方保证。
+原生库、设备架构和退出仍要单独验证。用例控制器也会拒绝外部 `PYTHONPATH`
+遮蔽虚拟环境中安装的 Adapter、Plugin 或启动钩子。复用环境前重新核验。
+
 ### Rust 前端与语言层 Attention
 
 在同一张空闲卡上顺序执行。第一组使用 eager，第二组保留默认图配置。

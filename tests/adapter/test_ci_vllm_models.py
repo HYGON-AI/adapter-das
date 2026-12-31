@@ -946,6 +946,21 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         self.assertIn("--trust-remote-code", cmd)
         self.assertEqual(cmd[cmd.index("--tensor-parallel-size") + 1], "4")
 
+    def test_service_rejects_image_packages_ahead_of_local_wheels(self):
+        for module in ("hcu_adapter/__init__.py", "hcu_vllm_das/__init__.py", "sitecustomize.py"):
+            with self.subTest(module=module), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(sys, "prefix", tmp), patch("sysconfig.get_path", return_value=tmp):
+                image = Path(tmp) / "image"
+                for root in (image, Path(tmp)):
+                    path = root / module
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.touch()
+                with self.assertRaisesRegex(suite.SuiteError, "shadowed"):
+                    suite.isolate_service_path({"PYTHONPATH": str(image)})
+                env = {"PYTHONPATH": os.pathsep.join([str(suite.ROOT), tmp, str(image)])}
+                suite.isolate_service_path(env)
+                self.assertEqual(env["PYTHONPATH"], os.pathsep.join([tmp, str(image)]))
+
     def test_cli_detects_shadowed_vllm_in_a_virtualenv(self):
         with tempfile.TemporaryDirectory() as prefix, patch.object(sys, "prefix", prefix):
             root = Path(prefix)

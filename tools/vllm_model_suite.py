@@ -8,6 +8,7 @@ from bisect import bisect_left
 from collections import Counter
 from contextlib import ExitStack
 import hashlib
+from importlib.machinery import PathFinder
 import importlib.metadata
 import importlib.util
 import io
@@ -341,6 +342,16 @@ def isolate_service_path(env: dict[str, str]) -> None:
     paths = env.pop("PYTHONPATH", "").split(os.pathsep)
     external = [p for p in paths if p and Path(p).resolve() != ROOT]
     if external:
+        # A container may export its system site-packages ahead of a new venv.
+        # Check the child's path, not the controller's already imported modules.
+        if sys.prefix != sys.base_prefix:
+            local = Path(sysconfig.get_path("purelib"))
+            for module in ("hcu_adapter", "hcu_vllm_das", "sitecustomize"):
+                expected = local / ("sitecustomize.py" if module == "sitecustomize" else f"{module}/__init__.py")
+                if expected.is_file():
+                    spec = PathFinder.find_spec(module, external)
+                    if spec and spec.origin and Path(spec.origin).resolve() != expected.resolve():
+                        raise SuiteError(f"installed {module} {expected} shadowed by {spec.origin}")
         env["PYTHONPATH"] = os.pathsep.join(external)
 
 

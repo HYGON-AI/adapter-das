@@ -2247,6 +2247,9 @@ modify vLLM's shared installation.
 - GLM5Next 的本机 Kpool 与 FlashMLA 应共享通道量化的布局检查。通过
   `supports_glm5next_packed_nope` 验证实际查询精度、KV 格式、维度和并行策略。
   分别测 INT4 和 INT8，不从权重位宽推断 KV 布局。保留独立的 P/D 和 MTP 约束。
+  D512 准入须核对 Core 实际注册的索引器、所选 Top-K 所需算子和每卡头数。
+  同时覆盖旧版、缺失及新版 Plugin，总开关关闭和显式 Top-K。缺能力时在建层前
+  或构造时说明原因，禁止用型号、架构或版本白名单推断首次前向可执行。
 - 在 gfx936 上单独验证显式 `glm53-channel-int4` 的 TP8 路径。直接用未改写的
   `GlmMoeDsaForCausalLM` 配置验证索引器，确认 FP8 预填充和 SHUFFLE 解码。
   分开记录分片加载、首次前向、短请求、超过 2048 token 的预填充和后续解码。

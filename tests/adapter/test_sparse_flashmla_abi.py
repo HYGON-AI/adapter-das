@@ -9,25 +9,52 @@ import torch
 from hcu_adapter.kernels import vllm_sparse_flashmla_dtk as kernel
 
 
-@pytest.mark.parametrize('tp,heads', [(4, 64), (8, 64), (2, 32), (8, 128)])
-@pytest.mark.parametrize('ep', [False, True])
-def test_packed_nope_requires_qualified_layout(monkeypatch, tp, heads, ep):
+@pytest.fixture
+def packed_config(monkeypatch):
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor import custom_op
     from hcu_adapter.infra import hcu_env
 
-    ns = SimpleNamespace
-    text = ns(kv_lora_rank=512, qk_rope_head_dim=0,
-              num_attention_heads=heads, index_topk=2048, index_kpool=4, index_head_dim=128,
-              index_n_heads=32, index_kpool_compress=True)
-    parallel = ns(tensor_parallel_size=tp, pipeline_parallel_size=1, data_parallel_size=1, nnodes=1,
-                  prefill_context_parallel_size=1, decode_context_parallel_size=1,
-                  enable_expert_parallel=ep)
-    cfg = ns(model_config=ns(hf_text_config=text, dtype=torch.bfloat16),
-             parallel_config=parallel, speculative_config=None,
-             cache_config=ns(cache_dtype='fp8_ds_mla'),
-             attention_config=ns(backend='FLASHMLA_SPARSE', hisparse_config=None))
-    enabled = kernel.supports_packed_nope
+    class Indexer:
+        name = 'sparse_attn_indexer_kpool'
+
+    class Pooled(Indexer):
+        supports_packed_kpool = staticmethod(lambda cfg: True)
+
+    monkeypatch.setitem(custom_op.op_registry, Indexer.name, Indexer)
+    monkeypatch.setitem(custom_op.op_registry_oot, Indexer.__name__, Pooled)
+    monkeypatch.setattr(rocm_aiter_ops, 'is_enabled', lambda: False)
+    for name in ('top_k_per_row_prefill', 'top_k_per_row_decode'):
+        if not hasattr(torch.ops._C, name):
+            monkeypatch.setattr(torch.ops._C, name, object(), raising=False)
     monkeypatch.delenv('HCU_DISABLE_OPS', raising=False)
     monkeypatch.setattr(hcu_env, 'vllm_custom_ops_allowed', lambda: True)
+    ns = SimpleNamespace
+    text = ns(kv_lora_rank=512, qk_rope_head_dim=0,
+              num_attention_heads=64, index_topk=2048, index_kpool=4, index_head_dim=128,
+              index_n_heads=32, index_kpool_compress=True)
+    parallel = ns(tensor_parallel_size=8, pipeline_parallel_size=1, data_parallel_size=1, nnodes=1,
+                  prefill_context_parallel_size=1, decode_context_parallel_size=1,
+                  enable_expert_parallel=True)
+    return ns(model_config=ns(hf_text_config=text, dtype=torch.bfloat16),
+              parallel_config=parallel, speculative_config=None,
+              kernel_config=ns(sparse_indexer_topk_backend='auto'),
+              cache_config=ns(cache_dtype='fp8_ds_mla'),
+              attention_config=ns(backend='FLASHMLA_SPARSE', hisparse_config=None))
+
+
+@pytest.mark.parametrize('tp,heads', [(4, 64), (8, 64), (2, 32), (8, 128)])
+@pytest.mark.parametrize('ep', [False, True])
+def test_packed_nope_requires_qualified_layout(monkeypatch, packed_config, tp, heads, ep):
+    from hcu_adapter.infra import hcu_env
+
+    cfg = packed_config
+    ns = SimpleNamespace
+    parallel = cfg.parallel_config
+    parallel.tensor_parallel_size, parallel.enable_expert_parallel = tp, ep
+    text = cfg.model_config.hf_text_config
+    text.num_attention_heads = heads
+    enabled = kernel.supports_packed_nope
     assert enabled(cfg)
     assert not enabled(None)
     assert not enabled(ns(model_config=ns(hf_text_config=ns(kv_lora_rank=512))))
@@ -61,6 +88,47 @@ def test_packed_nope_requires_qualified_layout(monkeypatch, tp, heads, ep):
         assert not enabled(cfg)
     monkeypatch.setattr(hcu_env, 'vllm_custom_ops_allowed', lambda: False)
     assert not enabled(cfg)
+
+
+@pytest.mark.parametrize('tp', [4, 8])
+@pytest.mark.parametrize('topk', ['auto', 'torch', 'per_row'])
+def test_packed_nope_checks_registered_kpool(monkeypatch, packed_config, tp, topk):
+    import sys
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor import custom_op
+
+    cfg = packed_config
+    cfg.parallel_config.tensor_parallel_size = tp
+    cfg.kernel_config.sparse_indexer_topk_backend = topk
+    cfg.model_config.quantization = 'slimquant_w4a8'
+    enabled = kernel.supports_packed_nope
+    assert enabled(cfg)
+    impl = custom_op.op_registry_oot['Indexer']
+    monkeypatch.delattr(impl, 'supports_packed_kpool')
+
+    # The old automatic provider asks Adapter about the same reader layout.
+    def legacy(config):
+        return (config.parallel_config.tensor_parallel_size == 4
+                and kernel.supports_glm5next_packed_nope(config, 'gfx938'))
+
+    monkeypatch.setattr(sys.modules[impl.__module__], '_eligible', legacy, raising=False)
+    assert enabled(cfg) is (tp == 4 and topk == 'auto')
+    monkeypatch.delitem(custom_op.op_registry_oot, 'Indexer')
+    assert not enabled(cfg)
+    monkeypatch.setattr(rocm_aiter_ops, 'is_enabled', lambda: True)
+    assert enabled(cfg)
+    cfg.kernel_config.sparse_indexer_topk_backend = 'flashinfer'
+    assert not enabled(cfg)
+
+
+@pytest.mark.parametrize('op', ['top_k_per_row_prefill', 'top_k_per_row_decode'])
+def test_packed_nope_needs_core_topk(monkeypatch, packed_config, op):
+    ops = SimpleNamespace(top_k_per_row_prefill=object(), top_k_per_row_decode=object())
+    delattr(ops, op)
+    monkeypatch.setattr(torch.ops, '_C', ops)
+    assert not kernel.supports_packed_nope(packed_config)
+    packed_config.kernel_config.sparse_indexer_topk_backend = 'torch'
+    assert kernel.supports_packed_nope(packed_config) is (op == 'top_k_per_row_decode')
 
 
 def vendor_sparse(q, kv, indices, sm_scale, d_v=512, attn_sink=None,
@@ -306,34 +374,39 @@ def test_nope_checks_effective_layer_cache_dtype(monkeypatch, dtype):
 
 
 @pytest.mark.parametrize('positional', [False, True])
-def test_cached_nope_backend_rechecks_current_config_before_native_init(monkeypatch, positional):
+def test_cached_nope_backend_rechecks_current_config_before_native_init(
+        monkeypatch, positional, packed_config):
     import vllm.config as config
+    from vllm.model_executor import custom_op
     from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseImpl as Native
-    from hcu_adapter.infra import hcu_env
 
     ns = SimpleNamespace
-    cfg = ns(model_config=ns(dtype=torch.bfloat16, hf_text_config=ns(
-        model_type='glm5_next_text', kv_lora_rank=512, qk_rope_head_dim=0,
-        num_attention_heads=64, index_topk=2048, index_kpool=4, index_head_dim=128,
-        index_n_heads=32, index_kpool_compress=True)),
-        cache_config=ns(cache_dtype='fp8_ds_mla'), speculative_config=None,
-        attention_config=ns(backend='FLASHMLA_SPARSE', hisparse_config=None),
-        parallel_config=ns(tensor_parallel_size=8, pipeline_parallel_size=1, data_parallel_size=1,
-                           prefill_context_parallel_size=1, decode_context_parallel_size=1))
-    monkeypatch.setattr(hcu_env, 'vllm_custom_ops_allowed', lambda: True)
+    cfg = packed_config
+    cfg.model_config.hf_text_config.model_type = 'glm5_next_text'
     monkeypatch.setattr(config, 'get_current_vllm_config', lambda: cfg)
+    monkeypatch.setattr(config, 'get_current_vllm_config_or_none', lambda: cfg)
     calls = []
     monkeypatch.setattr(Native, '__init__', lambda self, *a, **kw: calls.append((a, kw)))
     vendor = ns(flash_mla_sparse_fwd=vendor_sparse, flash_mla_with_kvcache=lambda **kw: None,
                 get_mla_metadata=lambda: None)
-    impl = kernel.build_backend(vendor).get_impl_cls()
+    backend = kernel.build_backend(vendor)
+    impl = backend.get_impl_cls()
 
     def build(size, dtype='fp8_ds_mla'):
         if positional:
             return impl(8, size, 1., 1, None, None, dtype)
         return impl(num_heads=8, head_size=size, kv_cache_dtype=dtype)
 
+    assert 512 in backend.get_supported_head_sizes()
     build(512)
+    with pytest.raises(ValueError, match='local query heads'):
+        impl(num_heads=16, head_size=512, kv_cache_dtype='fp8_ds_mla')
+    with monkeypatch.context() as patch:
+        patch.setattr(custom_op, 'op_registry_oot', {})
+        assert backend.get_supported_head_sizes() == [576]
+        assert 'KPool' in backend.supports_combination(512, torch.bfloat16, 'fp8_ds_mla')
+        with pytest.raises(ValueError, match='D512.*KPool.*Plugin'):
+            build(512)
     with pytest.raises(ValueError, match='D512.*fp8_ds_mla.*layer'):
         build(512, 'auto')
     for attr, value in (('index_n_heads', 16), ('index_kpool_compress', False)):

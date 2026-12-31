@@ -10,12 +10,13 @@ Remove these bindings when Core exposes an operator-provider seam.
 """
 from __future__ import annotations
 
+from contextvars import ContextVar
 from copy import copy
 
 from hcu_adapter.infra.native_namespace import bind_native
 
 
-def supports_packed_nope(cfg):
+def _packed_nope_layout(cfg):
     """Core pads BF16 NoPE queries for the DTK D576 packed-cache reader.
 
     The sparse bridge validates the device and vendor ABI at registration.
@@ -58,6 +59,63 @@ def supports_packed_nope(cfg):
         and pc.prefill_context_parallel_size == pc.decode_context_parallel_size == 1
         and cfg.speculative_config is None
     )
+
+
+_legacy_probe = ContextVar('packed_nope_legacy_probe', default=None)
+
+
+def _registered_kpool_supports(cfg, topk):
+    """Check the indexer Core will instantiate, without importing the Plugin."""
+    import sys
+
+    from vllm.model_executor.custom_op import maybe_get_oot_by_class, op_registry
+
+    original = op_registry.get('sparse_attn_indexer_kpool')
+    if original is None:
+        return False
+    owner = maybe_get_oot_by_class(original)
+    if (owner is original or not isinstance(owner, type)
+            or not issubclass(owner, original) or owner.name != original.name):
+        return False
+    supports = getattr(owner, 'supports_packed_kpool', None)
+    if callable(supports):
+        return supports(cfg)
+    # Older automatic providers may ask us to check the reader layout again.
+    legacy = getattr(sys.modules.get(owner.__module__), '_eligible', None)
+    if topk != 'auto' or not callable(legacy):
+        return False
+    token = _legacy_probe.set(cfg)
+    try:
+        return legacy(cfg)
+    finally:
+        _legacy_probe.reset(token)
+
+
+def _kpool_rejection(cfg):
+    import torch
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    topk = cfg.kernel_config.sparse_indexer_topk_backend
+    native = rocm_aiter_ops.is_enabled()
+    if topk not in ('auto', 'per_row', 'torch', 'persistent') and not (
+        topk == 'aiter' and native and rocm_aiter_ops.is_indexer_top_k_enabled()
+    ):
+        return f'HCU NoPE D512 KPool cannot use sparse_indexer_topk_backend={topk!r}'
+    # Prefill uses the native row kernel independently of the decode choice.
+    decode = {'auto': 'top_k_per_row_decode', 'per_row': 'top_k_per_row_decode',
+              'persistent': 'persistent_topk'}.get(topk)
+    for op in ('top_k_per_row_prefill', decode):
+        if op and not hasattr(torch.ops._C, op):
+            return f'HCU NoPE D512 KPool requires vLLM _C.{op}'
+    if native or _legacy_probe.get() is cfg or _registered_kpool_supports(cfg, topk):
+        return None
+    return (f'HCU NoPE D512 requires a registered KPool indexer for '
+            f'sparse_indexer_topk_backend={topk!r} when Core AITER is disabled. '
+            'Install a compatible Plugin.')
+
+
+def supports_packed_nope(cfg):
+    return _packed_nope_layout(cfg) and _kpool_rejection(cfg) is None
 
 
 def supports_glm5next_packed_nope(cfg, architecture=None):
@@ -211,7 +269,15 @@ def build_backend(vendor):
                 dtype = args[6] if len(args) > 6 else kwargs.get('kv_cache_dtype')
                 if dtype != 'fp8_ds_mla':
                     raise ValueError('HCU NoPE D512 requires fp8_ds_mla for this layer')
-                if not supports_glm5next_packed_nope(cfg):
+                if _packed_nope_layout(cfg):
+                    reason = _kpool_rejection(cfg)
+                    if reason:
+                        raise ValueError(reason)
+                    heads = args[0] if args else kwargs.get('num_heads')
+                    total = cfg.model_config.hf_text_config.num_attention_heads
+                    if heads != total // cfg.parallel_config.tensor_parallel_size:
+                        raise ValueError('HCU NoPE D512 local query heads disagree with TP sharding')
+                elif not supports_glm5next_packed_nope(cfg):
                     raise ValueError('HCU NoPE D512 requires BF16 queries, packed KV, compressed KPool '
                                      'and 8/16 local heads without MTP or a supported P/D configuration')
             super().__init__(*args, **kwargs)
@@ -343,11 +409,17 @@ def build_backend(vendor):
             # uses the packed D576 layout. Only that layout pads NoPE queries.
             if head_size == 512:
                 import torch
+                from vllm.config import get_current_vllm_config_or_none
 
                 if kv_cache_dtype != 'fp8_ds_mla':
                     return 'HCU NoPE D512 requires fp8_ds_mla for this layer'
                 if dtype != torch.bfloat16:
                     return 'HCU NoPE D512 requires BF16 queries for this layer'
+                cfg = get_current_vllm_config_or_none()
+                if _packed_nope_layout(cfg):
+                    reason = _kpool_rejection(cfg)
+                    if reason:
+                        return reason
             return super().supports_combination(head_size, dtype, kv_cache_dtype, *args, **kwargs)
 
         @staticmethod

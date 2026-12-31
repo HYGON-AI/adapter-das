@@ -273,8 +273,9 @@ PP 的总卡数等于 PP × TP，DCP 在 TP 内分组，DCP 大小必须整除 T
 联合验收即使省略前端选项也要核验请求来源和图表 PID。覆盖彩色日志与同端口重启，
 重复轮号不得重用历史标记，采集时只接受本次请求发出后新追加的访问记录。
 即使模型、引擎数、输出长度一致，混用其他服务或另一轮的日志和指标也必须失败。
-EvalScope 联合验收先用 `python -m tools.vllm_metric_window before --server-log "$LOG" --out "$WINDOW"`，
-只提交该轮请求，等图表和指标刷新后用同样参数执行 `after`。保留访问日志。
+EvalScope 联合验收先用 `python -m tools.vllm_metric_window before --server-log "$LOG" --out "$WINDOW"`。
+定宽草稿验收按下文在单机或 D 端的 `before` 增加逐位预检参数。成功后只提交该轮请求，
+等图表和指标刷新后用相同服务地址、日志和窗口目录执行 `after`。保留访问日志。
 下面示例的日志和指标均指工具生成的 `evalgraph.before/after`、`eval.before/after`。
 普通 Mooncake 联合验收加 `--prefill-logs P_BEFORE P_AFTER`，分层 MTP 用
 `--layerwise-mtp`。P 和 D 的 before 使用同一轮号，第二端用 `--round` 指定第一端
@@ -715,8 +716,8 @@ Python 默认 Uvicorn 访问行没有 PID，用启动 PID 对照 Core 图表。R
 此参数只用于评测验收，服务启动不加额外环境变量。
 
 ```bash
---graph-logs graph.before graph.after --expected-graph-mode FULL_AND_PIECEWISE --verify-chat-window \
---expected-frontend python --speculative-metrics metrics.before metrics.after --draft-width 7 \
+--graph-logs "$WINDOW/evalgraph.before" "$WINDOW/evalgraph.after" --expected-graph-mode FULL_AND_PIECEWISE --verify-chat-window \
+--expected-frontend python --speculative-metrics "$WINDOW/eval.before" "$WINDOW/eval.after" --draft-width 7 \
 --expected-decode-engines 1 --require-active-decode-engines --require-all-draft-positions --minimum-passed 32
 ```
 
@@ -747,19 +748,25 @@ PIECEWISE，且每组均达到 32/32。权重路径、TP8+EP、上游回移版�
 仍需由启动记录独立确认。其他定宽草稿模型使用单独的清单，沿用双前端验收入口。
 
 Rust 前端首次生成前可能只暴露总数。先用真实生成预热各解码引擎，等服务空闲，
-再保存 `metrics.before`。在提交 32 题前检查模型、引擎、空闲状态和逐位指标。
-缺失时重新预热并重新取样，禁止补零。预检不计入精度或接受率。多引擎服务的预检
-和评分均将 `--expected-decode-engines` 设为实际引擎数。Rust 的 `--enable-auto-tool-choice`
+再用正式 `before` 快照检查模型、引擎、空闲状态和逐位指标，无需单独抓取 `/metrics`。
+以下以单引擎 DFly7 为例。MTP3 改用 `--draft-width 3`，多引擎预检和评分都加
+`--expected-decode-engines` 并填写实际引擎数。P 端、非草稿评测和 `after` 均省略预检参数。
+
+```bash
+python -m tools.vllm_metric_window before --port "$PORT" --server-log "$LOG" --out "$WINDOW" \
+  --model "$SERVED_MODEL" --draft-width 7
+# 仅在上一步成功后提交本轮 32 题，等服务空闲、图表和指标刷新。
+python -m tools.vllm_metric_window after --port "$PORT" --server-log "$LOG" --out "$WINDOW"
+```
+
+逐位计数齐全时允许零基线。缺失时禁止补零，须重新预热并用新轮号取样，P/D 两端同步重取。
+预检失败不会保存起始快照或端点文件。预检不计入精度或接受率，评分仍须核验逐位增量。
+Rust 的 `--enable-auto-tool-choice`
 若被上游明确忽略就省略，仍须检查实际结构化工具返回。双图探针用
 `--worker-extension-cls tools.vllm_graph_worker.GraphDispatchWorker` 记录调度。
 Rust DEBUG 下同一请求可出现两条 tower-http 跟踪和一条访问记录。仅用
 `access_log.rs` 的 INFO 响应计数和划定窗口，核对前端 PID、轮次、指标摘要和实际
 Worker 调度。兼容 Core 的短文件名和完整模块路径，重复或畸形访问记录仍须拒绝。
-
-```bash
-curl -fsS "$BASE_URL/metrics" >metrics.before
-python -m tools.vllm_draft_preflight metrics.before --model "$SERVED_MODEL" --draft-width 7
-```
 
 验证 gfx928 总控关闭时，用 BF16 分别核对 TritonExperts、TRITON_ATTN 和 TRITON_MLA。
 MLA 解码与预填充单独记录，解码使用 Triton 时预填充仍可使用本地 FlashAttention。

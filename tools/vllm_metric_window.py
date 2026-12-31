@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bind a Prometheus scrape to the endpoint writing a vLLM access log."""
 import argparse
+from functools import cache
 import hashlib
 import ipaddress
 from pathlib import Path
@@ -47,28 +48,35 @@ _RDMA = b"# hcu_rdma "
 _BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 
 
-def _sample_port(run, side, device, port):
+@cache
+def _probe():
     if __package__:
-        from tools.vllm_mooncake_probe import rdma_bytes
-    else:
-        from vllm_mooncake_probe import rdma_bytes
+        from tools import vllm_mooncake_probe
+        return vllm_mooncake_probe
 
+    # python -ISB excludes the script directory. Load only the local sibling.
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    path = Path(__file__).with_name("vllm_mooncake_probe.py")
+    spec = spec_from_file_location(path.stem, path)
+    probe = module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    return probe
+
+
+def _sample_port(run, side, device, port):
     # Compare the two nodes only within this round. Never record a stable host ID.
     boot = _BOOT_ID.read_text(encoding="ascii").strip()
     if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", boot):
         raise ValueError("missing Linux boot identity for two-node RDMA")
     node = hashlib.sha256(f"{run}:{boot}".encode("ascii")).hexdigest()
-    return _PortSample(side, device, port, node, rdma_bytes(device, side, port) // 4)
+    return _PortSample(side, device, port, node, _probe().rdma_bytes(device, side, port) // 4)
 
 
 def _read_port(data, phase, run):
     """Read the one reserved Prometheus comment covered by the HTTP digest."""
     if _RDMA not in data:
         return None
-    if __package__:
-        from tools.vllm_mooncake_probe import parse_rdma_counter
-    else:
-        from vllm_mooncake_probe import parse_rdma_counter
     header = data.partition(b"\n")[0]
     match = re.fullmatch(
         _RDMA + rb"(before|after) ([0-9a-f]{32}) (prefill|decode) "
@@ -76,7 +84,7 @@ def _read_port(data, phase, run):
     if not match or data.count(_RDMA) != 1 or match.groups()[:2] != (phase.encode(), run.encode()):
         raise ValueError("malformed, duplicate or mismatched RDMA metric window")
     side, device, port, node, raw = (field.decode("ascii") for field in match.groups()[2:])
-    return _PortSample(side, device, int(port), node, parse_rdma_counter(raw))
+    return _PortSample(side, device, int(port), node, _probe().parse_rdma_counter(raw))
 
 
 def rdma_pair(before, after, run):
@@ -226,7 +234,19 @@ def main(argv=None):
                         help="before only: bind the local producer TX or consumer RX counter")
     parser.add_argument("--rdma-device", help="local RDMA device for --rdma-side")
     parser.add_argument("--rdma-port", type=int, help="local HCA port (default 1)")
+    parser.add_argument("--draft-width", type=int,
+                        help="before only: verify every fixed-width draft position on each decode engine")
+    parser.add_argument("--model", help="served model name for --draft-width")
+    parser.add_argument("--expected-decode-engines", type=int,
+                        help="decode engine count for --draft-width (default 1)")
     args = parser.parse_args(argv)
+    if any(v is not None for v in (args.draft_width, args.model, args.expected_decode_engines)):
+        if args.phase != "before" or args.rdma_side == "prefill":
+            parser.error("draft preflight is only valid on a standalone or decode before snapshot")
+        if not (args.model or "").strip() or args.draft_width is None or args.draft_width < 1:
+            parser.error("draft preflight requires --model and a positive --draft-width")
+        if args.expected_decode_engines is not None and args.expected_decode_engines < 1:
+            parser.error("--expected-decode-engines must be positive")
     rdma = None
     if any(v is not None for v in (args.rdma_side, args.rdma_device, args.rdma_port)):
         if (args.phase != "before" or not args.rdma_side or not args.rdma_device
@@ -263,6 +283,14 @@ def main(argv=None):
             rdma_pair(first, data, run)
     else:
         _begin(log, data)
+        if args.draft_width is not None:
+            try:
+                _probe().check_draft_baseline(
+                    data.decode("utf-8"), model=args.model, draft_width=args.draft_width,
+                    expected_decode_engines=args.expected_decode_engines or 1,
+                )
+            except ValueError as error:
+                parser.error(str(error))
         with endpoint.open("x", encoding="ascii") as stream:
             stream.write(base)
     with output.open("xb") as stream:

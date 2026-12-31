@@ -1819,7 +1819,61 @@ def _rust_debug_request(method, uri):
     return trace, info
 
 
-def test_rust_debug_capture_and_evaluate_32_chats(tmp_path, monkeypatch):
+@pytest.mark.parametrize("phase,options", [
+    ("before", ["--model", "m"]),
+    ("before", ["--draft-width", "3"]),
+    ("before", ["--expected-decode-engines", "1"]),
+    ("before", ["--model", " ", "--draft-width", "3"]),
+    ("before", ["--model", "m", "--draft-width", "0"]),
+    ("before", ["--model", "m", "--draft-width", "3", "--expected-decode-engines", "-1"]),
+    ("before", ["--model", "m", "--draft-width", "3", "--rdma-side", "prefill", "--rdma-device", "hca"]),
+    ("after", ["--model", "m", "--draft-width", "3"]),
+])
+def test_draft_preflight_options_fail_before_sampling(tmp_path, phase, options):
+    from tools import vllm_metric_window as metrics
+
+    with patch.object(metrics, "snapshot") as sample, pytest.raises(SystemExit) as error:
+        metrics.main([phase, "--server-log", "unused", "--out", str(tmp_path), *options])
+    assert error.value.code == 2
+    sample.assert_not_called()
+
+
+def test_decode_before_rejects_cold_engine_without_publishing_window(tmp_path, monkeypatch, capsys):
+    import runpy
+    from tools import vllm_metric_window as metrics
+
+    # Exercise script mode, where -ISB excludes both the project and tools from sys.path.
+    main = runpy.run_path(metrics.__file__)["main"]
+    samples = SpeculativeWindowTests()
+    zero = samples.positions(engine=1, drafts=0, accepted=(0, 0, 0))
+    cold = "".join(line for line in zero.splitlines(keepends=True) if "_per_pos_total" not in line)
+    flags = ["before", "--server-log", "unused", "--out", str(tmp_path),
+             "--rdma-side", "decode", "--rdma-device", "hca", "--model", samples.model,
+             "--draft-width", "3", "--expected-decode-engines", "2"]
+
+    def capture(base, log, phase, run, *, rdma):
+        assert rdma == ("decode", "hca", 1)
+        header = f"# hcu_rdma before {run} decode hca 1 {'f' * 64} 7\n"
+        data = (header + samples.positions() + next(scrapes)).encode()
+        target = f"/v1/models?hcu_metric=before.{run}.{hashlib.sha256(data).hexdigest()}"
+        return data, "".join(_rust_debug_request("GET", target))
+
+    scrapes = iter([cold, zero])
+    monkeypatch.setitem(main.__globals__, "snapshot", capture)
+    with pytest.raises(SystemExit) as error:
+        main(flags)
+    assert error.value.code == 2
+    assert "warm up" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
+    main(flags)
+    data = (tmp_path / "eval.before").read_bytes()
+    assert data.endswith(zero.encode())
+    assert hashlib.sha256(data).hexdigest() in (tmp_path / "evalgraph.before").read_text()
+    assert (tmp_path / "eval.endpoint").read_text() == "http://127.0.0.1:8000"
+
+
+@pytest.mark.parametrize("preflight", [False, True])
+def test_rust_debug_capture_and_evaluate_32_chats(tmp_path, monkeypatch, preflight):
     from io import BytesIO
     from urllib.response import addinfourl
 
@@ -1845,7 +1899,8 @@ def test_rust_debug_capture_and_evaluate_32_chats(tmp_path, monkeypatch):
 
     monkeypatch.setattr(metrics.urllib.request, "build_opener", lambda *_: Mock(open=fetch))
     flags = ["--server-log", str(log), "--out", str(tmp_path)]
-    metrics.main(["before", *flags])
+    draft = ["--model", samples.model, "--draft-width", "3"] if preflight else []
+    metrics.main(["before", *flags, *draft])
     log.write_text(log.read_text() + "".join(_rust_debug_request("POST", "/v1/chat/completions")) * 32 + rows)
     metrics.main(["after", *flags])
     before, after = tmp_path / "evalgraph.before", tmp_path / "evalgraph.after"
@@ -2204,8 +2259,8 @@ def test_dfly_skill_window(tmp_path, monkeypatch, capsys, frontend, missing):
 
     skill = Path(__file__).resolve().parents[2] / "skills/hcu-adapter-dev/SKILL.md"
     blocks = [part.split("```", 1)[0] for part in skill.read_text(encoding="utf-8").split("```bash\n")[1:]]
-    example, = [block for block in blocks if "--graph-logs graph.before graph.after" in block]
-    flags = shlex.split(example.replace("\\\n", " "))
+    example, = [block for block in blocks if "--graph-logs" in block and "--draft-width 7" in block]
+    flags = shlex.split(example.replace("\\\n", " ").replace("$WINDOW", "metric window"))
     if frontend == "rust":
         flags[flags.index("--expected-frontend") + 1] = frontend
     samples = SpeculativeWindowTests()
@@ -2213,14 +2268,15 @@ def test_dfly_skill_window(tmp_path, monkeypatch, capsys, frontend, missing):
     startup, access, rows = _frontend_logs(frontend)
     if missing in ("FULL", "PIECEWISE"):
         rows = "".join(line for line in rows.splitlines(keepends=True) if f"| {missing} |" not in line)
-    Path("metrics.before").write_text(samples.positions(drafts=1, accepted=(0,) * 7)
-                                      + _finished(samples.model, 0, 1))
+    window = Path("metric window")
+    window.mkdir()
+    before, after = window / "eval.before", window / "eval.after"
+    before.write_text(samples.positions(drafts=1, accepted=(0,) * 7) + _finished(samples.model, 0, 1))
     accepted = (7, 6, 5, 4, 3, 2, 0 if missing == "last_acceptance" else 1)
-    Path("metrics.after").write_text(samples.positions(drafts=8, accepted=accepted)
-                                     + _finished(samples.model, 0, 33))
-    start, end = _marked_window(startup, access * 32 + rows, "metrics.before", "metrics.after", frontend=frontend)
-    Path("graph.before").write_text(start)
-    Path("graph.after").write_text(end)
+    after.write_text(samples.positions(drafts=8, accepted=accepted) + _finished(samples.model, 0, 33))
+    start, end = _marked_window(startup, access * 32 + rows, before, after, frontend=frontend)
+    (window / "evalgraph.before").write_text(start)
+    (window / "evalgraph.after").write_text(end)
     report = dict(total=32, passed=32, truncated=[], empty_answers=[], results=[dict(output_tokens=3)] * 32)
     monkeypatch.setattr(vllm_evalscope, "inspect_run", Mock(return_value=report))
     monkeypatch.setattr("sys.argv", ["check", ".", "--model", samples.model, *flags])

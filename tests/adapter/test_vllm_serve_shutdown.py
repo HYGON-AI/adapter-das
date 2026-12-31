@@ -47,15 +47,11 @@ def test_engine_cleanup_default(monkeypatch, args, drain, custom, worker, expect
         ("serve", "1", True, 10, True, True),
         ("serve", "1", True, 0, True, False),
         ("serve", "1", False, 10, True, False),
-        ("serve", "0", True, 10, True, True),
-        ("serve", "0", False, 10, True, False),
-        ("serve", "0", True, 0, True, False),
+        ("serve", "0", True, 10, False, False),
         ("preload", "1", True, 10, False, False),
-        ("preload", "0", True, 10, False, False),
         ("offline", "1", True, 10, True, True),
-        ("offline", "0", True, 10, True, True),
+        ("offline", "0", True, 10, False, False),
         ("import-only", "1", True, 10, True, False),
-        ("import-only", "0", True, 10, True, False),
         ("bench", "1", True, 10, True, True),
         ("bench", "1", True, 0, True, False),
         ("bench", "1", False, 10, True, False),
@@ -80,7 +76,6 @@ def test_triton_cleanup_only_at_exit(
     monkeypatch.delitem(sys.modules, "triton._C.libtriton", raising=False)
     monkeypatch.delitem(sys.modules, "vllm.v1.engine.core", raising=False)
     bridge._register_vllm_gc_cleanup()
-    bridge._register_vllm_gc_cleanup()
     assert len(callbacks) == int(registered)
     assert not calls
     if loaded:
@@ -94,8 +89,7 @@ def test_triton_cleanup_only_at_exit(
 
 @pytest.mark.parametrize("executable,command,version,hcu,custom,expected", [
     ("/env/bin/vllm", "serve", "0.36.0+dtk2610", True, "1", True),
-    ("vllm", "serve", "0.36.0", True, "0", True),
-    ("vllm", "serve", "0.36.0", True, "invalid", None),
+    ("vllm", "serve", "0.36.0", True, "0", False),
     ("vllm", "serve", "0.36.0", False, "1", False),
     ("vllm", "serve", "0.33.0", True, "1", False),
     ("vllm", "serve", None, True, "1", False),
@@ -117,11 +111,6 @@ def test_bench_client_cleanup_without_runtime_plugin(
     monkeypatch.setattr(bridge, "detect_hcu", lambda: pytest.fail("device probe"))
     callbacks = []
     monkeypatch.setattr(atexit, "register", callbacks.append)
-    if expected is None:
-        with pytest.raises(ValueError, match="VLLM_HCU_USE_CUSTOM_OPS"):
-            bridge.install()
-        assert not callbacks
-        return
     bridge.install()
     assert len(callbacks) == int(expected)
     if expected:

@@ -23,7 +23,6 @@ TP_EP_AXES = {
     "dcp": "decode_context_parallel_size",
 }
 _MANAGER = re.compile(r"\bUsing (\w+) all2all manager\.")
-_STARTUP = r"\[(?:entrypoints/common/)?startup\.py:\d+\] non-default args:"
 
 # Core 0.36 logs AttentionConfig as a dataclass, including Python Enum reprs.
 # Only accept known Core enum reprs. Each probe constrains its own worker backend.
@@ -121,7 +120,7 @@ def _startup_tree(text):
 
 
 def _startup(log, *, layerwise=False, fields=None):
-    entries = re.findall(_STARTUP + r" (\{.*\})", strip_log_colors(log))
+    entries = re.findall(r"\[startup\.py:\d+\] non-default args: (\{.*\})", log)
     if len(entries) != 1 or len(entries[0]) > 65536:
         raise ValueError("expected one vLLM 0.36 server startup")
     try:
@@ -258,7 +257,7 @@ def _check_graph_workers(before, delta, workers):
     # the engine repr, so read it from the same launch's non-default arguments.
     init = "Initializing a V1 LLM engine"
     configs = re.findall(
-        r"^\((EngineCore(?:_DP0)?) pid=[1-9]\d*\) INFO [\d:., -]+\[(?:v1/engine/)?core\.py:\d+\] "
+        r"^\((EngineCore(?:_DP0)?) pid=[1-9]\d*\) INFO [\d:., -]+\[core\.py:\d+\] "
         r"Initializing a V1 LLM engine .*?, tensor_parallel_size=(\d+), "
         r"pipeline_parallel_size=(\d+), data_parallel_size=(\d+), decode_context_parallel_size=(\d+),",
         before, re.MULTILINE)
@@ -301,9 +300,9 @@ def _check_graph_workers(before, delta, workers):
         # the model. Require independent Core evidence after engine startup.
         owners = set(re.findall(
             r"^\(Worker pid=([1-9]\d*)\) INFO [\d:., -]+"
-            r"(?:\[(?:v1/worker/gpu/)?model_runner\.py:\d+\] "
+            r"(?:\[model_runner\.py:\d+\] "
             r"(?:Loading model from scratch\.\.\.|Model loading took |Graph capturing finished in )"
-            r"|\[(?:model_executor/model_loader/)?(?:default|sharded_state)_loader\.py:\d+\] Loading weights took )",
+            r"|\[(?:default|sharded_state)_loader\.py:\d+\] Loading weights took )",
             before.partition(init)[2], re.MULTILINE))
         if len(owners) != 1 or owners != {pid for label, pid in labels if label == "Worker"}:
             raise ValueError("missing or ambiguous single-rank graph worker startup")
@@ -375,7 +374,7 @@ def tp_process_group(log, tp, *, ep, pp=1, dcp=1, delta=""):
     init = "Initializing a V1 LLM engine"
     if init in delta or " is assigned as DP rank " in delta:
         raise ValueError("engine or process group restarted in parallel window")
-    engines = re.findall(r"^\(EngineCore pid=([1-9]\d*)\) INFO [^\n]*\[(?:v1/engine/)?core\.py:\d+\] "
+    engines = re.findall(r"^\(EngineCore pid=([1-9]\d*)\) INFO [^\n]*\[core\.py:\d+\] "
                          r"Initializing a V1 LLM engine \(v[^)]+\) with config: (.*)$", start, re.M)
     if len(engines) != 1 or start.count(init) != 1:
         raise ValueError("expected one EngineCore initialization")
@@ -385,7 +384,7 @@ def tp_process_group(log, tp, *, ep, pp=1, dcp=1, delta=""):
     # the generic Worker name to its PP, TP, DCP and EP coordinates.
     # A MoE can create an EP group even when its experts remain TP-sharded.
     ep_rank = "0" if ep else "(?:N/A|0)"
-    root = re.findall(r"^\(Worker pid=([1-9]\d*)\) INFO [^\n]*\[(?:distributed/)?parallel_state\.py:\d+\] "
+    root = re.findall(r"^\(Worker pid=([1-9]\d*)\) INFO [^\n]*\[parallel_state\.py:\d+\] "
                       rf"rank 0 in world size {world} is assigned as DP rank 0, PP rank 0, PCP rank 0, "
                       rf"TP rank 0, ETP rank 0, EP rank {ep_rank}, EPLB rank (?:N/A|0)\s*$", start, re.M)
     if len(root) != 1 or start.count(" is assigned as DP rank ") != 1:
@@ -505,7 +504,7 @@ def resolve_graph_mode(before, after, layout, size):
     if not before or not after.startswith(before):
         raise ValueError("parallel window requires an append-only server log")
     delta = strip_log_colors(after[len(before):])
-    if re.search(_STARTUP, delta):
+    if re.search(r"\[startup\.py:\d+\] non-default args:", delta):
         raise ValueError("unexpected server startup in parallel window")
     manager = None if layout in TP_EP_AXES else PROFILES[layout][2]
     if manager and set(_MANAGER.findall(delta)) - {f"{manager}All2AllManager"}:

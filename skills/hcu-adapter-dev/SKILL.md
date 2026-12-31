@@ -455,8 +455,9 @@ CI 使用官方 VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS，
 退出时对已加载的 Triton 和非空冻结堆生效。
 单独检查 `vllm bench serve` 客户端的 stderr。隐藏 HIP 和 CUDA 设备后，客户端
 可能既不加载 EngineCore 也不激活运行时插件。用真实 CLI 参数验证引导阶段只注册
-一次退出清理，保留 HCU、0.36 版本和总开关检查。不得为客户端初始化设备或改动服务端
-超时。用独立进程对照解冻前后，再用无插桩命令验收。
+一次退出清理，保留 HCU、0.36 版本和总开关合法性检查。Core 在总控关闭时仍会冻结
+Triton 引用，退出清理独立于算子选型。分别用总控开关两种状态检查退出，禁止为客户端
+初始化设备或改动服务端超时。用独立进程对照解冻前后，再用无插桩命令验收。
 离线同步 PP 在子进程完整退出后
 判定日志和逐 token 结果，任何退出升级、nanobind 泄漏或设备故障都不能发布通过证据。
 在 CPU 清单和实际 pytest 结果中核实退出测试未被宿主筛选跳过。
@@ -711,11 +712,18 @@ Rust 前端首次生成前可能只暴露总数。先用真实生成预热各解
 和评分均将 `--expected-decode-engines` 设为实际引擎数。Rust 的 `--enable-auto-tool-choice`
 若被上游明确忽略就省略，仍须检查实际结构化工具返回。双图探针用
 `--worker-extension-cls tools.vllm_graph_worker.GraphDispatchWorker` 记录调度。
+Rust DEBUG 下同一请求可出现两条 tower-http 跟踪和一条访问记录。仅用
+`access_log.rs` 的 INFO 响应计数和划定窗口，核对前端 PID、轮次、指标摘要和实际
+Worker 调度。兼容 Core 的短文件名和完整模块路径，重复或畸形访问记录仍须拒绝。
 
 ```bash
 curl -fsS "$BASE_URL/metrics" >metrics.before
 python -m tools.vllm_draft_preflight metrics.before --model "$SERVED_MODEL" --draft-width 7
 ```
+
+验证 gfx928 总控关闭时，用 BF16 分别核对 TritonExperts、TRITON_ATTN 和 TRITON_MLA。
+MLA 解码与预填充单独记录，解码使用 Triton 时预填充仍可使用本地 FlashAttention。
+BoltOps 稀疏 MLA 单算子需对照数值及换输入图回放，只有服务实际调用才计为整模覆盖。
 
 五架构 FP8 KV 单卡手动任务使用 `vllm-kv-gfx928`、`vllm-kv-gfx92a`、
 `vllm-kv-gfx936`、`vllm-kv-gfx938` 和 `vllm-kv-gfx946`。仓库变量
@@ -1393,7 +1401,7 @@ PyNCCL 的实际调用、上下界数值及改变输入后的图重放。前两�
 6. 运行 L2 前同时核对 CLI 路径、脚本实际使用的 Python 和 wheel 来源。复制虚拟环境会留下旧解释器路径。将不匹配的结果单独记录并重跑。
 7. 默认并发下验证温度采样。用 `verify_sampling` 覆盖 8、7、6、1、8 条提示，
 保留默认调度器、原生 top-k/top-p 和真实图模式。用服务日志核实实际宽度。
-在 gfx936、gfx938 上分别用默认配置和 `VLLM_HCU_USE_CUSTOM_OPS=0` 核对
+在 gfx928、gfx936、gfx938 上分别用默认配置和 `VLLM_HCU_USE_CUSTOM_OPS=0` 核对
 可扩展 KV 的分配器选择。保留已启用的原生分配器是官方算子也需要的兼容措施。
 只有可扩展 KV 已启用、实时状态明确为 False 且用户未指定
 `expandable_segments` 时，才在 Worker 内保留此状态。不要要求服务命令设置
@@ -1401,6 +1409,9 @@ PyNCCL 的实际调用、上下界数值及改变输入后的图重放。前两�
 可选算子和自动预算调整。运行 `tests/adapter/test_vllm_kv_cache.py` 后，
 核对首个长预填充、缓存扩展、变批采样、实际图调度和退出。单列前缀精度，
 不能把无显存错误当成输出一致。手动压到四路并发的结果只能用于定位。
+如预热成功却在真实请求中显存不足，保持同一模型、默认图、并发和输入，
+分别对照 KV 预算与分配器，记录各 rank 扩容量、Torch 上限和出错算子。
+回归时去掉诊断变量，用原命令完成整轮请求，再检查退出和显存回落。
 
 ### 复核 L1 和 L1.5
 

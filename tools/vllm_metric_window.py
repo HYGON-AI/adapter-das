@@ -17,10 +17,20 @@ _PYTHON = re.compile(
     r'(?:\(APIServer(?:_\d+)? pid=([1-9]\d*)\)\s+)?INFO:\s+\S+ - "GET '
     + _PATH + r' HTTP/\d+(?:\.\d+)?"\s+200(?: OK)?'
 )
+RUST_ACCESS_PREFIX = (
+    r'\(RustFrontend pid=([1-9][0-9]*)\)\s+INFO\s+[\d:., -]+'
+    r'\[(?:src/server/src/middleware/)?access_log\.rs:\d+\] HTTP response client=\S+ '
+)
 _RUST = re.compile(
-    r'\(RustFrontend pid=([1-9]\d*)\)\s+\w+\s+[\d:., -]+'
-    r'\[access_log\.rs:\d+\] HTTP response client=\S+ method=GET uri="'
+    RUST_ACCESS_PREFIX + r'method=GET uri="'
     + _PATH + r'" version=HTTP/\d+(?:\.\d+)? status=200 latency=\S+'
+)
+# tower-http emits two DEBUG spans before the authoritative INFO response.
+RUST_HTTP_TRACE = re.compile(
+    r'\(RustFrontend pid=[1-9][0-9]*\)\s+DEBUG\s+[\d:., -]+'
+    r'\[(?:[^\]\s]+/)?tower-http-\d+\.\d+\.\d+/src/trace/(?:(on_request)|on_response)\.rs:\d+\] '
+    r'request\{method=(?:GET|POST) uri=/\S+ version=HTTP/\d+(?:\.\d+)?\}: '
+    r'(?(1)started processing request|finished processing request latency=\d+ ms status=\d{3})'
 )
 
 
@@ -29,6 +39,8 @@ def _markers(text):
         if "/v1/models?hcu_metric=" not in line:
             continue
         line = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
+        if RUST_HTTP_TRACE.fullmatch(line):
+            continue
         for source, pattern in (("python", _PYTHON), ("rust", _RUST)):
             match = pattern.fullmatch(line)
             if match:
@@ -38,9 +50,14 @@ def _markers(text):
             raise ValueError("malformed metric access marker")
 
 
+def _ends_in_marker(log):
+    # A DEBUG span can repeat the URL but cannot delimit an evidence window.
+    return any(_markers(log.rstrip().rsplit("\n", 1)[-1]))
+
+
 def _begin(log, data):
     marks = list(_markers(log))
-    if not marks or marks[-1][2] != "before" or "?hcu_metric=" not in log.rstrip().splitlines()[-1]:
+    if not marks or marks[-1][2] != "before" or not _ends_in_marker(log):
         raise ValueError("missing before metric marker; capture a new window")
     source, pid, _, run, digest = marks[-1]
     if any(m[3] == run for m in marks[:-1]) or digest != hashlib.sha256(data).hexdigest():
@@ -56,7 +73,7 @@ def verify_pair(before_log, after_log, before_metrics, after_metrics):
     delta = after_log[len(before_log):]
     expected = (source, pid, "after", run, hashlib.sha256(after_metrics).hexdigest())
     if (list(_markers(delta)) != [expected] or "non-default args:" in delta
-            or "?hcu_metric=" not in delta.rstrip().splitlines()[-1]):
+            or not _ends_in_marker(delta)):
         raise ValueError("mismatched service, round or after metric marker")
     for line in re.sub(r"\x1b\[[0-9;]*m", "", delta).splitlines():
         if not re.search(r'(?:"POST |method=POST uri=")/v1/(?:chat/completions|completions|responses)', line):
@@ -120,12 +137,13 @@ def snapshot(base, server_log, phase, run):
         log = server_log.read_text(encoding="utf-8", errors="replace")
         if not log.startswith(original):
             raise ValueError("server log replaced during metric capture")
-        pos = log.find(target, len(original))
-        if pos >= 0 and (end := log.find("\n", pos)) >= 0:
-            # Never include later requests or graph tables on a delayed read.
-            bounded = log[:end + 1]
-            if list(_markers(bounded))[-1][2:] == (phase, run, digest):
-                return data, bounded
+        end = len(original)
+        for line in log[end:].splitlines(keepends=True):
+            end += len(line)
+            if target in line and line.endswith("\n"):
+                # Stop at the access record, not a trace or a delayed graph table.
+                if any(mark[2:] == (phase, run, digest) for mark in _markers(line)):
+                    return data, log[:end]
         time.sleep(0.1)
     raise ValueError("no matching metric access marker; check endpoint, log and access logging")
 

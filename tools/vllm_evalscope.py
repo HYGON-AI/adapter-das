@@ -9,12 +9,14 @@ from pathlib import Path
 
 if __package__:
     from tools.vllm_humaneval_tasks import DEFAULT_TASK_COUNT, TASK_COUNTS, task_ids
+    from tools.vllm_metric_window import RUST_ACCESS_PREFIX, RUST_HTTP_TRACE
     from tools.vllm_output_diagnostics import repeated_tail
     from tools.vllm_parallel_profile import (
         PROFILES, TP_EP_AXES, check_layout, check_tp_ep_layout, resolve_graph_mode, worker_dispatches,
     )
 else:
     from vllm_humaneval_tasks import DEFAULT_TASK_COUNT, TASK_COUNTS, task_ids
+    from vllm_metric_window import RUST_ACCESS_PREFIX, RUST_HTTP_TRACE
     from vllm_output_diagnostics import repeated_tail
     from vllm_parallel_profile import (
         PROFILES, TP_EP_AXES, check_layout, check_tp_ep_layout, resolve_graph_mode, worker_dispatches,
@@ -29,10 +31,17 @@ _UVICORN_ACCESS = re.compile(
     rf'"POST {_URL} HTTP/\d+(?:\.\d+)?"\s+([0-9]{{3}})(?: [\w -]+)?'
 )
 _RUST_POST = re.compile(
-    r'\(RustFrontend pid=([1-9][0-9]*)\)\s+\w+\s+[\d:., -]+'
-    r'\[access_log\.rs:\d+\] HTTP response client=\S+ '
-    rf'method=POST uri="{_URL}" version=HTTP/\d+(?:\.\d+)? '
+    RUST_ACCESS_PREFIX + rf'method=POST uri="{_URL}" version=HTTP/\d+(?:\.\d+)? '
     r'status=([0-9]{3}) latency=\S+'
+)
+# A cold Rust frontend may initialize its request pool inside the first POST
+# span. Bind this notice to the same PID without counting it as a response.
+_RUST_POOL_NOTICE = re.compile(
+    r'\(RustFrontend pid=([1-9]\d*)\)\s+INFO\s+[\d:., -]+'
+    r'\[(?:src/server/src/)?runtime\.rs:\d+\] '
+    rf'request\{{method=POST uri={_GENERATION} version=HTTP/\d+(?:\.\d+)?\}}: '
+    r'capping request runtime worker threads, set VLLM_RS_REQUEST_WORKER_THREADS '
+    r'to override available_parallelism=\d+ capped_worker_threads=\d+'
 )
 
 
@@ -43,7 +52,12 @@ def _chat_window(log_delta, expected, *, check_source=False):
     for line in re.sub(r"\x1b\[[0-9;]*m", "", log_delta).splitlines():
         if "POST" not in line or not re.search(_GENERATION + r'(?=[/?\s"]|$)', line):
             continue
-        if "method=POST" in line or "[access_log.rs:" in line:
+        if RUST_HTTP_TRACE.fullmatch(line.strip()):
+            continue
+        if notice := _RUST_POOL_NOTICE.fullmatch(line.strip()):
+            sources.add(("rust", notice.group(1)))
+            continue
+        if "method=POST" in line or "access_log.rs:" in line:
             match = _RUST_POST.fullmatch(line.strip())
             if match is None:
                 malformed = True
@@ -100,7 +114,7 @@ def _check_access(frontend, before, delta, window, *, bootstrap_pid=None):
         raise ValueError("missing, repeated or mixed frontend startup")
     selection = re.search(
         r"^\(MainProcess pid=([1-9]\d*)\) (?:INFO|WARNING) [\d:., -]+"
-        rf"\[frontend_selection\.py:\d+\] Frontend selection: frontend={frontend}\b",
+        rf"\[(?:entrypoints/launchers/)?frontend_selection\.py:\d+\] Frontend selection: frontend={frontend}\b",
         before, re.MULTILINE)
     if not selection:
         raise ValueError("missing Core frontend selection record")
@@ -152,7 +166,7 @@ def _check_frontend(frontend, before, delta, window, graphs, *, bootstrap_pid=No
                                  f"active decode engines {sorted(active)}")
     else:
         logger = (rf"^\(APIServer(?:_\d+)? pid={pid}\) INFO [\d:., -]+"
-                  r"\[cuda_graph\.py:\d+\] [ \t]*")
+                  r"\[(?:compilation/)?cuda_graph\.py:\d+\] [ \t]*")
         tables = re.findall(logger + r"\*\*CUDAGraph Stats:\*\*", delta, re.MULTILINE)
         rows = re.findall(logger + r"(\|.*)$", delta, re.MULTILINE)
         if (not tables or len(tables) != delta.count("**CUDAGraph Stats:**")

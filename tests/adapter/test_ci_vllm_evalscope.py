@@ -1735,13 +1735,17 @@ def _frontend_logs(frontend, *, dp=1, topology=True):
 
 
 def _tp_ep_startup(model, layout, tp=2, *, aliases=None, spec=None):
-    pp, dcp = (2, 1) if layout == "pp" else (1, 2)
     options = dict(model=model, tensor_parallel_size=tp, enable_expert_parallel=True, cudagraph_metrics=True)
     options.update(spec or dict(speculative_config=dict(method="mtp", num_speculative_tokens=3)))
     if aliases is not None:
         options["served_model_name"] = aliases
     served = aliases[0] if isinstance(aliases, list) and aliases else aliases or model
-    options["pipeline_parallel_size" if layout == "pp" else "decode_context_parallel_size"] = 2
+    if layout == "pp":
+        options["pipeline_parallel_size"] = 2
+    elif layout == "dcp":
+        options["decode_context_parallel_size"] = 2
+    pp = options.get("pipeline_parallel_size", 1)
+    dcp = options.get("decode_context_parallel_size", 1)
     log = (f"[startup.py:96] non-default args: {options!r}\n"
            "(EngineCore pid=60) INFO 12-27 18:11:19 [core.py:162] Initializing a V1 LLM engine "
            f"(v0.36.0) with config: model={model!r}, speculative_config=SpeculativeConfig(method='mtp', "
@@ -1751,12 +1755,28 @@ def _tp_ep_startup(model, layout, tp=2, *, aliases=None, spec=None):
            "(Worker pid=63) INFO 12-27 18:12:01 [parallel_state.py:2510] "
            f"rank 0 in world size {tp * pp} is assigned as DP rank 0, PP rank 0, PCP rank 0, "
            "TP rank 0, ETP rank 0, EP rank 0, EPLB rank N/A\n")
-    names = (["PP0_TP0_EP0", "PP0_TP1_EP1", "PP1_TP0_EP0", "PP1_TP1_EP1"] if layout == "pp" else
-             ["TP0_DCP0_EP0", "TP1_DCP1_EP1", "TP2_DCP0_EP2", "TP3_DCP1_EP3"][:tp])
+    if layout == "tp-ep":
+        names = [f"TP{i}_EP{i}" for i in range(tp)]
+    elif layout == "pp":
+        names = ["PP0_TP0_EP0", "PP0_TP1_EP1", "PP1_TP0_EP0", "PP1_TP1_EP1"]
+    else:
+        names = ["TP0_DCP0_EP0", "TP1_DCP1_EP1", "TP2_DCP0_EP2", "TP3_DCP1_EP3"][:tp]
     return log + "".join(f"(Worker_{name} pid={i}) INFO Loading model\n" for i, name in enumerate(names, 63))
 
 
 @pytest.mark.parametrize("layout,old,new", [
+    ("tp-ep", "'enable_expert_parallel': True", "'enable_expert_parallel': False"),
+    ("tp-ep", "'tensor_parallel_size': 2", "'tensor_parallel_size': 4"),
+    ("tp-ep", "'model': 'm'", "'model': 'm', 'data_parallel_size': 2"),
+    ("tp-ep", "'model': 'm'", "'model': 'm', 'pipeline_parallel_size': 2"),
+    ("tp-ep", "'model': 'm'", "'model': 'm', 'prefill_context_parallel_size': 2"),
+    ("tp-ep", "'model': 'm'", "'model': 'm', 'decode_context_parallel_size': 2"),
+    ("tp-ep", "EP rank 0", "EP rank N/A"),
+    ("tp-ep", "Worker_TP1_EP1", "Worker_TP1_EP0"),
+    ("tp-ep", "Worker_TP1_EP1", "Worker"),
+    ("tp-ep", "pid=64", "pid=63"),
+    ("tp-ep", "world size 2", "world size 4"),
+    ("tp-ep", "num_spec_tokens=3", "num_spec_tokens=1"),
     ("pp", "'pipeline_parallel_size': 2", "'pipeline_parallel_size': 3"),
     ("pp", "'tensor_parallel_size': 2", "'tensor_parallel_size': 4"),
     ("pp", "'enable_expert_parallel': True", "'enable_expert_parallel': False"),
@@ -1793,7 +1813,21 @@ def test_tp_ep_layout_binds_core_groups(layout, old, new):
     assert old in log
     bad = log.replace(old, new)
     with pytest.raises(ValueError):
-        check_tp_ep_layout(bad, bad, "m", layout, 2, 2, 3)
+        check_tp_ep_layout(bad, bad, "m", layout, 2, None if layout == "tp-ep" else 2, 3)
+
+
+def test_tp_ep_layout_is_not_pure_tp_and_rejects_new_processes():
+    from tools.vllm_parallel_profile import check_layout, check_tp_ep_layout
+
+    log = _tp_ep_startup("m", "tp-ep", tp=4)
+    evidence = check_tp_ep_layout(log, log, "m", "tp-ep", 4, None, 3)
+    assert evidence["world_size"] == 4
+    with pytest.raises(ValueError, match="expert parallel"):
+        check_layout(log, "m", "tp", 4, 3)
+    for change in ("(Worker_TP3_EP3 pid=92) INFO decode\n", "(Worker_TP4_EP4 pid=67) INFO decode\n",
+                   "Using AgRsAll2AllManager all2all manager.\n"):
+        with pytest.raises(ValueError):
+            check_tp_ep_layout(log, log + change, "m", "tp-ep", 4, None, 3)
 
 
 @pytest.mark.parametrize("aliases", ["ci-m", ["ci-m", "secondary"], "", [], None])
@@ -1829,6 +1863,7 @@ def test_dcp_reuses_tp_ranks_and_rejects_changed_workers():
 
 
 @pytest.mark.parametrize("layout,fault", [
+    ("tp-ep", None), ("tp-ep", "extra_engine"),
     ("tp", None), ("dp", None), ("pcp", None), ("pcp", "no_warning"),
     ("pcp", "late_warning"), ("pcp", "other_pid"), ("pcp", "no_manager"),
     ("dp", "missing_engine"), ("tp", "restart"), ("tp", "missing_chat"), ("tp", "unmarked"),
@@ -1862,6 +1897,8 @@ def test_eval_mtp_layout(tmp_path, monkeypatch, layout, fault):
             start += f"Using DeepEP{'HT' if pcp else 'LL'}All2AllManager all2all manager.\n"
     entry = f"[startup.py:96] non-default args: {options!r}\n"
     composite = layout in ("pp", "dcp")
+    if layout == "tp-ep":
+        entry = _tp_ep_startup(samples.model, layout, tp=8)
     if composite:
         name = "PP0_TP0_EP0" if layout == "pp" else "TP0_DCP0_EP0"
         start = start.replace("Worker_TP0_EP0", f"Worker_{name}")
@@ -1908,6 +1945,10 @@ def test_eval_mtp_layout(tmp_path, monkeypatch, layout, fault):
     assert single.passed(args, result)
     assert result["metric_round"] == "a" * 32
     assert result["parallel"]["decode_engines"] == result["speculative"]["engines_checked"] == engines
+    if layout == "tp-ep":
+        group = result["parallel"]
+        assert group["layout"] == "tp-ep" and group["tensor_parallel_size"] == group["world_size"] == 8
+        assert group["worker_pids"] == {f"Worker_TP{i}_EP{i}": 63 + i for i in range(8)}
     if composite:
         assert result["parallel"]["tensor_parallel_size"] == 2
         world = 4 if layout == "pp" else 2
@@ -1928,6 +1969,8 @@ def test_eval_mtp_layout(tmp_path, monkeypatch, layout, fault):
     ["--mtp-layout", "pp", "--parallel-size", "2", "--tensor-parallel-size", "1"],
     ["--mtp-layout", "dcp", "--parallel-size", "2", "--tensor-parallel-size", "3"],
     ["--mtp-layout", "tp", "--parallel-size", "2", "--tensor-parallel-size", "2"],
+    ["--mtp-layout", "tp-ep", "--parallel-size", "8", "--tensor-parallel-size", "8"],
+    ["--mtp-layout", "tp-ep", "--parallel-size", "1"],
     ["--tensor-parallel-size", "2"],
 ])
 def test_eval_rejects_invalid_mtp_profile(options):

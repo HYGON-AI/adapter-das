@@ -628,15 +628,18 @@ Python Core 会延迟汇总调度。首张新增表只做边界检查，计数�
 Rust Worker 逐次记录无需排除首条。允许出现 NONE，只有 NONE、混入 PIECEWISE
 或只在窗口前观察到 FULL 均无法通过。该检查仅证明图调度，权重精度和稀疏选点另验。
 
-单机 Python 还可以检查 PP 或 DCP 与 TP、EP、MTP3 的组合。保留上面的
-日志、指标和评测参数，只替换 `--mtp-layout` 所在行。例如四卡的两种布局如下。
+单机 Python 可以联合检查 TP、EP 和 MTP，也可叠加 PP 或 DCP。复用上面的日志、
+指标和评测参数，按服务的实际分组替换 `--mtp-layout` 所在行。
 
 | 实际分组 | EvalScope 验收参数 |
 |---|---|
+| TP8，启用 EP8 | `--mtp-layout tp-ep --parallel-size 8 --draft-width 3` |
 | PP2 × TP2，每个流水线阶段各有一个 EP2 组 | `--mtp-layout pp --parallel-size 2 --tensor-parallel-size 2 --draft-width 3` |
 | TP4 内两个 DCP2 组，EP4 | `--mtp-layout dcp --parallel-size 2 --tensor-parallel-size 4 --draft-width 3` |
 
-两种布局都只启动一个 DP 引擎。用 `--model` 传首个服务别名，未设别名时传权重路径。
+这三种布局都只启动一个 DP 引擎。启用 `--enable-expert-parallel` 且只有 TP 轴时，
+用 `tp-ep` 并只传一次并行度。纯 TP 继续用 `tp`。这些参数只交给验收工具。
+用 `--model` 传首个服务别名，未设别名时传权重路径。
 验收分别核对 CLI 与引擎里的权重路径、服务名、图模式和实际 worker 分组。
 保留原始进程前缀与 rank 日志。窗口内重启、缺少 rank、混入其他进程或使用
 其他服务的指标均失败。布局验收不代表所选模型或注意力实现支持对应的并行方式。

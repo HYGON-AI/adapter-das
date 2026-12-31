@@ -15,8 +15,12 @@ PROFILES = {
     "dp": ("data_parallel_size", "deepep_low_latency", "DeepEPLL"),
     "ifb": ("data_parallel_size", "allgather_reducescatter", "AgRs"),
 }
-# EvalScope-only profiles have a second, independently specified TP axis.
-TP_EP_AXES = {"pp": "pipeline_parallel_size", "dcp": "decode_context_parallel_size"}
+# EvalScope verifies the entire TP+EP group, optionally combined with PP or DCP.
+TP_EP_AXES = {
+    "tp-ep": "tensor_parallel_size",
+    "pp": "pipeline_parallel_size",
+    "dcp": "decode_context_parallel_size",
+}
 _MANAGER = re.compile(r"\bUsing (\w+) all2all manager\.")
 
 # Core 0.36 logs AttentionConfig as a dataclass, including Python Enum reprs.
@@ -137,7 +141,7 @@ def _check_axes(log, args, model, layout, size, width, *, tp=None):
         raise ValueError("unexpected model or node count")
     axes = {entry[0] for entry in PROFILES.values()} | set(TP_EP_AXES.values())
     expected = {axis: size}
-    if composite:
+    if composite and axis != "tensor_parallel_size":
         if not tp or tp < 2 or size < 2 or (layout == "dcp" and tp % size):
             raise ValueError("invalid TP or DCP group size")
         expected["tensor_parallel_size"] = tp
@@ -299,15 +303,20 @@ def _check_graph_workers(before, delta, workers):
 
 
 def check_tp_ep_layout(before, after, model, layout, size, tp, width):
-    """Verify a single engine with PP x TP or DCP subgroups inside TP."""
+    """Verify one TP+EP engine, optionally with PP or DCP subgroups."""
     if layout not in TP_EP_AXES or not after.startswith(before):
-        raise ValueError("expected a PP or DCP layout with an append-only server log")
+        raise ValueError("expected a TP+EP layout with an append-only server log")
+    if layout == "tp-ep":
+        if tp is not None:
+            raise ValueError("tp-ep takes only one parallel size")
+        tp = size
     args = _startup(before)
     if args.get("kv_transfer_config"):
         raise ValueError("expected a single-node model without KV transfer")
     checkpoint, spec = _tp_ep_request(args, model)
     _check_axes(before, dict(args, speculative_config=spec), checkpoint, layout, size, width, tp=tp)
-    pp, dcp = (size, 1) if layout == "pp" else (1, size)
+    pp = size if layout == "pp" else 1
+    dcp = size if layout == "dcp" else 1
     # ParallelConfig.use_all2all is false at DP=PCP=1, even with EP enabled.
     if _MANAGER.search(after):
         raise ValueError("unexpected all2all manager for TP+EP")

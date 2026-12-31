@@ -204,6 +204,10 @@ PCP+EP 使用高吞吐，并与 DP 的低延时分开。独占服务可在启动
 EvalScope 对应用 `--mtp-layout ifb`。优先省略 `--all2all-backend`，仅在日志确认
 `AgRsAll2AllManager` 时认定为 allgather_reducescatter。单独核对 MoE 后端。
 不得用 IFB 结果替代 DeepEP 低延时或 PD 分离测试。
+单机 Python 以 TP 加 EP 跑 MTP 时，EvalScope 使用 `--mtp-layout tp-ep`，
+用 `--parallel-size` 指定实际 TP 组大小，`--draft-width` 指定实际草稿长度。
+仅开启 TP 时保留 `--mtp-layout tp`。不要根据 MoE 模型或 EP rank 字样推断 EP
+已开启。核对启动参数、引擎配置和同轮日志里的每个 TP、EP rank 与进程。
 单机 Python 的 PP 或 DCP 叠加 TP、EP 和 MTP3 时，用 EvalScope 的
 `--mtp-layout pp` 或 `--mtp-layout dcp`，同时传布局轴大小和 `--tensor-parallel-size`。
 PP 的总卡数等于 PP × TP，DCP 在 TP 内分组，DCP 大小必须整除 TP。

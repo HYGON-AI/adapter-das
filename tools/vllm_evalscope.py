@@ -559,7 +559,7 @@ def parse_args(argv=None):
         parser.error("--require-packed-mla requires --layerwise-mtp")
     if args.minimum_passed is not None and not 0 <= args.minimum_passed <= args.task_count:
         parser.error("--minimum-passed must be between 0 and --task-count")
-    if args.mtp_layout in TP_EP_AXES:
+    if args.mtp_layout in ("pp", "dcp"):
         if not args.tensor_parallel_size or args.tensor_parallel_size < 2:
             parser.error("--mtp-layout pp and dcp require --tensor-parallel-size >= 2")
         if args.mtp_layout == "dcp" and args.parallel_size and args.tensor_parallel_size % args.parallel_size:

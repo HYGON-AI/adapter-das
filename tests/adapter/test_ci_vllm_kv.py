@@ -357,13 +357,21 @@ class KVQualificationTests(unittest.TestCase):
                     # Preserve graph-window offsets even on the default arm.
                     changes = [wrong] if eager else [wrong.ljust(len(field))]
                     if eager:
-                        changes += ["", field + " " + field, "draft_" + field]
+                        changes += ["", field + " " + field, "draft_" + field,
+                                    f"nested=Options(x=0, {field} y=1),",
+                                    f"note='text, {field} other',"]
                     for value in changes:
                         with self.subTest(arm=arm, field=field, value=value):
                             self.assertEqual(original.count(field.encode()), 1)
                             path.write_bytes(original.replace(field.encode(), value.encode()))
                             self.assertEqual(kv.verify_report(out, "gfx936", "7", tmp)["verdict"], "FAIL")
                 path.write_bytes(original)
+                if eager:
+                    # An unrelated nested option cannot contradict the real field either.
+                    path.write_bytes(original.replace(b"enforce_eager=True,",
+                                                     b"enforce_eager=True, nested=Options(x=0, enforce_eager=False),"))
+                    self.assertEqual(kv.verify_report(out, "gfx936", "7", tmp)["verdict"], "PASS")
+                    path.write_bytes(original)
 
     def test_replay_recounts_actual_checkpoint_after_successful_launch(self):
         with tempfile.TemporaryDirectory() as tmp:

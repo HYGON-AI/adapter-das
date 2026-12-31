@@ -802,6 +802,23 @@ def _kv_allocation_evidence(case, log):
     return {"extended_blocks": next(iter(blocks.values()))}
 
 
+def _engine_fields(config):
+    """Split Core's one-line repr at outer commas without evaluating logged code."""
+    start = depth = 0
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(config + ",").readline):
+            if token.string in ("(", "[", "{"):
+                depth += 1
+            elif token.string in (")", "]", "}"):
+                depth -= 1
+            elif token.string == "," and depth == 0:
+                key, _, value = config[start:token.start[1]].strip().partition("=")
+                yield key.strip(), value.strip()
+                start = token.end[1]
+    except (tokenize.TokenError, SyntaxError) as exc:
+        raise SuiteError("invalid engine initialization") from exc
+
+
 def paired_engine_config(log, case, path, alias, *, version=None):
     """Bind one eager/graph arm to Core's actual startup, independently of argv."""
     engines = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
@@ -813,12 +830,10 @@ def paired_engine_config(log, case, path, alias, *, version=None):
         raise SuiteError("missing or inconsistent engine version")
     check_versions({"vllm": header[1]}, require_plugin=False)
     config = engine[header.end():]
-    if not config.startswith(f"model={str(path)!r},"):
-        raise SuiteError("engine checkpoint differs from launch")
-    for key, expected in (("tensor_parallel_size", case["tp"]),
+    fields = list(_engine_fields(config))
+    for key, expected in (("model", repr(str(path))), ("tensor_parallel_size", case["tp"]),
                           ("enforce_eager", case["eager"]), ("served_model_name", alias)):
-        # Match whole fields, including duplicate or conflicting values.
-        if re.findall(rf",\s*{key}=([^,]*)", config) != [str(expected)]:
+        if [value for name, value in fields if name == key] != [str(expected)]:
             raise SuiteError(f"missing or inconsistent engine {key}")
     return config
 

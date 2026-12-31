@@ -30,6 +30,9 @@
     "tests/models/step5/test_csa_tail_ring_block_size.py": "95b8cbf8cbabbb95e2b3958b677d73c8b1505d58227618a04617e275dba1ef8c",
     "tests/models/step5/test_strided_summary_cache.py": "d0391476df382eb2033de0e62a51763413c658f5730aa53d732a9f5397eb9bad",
     "tests/models/step5/test_warmup_dispatch.py": "d8c93a12faef7ab473b2cb03670743a16b748db7f4d620362fca987d394bb90b",
+    "tests/v1/simple_kv_offload/conftest.py": "4566b19db6d7df00661ad05f2688bf99e7ff31e3362451bc11c5c1ca10f69cbb",
+    "tests/v1/simple_kv_offload/test_integration.py": "d67f6808c843a18ad21642e410e5bff9d219ded4496a8d5428e17de2681f7a59",
+    "tests/models/utils.py": "d6e529fc2e6195c9bc71e051c2b3d59d7473be09ce1bfa1c6674bf50cb036c79",
     "tests/v1/attention/utils.py": "a7e1c0ec4704601e3c2ecceb0e29f6641222a9c11a7ad30e09129b9d3aa2bd69"
   },
   "cases": [
@@ -163,6 +166,15 @@
         "tests/v1/worker/test_extensible_kv_cache.py::test_measured_sizing_warns_when_utilization_withholds_memory[0.9-50-False]",
         "tests/v1/worker/test_extensible_kv_cache.py::test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu",
         "tests/v1/worker/test_extensible_kv_cache.py::test_freeing_the_cache_lifts_the_torch_memory_cap"
+      ],
+      "timeout": 600,
+      "mode": "observe"
+    },
+    {
+      "id": "simple-kv-offload",
+      "nodeids": [
+        "tests/v1/simple_kv_offload/test_integration.py::test_chunked_local_partial_gpu_hit",
+        "tests/v1/simple_kv_offload/test_integration.py::test_hybrid_cpu_hit_is_requeued_after_it_finishes"
       ],
       "timeout": 600,
       "mode": "observe"

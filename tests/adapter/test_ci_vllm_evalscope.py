@@ -64,6 +64,7 @@ def test_buffered_full_never_proves_current_decode(extra):
 
 @pytest.mark.parametrize("fault", [
     None, "old_only", "rotated", "recapture", "wrong_mode", "full", "padding", "no_capture",
+    "unexpected_boundary", "only_boundary",
 ])
 def test_eval_graph_window(tmp_path, monkeypatch, capsys, fault):
     from tools.vllm_evalscope import main
@@ -82,7 +83,9 @@ def test_eval_graph_window(tmp_path, monkeypatch, capsys, fault):
         "full": table + "| 1 | 1 | 0 | FULL | 1 |\n",
         "padding": table.replace("| 3 |", "| 0 |"),
     }.get(fault, table)
-    after.write_text(("rotated\n" if fault == "rotated" else prefix) + window)
+    boundary = table.replace("PIECEWISE | 13", "FULL | 13") if fault == "unexpected_boundary" else table
+    after.write_text(("rotated\n" if fault == "rotated" else prefix)
+                     + ("" if fault == "only_boundary" else boundary) + window)
     monkeypatch.setattr("sys.argv", [
         "check", str(tmp_path), "--model", "/models/model",
         "--graph-logs", str(before), str(after), "--expected-graph-mode", "PIECEWISE",
@@ -97,6 +100,7 @@ def test_eval_graph_window(tmp_path, monkeypatch, capsys, fault):
     assert exc.value.code == 1
     result = json.loads(capsys.readouterr().out)
     assert result["graphs"]["dispatches"] == {"PIECEWISE": 13, "FULL": 0, "NONE": 0}
+    assert result["graphs"]["excluded_boundary_dispatches"] == {"PIECEWISE": 13}
     assert result["graphs"]["verdict"] == "PASS"
 
 
@@ -1212,7 +1216,8 @@ def test_eval_chat_window(tmp_path, monkeypatch, capsys, request_line, count, ex
     if request_line == _RUST_CHAT:
         old, _, graphs = _frontend_logs("rust")
     else:
-        graphs = ("- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
+        graphs = ("- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n| 1 | 1 | 0 | NONE | 1 |\n"
+                  "- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
                   "| 4 | 4 | 0 | FULL | 20 |\n| 212 | 256 | 44 | PIECEWISE | 2 |\n")
     before.write_text(old)
     if extra:
@@ -1580,6 +1585,7 @@ def test_mtp_scrapes_with_equal_totals_still_check_source_and_distribution(tmp_p
 
 @pytest.mark.parametrize("fault", [
     None, "unmarked", "swapped", "other_graph", "other_api", "no_posts", "unknown_worker",
+    "buffered_piecewise", "buffered_full", "only_boundary", "malformed_boundary",
 ])
 def test_graphs_and_metrics_use_one_capture_even_without_layout(tmp_path, monkeypatch, fault):
     from tools import vllm_evalscope as suite
@@ -1597,6 +1603,18 @@ def test_graphs_and_metrics_use_one_capture_even_without_layout(tmp_path, monkey
     if fault == "unknown_worker":
         rows = rows.replace("pid=63", "pid=98")
     delta = access * (0 if fault == "no_posts" else 32) + rows
+    buffered = fault in ("buffered_piecewise", "buffered_full", "only_boundary", "malformed_boundary")
+    if buffered:
+        full = "| 4 | 4 | 0 | FULL | 32 |"
+        piecewise = "| 10 | 16 | 6 | PIECEWISE | 1 |"
+        # A Python stats flush can follow the marker before any measured request.
+        prior, current = {
+            "buffered_piecewise": (_python_graph_table(piecewise), _python_graph_table(full)),
+            "buffered_full": (_python_graph_table(full), _python_graph_table(piecewise)),
+            "only_boundary": (_python_graph_table(full, piecewise), ""),
+            "malformed_boundary": (_python_graph_table("| 4 | 4 | 1 | FULL | 1 |"), rows),
+        }[fault]
+        delta = prior + access * 32 + current
     if fault == "unmarked":
         end = start + delta
     else:
@@ -1613,6 +1631,13 @@ def test_graphs_and_metrics_use_one_capture_even_without_layout(tmp_path, monkey
     if fault == "swapped":
         for path in (before, after):
             path.write_bytes(b"process_start_time_seconds 42.0\n" + path.read_bytes())
+    if buffered:
+        report = suite.validate(args)
+        assert report["chat_window"]["verdict"] == "PASS"
+        assert report["speculative"]["draft_width"] == 3
+        with pytest.raises(ValueError, match="Unexpected graph dispatches"):
+            suite.passed(args, report)
+        return
     if fault:
         with pytest.raises(ValueError):
             suite.passed(args, suite.validate(args))
@@ -1631,6 +1656,7 @@ def test_graphs_and_metrics_use_one_capture_even_without_layout(tmp_path, monkey
     monkeypatch.setattr(Path, "read_bytes", replace_on_read)
     report = suite.validate(args)
     assert report["metric_round"] == "a" * 32
+    assert report["graphs"]["excluded_boundary_dispatches"] == {"NONE": 1}
     assert suite.passed(args, report)
 
 
@@ -1670,6 +1696,12 @@ def test_layerwise_mtp_requires_paired_evidence(tmp_path, flag, n):
     assert error.value.code == 2
 
 
+def _python_graph_table(*rows):
+    prefix = "(APIServer pid=42) INFO 12-27 23:48:52 [cuda_graph.py:122] "
+    return "".join(prefix + line + "\n" for line in (
+        "- Mode: FULL_AND_PIECEWISE", "**CUDAGraph Stats:**", *rows))
+
+
 def _frontend_logs(frontend, *, dp=1, topology=True):
     parent = "(MainProcess pid=42) INFO 12-28 01:30:13 "
     worker = "(Worker_TP0_EP0 pid=63) INFO 12-28 01:31:50 "
@@ -1697,21 +1729,23 @@ def _frontend_logs(frontend, *, dp=1, topology=True):
         return startup, _RUST_CHAT, graph
     startup = selection + capture + "INFO:     Started server process [42]\n"
     access = 'INFO:     127.0.0.1:59204 - "POST /v1/chat/completions HTTP/1.1" 200 OK\n'
-    prefix = "(APIServer pid=42) INFO 12-27 23:48:52 [cuda_graph.py:122] "
-    graph = "".join(prefix + line + "\n" for line in (
-        "- Mode: FULL_AND_PIECEWISE", "**CUDAGraph Stats:**",
-        "| 8 | 8 | 0 | FULL | 20 |", "| 10 | 16 | 6 | PIECEWISE | 2 |"))
+    graph = (_python_graph_table("| 1 | 1 | 0 | NONE | 1 |")
+             + _python_graph_table("| 8 | 8 | 0 | FULL | 20 |", "| 10 | 16 | 6 | PIECEWISE | 2 |"))
     return startup, access, graph
 
 
 def _tp_ep_startup(model, layout, tp=2, *, aliases=None, spec=None):
-    pp, dcp = (2, 1) if layout == "pp" else (1, 2)
     options = dict(model=model, tensor_parallel_size=tp, enable_expert_parallel=True, cudagraph_metrics=True)
     options.update(spec or dict(speculative_config=dict(method="mtp", num_speculative_tokens=3)))
     if aliases is not None:
         options["served_model_name"] = aliases
     served = aliases[0] if isinstance(aliases, list) and aliases else aliases or model
-    options["pipeline_parallel_size" if layout == "pp" else "decode_context_parallel_size"] = 2
+    if layout == "pp":
+        options["pipeline_parallel_size"] = 2
+    elif layout == "dcp":
+        options["decode_context_parallel_size"] = 2
+    pp = options.get("pipeline_parallel_size", 1)
+    dcp = options.get("decode_context_parallel_size", 1)
     log = (f"[startup.py:96] non-default args: {options!r}\n"
            "(EngineCore pid=60) INFO 12-27 18:11:19 [core.py:162] Initializing a V1 LLM engine "
            f"(v0.36.0) with config: model={model!r}, speculative_config=SpeculativeConfig(method='mtp', "
@@ -1721,12 +1755,28 @@ def _tp_ep_startup(model, layout, tp=2, *, aliases=None, spec=None):
            "(Worker pid=63) INFO 12-27 18:12:01 [parallel_state.py:2510] "
            f"rank 0 in world size {tp * pp} is assigned as DP rank 0, PP rank 0, PCP rank 0, "
            "TP rank 0, ETP rank 0, EP rank 0, EPLB rank N/A\n")
-    names = (["PP0_TP0_EP0", "PP0_TP1_EP1", "PP1_TP0_EP0", "PP1_TP1_EP1"] if layout == "pp" else
-             ["TP0_DCP0_EP0", "TP1_DCP1_EP1", "TP2_DCP0_EP2", "TP3_DCP1_EP3"][:tp])
+    if layout == "tp-ep":
+        names = [f"TP{i}_EP{i}" for i in range(tp)]
+    elif layout == "pp":
+        names = ["PP0_TP0_EP0", "PP0_TP1_EP1", "PP1_TP0_EP0", "PP1_TP1_EP1"]
+    else:
+        names = ["TP0_DCP0_EP0", "TP1_DCP1_EP1", "TP2_DCP0_EP2", "TP3_DCP1_EP3"][:tp]
     return log + "".join(f"(Worker_{name} pid={i}) INFO Loading model\n" for i, name in enumerate(names, 63))
 
 
 @pytest.mark.parametrize("layout,old,new", [
+    ("tp-ep", "'enable_expert_parallel': True", "'enable_expert_parallel': False"),
+    ("tp-ep", "'tensor_parallel_size': 2", "'tensor_parallel_size': 4"),
+    ("tp-ep", "'model': 'm'", "'model': 'm', 'data_parallel_size': 2"),
+    ("tp-ep", "'model': 'm'", "'model': 'm', 'pipeline_parallel_size': 2"),
+    ("tp-ep", "'model': 'm'", "'model': 'm', 'prefill_context_parallel_size': 2"),
+    ("tp-ep", "'model': 'm'", "'model': 'm', 'decode_context_parallel_size': 2"),
+    ("tp-ep", "EP rank 0", "EP rank N/A"),
+    ("tp-ep", "Worker_TP1_EP1", "Worker_TP1_EP0"),
+    ("tp-ep", "Worker_TP1_EP1", "Worker"),
+    ("tp-ep", "pid=64", "pid=63"),
+    ("tp-ep", "world size 2", "world size 4"),
+    ("tp-ep", "num_spec_tokens=3", "num_spec_tokens=1"),
     ("pp", "'pipeline_parallel_size': 2", "'pipeline_parallel_size': 3"),
     ("pp", "'tensor_parallel_size': 2", "'tensor_parallel_size': 4"),
     ("pp", "'enable_expert_parallel': True", "'enable_expert_parallel': False"),
@@ -1763,7 +1813,60 @@ def test_tp_ep_layout_binds_core_groups(layout, old, new):
     assert old in log
     bad = log.replace(old, new)
     with pytest.raises(ValueError):
-        check_tp_ep_layout(bad, bad, "m", layout, 2, 2, 3)
+        check_tp_ep_layout(bad, bad, "m", layout, 2, None if layout == "tp-ep" else 2, 3)
+
+
+def test_tp_ep_layout_is_not_pure_tp_and_rejects_new_processes():
+    from tools.vllm_parallel_profile import check_layout, check_tp_ep_layout
+
+    log = _tp_ep_startup("m", "tp-ep", tp=4)
+    evidence = check_tp_ep_layout(log, log, "m", "tp-ep", 4, None, 3)
+    assert evidence["world_size"] == 4
+    with pytest.raises(ValueError, match="expert parallel"):
+        check_layout(log, "m", "tp", 4, 3)
+    for change in ("(Worker_TP3_EP3 pid=92) INFO decode\n", "(Worker_TP4_EP4 pid=67) INFO decode\n",
+                   "Using AgRsAll2AllManager all2all manager.\n"):
+        with pytest.raises(ValueError):
+            check_tp_ep_layout(log, log + change, "m", "tp-ep", 4, None, 3)
+
+
+@pytest.mark.parametrize("buffer,mirror,budget", [(None, True, 24.0), (4096, False, None)])
+def test_tp_ep_hisparse_startup(buffer, mirror, budget):
+    from tools.vllm_parallel_profile import _startup, check_tp_ep_layout
+
+    options = (f"AttentionConfig(backend=None, backend_per_kind={{}}, hisparse_config=HiSparseConfig("
+               f"device_buffer_size={buffer}, eager_host_mirror={mirror}, auto_total_host_mem_gib={budget}), "
+               "use_non_causal=False)")
+    log = _tp_ep_startup("m", "tp-ep").replace("'model': 'm'", f"'model': 'm', 'attention_config': {options}")
+    assert _startup(log)["attention_config"]["hisparse_config"] == {
+        "device_buffer_size": buffer, "eager_host_mirror": mirror, "auto_total_host_mem_gib": budget,
+    }
+    assert _startup(log, fields={"model"}) == {"model": "m"}
+    assert check_tp_ep_layout(log, log, "m", "tp-ep", 2, None, 3)["world_size"] == 2
+    wrong = log.replace("Worker_TP1_EP1", "Worker_TP1_EP0")
+    with pytest.raises(ValueError, match="worker ranks"):
+        check_tp_ep_layout(wrong, wrong, "m", "tp-ep", 2, None, 3)
+
+
+@pytest.mark.parametrize("old,new", [
+    ("HiSparseConfig(", "other.HiSparseConfig("), ("HiSparseConfig(", "OtherConfig("),
+    ("HiSparseConfig(", "HiSparseConfig(1, "), ("HiSparseConfig(", "HiSparseConfig(**{}, "),
+    ("device_buffer_size=None", "unknown=True"), ("device_buffer_size=None, ", ""),
+    ("device_buffer_size=None", "device_buffer_size=1, device_buffer_size=None"),
+    ("device_buffer_size=None", "device_buffer_size=0"), ("device_buffer_size=None", "device_buffer_size=True"),
+    ("eager_host_mirror=True", "eager_host_mirror=1"), ("24.0", "lookup()"),
+    ("24.0", "0.0"), ("24.0", "True"), ("24.0", "1e999"), ("24.0", "'24.0'"),
+    ("hisparse_config=", "use_non_causal="),
+])
+def test_hisparse_startup_rejects_malformed_options(old, new):
+    from tools.vllm_parallel_profile import _startup
+
+    log = ("[startup.py:96] non-default args: {'model': 'm', 'attention_config': AttentionConfig("
+           "hisparse_config=HiSparseConfig(device_buffer_size=None, eager_host_mirror=True, "
+           "auto_total_host_mem_gib=24.0))}\n")
+    for fields in (None, {"model"}):
+        with pytest.raises(ValueError, match="invalid vLLM startup arguments"):
+            _startup(log.replace(old, new), fields=fields)
 
 
 @pytest.mark.parametrize("aliases", ["ci-m", ["ci-m", "secondary"], "", [], None])
@@ -1799,6 +1902,7 @@ def test_dcp_reuses_tp_ranks_and_rejects_changed_workers():
 
 
 @pytest.mark.parametrize("layout,fault", [
+    ("tp-ep", None), ("tp-ep", "extra_engine"),
     ("tp", None), ("dp", None), ("pcp", None), ("pcp", "no_warning"),
     ("pcp", "late_warning"), ("pcp", "other_pid"), ("pcp", "no_manager"),
     ("dp", "missing_engine"), ("tp", "restart"), ("tp", "missing_chat"), ("tp", "unmarked"),
@@ -1832,6 +1936,8 @@ def test_eval_mtp_layout(tmp_path, monkeypatch, layout, fault):
             start += f"Using DeepEP{'HT' if pcp else 'LL'}All2AllManager all2all manager.\n"
     entry = f"[startup.py:96] non-default args: {options!r}\n"
     composite = layout in ("pp", "dcp")
+    if layout == "tp-ep":
+        entry = _tp_ep_startup(samples.model, layout, tp=8)
     if composite:
         name = "PP0_TP0_EP0" if layout == "pp" else "TP0_DCP0_EP0"
         start = start.replace("Worker_TP0_EP0", f"Worker_{name}")
@@ -1878,6 +1984,10 @@ def test_eval_mtp_layout(tmp_path, monkeypatch, layout, fault):
     assert single.passed(args, result)
     assert result["metric_round"] == "a" * 32
     assert result["parallel"]["decode_engines"] == result["speculative"]["engines_checked"] == engines
+    if layout == "tp-ep":
+        group = result["parallel"]
+        assert group["layout"] == "tp-ep" and group["tensor_parallel_size"] == group["world_size"] == 8
+        assert group["worker_pids"] == {f"Worker_TP{i}_EP{i}": 63 + i for i in range(8)}
     if composite:
         assert result["parallel"]["tensor_parallel_size"] == 2
         world = 4 if layout == "pp" else 2
@@ -1898,6 +2008,8 @@ def test_eval_mtp_layout(tmp_path, monkeypatch, layout, fault):
     ["--mtp-layout", "pp", "--parallel-size", "2", "--tensor-parallel-size", "1"],
     ["--mtp-layout", "dcp", "--parallel-size", "2", "--tensor-parallel-size", "3"],
     ["--mtp-layout", "tp", "--parallel-size", "2", "--tensor-parallel-size", "2"],
+    ["--mtp-layout", "tp-ep", "--parallel-size", "8", "--tensor-parallel-size", "8"],
+    ["--mtp-layout", "tp-ep", "--parallel-size", "1"],
     ["--tensor-parallel-size", "2"],
 ])
 def test_eval_rejects_invalid_mtp_profile(options):
@@ -2211,6 +2323,53 @@ def test_rust_worker_binding_without_frontend_hint(tmp_path, check_chat, rank):
             suite.passed(args, suite.validate(args))
     else:
         assert suite.passed(args, suite.validate(args))
+
+
+@pytest.mark.parametrize("hint", [False, True])
+@pytest.mark.parametrize("source", ["worker", "capture_only", "python"])
+def test_rust_chat_requires_worker_statistics(tmp_path, hint, source):
+    from tools import vllm_evalscope as suite
+
+    make_run(tmp_path, complete=True)
+    start, access, rows = _frontend_logs("rust")
+    if source == "capture_only":
+        rows = ""
+    elif source == "python":
+        rows = _frontend_logs("python")[2]
+    before, after = tmp_path / "before", tmp_path / "after"
+    before.write_text(start)
+    after.write_text(start + access * 32 + rows)
+    args = suite.parse_args([str(tmp_path), "--model", "/models/model", "--verify-chat-window",
+                             "--graph-logs", str(before), str(after),
+                             "--expected-graph-mode", "FULL_AND_PIECEWISE"]
+                            + (["--expected-frontend", "rust"] if hint else []))
+    report = suite.validate(args)
+    if source == "worker":
+        assert suite.passed(args, report)
+        assert report["chat_window"]["frontend"] == "rust"
+        return
+    assert "graphs" not in report and report["unverified_graphs"]["captured"]
+    assert report["chat_window"]["successful_chat"] == 32
+    error = "GraphDispatchWorker" if source == "capture_only" else "wrong graph source"
+    with pytest.raises(ValueError, match=error):
+        suite.passed(args, report)
+
+
+@pytest.mark.parametrize("check_chat", [False, True])
+def test_rust_selection_rejects_foreign_python_window(tmp_path, check_chat):
+    from tools import vllm_evalscope as suite
+
+    make_run(tmp_path, complete=True)
+    start, _, _ = _frontend_logs("rust")
+    _, access, rows = _frontend_logs("python")
+    before, after = tmp_path / "before", tmp_path / "after"
+    before.write_text(start)
+    after.write_text(start + access * 32 + rows)
+    args = suite.parse_args([str(tmp_path), "--model", "/models/model", "--graph-logs",
+                             str(before), str(after), "--expected-graph-mode", "FULL_AND_PIECEWISE"]
+                            + (["--verify-chat-window"] if check_chat else []))
+    with pytest.raises(ValueError, match="wrong graph source|Unverified chat window"):
+        suite.passed(args, suite.validate(args))
 
 
 def test_rust_worker_topology_with_context_parallelism():
@@ -2542,7 +2701,8 @@ def test_eval_graph_failure_preserves_isolated_shapes(tmp_path, monkeypatch, cap
     header = "- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
     old = "Graph capturing finished in 4 secs\n" + header + "| 28 | 32 | 4 | PIECEWISE | 1 |\n"
     before.write_text(old)
-    after.write_text(old + header + "| 6 | 6 | 0 | FULL | 100 |\n" +
+    after.write_text(old + header + "| 4 | 4 | 0 | FULL | 8 |\n" +
+                     header + "| 6 | 6 | 0 | FULL | 100 |\n" +
                      header + "| 6 | 6 | 0 | FULL | 23 |\n| 12 | 12 | 0 | FULL | 7 |\n")
     monkeypatch.setattr("sys.argv", [
         "check", str(tmp_path), "--model", "/models/model", "--graph-logs", str(before), str(after),
@@ -2553,6 +2713,7 @@ def test_eval_graph_failure_preserves_isolated_shapes(tmp_path, monkeypatch, cap
     result = json.loads(capsys.readouterr().out)
     assert result["graphs"]["verdict"] == "FAIL"
     assert result["graphs"]["coverage_issues"] == ["no PIECEWISE dispatch observed"]
+    assert result["graphs"]["excluded_boundary_dispatches"] == {"FULL": 8}
     assert result["graphs"]["dispatches"] == {"PIECEWISE": 0, "FULL": 130, "NONE": 0}
     assert result["graphs"]["batches"] == [
         {"mode": "FULL", "tokens": 6, "padded": 6, "count": 123},

@@ -304,6 +304,7 @@
   "tests/adapter/test_vllm_preload.py": "requires the vLLM 0.36 preload daemon, absent from the CPU image",
   "tests/adapter/test_vllm_platform_uuid_mapping.py": "no card: every test skips without a device",
   "tests/adapter/test_vllm_post_model_load.py": "requires the vLLM 0.36 host package and Worker APIs; the contract tests can run with devices hidden",
+  "tests/adapter/test_vllm_remote_worker.py": "exercises the installed vLLM remote RPC queue on loopback in the host lane",
   "tests/adapter/test_vllm_sleep.py": "needs the host package 'vllm' (absent from the CPU job); run in the vllm host lane",
   "tests/adapter/test_vllm_required_env.py": "no card: every test skips without a device",
   "tests/adapter/test_vllm_required_startup.py": "no card: every test skips without a device",

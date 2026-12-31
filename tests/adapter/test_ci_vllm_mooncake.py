@@ -713,6 +713,25 @@ def test_store_only_waits_for_idle_after_its_own_request(monkeypatch, fault):
 
 
 @pytest.mark.skipif(not shutil.which("bash"), reason="requires Bash")
+@pytest.mark.parametrize("custom", ["", "/override/Qwen custom"])
+def test_extended_mooncake_selects_exactly_one_model_source(tmp_path, custom):
+    root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ, HCU_GPU_IDS="5,2", OUTPUT_DIR=(tmp_path / "run").as_posix(),
+               UPSTREAM_TREE="upstream", HCU_VLLM_MODEL_ROOT="/shared root", HCU_MOONCAKE_MODEL=custom)
+    script = r"""
+    python3() {
+        if [[ $2 == tools.vllm_mooncake_ci ]]; then printf '%s\n' "$@"; fi
+    }
+    source "$0" vllm-mooncake
+    """
+    args = subprocess.check_output(["bash", "-ec", script, "ci/vllm_extended.sh"], cwd=root,
+                                   env=env, text=True, timeout=10).splitlines()
+    flag = "--model" if custom else "--model-root"
+    assert args.count("--model") + args.count("--model-root") == 1
+    assert args[args.index(flag) + 1] == (custom or "/shared root")
+
+
+@pytest.mark.skipif(not shutil.which("bash"), reason="requires Bash")
 def test_extended_mooncake_does_not_prepend_checkout(tmp_path):
     root = Path(__file__).resolve().parents[2]
     env = dict(os.environ, PYTHONPATH="vendor-sdk", HCU_GPU_IDS="5,2",

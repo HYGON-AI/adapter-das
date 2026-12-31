@@ -33,10 +33,12 @@ from tools.hcu_ci_preflight import RELEASE_RECHECKS, require_idle
 from tools.vllm_upstream_gate import write_json
 from tools.vllm_gate_process import install_sigterm_handler, terminate_owned_group
 from tools.vllm_output_diagnostics import truncation_status
-from tools.vllm_parallel_profile import graph_output_rank, worker_dispatches
+from tools.vllm_parallel_profile import graph_output_rank, strip_log_colors, worker_dispatches
 from tools.vllm_runtime_versions import check_versions
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_MODEL_ROOT = Path("/public/opendas/DL_DATA/llm-models")
+LOCAL_MODEL_ROOT = Path("/models")
 GATES = ("G1-launch", "G2-generation", "G3-precision", "G4-long")
 GRAPH_PROMPTS = ("1 + 2 =", "4 + 5 =")
 GRAPH_BUDGET = 4
@@ -59,6 +61,29 @@ class SuiteError(ValueError):
 
 class TruncatedCompletion(SuiteError):
     """A completed HTTP response exhausted the generation budget."""
+
+
+def transfer_checkpoint(root):
+    """Resolve the shared Preload/Mooncake fixture, never a different model."""
+    root = Path(root)
+    # Older PR workflows pass the flat local mount even on shared runners.
+    # Keep custom roots isolated and let an incomplete checkpoint fail in place.
+    mounts = (DEFAULT_MODEL_ROOT, LOCAL_MODEL_ROOT)
+    roots = [root]
+    if root in mounts:
+        roots.extend(p for p in mounts if p != root)
+    fixture = Path("qwen3/Qwen3-8B")
+    for base in roots:
+        for model in (base / fixture.name, base / fixture):
+            # Shared mounts can have an empty placeholder beside the real
+            # family directory. Keep explicit links and partial installs visible.
+            if model.is_symlink():
+                return model
+            if model.is_dir() and next(model.iterdir(), None) is None:
+                continue
+            if model.exists():
+                return model
+    return root / fixture.name
 
 
 def completion_text(response):
@@ -625,7 +650,7 @@ def _attention_evidence(log, expected, *, mtp, dense=False, kv="auto", dense_mla
     tagged = False
     packed = kv == "fp8_ds_mla"
     kind = "MTP" if mtp else "dense" if dense else "language"
-    for worker, backend, dtype, paths in table.findall(re.sub(r"\x1b\[[0-9;]*m", "", log)):
+    for worker, backend, dtype, paths in table.findall(strip_log_colors(log)):
         if not worker and (mtp or dense):
             if (packed or dense_mla) and layer.search(paths):
                 raise SuiteError(f"{kind} attention requires a worker identity for MLA")
@@ -697,7 +722,7 @@ def _aiter_inventory(log, configs, case, served_path):
     worker_name = "Worker_TP0" if case["tp"] > 1 else "EngineCore"
     owner = role = None
     selected = {}
-    for line in re.sub(r"\x1b\[[0-9;]*m", "", log).splitlines():
+    for line in strip_log_colors(log).splitlines():
         header = re.search(r"Backends selected for (\w+) \((.+)\):$", line)
         if not header and not re.search(r"\bmoe\s*\|", line):
             continue
@@ -734,7 +759,7 @@ def _kv_allocation_evidence(case, log):
     expected = case.get("expected_kv_allocation")
     if expected is None and "extensible_kv" not in case:
         return {}
-    lines = re.sub(r"\x1b\[[0-9;]*m", "", log).splitlines()
+    lines = strip_log_colors(log).splitlines()
     extensions = [s for s in lines if "Extended KV cache to" in s]
     reasons = [s for s in lines if "Disabling the extensible KV cache:" in s]
     if expected == "address_fallback":
@@ -1048,34 +1073,52 @@ def _worker_graph_rows(log, *, output_rank=None):
             adjacent = False
 
 
-def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None, output_rank=None):
+def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None, output_rank=None,
+                   exclude_buffered_table=False):
     """Parse Core's runtime table. Startup flags and capture alone are insufficient."""
+    if previous_log is not None and (not previous_log or not log.startswith(previous_log)):
+        raise SuiteError("graph logs do not belong to the same append-only run")
+    # Use original offsets for the window. ANSI escapes count towards the raw prefix.
+    full_log = strip_log_colors(log)
     capture = "Graph capturing finished in "
-    captured = capture in log
+    captured = capture in full_log
+    if previous_log is None:
+        log = full_log
+    else:
+        log = strip_log_colors(log[len(previous_log):])
+        if capture not in strip_log_colors(previous_log) or capture in log:
+            raise SuiteError("graph window requires a stable, already captured service")
     # Core can narrow the graph mode inside each worker after the API
     # process has already recorded its requested mode. Keep the worker
     # decision as evidence even when it precedes the measured interval.
     adjustments = set(re.findall(
         r"CUDAGraphMode\.([A-Z_]+) is not supported with ([\w.]+) backend "
         r"\(support: AttentionCGSupport\.NEVER\); setting cudagraph_mode=(PIECEWISE|NONE)\b",
-        log,
+        full_log,
     ))
-    if previous_log is not None:
-        if not previous_log or not log.startswith(previous_log):
-            raise SuiteError("graph logs do not belong to the same append-only run")
-        log = log[len(previous_log):]
-        if capture not in previous_log or capture in log:
-            raise SuiteError("graph window requires a stable, already captured service")
-    log = re.sub(r"\x1b\[[0-9;]*m", "", log)
+    # The API table can retain the original mode when the loaded model
+    # has no piecewise capture path. Record Core's decision independently.
+    adjustments.update(
+        (requested, "Core", resolved)
+        for requested, resolved in re.findall(
+            r"\[(?:config/)?compilation\.py:\d+\] Cudagraph mode (FULL_AND_PIECEWISE|PIECEWISE) "
+            r"requires piecewise capture, but the loaded model provides neither a "
+            r"compiled submodule nor breakable CUDA graphs\. Overriding to "
+            r"(FULL_DECODE_ONLY|NONE)\.",
+            full_log,
+        )
+    )
     worker_tables = log.count("HCU worker dispatch dp=")
     if worker_tables and worker_tables != log.count("**CUDAGraph Stats:**"):
         raise SuiteError("mixed or incomplete graph statistics sources")
     modes = re.findall(r"- Mode: (?:CUDAGraphMode\.)?([A-Z_]+)", log)
     counts = dict.fromkeys(("FULL", "PIECEWISE", "NONE"), 0)
     # Core buffers observations until log(). A table printed after the
-    # snapshot may still contain dispatches from before it. Atomic Rust
-    # worker records have no such aggregation boundary.
-    boundary = [] if previous_log is not None and expected_mode == "FULL_DECODE_ONLY" else None
+    # snapshot may still contain dispatches from before it. Strict windows
+    # exclude that table. Short probes already drain it before their snapshot.
+    # Atomic Rust worker records have no such aggregation boundary.
+    exclude_first = exclude_buffered_table or expected_mode == "FULL_DECODE_ONLY"
+    boundary = [] if previous_log is not None and exclude_first else None
     rows = (_worker_graph_rows(log, output_rank=output_rank) if worker_tables
             else _core_graph_rows(log, boundary_rows=boundary))
     batches = Counter()
@@ -1118,8 +1161,8 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
     if boundary is not None and not worker_tables:
         if not excluded:
             issues.append("no complete boundary table")
-        if excluded["PIECEWISE"]:
-            issues.append("unexpected PIECEWISE dispatch at window boundary")
+        for mode in sorted(set(excluded) - expected[expected_mode] - {"NONE"}):
+            issues.append(f"unexpected {mode} dispatch at window boundary")
     if invalid:
         issues.append("invalid graph statistics row")
     if not captured:
@@ -1334,14 +1377,14 @@ def _pcp_restriction(log, command):
         return None
     reason = ("Prefill context parallel (PCP) is enabled, which is incompatible with full CUDA graphs. "
               "Overriding cudagraph_mode to PIECEWISE.")
-    clean = re.sub(r"\x1b\[[0-9;]*m", "", log)
+    clean = strip_log_colors(log)
     server = r"\(APIServer(?:_\d+)? pid=(\d+)\) "
     # Rust emits the decision from MainProcess and the dispatch table from
     # the worker extension. These are different processes by design.
     worker_stats = "tools.vllm_graph_worker.GraphDispatchWorker" in command
     logger = r"\(MainProcess pid=(\d+)\) " if worker_stats else server
     warnings = set(re.findall(
-        rf"^(?:{logger})?WARNING .*\[rocm\.py:\d+\] {re.escape(reason)}\s*$", clean, re.MULTILINE))
+        rf"^(?:{logger})?WARNING .*\[(?:platforms/)?rocm\.py:\d+\] {re.escape(reason)}\s*$", clean, re.MULTILINE))
     tables = set(re.findall(rf"^{server}.*\*\*CUDAGraph Stats:\*\*", clean, re.MULTILINE))
     if worker_stats and (tables or "HCU worker dispatch " not in clean):
         return None
@@ -2510,7 +2553,7 @@ def main(argv=None):
     pair.add_argument("--compare-frontends", action="store_true",
                         help="run the same cases sequentially with Python and Rust")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
-    parser.add_argument("--model-root", type=Path, default=Path("/public/opendas/DL_DATA/llm-models"))
+    parser.add_argument("--model-root", type=Path, default=DEFAULT_MODEL_ROOT)
     parser.add_argument("--out", type=Path, default=Path("results/vllm-l2"))
     parser.add_argument("--devices", default="0")
     parser.add_argument("--startup-timeout", type=int, default=1500)

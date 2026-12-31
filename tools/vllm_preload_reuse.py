@@ -234,7 +234,7 @@ def owned_client(command, env, out, record):
 def run(args, directory, report):
     env = environment(args.devices)
     if not (args.model / "config.json").is_file():
-        raise ValueError("local model config.json required")
+        raise ValueError(f"local model config.json required under {args.model}")
     report["executable"] = suite.serve_entrypoint()
     report["packages"] = suite.runtime_packages()
     check_versions(report["packages"], require_plugin=False)
@@ -319,13 +319,17 @@ def socket_root():
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--devices", required=True, help="two reserved physical HCU IDs")
-    parser.add_argument("--model", required=True, type=Path)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--model", type=Path)
+    source.add_argument("--model-root", type=Path, default=suite.LOCAL_MODEL_ROOT)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--timeout", type=int, default=1500, help="per-process startup seconds")
     args = parser.parse_args(argv)
     args.out.mkdir(parents=True, exist_ok=True)
     if any(args.out.iterdir()) or args.timeout < 1:
         parser.error("require an empty output directory and positive timeout")
+    if args.model is None:
+        args.model = suite.transfer_checkpoint(args.model_root)
     report = dict(verdict="FAIL", tp=2, model=str(args.model))
     try:
         # Core adds a per-device digest to the AF_UNIX socket path.

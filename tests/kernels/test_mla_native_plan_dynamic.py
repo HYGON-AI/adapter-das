@@ -62,22 +62,59 @@ def _counts(args, pattern):
             counts.random_(0, width + 1)
 
 
+def _exports_plan(metadata, rows):
+    plan, splits = metadata.tile_scheduler_metadata, metadata.num_splits
+    if plan is None and splits is None:
+        return False
+    assert isinstance(plan, torch.Tensor) and isinstance(splits, torch.Tensor)
+    assert plan.dtype == splits.dtype == torch.int32
+    assert plan.shape == (64, 8) and splits.shape == (rows + 1,)
+    return True
+
+
+def _prepare(args):
+    from flash_mla import flash_mla_interface as native
+    from hcu_adapter.kernels.mla_native_plan_triton import prepare_native_plan
+
+    extra = args['extra_topk_length']
+    return prepare_native_plan(
+        args['topk_length'], extra, 64, 128, 2048 if extra is not None else 0,
+        native.flash_mla_with_kvcache, native.get_mla_metadata,
+        (64, 32 if extra is not None else 0))
+
+
 def _check(args, metadata, actual=None):
     from flash_mla import flash_mla_interface as native
 
     oracle = native.get_mla_metadata()[0]
     expected, _ = native.flash_mla_with_kvcache(tile_scheduler_metadata=oracle, **args)
-    plan, splits = metadata.tile_scheduler_metadata, metadata.num_splits
-    active = oracle.tile_scheduler_metadata[:, 0] < args['q'].shape[0]
-    assert torch.equal(plan[:, 0], oracle.tile_scheduler_metadata[:, 0])
-    # The final padding field and inactive parts are not consumed by attention.
-    assert torch.equal(plan[active, :7], oracle.tile_scheduler_metadata[active, :7])
-    assert torch.equal(splits, oracle.num_splits)
+    rows = args['q'].shape[0]
+    if _exports_plan(oracle, rows):
+        assert _exports_plan(metadata, rows)
+        plan, splits = metadata.tile_scheduler_metadata, metadata.num_splits
+        active = oracle.tile_scheduler_metadata[:, 0] < rows
+        assert torch.equal(plan[:, 0], oracle.tile_scheduler_metadata[:, 0])
+        # The final padding field and inactive parts are not consumed by attention.
+        assert torch.equal(plan[active, :7], oracle.tile_scheduler_metadata[active, :7])
+        assert torch.equal(splits, oracle.num_splits)
+    elif actual is None:
+        # Internally scheduled shapes expose no native table. Still validate
+        # every Triton plan against the independent greedy reference.
+        blocks = (args['topk_length'].clamp_min(1) + 63) // 64
+        if args['extra_topk_length'] is not None:
+            blocks += (args['extra_topk_length'] + 63) // 64
+        _check_schedule(metadata.tile_scheduler_metadata, metadata.num_splits, blocks.tolist())
+        metadata = _prepare(args)
+        assert not _exports_plan(metadata, rows)
+    else:
+        assert not _exports_plan(metadata, rows)
     if actual is None:
         actual, _ = native.flash_mla_with_kvcache(tile_scheduler_metadata=metadata, **args)
+        assert _exports_plan(metadata, rows) == _exports_plan(oracle, rows)
     live = args['topk_length'] > 0
     if args['extra_topk_length'] is not None:
         live = live | (args['extra_topk_length'] > 0)
+    assert torch.isfinite(expected[live]).all()
     assert torch.equal(actual[live].contiguous().view(torch.uint8),
                        expected[live].contiguous().view(torch.uint8))
 
@@ -101,20 +138,36 @@ def test_dynamic_plan_matches_native(rows, has_extra, pattern, packed_caches):
     _check(args, metadata)
 
 
+@pytest.fixture(scope='module')
+@torch.inference_mode()
+def external_plan(packed_caches):
+    from flash_mla import flash_mla_interface as native
+    from hcu_adapter.kernels.mla_native_plan_triton import qualify_native_plan
+
+    # Admission is provider-wide. A mixed provider must use fresh native
+    # scheduling even for shapes that still export both fields.
+    exported = []
+    for rows in (1, 8, 48, 64, 65, 129):
+        args = _arguments(rows, True, packed_caches)
+        _counts(args, 'uniform')
+        oracle = native.get_mla_metadata()[0]
+        native.flash_mla_with_kvcache(tile_scheduler_metadata=oracle, **args)
+        exported.append(_exports_plan(oracle, rows))
+    admitted = qualify_native_plan(torch.device('cuda', 0))
+    assert admitted == all(exported)
+    return admitted
+
+
 @pytest.mark.parametrize('rows', [7, 72, 129])
 @torch.inference_mode()
-def test_captured_plan_and_attention_use_changed_counts(rows, packed_caches):
+def test_captured_plan_and_attention_use_changed_counts(rows, packed_caches, external_plan):
     from flash_mla import flash_mla_interface as native
-    from hcu_adapter.kernels.mla_native_plan_triton import prepare_native_plan, qualify_native_plan
 
-    assert qualify_native_plan(torch.device('cuda', 0))
     args = _arguments(rows, True, packed_caches)
 
     def call():
-        metadata = prepare_native_plan(
-            args['topk_length'], args['extra_topk_length'], 64, 128, 2048,
-            native.flash_mla_with_kvcache, native.get_mla_metadata, (64, 32))
-        assert metadata.tile_scheduler_metadata is not None
+        metadata = _prepare(args)
+        assert _exports_plan(metadata, rows) == external_plan
         out, _ = native.flash_mla_with_kvcache(tile_scheduler_metadata=metadata, **args)
         return metadata, out
 
@@ -165,6 +218,16 @@ def _sequential_schedule(blocks):
     return plan, splits
 
 
+def _check_schedule(plan, splits, blocks):
+    expected, expected_splits = _sequential_schedule(blocks)
+    assert splits.tolist() == expected_splits
+    assert plan.shape == (len(expected), 8)
+    for got, want in zip(plan.tolist(), expected):
+        assert got[0] == want[0]
+        if want[0] < len(blocks):
+            assert got[:7] == want
+
+
 @pytest.mark.parametrize('rows', [1, 7, 48, 64, 65, 72, 129, 257, 513, 1025, 2049])
 @torch.inference_mode()
 def test_all_uniform_block_counts_and_mixed_rows(rows):
@@ -179,10 +242,4 @@ def test_all_uniform_block_counts_and_mixed_rows(rows):
         plan = torch.full((64, 8), -777, device='cuda', dtype=torch.int32)
         splits = torch.full((rows + 1,), -777, device='cuda', dtype=torch.int32)
         _fresh_native_plan[(1,)](main, extra, plan, splits, rows, True, *_plan_lanes(rows), num_warps=1)
-        expected, expected_splits = _sequential_schedule(blocks)
-        assert splits.tolist() == expected_splits
-        actual = plan.tolist()
-        for got, want in zip(actual, expected):
-            assert got[0] == want[0]
-            if want[0] < rows:
-                assert got[:7] == want
+        _check_schedule(plan, splits, blocks)

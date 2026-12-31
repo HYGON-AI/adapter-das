@@ -196,6 +196,9 @@ def test_explicit_native_unavailable_fails_closed(setup, monkeypatch, reason):
 
 
 def test_host_installs_prefill_before_extensions_and_checks_owner(setup, monkeypatch):
+    from test_vllm_bridge import _stub_runtime_owners
+    from hcu_adapter.bridges import vllm_mhc, vllm_sparse_indexer, vllm_sparse_flashmla
+
     bridge, target, _, calls = setup
     monkeypatch.setenv(bridge.MODE_VARIABLE, 'native')
     monkeypatch.setattr(host, '_RUNTIME_ACTIONS', host.ProcessLocalActions())
@@ -204,20 +207,13 @@ def test_host_installs_prefill_before_extensions_and_checks_owner(setup, monkeyp
     monkeypatch.setattr(host, 'configure_vllm_hip_runtime_path', lambda: None)
     monkeypatch.setattr(host, '_require_vllm_hip_runtime_abi', lambda: None)
     monkeypatch.setattr(host, '_installed_adapter_version', lambda: 'test')
-    from hcu_adapter.bridges import vllm_fp8, vllm_scaled_mm, vllm_allreduce
-    from hcu_adapter.bridges import vllm_mhc, vllm_sparse_indexer
-    for owner, method in ((vllm_fp8, 'install'), (vllm_scaled_mm, 'install'),
-                          (vllm_allreduce, 'prepare_runtime'), (vllm_mhc, 'install'),
-                          (vllm_sparse_indexer, 'install')):
-        monkeypatch.setattr(owner, method, lambda: None)
+    # The registry is fixture-local. Publishing the real sparse backend here
+    # would leave its process-wide owner pointing at a discarded record.
+    _stub_runtime_owners(monkeypatch, preserve=('vllm_flashmla',))
     monkeypatch.setattr(vllm_mhc, 'require_healthy', lambda: calls.append('mhc-health'))
     monkeypatch.setattr(vllm_sparse_indexer, 'require_healthy', lambda: calls.append('indexer-health'))
-    # Both FlashMLA tiers default to native now; stub the decode owner so this
-    # ordering test stays a wiring check, not a real vLLM import.
-    from hcu_adapter.bridges import vllm_flashmla_decode
-    decode_bridge = importlib.reload(vllm_flashmla_decode)
-    monkeypatch.setattr(decode_bridge, 'install', lambda: None)
-    monkeypatch.setattr(decode_bridge, 'require_healthy', lambda: None)
+    monkeypatch.setattr(vllm_sparse_flashmla, 'require_healthy', lambda: calls.append('sparse-health'))
+
     def extensions(context, *, health_check_sink):
         assert target.rocm_sparse_attn_prefill is not official
         calls.append('extensions')
@@ -228,6 +224,7 @@ def test_host_installs_prefill_before_extensions_and_checks_owner(setup, monkeyp
     assert calls.count('extensions') == 1
     assert calls.count('mhc-health') == 2
     assert calls.count('indexer-health') == 2
+    assert calls.count('sparse-health') == 2
     target.rocm_sparse_attn_prefill = official
     with pytest.raises(bridge.FlashMLACompatibilityError):
         host.require_runtime_healthy()

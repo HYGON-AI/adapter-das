@@ -66,6 +66,7 @@ def test_all_exclusions_have_exactly_one_vllm_owner():
             "contract") in inventory
     assert ("tests/adapter/test_hy4_prefill_windows.py::test_complete_native_prefill_body_uses_owned_windows",
             "contract") in inventory
+    assert (vllm_lane.MLA + "::test_native_v4_decode_inverse_rope", "contract") in inventory
     assert ("tests/kernels/test_tra114_regressions.py::test_f002_worker_reload_and_finish_weight_update_refresh",
             "contract") in inventory
 
@@ -140,7 +141,10 @@ def test_installed_036_native_inventory(tmp_path, monkeypatch, capsys):
     assert {node.rsplit("[", 1)[-1] for node in glm_cases if "[" in node} == {"False]", "True]"}
     common = set(vllm_lane.native_nodes(mla, "gfx936"))
     extended = set(vllm_lane.native_nodes(mla, "gfx938"))
-    assert len(common) == 6 and common < extended
+    rope = f"{mla}::test_native_v4_decode_inverse_rope"
+    assert (rope, "contract") not in vllm_lane.installed_inventory(Path(__file__).resolve().parents[2], [], "", ())
+    assert {f"{rope}[{rows}]" for rows in (1, 32)} <= common
+    assert len(common) == 8 and common < extended
     assert extended - common == {
         f"{mla}::test_decode_writeback_honors_negative_views_and_empty_rows[{n}]"
         for n in (64, 128)

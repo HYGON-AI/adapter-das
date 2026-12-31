@@ -8,6 +8,7 @@ subclass seam. The registry imports no framework and does not own runner algorit
 from dataclasses import dataclass
 from threading import RLock
 import os
+import sys
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,32 @@ def require_model_runner_factory(registration):
         _check_process()
         if _factories.get(registration.owner) is not registration:
             raise RuntimeError("runner factory ownership/process changed")
+
+
+def release_runner_graphs(runner):
+    """Drop captured collectives before RCCL finalizes the worker's groups."""
+    # Reuse the same manager API as Core's elastic EP graph retirement.
+    # Older Core versions and eager workers may have no graph manager.
+    module = sys.modules.get("vllm.v1.worker.gpu.cudagraph_utils")
+    manager = getattr(module, "CudaGraphManager", None)
+    if manager is None or not hasattr(manager, "release_graphs"):
+        return
+    owners = (runner, getattr(runner, "speculator", None))
+    managers = {
+        id(value): value
+        for owner in owners
+        for value in getattr(owner, "__dict__", {}).values()
+        if isinstance(value, manager) and (
+            getattr(value, "graphs", None)
+            or getattr(value, "breakable_cg_runner", None) is not None
+        )
+    }
+    if managers:
+        import torch
+
+        torch.accelerator.synchronize()
+        for value in managers.values():
+            value.release_graphs()
 
 
 def create_model_runner(vllm_config, device, *, default):

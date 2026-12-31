@@ -147,7 +147,9 @@ def _core_shuffled_indexer(config):
     quantization = getattr(config.model_config, "quantization", None)
     if quantization == "hcu_channel_w4a8":
         return True
-    if quantization != "compressed-tensors":
+    # SlimQuant keeps its checkpoint name but resolves to the same dynamic
+    # INT8 linear format as channel CT. Both require the packed V32 reader.
+    if quantization not in ("compressed-tensors", "slimquant_w4a8"):
         return False
     # Do not claim the separate channel-FP8 model or a different KV reader.
     attention = getattr(config, "attention_config", None)

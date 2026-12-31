@@ -628,15 +628,18 @@ Python Core 会延迟汇总调度。首张新增表只做边界检查，计数�
 Rust Worker 逐次记录无需排除首条。允许出现 NONE，只有 NONE、混入 PIECEWISE
 或只在窗口前观察到 FULL 均无法通过。该检查仅证明图调度，权重精度和稀疏选点另验。
 
-单机 Python 还可以检查 PP 或 DCP 与 TP、EP、MTP3 的组合。保留上面的
-日志、指标和评测参数，只替换 `--mtp-layout` 所在行。例如四卡的两种布局如下。
+单机 Python 可以联合检查 TP、EP 和 MTP，也可叠加 PP 或 DCP。复用上面的日志、
+指标和评测参数，按服务的实际分组替换 `--mtp-layout` 所在行。
 
 | 实际分组 | EvalScope 验收参数 |
 |---|---|
+| TP8，启用 EP8 | `--mtp-layout tp-ep --parallel-size 8 --draft-width 3` |
 | PP2 × TP2，每个流水线阶段各有一个 EP2 组 | `--mtp-layout pp --parallel-size 2 --tensor-parallel-size 2 --draft-width 3` |
 | TP4 内两个 DCP2 组，EP4 | `--mtp-layout dcp --parallel-size 2 --tensor-parallel-size 4 --draft-width 3` |
 
-两种布局都只启动一个 DP 引擎。用 `--model` 传首个服务别名，未设别名时传权重路径。
+这三种布局都只启动一个 DP 引擎。启用 `--enable-expert-parallel` 且只有 TP 轴时，
+用 `tp-ep` 并只传一次并行度。纯 TP 继续用 `tp`。这些参数只交给验收工具。
+用 `--model` 传首个服务别名，未设别名时传权重路径。
 验收分别核对 CLI 与引擎里的权重路径、服务名、图模式和实际 worker 分组。
 保留原始进程前缀与 rank 日志。窗口内重启、缺少 rank、混入其他进程或使用
 其他服务的指标均失败。布局验收不代表所选模型或注意力实现支持对应的并行方式。
@@ -981,7 +984,10 @@ MTP3 组追加 `--draft-width 3`。Rust 组追加 `--frontend rust`，
 Core 默认稀疏保留检查点，第一次换题可能刚好越过上一条的重放边界。
 保留这次命中数，要求第三个不同问题实际复用共享前缀，原题重放也要命中，
 首尾冷对照均为零。逐次用服务回显的 ID 限制命中范围。独立检查生成量、
-访问日志、前端归属和实际 FULL、PIECEWISE 调度。输出目录含本机原始服务日志
+访问日志、前端归属和图调度。默认要求本轮同时命中 FULL 和 PIECEWISE。
+按计划只捕获解码图时，给探针追加 `--expected-graph-mode FULL_DECODE_ONLY`，
+并核实本轮有 FULL 调度。探针不从日志推断目标模式。Python 的第一张新增统计表
+可能含有评测开始前的调度，因此排除该表。输出目录含本机原始服务日志
 和指标快照，发布结果时只摘录计数，禁止上传原始日志。此项测检索正确性，
 逐 token 一致性另走上面的前缀专项。
 
@@ -1464,11 +1470,28 @@ python -m tools.vllm_model_suite q3-extensible-numa --manifest tests/manifests/v
 python -m tools.vllm_model_suite q25-awq --manifest tests/manifests/vllm_hcu_v036.json --model-root /llm-models --out results/awq
 ```
 
+### 合入前验证完整 vLLM L2
+
+在已包含此入口的受信任分支上打开 `pr-hcu-test.yml`，选择 `vllm-l2` 并填写 PR 号。
+任务复用本轮 L0 和构建所验证的合并提交、源码树与 wheel。使用现有 L2 默认模型，
+每个模型分别启动 eager 与默认图服务，核对启动、生成、精度、长文、图回放及
+逐 token 的 logprobs 探针。保留每个模型两次运行的 `result.json` 和 `server.log`。
+单模型的 `vllm-observe` 只提供该次运行的观测数据。
+
+```bash
+gh workflow run pr-hcu-test.yml --repo HYGON-AI/adapter-das --ref main \
+  -f pr-number="$PR_NUMBER" -f lane=vllm-l2
+```
+
 ### 在两个 TP2 服务之间复用预加载权重
 
 上游 L1.5 双卡清单检查异常退出与同组清理。另在 `pr-hcu-test.yml` 手动选择
 `vllm-preload`，验证真实权重映射。该任务在四卡运行器上只用 0、1 两张预留卡。
-模型路径为 `$HCU_VLLM_MODEL_ROOT/Qwen3-8B`，此任务未配置根目录时使用 `/models`。
+Actions 与 L2 共用 `HCU_VLLM_MODEL_ROOT`。依次检查根目录下的 `Qwen3-8B` 和
+`qwen3/Qwen3-8B`。跳过完全为空的普通占位目录。共享默认挂载和本地默认挂载
+`/models` 互为兼容路径，当前挂载两种布局均未找到时再检查另一处。自定义根目录保持隔离。
+符号链接或含有文件的目录仍须就地通过校验，禁止用其他模型替代。
+Mooncake 默认使用同一规则。指定 `--model` 或 `HCU_MOONCAKE_MODEL` 时使用给出的完整模型路径。
 使用配套的 Core、Adapter 和 Plugin 安装包，确认两张卡空闲，并给守护进程和一个
 服务的 KV、图缓存留足显存。已有的 HIP、CUDA 可见卡列表应与分配顺序一致。
 

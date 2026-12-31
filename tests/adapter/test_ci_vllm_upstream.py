@@ -106,7 +106,13 @@ with tempfile.TemporaryDirectory(prefix="vllm_ipc_") as root:
             self.assertEqual(base["nodeids"], fallback["nodeids"])
             self.assertEqual(base["mode"], fallback["mode"])
         self.assertEqual(runs["activation"][1][key], "1")
-        self.assertEqual(sum(len(c["nodeids"]) for c, _ in runs.values()), 233)
+        self.assertEqual(sum(len(c["nodeids"]) for c, _ in runs.values()), 235)
+        offload = runs["simple-kv-offload"][0]
+        self.assertEqual(offload["mode"], "observe")
+        self.assertEqual(offload["nodeids"], [
+            "tests/v1/simple_kv_offload/test_integration.py::test_chunked_local_partial_gpu_hit",
+            "tests/v1/simple_kv_offload/test_integration.py::test_hybrid_cpu_hit_is_requeued_after_it_finishes",
+        ])
         for name, n in (("synthetic-acceptance", 9), ("decode-bench-fill", 42), ("step5-csa", 57)):
             self.assertEqual(len(runs[name][0]["nodeids"]), n)
             self.assertEqual(runs[name][0]["mode"], "blocking")

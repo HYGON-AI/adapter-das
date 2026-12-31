@@ -4,17 +4,20 @@ import json
 from pathlib import PurePosixPath
 import re
 
+from tools.vllm_model_suite import transfer_checkpoint
 from tools.vllm_preload_reuse import client_mappings, option as _option, verify_daemon, verify_reuse
 from tools.vllm_runtime_versions import check_versions
 
 
-def validate_reuse(root, model_root, devices, *, model_name="Qwen3-8B"):
+def validate_reuse(root, model_root, devices):
     try:
         report = json.loads((root / "summary.json").read_text(encoding="utf-8"))
+        if report.get("verdict") != "PASS":
+            raise ValueError(report.get("error") or "TP2 preload controller failed")
         check_versions(report["packages"], require_plugin=False)
-        model = str(PurePosixPath(model_root) / model_name)
+        model = transfer_checkpoint(model_root).as_posix()
         arches = report["architectures"]
-        if (report["verdict"] != "PASS" or report["tp"] != 2 or report["model"] != model
+        if (report["tp"] != 2 or report["model"] != model
                 or report["devices"] != devices.split(",") or len(report["devices"]) != 2
                 or len(set(report["devices"])) != 2 or len(arches) != 2
                 or arches[0] != arches[1] or not re.fullmatch(r"gfx[0-9a-f]+", arches[0])):
@@ -55,4 +58,4 @@ def validate_reuse(root, model_root, devices, *, model_name="Qwen3-8B"):
     except (OSError, KeyError, ValueError, IndexError, TypeError, AttributeError) as error:
         return {"verdict": "FAIL", "items": {"preload-tp2-reuse": "FAIL"}, "error": str(error)}
     return {"verdict": "PASS", "items": {"preload-tp2-reuse": "PASS"},
-            "devices": report["devices"], "architectures": report["architectures"]}
+            "model": model, "devices": report["devices"], "architectures": report["architectures"]}

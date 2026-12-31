@@ -309,9 +309,10 @@ def test_late_drift_latches_failure(setup, monkeypatch, change):
 
 
 def test_host_orders_prefill_then_decode_then_extensions(setup, monkeypatch):
-    bridge, target, _, _ = setup
-    from hcu_adapter.bridges import vllm_flashmla
-    prefill = importlib.reload(vllm_flashmla)
+    from test_vllm_bridge import _stub_runtime_owners
+    from hcu_adapter.bridges import vllm_flashmla as prefill
+
+    bridge, _, _, _ = setup
     monkeypatch.setenv(bridge.MODE_VARIABLE, 'native')
     monkeypatch.setenv(prefill.MODE_VARIABLE, 'native')
     monkeypatch.setattr(host, '_RUNTIME_ACTIONS', host.ProcessLocalActions())
@@ -320,14 +321,8 @@ def test_host_orders_prefill_then_decode_then_extensions(setup, monkeypatch):
     monkeypatch.setattr(host, 'configure_vllm_hip_runtime_path', lambda: None)
     monkeypatch.setattr(host, '_require_vllm_hip_runtime_abi', lambda: None)
     monkeypatch.setattr(host, '_installed_adapter_version', lambda: 'test')
-    from hcu_adapter.bridges import vllm_fp8, vllm_scaled_mm, vllm_allreduce
-    from hcu_adapter.bridges import vllm_mhc, vllm_sparse_indexer
-    for owner, name in ((vllm_fp8, 'install'), (vllm_scaled_mm, 'install'),
-                        (vllm_allreduce, 'prepare_runtime'), (vllm_mhc, 'install'),
-                        (vllm_sparse_indexer, 'install')):
-        monkeypatch.setattr(owner, name, lambda: None)
-    monkeypatch.setattr(vllm_mhc, 'require_healthy', lambda: None)
-    monkeypatch.setattr(vllm_sparse_indexer, 'require_healthy', lambda: None)
+    # Keep unrelated process-wide publications out of the temporary registry.
+    _stub_runtime_owners(monkeypatch, preserve=('vllm_flashmla_decode',))
     order = []
     monkeypatch.setattr(prefill, 'install', lambda: order.append('prefill'))
     monkeypatch.setattr(bridge, 'install', lambda: order.append('decode'))
@@ -404,3 +399,52 @@ print('fresh-stock-ok')
                             env=environment, text=True, capture_output=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.strip() == 'fresh-stock-ok'
+
+
+def test_v4_generic_ragged_store_leaves_inverse_rope_to_caller():
+    from hcu_adapter.features.dsa import v4_decode_rope
+
+    def decode(q, inv_rope_positions=None, inv_rope_cos_sin_cache=None, output_mxfp8=None):
+        return q, inv_rope_positions, inv_rope_cos_sin_cache, output_mxfp8
+
+    caller = types.SimpleNamespace(rocm_sparse_attn_decode=decode)
+    ops = types.SimpleNamespace(rocm_sparse_attn_decode=decode, _ON_GFX942=False, _ON_GFX950=False)
+    assert v4_decode_rope._bind(caller, ops)
+    routed = caller.rocm_sparse_attn_decode
+    assert routed(q=7, inv_rope_positions=1, inv_rope_cos_sin_cache=2) == (7, None, None, None)
+    assert routed(7, 1, 2) == (7, None, None, None)
+    assert routed(7, None, 2) == (7, None, 2, None)
+    assert routed(7, 1, 2, 3) == (7, 1, 2, 3)
+    assert not v4_decode_rope._bind(caller, ops)
+    assert caller.rocm_sparse_attn_decode is routed
+    assert ops.rocm_sparse_attn_decode is decode
+
+
+def test_v4_decode_preserves_native_and_foreign_bindings():
+    from hcu_adapter.features.dsa import v4_decode_rope
+
+    def decode(inv_rope_positions=None, inv_rope_cos_sin_cache=None, output_mxfp8=None):
+        raise AssertionError('installation must not call decode')
+
+    assert not v4_decode_rope._bind(None, None)
+    assert not v4_decode_rope._bind(None, types.SimpleNamespace(rocm_sparse_attn_decode=decode))
+    for flags in ({}, dict(_ON_GFX942=True, _ON_GFX950=False), dict(_ON_GFX942=False, _ON_GFX950=True)):
+        caller = types.SimpleNamespace(rocm_sparse_attn_decode=decode)
+        ops = types.SimpleNamespace(rocm_sparse_attn_decode=decode, **flags)
+        assert not v4_decode_rope._bind(caller, ops)
+        assert caller.rocm_sparse_attn_decode is decode
+
+    caller.rocm_sparse_attn_decode = sentinel = object()
+    ops._ON_GFX950 = False
+    assert not v4_decode_rope._bind(caller, ops)
+    assert caller.rocm_sparse_attn_decode is sentinel
+
+
+def test_v4_decode_respects_process_and_operator_switches(monkeypatch):
+    from hcu_adapter.features.dsa import v4_decode_rope
+
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '0')
+    assert not v4_decode_rope.install()
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '1')
+    monkeypatch.setenv('HCU_DISABLE_OPS', 'vllm_inverse_rope')
+    assert not v4_decode_rope.install()

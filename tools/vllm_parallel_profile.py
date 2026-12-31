@@ -4,6 +4,7 @@ import argparse
 import ast
 import io
 import json
+import math
 from pathlib import Path
 import re
 import tokenize
@@ -15,8 +16,12 @@ PROFILES = {
     "dp": ("data_parallel_size", "deepep_low_latency", "DeepEPLL"),
     "ifb": ("data_parallel_size", "allgather_reducescatter", "AgRs"),
 }
-# EvalScope-only profiles have a second, independently specified TP axis.
-TP_EP_AXES = {"pp": "pipeline_parallel_size", "dcp": "decode_context_parallel_size"}
+# EvalScope verifies the entire TP+EP group, optionally combined with PP or DCP.
+TP_EP_AXES = {
+    "tp-ep": "tensor_parallel_size",
+    "pp": "pipeline_parallel_size",
+    "dcp": "decode_context_parallel_size",
+}
 _MANAGER = re.compile(r"\bUsing (\w+) all2all manager\.")
 
 # Core 0.36 logs AttentionConfig as a dataclass, including Python Enum reprs.
@@ -37,6 +42,31 @@ _ATTENTION_FIELDS = frozenset("""
     hisparse_config use_non_causal sparse_mla_force_mqa sparse_mla_prefill_workspace_factor
     flex_attn_block_m flex_attn_block_n flex_attn_q_block_size flex_attn_kv_block_size
 """.split())
+
+
+def strip_log_colors(text):
+    """Normalize Core formatter colors only after checking raw snapshot identity."""
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+
+def _hisparse_config(node):
+    """Decode only Core 0.36's nested HiSparseConfig repr, never invoke it."""
+    if isinstance(node, ast.Constant) and node.value is None:
+        return node
+    fields = {"device_buffer_size", "eager_host_mirror", "auto_total_host_mem_gib"}
+    if (not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name)
+            or node.func.id != "HiSparseConfig" or node.args or len(node.keywords) != len(fields)
+            or {kw.arg for kw in node.keywords} != fields
+            or not all(isinstance(kw.value, ast.Constant) for kw in node.keywords)):
+        raise ValueError("invalid HiSparseConfig")
+    values = {kw.arg: kw.value.value for kw in node.keywords}
+    size, budget = values["device_buffer_size"], values["auto_total_host_mem_gib"]
+    if (type(values["eager_host_mirror"]) is not bool
+            or (size is not None and (type(size) is not int or size <= 0))
+            or (budget is not None and (type(budget) is not float or not math.isfinite(budget) or budget <= 0))):
+        raise ValueError("invalid HiSparseConfig option")
+    return ast.Dict(keys=[ast.Constant(kw.arg) for kw in node.keywords],
+                    values=[kw.value for kw in node.keywords])
 
 
 def _startup_tree(text):
@@ -80,6 +110,8 @@ def _startup_tree(text):
                         or [ast.literal_eval(k) for k in kw.value.keys] not in ([], ["mla_attention"])):
                     raise ValueError("invalid MLA attention override")
                 kw.value.values = [backend(v) for v in kw.value.values]
+            elif kw.arg == "hisparse_config":
+                kw.value = _hisparse_config(kw.value)
             elif not isinstance(kw.value, ast.Constant) or type(kw.value.value) not in (type(None), str, bool, int):
                 raise ValueError("expected a literal AttentionConfig option")
         node.values[index] = ast.Dict(keys=[ast.Constant(name) for name in names],
@@ -137,7 +169,7 @@ def _check_axes(log, args, model, layout, size, width, *, tp=None):
         raise ValueError("unexpected model or node count")
     axes = {entry[0] for entry in PROFILES.values()} | set(TP_EP_AXES.values())
     expected = {axis: size}
-    if composite:
+    if composite and axis != "tensor_parallel_size":
         if not tp or tp < 2 or size < 2 or (layout == "dcp" and tp % size):
             raise ValueError("invalid TP or DCP group size")
         expected["tensor_parallel_size"] = tp
@@ -204,7 +236,7 @@ def worker_dispatches(before, delta):
     """Reject detached rows, restarts and non-output ranks even without metrics."""
     if not before.endswith("\n") or not delta.endswith("\n"):
         raise ValueError("incomplete graph worker log record")
-    before, delta = (re.sub(r"\x1b\[[0-9;]*m", "", log) for log in (before, delta))
+    before, delta = (strip_log_colors(log) for log in (before, delta))
     worker = r"^(\((?:Worker|EngineCore)\w* pid=\d+\)) "
     record = (worker + r"INFO [\d:., -]+\[vllm_graph_worker\.py:\d+\] "
               r"HCU worker dispatch dp=(\d+) rank=(\d+) - Mode: \S+ \*\*CUDAGraph Stats:\*\* "
@@ -299,28 +331,24 @@ def _check_graph_workers(before, delta, workers):
 
 
 def check_tp_ep_layout(before, after, model, layout, size, tp, width):
-    """Verify a single engine with PP x TP or DCP subgroups inside TP."""
+    """Verify one TP+EP engine, optionally with PP or DCP subgroups."""
     if layout not in TP_EP_AXES or not after.startswith(before):
-        raise ValueError("expected a PP or DCP layout with an append-only server log")
+        raise ValueError("expected a TP+EP layout with an append-only server log")
+    if layout == "tp-ep":
+        if tp is not None:
+            raise ValueError("tp-ep takes only one parallel size")
+        tp = size
     args = _startup(before)
     if args.get("kv_transfer_config"):
         raise ValueError("expected a single-node model without KV transfer")
     checkpoint, spec = _tp_ep_request(args, model)
     _check_axes(before, dict(args, speculative_config=spec), checkpoint, layout, size, width, tp=tp)
-    pp, dcp = (size, 1) if layout == "pp" else (1, size)
-    world = tp * pp
+    pp = size if layout == "pp" else 1
+    dcp = size if layout == "dcp" else 1
     # ParallelConfig.use_all2all is false at DP=PCP=1, even with EP enabled.
     if _MANAGER.search(after):
         raise ValueError("unexpected all2all manager for TP+EP")
-    start, delta = (re.sub(r"\x1b\[[0-9;]*m", "", text) for text in (before, after[len(before):]))
-    init = "Initializing a V1 LLM engine"
-    if init in delta or " is assigned as DP rank " in delta:
-        raise ValueError("engine or process group restarted in parallel window")
-    engines = re.findall(r"^\(EngineCore pid=([1-9]\d*)\) INFO [^\n]*\[core\.py:\d+\] "
-                         r"Initializing a V1 LLM engine \(v[^)]+\) with config: (.*)$", start, re.M)
-    if len(engines) != 1 or start.count(init) != 1:
-        raise ValueError("expected one EngineCore initialization")
-    engine_pid, config = engines[0]
+    config, evidence = tp_process_group(before, tp, ep=True, pp=pp, dcp=dcp, delta=after[len(before):])
     expected = (f"tensor_parallel_size={tp}, pipeline_parallel_size={pp}, data_parallel_size=1, "
                 f"decode_context_parallel_size={dcp}, dcp_comm_backend=")
     backend = re.findall(re.escape(expected) + r"(ag_rs|a2a)\b", config)
@@ -333,12 +361,32 @@ def check_tp_ep_layout(before, after, model, layout, size, tp, width):
             or re.findall(r"\bnum_spec_tokens=(\d+)\)", config) != [str(width)]
             or len(backend) != 1 or args.get("dcp_comm_backend", backend[0]) != backend[0]):
         raise ValueError("resolved engine configuration does not match the requested MTP layout")
+    evidence.update(model_path=checkpoint, served_model_name=model)
+    if layout == "dcp":
+        evidence["dcp_comm_backend"] = backend[0]
+    return evidence
+
+
+def tp_process_group(log, tp, *, ep, pp=1, dcp=1, delta=""):
+    """Bind the single EngineCore to its actual TP workers and optional EP suffixes."""
+    world = tp * pp
+    start, delta = (strip_log_colors(text) for text in (log, delta))
+    init = "Initializing a V1 LLM engine"
+    if init in delta or " is assigned as DP rank " in delta:
+        raise ValueError("engine or process group restarted in parallel window")
+    engines = re.findall(r"^\(EngineCore pid=([1-9]\d*)\) INFO [^\n]*\[core\.py:\d+\] "
+                         r"Initializing a V1 LLM engine \(v[^)]+\) with config: (.*)$", start, re.M)
+    if len(engines) != 1 or start.count(init) != 1:
+        raise ValueError("expected one EngineCore initialization")
+    engine_pid, config = engines[0]
 
     # Core logs the group assignment only on local rank zero, before changing
     # the generic Worker name to its PP, TP, DCP and EP coordinates.
+    # A MoE can create an EP group even when its experts remain TP-sharded.
+    ep_rank = "0" if ep else "(?:N/A|0)"
     root = re.findall(r"^\(Worker pid=([1-9]\d*)\) INFO [^\n]*\[parallel_state\.py:\d+\] "
                       rf"rank 0 in world size {world} is assigned as DP rank 0, PP rank 0, PCP rank 0, "
-                      r"TP rank 0, ETP rank 0, EP rank 0, EPLB rank (?:N/A|0)\s*$", start, re.M)
+                      rf"TP rank 0, ETP rank 0, EP rank {ep_rank}, EPLB rank (?:N/A|0)\s*$", start, re.M)
     if len(root) != 1 or start.count(" is assigned as DP rank ") != 1:
         raise ValueError("missing or conflicting Core rank assignment")
     proc = re.compile(r"^\((EngineCore\w*|Worker_\w+) pid=([1-9]\d*)\)", re.M)
@@ -350,16 +398,15 @@ def check_tp_ep_layout(before, after, model, layout, size, tp, width):
         raise ValueError("missing, duplicate or changed TP+EP process")
     for rank in range(world):
         stage, shard = divmod(rank, tp)
-        name = (f"Worker_PP{stage}_TP{shard}_EP{shard}" if layout == "pp" else
-                f"Worker_TP{shard}_DCP{shard % dcp}_EP{shard}")
+        name = (f"Worker_PP{stage}" if pp > 1 else "Worker") + f"_TP{shard}"
+        if dcp > 1:
+            name += f"_DCP{shard % dcp}"
+        if ep:
+            name += f"_EP{shard}"
         if name not in workers or (rank == 0 and workers[name] != root[0]):
             raise ValueError("worker ranks do not match the Core groups")
-    evidence = dict(model_path=checkpoint, served_model_name=model,
-                    tensor_parallel_size=tp, world_size=world, engine_pid=int(engine_pid),
-                    worker_pids={name: int(workers[name]) for name in sorted(workers)})
-    if layout == "dcp":
-        evidence["dcp_comm_backend"] = backend[0]
-    return evidence
+    return config, dict(tensor_parallel_size=tp, world_size=world, engine_pid=int(engine_pid),
+                        worker_pids={name: int(workers[name]) for name in sorted(workers)})
 
 
 def mla_attention_requests(options, spec):
@@ -456,7 +503,7 @@ def resolve_graph_mode(before, after, layout, size):
 
     if not before or not after.startswith(before):
         raise ValueError("parallel window requires an append-only server log")
-    delta = after[len(before):]
+    delta = strip_log_colors(after[len(before):])
     if re.search(r"\[startup\.py:\d+\] non-default args:", delta):
         raise ValueError("unexpected server startup in parallel window")
     manager = None if layout in TP_EP_AXES else PROFILES[layout][2]

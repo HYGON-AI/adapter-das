@@ -9,6 +9,7 @@ import sys
 
 GLM = "tests/adapter/test_glm_flashmla_cpu.py"
 MLA = "tests/kernels/test_mla_sparse_decode.py"
+V4_DECODE_ROPE = "test_native_v4_decode_inverse_rope"
 TRANSFERS = "tests/manifests/sglang_lane_vllm_host_exclusions.txt"
 
 
@@ -110,6 +111,7 @@ def native_nodes(path, arch=None):
         if arch == "gfx938":
             tests.append("test_decode_writeback_honors_negative_views_and_empty_rows")
         cases = [f"{test}[{heads}]" for test in tests for heads in (64, 128)]
+        cases.extend(f"{V4_DECODE_ROPE}[{rows}]" for rows in (1, 32))
     else:
         raise ValueError(f"unsupported native L1 assignment: {path} on {arch}")
     nodes = [f"{path}::{case}" for case in cases]
@@ -136,7 +138,8 @@ def installed_inventory(root, kernels, arch, native):
         "tests/kernels/test_tra114_regressions.py::test_manual_p1_mega_seam_plus_norm_m128_and_boundary_m64_gpu_parity",
     }
     for target, kind in host_inventory(root, kernels):
-        if arch and target in native_tests:
+        # The V4 inverse-RoPE contract only exists in the 0.36 native lane.
+        if target == f"{MLA}::{V4_DECODE_ROPE}" or (arch and target in native_tests):
             continue
         path = target.partition("::")[0]
         if arch and arch != "gfx938" and (path in gfx938_files or target in gfx938_tests):

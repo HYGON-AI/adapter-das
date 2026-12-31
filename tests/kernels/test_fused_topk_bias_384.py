@@ -416,3 +416,41 @@ def test_cudagraph_capture_replay_determinism() -> None:
     )
     assert torch.equal(idx_graph, idx_eager)
     torch.testing.assert_close(w_graph, w_eager, atol=0.0, rtol=0.0)
+
+
+@pytest.mark.parametrize("indices_dtype", (torch.int32, torch.int64))
+@torch.inference_mode()
+def test_static_placement_maps_once_after_logical_topk(indices_dtype) -> None:
+    dev = torch.device("cuda:0")
+    logits = torch.randn((12, _EXPERTS), device=dev)
+    bias = torch.zeros(_EXPERTS, device=dev)
+    padding = torch.arange(12, device=dev) >= 10
+    # A non-involutive permutation exposes both reversed and repeated lookups.
+    inverse = (torch.arange(_EXPERTS, device=dev) + 17) % _EXPERTS
+    kwargs = dict(indices_dtype=indices_dtype, is_padding=padding)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        fused_topk_bias_384_k6(logits, bias, logical_to_physical=inverse, **kwargs)
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        weights, ids = fused_topk_bias_384_k6(
+            logits, bias, logical_to_physical=inverse, **kwargs
+        )
+
+    for n in (10, 6):
+        logits.normal_()
+        logits[0].zero_()
+        padding.copy_(torch.arange(12, device=dev) >= n)
+        reference, logical = fused_topk_bias_384_k6(logits, bias, **kwargs)
+        graph.replay()
+        expected = torch.where(logical < 0, -1, inverse[logical.long()])
+        assert ids.dtype == indices_dtype
+        assert torch.equal(ids, expected.to(indices_dtype))
+        assert (ids[n:] == -1).all()
+        assert torch.equal(weights, reference)
+
+    for invalid in (inverse[:-1], inverse.float(), inverse.cpu(), inverse.repeat(2)[::2]):
+        with pytest.raises(ValueError, match="384-entry"):
+            fused_topk_bias_384_k6(logits, bias, logical_to_physical=invalid, **kwargs)

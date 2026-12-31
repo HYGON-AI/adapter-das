@@ -36,18 +36,22 @@ def _router_stagger_pipelined_gate(A,W,Y,M:tl.constexpr,N:tl.constexpr,K:tl.cons
              (rm[:,None]<M)&(rn[None,:]<N))
 
 
-def supported(a,w):
+def _compatible(a,w):
     if (not isinstance(a,torch.Tensor) or not isinstance(w,torch.Tensor)
             or torch.is_grad_enabled() or torch.is_autocast_enabled('cuda')
             or a.ndim!=2 or w.ndim!=2 or a.device.type!='cuda'
             or a.device!=w.device or a.dtype!=torch.bfloat16
             or w.dtype!=torch.bfloat16 or not a.is_contiguous()
             or not w.is_contiguous() or a.is_neg() or w.is_neg() or a.shape[1]!=5120
-            or tuple(w.shape)!=(384,5120)
-            or not (0<=a.shape[0]<=4 or (32<=a.shape[0]<=64 and a.shape[0]%2==0))):
+            or tuple(w.shape)!=(384,5120)):
         return False
     return (torch.version.hip is not None
             and torch.cuda.get_device_properties(a.device).gcnArchName.split(':')[0]=='gfx938')
+
+
+def supported(a, w):
+    return _compatible(a, w) and (0 <= a.shape[0] <= 4 or (
+        32 <= a.shape[0] <= 64 and a.shape[0] % 2 == 0))
 
 
 def project(a,w):
@@ -59,4 +63,44 @@ def project(a,w):
         _router_stagger_pipelined_gate[(triton.cdiv(m,32),triton.cdiv(n,16))](
             a,w,y,m,n,k,32,16,512,128,num_warps=4,num_stages=3,
             matrix_instr_nonkdim=16)
+    return y
+
+
+@triton.jit
+def _decode_gate_partials(A, W, P, M: tl.constexpr):
+    # Each program reduces a disjoint 256-channel slice of the K=5120 dot.
+    i = tl.arange(0, 16)
+    j = tl.program_id(0) * 16 + tl.arange(0, 16)
+    part = tl.program_id(1)
+    k = part * 256 + tl.arange(0, 256)
+    a = tl.load(A + i[:, None] * 5120 + k[None, :], i[:, None] < M, 0.)
+    b = tl.load(W + k[:, None] + j[None, :] * 5120)
+    v = tl.dot(a, b, out_dtype=tl.float32)
+    tl.store(P + (part * M + i[:, None]) * 384 + j[None, :], v, i[:, None] < M)
+
+
+@triton.jit
+def _decode_gate_reduce(P, Y, N: tl.constexpr):
+    part = tl.arange(0, 32)
+    col = tl.program_id(0) * 64 + tl.arange(0, 64)
+    values = tl.load(P + part[:, None] * N + col[None, :], part[:, None] < 20, 0.)
+    tl.store(Y + col, tl.sum(values, 0))
+
+
+def project_decode(a, w):
+    """Deterministic FP32 reduction for one or two DSpark5 requests.
+
+    The native split-K reduction uses a different summation order. Keep this
+    opt-in projection separate from the staggered gate's bitwise contract.
+    """
+    if not _compatible(a, w) or a.shape[0] not in (6, 12):
+        return None
+    m = a.shape[0]
+    # Triton launches on the current device and its current stream.
+    with torch.cuda.device(a.device):
+        y = a.new_empty((m, 384), dtype=torch.float32)
+        partials = y.new_empty((20, m, 384))
+        _decode_gate_partials[(24, 20)](a, w, partials, m, num_warps=1,
+                                        num_stages=1, matrix_instr_nonkdim=16)
+        _decode_gate_reduce[(m * 6,)](partials, y, m * 384, num_warps=1)
     return y

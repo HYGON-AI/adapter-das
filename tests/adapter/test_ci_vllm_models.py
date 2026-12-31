@@ -1952,6 +1952,27 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         disabled = start.replace("mode=PIECEWISE", "mode=NONE")
         self.assertEqual(suite.graph_evidence(disabled + pw, expected_mode="PIECEWISE")["verdict"], "FAIL")
 
+    def test_graph_window_rejects_conflicting_worker_capture_fallback(self):
+        warning = ("[compilation.py:1656] Cudagraph mode FULL_AND_PIECEWISE requires "
+                   "piecewise capture, but the loaded model provides neither a compiled "
+                   "submodule nor breakable CUDA graphs. Overriding to FULL_DECODE_ONLY.\n")
+        capture = "Graph capturing finished in 7 secs\n"
+        start = warning * 2 + capture
+        table = ("- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
+                 "| 4 | 4 | 0 | FULL | 32 |\n| 8 | 8 | 0 | PIECEWISE | 1 |\n")
+        # Even if both kinds of dispatch appear, the Worker rejected the mode.
+        report = suite.graph_evidence(start + table, previous_log=start)
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(report["worker_adjustments"], [
+            dict(requested="FULL_AND_PIECEWISE", backend="Core", resolved="FULL_DECODE_ONLY")
+        ])
+        self.assertEqual(report["coverage_issues"], [
+            "Core changed FULL_AND_PIECEWISE to FULL_DECODE_ONLY"
+        ])
+        clean = suite.graph_evidence(capture + table, previous_log=capture)
+        self.assertEqual(clean["verdict"], "PASS")
+        self.assertNotIn("worker_adjustments", clean)
+
     def test_graph_frontend_applies_to_both_arms_without_overriding_pinned_cases(self):
         manifest = suite.DEFAULT_MANIFEST.with_name("vllm_qwen_mtp_v036.json")
         for frontend in ("rust", "python"):

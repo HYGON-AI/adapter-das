@@ -452,6 +452,38 @@ def test_raw_layer_rejects_router_weight_on_input_before_allocation(monkeypatch,
         method.create_weights(SimpleNamespace(apply_router_weight_on_input=True))
 
 
+def test_auto_raw_layer_with_router_weight_reselects_core_triton(monkeypatch, raw_ep4_method):
+    from types import SimpleNamespace
+    from vllm import envs
+    from vllm.model_executor.layers.fused_moe import unquantized_fused_moe_method as core
+
+    provider = HcuUnquantizedAiterCompatibility("gfx936")
+    monkeypatch.setattr(envs, "VLLM_ROCM_USE_AITER", True)
+    monkeypatch.setattr(envs, "VLLM_ROCM_USE_AITER_MOE", True)
+    monkeypatch.setattr(bridge, "get_compatibility", lambda: provider)
+    monkeypatch.setattr(core.CustomOp, "dispatch_forward", lambda self, **kwargs: None)
+    cfg = config(moe_backend="auto", experts_per_token=1)
+    calls = []
+
+    def select(*, moe_config):
+        # Asking Core for auto again would still allow AITER via the env flags.
+        calls.append(moe_config.moe_backend)
+        assert moe_config is not cfg and cfg.moe_backend == "auto"
+        return core.UnquantizedMoeBackend.TRITON, object
+
+    monkeypatch.setattr(core, "select_unquantized_moe_backend", select)
+    method = core.UnquantizedFusedMoEMethod(cfg)
+    assert type(method) is raw_ep4_method and method._hcu_raw is provider
+    allocations = []
+    monkeypatch.setattr(core.UnquantizedFusedMoEMethod, "create_weights",
+                        lambda self, layer: allocations.append(self.unquantized_backend))
+    method.create_weights(SimpleNamespace(apply_router_weight_on_input=True))
+    assert calls == ["triton"] and allocations == [core.UnquantizedMoeBackend.TRITON]
+    assert method._hcu_raw is None and not method._hcu_ep_mask
+    assert method.experts_cls is object and method.supports_pre_processed_weights
+    assert core.UnquantizedFusedMoEMethod(cfg)._hcu_raw is provider
+
+
 def test_core_owns_other_preprocessed_capability(monkeypatch, ep4_method):
     from vllm.model_executor.layers.fused_moe import unquantized_fused_moe_method as core
 

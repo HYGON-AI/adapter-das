@@ -71,7 +71,10 @@ def release_runner_graphs(runner):
         id(value): value
         for owner in owners
         for value in getattr(owner, "__dict__", {}).values()
-        if isinstance(value, manager) and getattr(value, "graphs", None)
+        if isinstance(value, manager) and (
+            getattr(value, "graphs", None)
+            or getattr(value, "breakable_cg_runner", None) is not None
+        )
     }
     if managers:
         import torch

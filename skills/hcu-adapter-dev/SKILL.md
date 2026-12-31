@@ -7,6 +7,15 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ## 海光 HCU 升级到 vLLM 0.36
 
+- 非量化 MoE 在分配权重前同时检查配置和实际层的路由语义。显式 AITER
+  不支持的语义要明确拒绝。自动模式即便打开了 AITER 环境开关也要能回退。
+  用独立配置请求 Core 选择相应的 Triton 实现，确认实际专家类、首次分配和
+  后续相邻层，不能改写共享配置，不能重复初始化已经建好的层。
+- Python 和 Rust 分开验证主干与草稿退出。检查原生图字典及可分段图持有者，
+  特别覆盖纯 PIECEWISE 的预填充节点。按管理器去重，在通信组销毁前同步并
+  调用 Core 释放入口。保留返回码、强杀或泄漏告警和显存复查结果。
+- 独立运行官方 Rust 启动命令和带 Worker 探针的诊断命令。先查安装包路径及
+  版本，避免旧源码遮蔽。跨前端、跨时间窗口不能合并图统计或评测结果。
 - EvalScope 按窗口验收图回放时，Python 首张新增聚合表可能包含窗口前的调度。校验表中每行和模式，但只用后续完整表证明本轮所需的图模式。只有首张表时证据不足。短探针在取快照前排空统计，Rust 逐次日志按实际进程验收，保留首条记录。
 - 主干和草稿的后端证据要来自语言层，不能用视觉层的 FLASH_ATTN 代替 QSA。
 - CI 按实际宿主划分。真实 Core ABI 用例归 vLLM，核对 SGLang 普通和独立进程两处收集以及 vLLM 的唯一执行归属。SGLang 启动只检验自身路由。历史 wrapper 使用本地 fixture，不依赖已安装的 vLLM。
@@ -1071,6 +1080,11 @@ usage 中的思考 token 数为正整数且不超过该次输出总数。流式�
 对于图模式，检查 `worker_adjustments` 和实测调度次数。若服务仍显示
 `FULL_AND_PIECEWISE`，而 Worker 已因后端能力切到 `PIECEWISE`，须分别
 记录两者。不得更改预期模式来消除双图验收失败，也不得强制后端使用不支持的 FULL。
+Core 若因缺少可编译子模块和可分段图而在加载后改为 `FULL_DECODE_ONLY`，
+需保留 Worker 的原始决策。即使表头仍是双图且出现两类调度，也不得通过。
+只有实际记录该警告时才能归因于 Core 降级。若仅缺少分段调度，先查观测窗口和请求形状。
+支持分段执行的模型可单独用官方 `VLLM_USE_BREAKABLE_CUDAGRAPH=1` 对照，
+保留原始结果，重新验证同轮的图调度、精度和 MTP。
 
 ```bash
 python -m tools.vllm_tool_probe "$PORT" "$MODEL" --compute-order --require-reasoning-usage

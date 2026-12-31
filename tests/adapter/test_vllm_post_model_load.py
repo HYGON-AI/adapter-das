@@ -136,7 +136,8 @@ def test_worker_shutdown_still_runs_core_teardown_after_release_error(monkeypatc
 
 
 @pytest.mark.parametrize("owners", [None, (), ("target",), ("draft",), ("target", "draft")])
-def test_worker_shutdown_releases_live_core_graphs_before_super(monkeypatch, owners):
+@pytest.mark.parametrize("piecewise_only", [False, True])
+def test_worker_shutdown_releases_live_core_graphs_before_super(monkeypatch, owners, piecewise_only):
     try:
         from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
     except ImportError as exc:
@@ -164,8 +165,8 @@ def test_worker_shutdown_releases_live_core_graphs_before_super(monkeypatch, own
     def manager(name):
         obj = object.__new__(CudaGraphManager)
         obj.owner = name
-        obj.graphs = {0: object()} if name in owners else {}
-        obj.breakable_cg_runner = None
+        obj.graphs = {0: object()} if name in owners and not piecewise_only else {}
+        obj.breakable_cg_runner = object() if name in owners and piecewise_only else None
         return obj
 
     target, draft = manager("target"), manager("draft")

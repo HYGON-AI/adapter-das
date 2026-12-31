@@ -515,7 +515,19 @@ def _ipc_method(core, *, use_raw_experts=False):
         def create_weights(self, layer, *args, **kwargs):
             # Core 0.36 records this policy on RoutedExperts, not FusedMoEConfig.
             if self._hcu_raw is not None and getattr(layer, "apply_router_weight_on_input", False):
-                raise ValueError("HCU AITER router-weight-on-input is unsupported")
+                if self.moe.moe_backend != "auto":
+                    raise ValueError("HCU AITER router-weight-on-input is unsupported")
+                # Auto would retry AITER under the same environment flags. Ask
+                # Core for its Triton variant without changing sibling layers.
+                from copy import copy
+
+                fallback = copy(self.moe)
+                fallback.moe_backend = "triton"
+                self.unquantized_backend, self.experts_cls = core.select_unquantized_moe_backend(
+                    moe_config=fallback,
+                )
+                self._hcu_raw = None
+                self._hcu_ep_mask = False
             super().create_weights(layer, *args, **kwargs)
             if self._hcu_ep_mask:
                 _install_expert_mask(layer, self.moe)

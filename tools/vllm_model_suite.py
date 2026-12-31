@@ -1086,6 +1086,18 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
         r"\(support: AttentionCGSupport\.NEVER\); setting cudagraph_mode=(PIECEWISE|NONE)\b",
         log,
     ))
+    # The API table can retain the original mode when the loaded model
+    # has no piecewise capture path. Record Core's decision independently.
+    adjustments.update(
+        (requested, "Core", resolved)
+        for requested, resolved in re.findall(
+            r"\[compilation\.py:\d+\] Cudagraph mode (FULL_AND_PIECEWISE|PIECEWISE) "
+            r"requires piecewise capture, but the loaded model provides neither a "
+            r"compiled submodule nor breakable CUDA graphs\. Overriding to "
+            r"(FULL_DECODE_ONLY|NONE)\.",
+            log,
+        )
+    )
     if previous_log is not None:
         if not previous_log or not log.startswith(previous_log):
             raise SuiteError("graph logs do not belong to the same append-only run")

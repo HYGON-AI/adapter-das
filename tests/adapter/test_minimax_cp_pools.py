@@ -2,6 +2,10 @@ from types import SimpleNamespace
 
 import pytest
 
+# The fixture below drives the real sglang v1.0.1 MiniMax hybrid backend. A host
+# without it (the CPU job, the Windows baseline box) skips instead of erroring.
+pytest.importorskip("sglang.srt.layers.attention.minimax_sparse.hybrid_backend")
+
 from hcu_adapter import prefill_cp
 from hcu_adapter.infra import registry
 

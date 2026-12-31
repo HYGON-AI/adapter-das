@@ -1,6 +1,6 @@
-"""Real v0.33 config/CPU tensor contracts for the HCU AITER MoE ABI.
+"""Real vLLM config/CPU tensor contracts for the HCU AITER MoE ABI.
 
-Run in an isolated v0.33 environment, HCU_ADAPTER_HOST=vllm,
+Run in an isolated vLLM environment, HCU_ADAPTER_HOST=vllm,
 VLLM_PLUGINS=none and GPUs hidden, in its own interpreter:
 python -m pytest -q tests/adapter/test_vllm_moe_aiter.py
 """
@@ -235,6 +235,8 @@ def test_padding_policy_preserves_non_hcu_platform(monkeypatch, architecture):
     [
         (2, 128, 2048, 768, 8),
         (2, 256, 2048, 512, 8),
+        (4, 256, 2048, 512, 8),
+        (4, 64, 1024, 384, 4),
         (8, 256, 3072, 1536, 8),
         (8, 256, 3072, 1024, 8),
         (8, 128, 4096, 1536, 8),
@@ -266,15 +268,34 @@ def test_bf16_ep_contract(arch, monkeypatch, ep4_method, size, experts, hidden, 
     assert calls[0][3:7] == (experts // size, hidden, width, topk)
     assert calls[0][-1] == experts + 1
     for change in (dict(in_dtype=torch.float16), dict(moe_backend="auto"),
-                   dict(activation=MoEActivation.GELU), dict(experts_per_token=8 if topk == 10 else 10),
+                   dict(activation=MoEActivation.GELU), dict(experts_per_token=experts + 1),
                    dict(num_local_experts=1)):
         assert not provider.supports_config(replace(moe, **change))[0]
     for change in (dict(ep_rank=size), dict(ep_rank=-1), dict(enable_eplb=True),
-                   dict(dp_size=2), dict(all2all_backend="passthrough")):
+                   dict(dp_size=2), dict(tp_size=2), dict(sp_size=2), dict(pcp_size=2),
+                   dict(all2all_backend="passthrough")):
         other = replace(parallel, **change)
         assert not provider.requires_expert_mask(experts, hidden, width, topk, other)
-    assert not provider.requires_expert_mask(experts, hidden, width + 128, topk, parallel)
+    assert not provider.requires_expert_mask(experts - 1, hidden, width, topk, parallel)
+    assert not provider.requires_expert_mask(experts, hidden, width, 0, parallel)
     assert len(calls) == 1
+    if arch == "gfx936":
+        # An aligned, different width must reach the vendor, even when the
+        # installed router refuses it. A static geometry table cannot decide.
+        rejected = (False, "no raw vendor layout")
+
+        def reject_layout(*args):
+            calls.append(args)
+            return rejected
+
+        monkeypatch.setattr(bridge, "_raw_layout_support", reject_layout)
+        other = config(
+            num_experts=experts, num_logical_experts=experts, num_local_experts=experts // size,
+            hidden_dim=hidden, intermediate_size=width + 128, experts_per_token=topk,
+            moe_parallel_config=parallel,
+        )
+        assert provider.supports_config(other) == rejected
+        assert calls[-1][3:7] == (experts // size, hidden, width + 128, topk)
 
 
 def ep4_config(experts):
@@ -289,6 +310,22 @@ def ep4_config(experts):
         hidden_dim=hidden, intermediate_size=intermediate, experts_per_token=8,
         moe_parallel_config=parallel,
     )
+
+
+@pytest.mark.parametrize("release,raw", [("0.33.0", False), ("0.36.0+hcu", True)])
+def test_ep_partition_is_scoped_to_raw_provider(monkeypatch, release, raw):
+    from hcu_adapter.bridges import vllm
+    from hcu_adapter.infra import hcu_env
+
+    monkeypatch.setattr(vllm, "_installed_vllm_version", lambda: release)
+    monkeypatch.setattr(hcu_env, "arch_name", lambda: "gfx936")
+    provider = bridge._compatibility_for_process.__wrapped__(0)
+    for size in (2, 4, 8):
+        p = replace(FusedMoEParallelConfig.make_no_parallel(), use_ep=True, ep_size=size,
+                    ep_rank=size - 1, all2all_backend="allgather_reducescatter")
+        assert provider.requires_expert_mask(256, 2048, 512, 8, p) == (raw or size == 2)
+        assert provider.requires_expert_mask(64, 1024, 384, 4, p) == raw
+        assert not provider.requires_expert_mask(65, 1024, 384, 4, p)
 
 
 @pytest.fixture
@@ -321,7 +358,9 @@ def test_ep4_geometry_and_ipc_admission(monkeypatch, ep4_method, experts):
     assert not provider.supports_pre_processed_weights_for_config(
         replace(moe, num_local_experts=moe.num_local_experts - 1)
     )
-    assert not HcuUnquantizedAiterCompatibility("gfx936").supports_config(moe)[0]
+    # gfx936 requires the explicit allgather/reducescatter policy.
+    other = HcuUnquantizedAiterCompatibility("gfx936")
+    assert other.supports_config(moe)[0] == (parallel.all2all_backend == "allgather_reducescatter")
     assert not provider.supports_pre_processed_weights_for_config(config())
 
 
@@ -360,7 +399,14 @@ def test_non_ep_oot_preserves_custom_op_switch_and_stats(monkeypatch, ep4_method
     assert settings.disabled_custom_ops == (set() if enabled else {name})
 
 
-def test_oot_preprocessed_admission_is_config_specific(monkeypatch, ep4_method):
+@pytest.fixture
+def raw_ep4_method(ep4_method):
+    if not bridge._uses_raw_experts():
+        pytest.skip("requires Core's raw expert OOT path")
+    return ep4_method
+
+
+def test_oot_preprocessed_admission_is_config_specific(monkeypatch, raw_ep4_method):
     from vllm.model_executor.layers.fused_moe import unquantized_fused_moe_method as core
 
     target = ep4_config(128)
@@ -378,11 +424,32 @@ def test_oot_preprocessed_admission_is_config_specific(monkeypatch, ep4_method):
     monkeypatch.setattr(bridge, "get_compatibility", lambda: provider)
     monkeypatch.setattr(bridge, "_raw_layout_support", lambda *a: (True, None))
     selected = method(target)
+    assert type(selected) is raw_ep4_method
     assert selected._hcu_raw is provider
     assert selected._hcu_ep_mask and selected.supports_pre_processed_weights
     dense = method(config())
     assert dense._hcu_raw is provider and not dense._hcu_ep_mask
     assert dense.supports_pre_processed_weights
+
+
+def test_raw_layer_rejects_router_weight_on_input_before_allocation(monkeypatch, raw_ep4_method):
+    from types import SimpleNamespace
+    from vllm.model_executor.layers.fused_moe import unquantized_fused_moe_method as core
+
+    provider = HcuUnquantizedAiterCompatibility("gfx936")
+    monkeypatch.setattr(bridge, "get_compatibility", lambda: provider)
+    monkeypatch.setattr(core.CustomOp, "dispatch_forward", lambda self, **kwargs: None)
+    parallel = replace(FusedMoEParallelConfig.make_no_parallel(), use_ep=True, ep_size=4,
+                       ep_rank=0, all2all_backend="allgather_reducescatter")
+    method = core.UnquantizedFusedMoEMethod(config(
+        num_local_experts=2, experts_per_token=1, moe_parallel_config=parallel,
+    ))
+    assert type(method) is raw_ep4_method
+    assert method._hcu_raw is provider
+    monkeypatch.setattr(core.UnquantizedFusedMoEMethod, "create_weights",
+                        lambda *args: pytest.fail("allocated unsupported expert weights"))
+    with pytest.raises(ValueError, match="router-weight-on-input"):
+        method.create_weights(SimpleNamespace(apply_router_weight_on_input=True))
 
 
 def test_core_owns_other_preprocessed_capability(monkeypatch, ep4_method):

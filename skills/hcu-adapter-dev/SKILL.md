@@ -245,6 +245,12 @@ EvalScope 联合验收先用 `python -m tools.vllm_metric_window before --server
 普通 Mooncake 联合验收加 `--prefill-logs P_BEFORE P_AFTER`，分层 MTP 用
 `--layerwise-mtp`。P 和 D 的 before 使用同一轮号，第二端用 `--round` 指定第一端
 输出的轮号。各自留存独立证据，不得把一端的快照重复用于另一端。
+双节点分层 MTP 在 P 端 before 加 `--rdma-side prefill --rdma-device "$P_HCA"`，
+D 端加 `--rdma-side decode --rdma-device "$D_HCA"`。端口非 1 时同时指定
+`--rdma-port`。after 沿用起点配置。联合验收保留 `--rdma-devices "$P_HCA" "$D_HCA"`，
+由服务日志摘要核对每端本轮的原始端口计数和指标。核对两端来自不同系统启动，
+同端设备、方向、端口和启动标识在本轮保持一致。独立计数文件、同机 PD 和
+缺少绑定计数的历史记录仅可用普通入口单独复核。保留 D 端仅 FULL 时的严格双图失败。
 只监听 IB 地址的服务，在该节点本机两次都传 `--host "$P_IP" --port "$P_PORT"`。
 回环地址沿用默认值。保留 `eval.endpoint`，禁止更换端点或混写多个服务的日志。
 联合验收的 Python 端使用单个 API 进程。DP 会默认启动多个进程时加

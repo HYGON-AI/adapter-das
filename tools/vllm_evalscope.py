@@ -560,8 +560,8 @@ def parse_args(argv=None):
     parser.add_argument("--tensor-parallel-size", type=int,
                         help="Required TP size for --mtp-layout pp or dcp, both with EP")
     parser.add_argument("--layerwise-mtp", nargs=2, type=Path, metavar=("P_BEFORE", "P_AFTER"),
-                        help="Pair producer logs with the decode --graph-logs for layerwise "
-                             "Mooncake PCP+EP and DP+EP. Preserve strict decode graph coverage.")
+                        help="Pair two-node Mooncake PCP+EP and DP+EP logs and RDMA-tagged "
+                             "metric windows. Preserve strict decode graph coverage.")
     parser.add_argument("--rdma-devices", nargs=2, metavar=("P_DEVICE", "D_DEVICE"),
                         help="Expected producer and consumer HCAs for --layerwise-mtp")
     parser.add_argument("--require-packed-mla", action="store_true",
@@ -584,11 +584,13 @@ def parse_args(argv=None):
         if (args.mtp_layout or args.verify_dspark_receipts or args.expected_graph_mode
                 or args.expected_frontend == "rust" or args.transfers_per_task not in (None, 1)):
             parser.error("--layerwise-mtp derives both Python graph modes and one transfer per task")
+        if args.rdma_tx_counters or args.rdma_rx_counters:
+            parser.error("--layerwise-mtp requires RDMA-tagged snapshots from vllm_metric_window "
+                         "before --rdma-side and --rdma-device, not separate raw counters")
         if (not args.graph_logs or not args.mooncake_metrics or not args.draft_width
-                or not args.parallel_size or args.parallel_size < 2 or not args.rdma_devices
-                or not args.rdma_tx_counters or not args.rdma_rx_counters):
+                or not args.parallel_size or args.parallel_size < 2 or not args.rdma_devices):
             parser.error("--layerwise-mtp requires --graph-logs, --mooncake-metrics, --draft-width, "
-                         "--parallel-size >= 2, --rdma-devices and both RDMA counter pairs")
+                         "--parallel-size >= 2 and --rdma-devices")
         if args.expected_decode_engines not in (None, args.parallel_size):
             parser.error("decode engine count conflicts with --parallel-size")
         args.expected_decode_engines = args.parallel_size
@@ -702,6 +704,28 @@ def _log_pair(paths):
     return tuple(path.read_text(encoding="utf-8", errors="replace") for path in paths)
 
 
+def _layerwise_rdma(metrics, run, devices, delta):
+    """Verify hardware counters from the same four digest-bound metric snapshots."""
+    from tools.vllm_metric_window import rdma_pair
+    from tools.vllm_mooncake_probe import rdma_delta_bytes
+
+    nodes = set()
+    for key, side, counter, device, pair in (
+        ("rdma_tx", "prefill", "port_xmit_data", devices[0], metrics[:2]),
+        ("rdma", "decode", "port_rcv_data", devices[1], metrics[2:]),
+    ):
+        first, last = rdma_pair(*pair, run)
+        if first.side != side or first.device != device:
+            raise ValueError(f"unexpected {side} RDMA direction or device")
+        if first.node in nodes:
+            raise ValueError("two-node layerwise MTP requires distinct RDMA hosts")
+        nodes.add(first.node)
+        # Both sysfs port counters count groups of four octets.
+        delta[key] = dict(side=side, counter=counter, device=device, port=first.port,
+                          scope="port-wide", metric_round=run,
+                          counter_bytes=rdma_delta_bytes(first.raw * 4, last.raw * 4, delta))
+
+
 def validate(args):
     """Read a single window. Keep the report available even when a gate fails."""
     result = inspect_run(args.run, args.model, require_thinking=args.require_thinking,
@@ -768,6 +792,7 @@ def validate(args):
         )
         decode_window = result["speculative"]["request_window"]
     if args.layerwise_mtp:
+        _layerwise_rdma(metrics, result["metric_round"], args.rdma_devices, result["mooncake"])
         config = dict(model=args.model, size=args.parallel_size, draft_width=args.draft_width,
                       task_count=args.task_count, require_packed_mla=args.require_packed_mla)
         p = inspect_layerwise_endpoint(start, end, side="prefill", device=args.rdma_devices[0], **config)

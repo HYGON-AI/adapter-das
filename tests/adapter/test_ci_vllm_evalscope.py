@@ -1378,16 +1378,18 @@ def _layerwise_case(root, *, fault=None, full_only=True, task_count=32, packed=F
                 for key, value in transfer.items():
                     metrics += f'vllm:{key}{{{labels},source="external_kv_transfer"}} {value}\n'
             metrics_path = root / (tag + str(step))
-            metrics_path.write_text(metrics)
+            phase = "after" if step else "before"
+            side = "prefill" if producer else "decode"
+            node = ("1" if producer else "2") * 64
+            header = f"# hcu_rdma {phase} {'a' * 32} {side} {tag} 1 {node} {100 * step}\n"
+            metrics_path.write_bytes((header + metrics).encode())
             paths.append(str(metrics_path))
-            (root / (tag + str(step) + ".port")).write_text(str(100 * step))
         start, end = _marked_window(start, delta, *paths[-2:])
         (root / (tag + ".start")).write_text(start)
         (root / (tag + ".end")).write_text(end)
     return [str(root), "--model", samples.model, "--layerwise-mtp", "p.start", "p.end",
             "--graph-logs", "d.start", "d.end", "--rdma-devices", "p", "d",
-            "--parallel-size", "2", "--draft-width", "3", "--mooncake-metrics", *paths,
-            "--rdma-tx-counters", "p0.port", "p1.port", "--rdma-rx-counters", "d0.port", "d1.port"]
+            "--parallel-size", "2", "--draft-width", "3", "--mooncake-metrics", *paths]
 
 
 @pytest.mark.parametrize("side", ["p", "d"])
@@ -1479,6 +1481,11 @@ def test_eval_layerwise_mtp_same_window(tmp_path, monkeypatch, full_only, task_c
                             + ["--task-count", str(task_count)])
     report = suite.validate(args)
     assert report["metric_round"] == "a" * 32
+    for key, side, device in (("rdma_tx", "prefill", "p"), ("rdma", "decode", "d")):
+        link = report["mooncake"][key]
+        assert (link["side"], link["device"], link["port"]) == (side, device, 1)
+        assert link["metric_round"] == report["metric_round"]
+        assert link["counter_bytes"] == 400
     assert report["layerwise"]["prefill"]["graphs"]["dispatches"]["PIECEWISE"] == 2
     assert report["layerwise"]["prefill"]["chat_window"]["successful_chat"] == task_count
     assert report["chat_window"]["successful_chat"] == task_count
@@ -1683,8 +1690,7 @@ def test_layerwise_local_logs_keep_strict_graph_result(tmp_path, monkeypatch, ca
 
 
 @pytest.mark.parametrize("flag,n", [("--draft-width", 1), ("--parallel-size", 1), ("--graph-logs", 2),
-                                   ("--rdma-devices", 2), ("--rdma-rx-counters", 2),
-                                   ("--rdma-tx-counters", 2), ("--mooncake-metrics", 4)])
+                                   ("--rdma-devices", 2), ("--mooncake-metrics", 4)])
 def test_layerwise_mtp_requires_paired_evidence(tmp_path, flag, n):
     from tools.vllm_evalscope import parse_args
 
@@ -1694,6 +1700,60 @@ def test_layerwise_mtp_requires_paired_evidence(tmp_path, flag, n):
     with pytest.raises(SystemExit) as error:
         parse_args(argv)
     assert error.value.code == 2
+
+
+@pytest.mark.parametrize("option", ["--rdma-rx-counters", "--rdma-tx-counters"])
+def test_layerwise_rejects_detached_rdma_files(tmp_path, option):
+    from tools.vllm_evalscope import parse_args
+
+    with pytest.raises(SystemExit):
+        parse_args(_layerwise_case(tmp_path) + [option, "unrelated.before", "unrelated.after"])
+
+
+@pytest.mark.parametrize("fault", [
+    "missing", "duplicate", "phase", "round", "device", "role", "port", "same_node",
+    "reboot", "reset", "insufficient", "changed_after_capture",
+])
+def test_layerwise_rejects_unbound_rdma(tmp_path, monkeypatch, fault):
+    from tools import vllm_evalscope as suite
+
+    monkeypatch.chdir(tmp_path)
+    args = suite.parse_args(_layerwise_case(tmp_path, full_only=False))
+    for step, path in enumerate(args.mooncake_metrics[2:]):
+        old = path.read_bytes()
+        line, payload = old.split(b"\n", 1)
+        header = line.decode().split()
+        if fault == "role":
+            header[4] = "prefill"
+        elif fault == "device":
+            header[5] = "other"
+        elif fault == "same_node":
+            header[7] = "1" * 64
+        elif step:
+            if fault == "phase":
+                header[2] = "before"
+            elif fault == "round":
+                header[3] = "b" * 32
+            elif fault == "port":
+                header[6] = "2"
+            elif fault == "reboot":
+                header[7] = "3" * 64
+            elif fault == "insufficient":
+                header[8] = "49"  # 196 bytes cannot cover a 200-byte transfer
+            elif fault == "changed_after_capture":
+                header[8] = "101"
+        elif fault == "reset":
+            header[8] = "101"
+        count = {"missing": 0, "duplicate": 2}.get(fault, 1)
+        new = (" ".join(header).encode() + b"\n") * count + payload
+        path.write_bytes(new)
+        # Keep marker digests valid except when testing post-capture tampering.
+        if fault != "changed_after_capture":
+            for log in args.graph_logs:
+                log.write_text(log.read_text().replace(hashlib.sha256(old).hexdigest(),
+                                                        hashlib.sha256(new).hexdigest()))
+    with pytest.raises(ValueError, match="RDMA|metric marker"):
+        suite.validate(args)
 
 
 def _python_graph_table(*rows):

@@ -2493,6 +2493,33 @@ def test_single_rank_rust_executor_binding(tmp_path, check_chat, backend, source
             suite.validate(args)
 
 
+@pytest.mark.parametrize("kind", ["backed", "unbacked", "backed_size_oblivious"])
+def test_rust_worker_topology_with_compilation_config(kind):
+    from tools.vllm_parallel_profile import _startup, worker_dispatches
+
+    start, _, rows = _frontend_logs("rust")
+    enum = f"<DynamicShapesType.{kind.upper()}: '{kind}'>"
+    config = ("'compilation_config': {'backend': 'eager', 'dynamic_shapes_config': "
+              "{'type': " + enum + "}}, ")
+    tp = "'tensor_parallel_size': 2"
+    start = start.replace(tp, config + tp)
+    assert worker_dispatches(start, rows) == {"0"}
+    # An enum string is still a string. An unquoted enum cannot supply a rank.
+    quoted = start.replace(enum, repr(enum))
+    assert _startup(quoted)["compilation_config"]["dynamic_shapes_config"]["type"] == enum
+    options = _startup(quoted, fields={"compilation_config"})
+    assert options["compilation_config"]["dynamic_shapes_config"]["type"] == enum
+    with pytest.raises(ValueError):
+        _startup(start)
+    for invalid in (start.replace(enum, enum.replace(kind.upper(), "UNKNOWN")),
+                    start.replace(enum, enum.replace(f"'{kind}'", "'invalid'")),
+                    start.replace(tp, f"{tp}, {tp}"),
+                    start.replace(tp, "'tensor_parallel_size': " + enum),
+                    start.replace(tp, "'tensor_parallel_size': 4")):
+        with pytest.raises(ValueError):
+            worker_dispatches(invalid, rows)
+
+
 def test_single_rank_rust_engine_process():
     from tools.vllm_parallel_profile import worker_dispatches
 

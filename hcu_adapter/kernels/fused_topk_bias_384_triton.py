@@ -21,6 +21,7 @@ _EXPERTS = 384
 _TOPK = 6
 # Version 3 also preserves HIP sqrtf rounding before ranking adjacent scores.
 TOPK_384_K6_CONTRACT_VERSION = 3
+TOPK_384_K6_STATIC_MAP = True
 _SCORING_MODES = {
     "sigmoid": 0,
     "sqrtsoftplus": 1,
@@ -69,6 +70,7 @@ def _select_topk_64x6_store(
     is_padding_ptr,
     topk_weights_ptr,
     topk_ids_ptr,
+    logical_to_physical_ptr,
     routed_scaling_factor,
     RENORM: tl.constexpr,
     HAS_PADDING: tl.constexpr,
@@ -176,6 +178,10 @@ def _select_topk_64x6_store(
         sel_id = tl.where(is_pad, -1, sel_id)
 
     om = l < 6
+    if logical_to_physical_ptr is not None:
+        # Rank logical IDs first to preserve bias, tie-breaking and weights.
+        valid = om & (sel_id >= 0) & (sel_id < 384)
+        sel_id = tl.load(logical_to_physical_ptr + sel_id, mask=valid, other=-1).to(tl.int32)
     out_off = row.to(tl.int64) * 6 + l
     tl.store(topk_weights_ptr + out_off, sel_w, mask=om)
     tl.store(topk_ids_ptr + out_off, sel_id, mask=om)
@@ -191,6 +197,7 @@ def _topk_bias_384_k6_64x6_kernel(
     image_sentinel_lo,
     topk_weights_ptr,
     topk_ids_ptr,
+    logical_to_physical_ptr,
     routed_scaling_factor,
     SCORING_MODE: tl.constexpr,
     RENORM: tl.constexpr,
@@ -252,6 +259,7 @@ def _topk_bias_384_k6_64x6_kernel(
         is_padding_ptr,
         topk_weights_ptr,
         topk_ids_ptr,
+        logical_to_physical_ptr,
         routed_scaling_factor,
         RENORM=RENORM,
         HAS_PADDING=HAS_PADDING,
@@ -373,6 +381,7 @@ def fused_topk_bias_384_k6(
     input_ids: torch.Tensor | None = None,
     bias_vl: torch.Tensor | None = None,
     image_sentinel_lo: int = 0,
+    logical_to_physical: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if not supported_topk_384_k6(
         gating_output,
@@ -388,6 +397,16 @@ def fused_topk_bias_384_k6(
         image_sentinel_lo=image_sentinel_lo,
     ):
         raise ValueError("Unqualified 384-expert Top-6 routing contract")
+
+    if logical_to_physical is not None and (
+        not isinstance(logical_to_physical, torch.Tensor)
+        or logical_to_physical.device != gating_output.device
+        or logical_to_physical.dtype not in (torch.int32, torch.int64)
+        or tuple(logical_to_physical.shape) != (_EXPERTS,)
+        or not logical_to_physical.is_contiguous()
+        or logical_to_physical.is_neg()
+    ):
+        raise ValueError("Expected a contiguous 384-entry static expert permutation")
 
     out_idx_dtype = torch.int32 if indices_dtype is None else indices_dtype
     num_tokens = gating_output.shape[0]
@@ -410,6 +429,7 @@ def fused_topk_bias_384_k6(
         int(image_sentinel_lo),
         topk_weights,
         topk_ids,
+        logical_to_physical,
         float(routed_scaling_factor),
         SCORING_MODE=_SCORING_MODES[scoring_func],
         RENORM=bool(renormalize),

@@ -878,10 +878,19 @@ def runtime_evidence(case, log, model_config, *, served_path=None, uniform_targe
     evidence = {}
     expected = case.get("expected_dtype")
     kv = case.get("kv_cache_dtype", "auto")
+    configs = [strip_log_colors(line) for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
+    owners = None
+    if full_attention_layers is not None:
+        # The single-device KV lane logs the table in the initializing EngineCore.
+        # A complete table from another process is not evidence for this arm.
+        owner = len(configs) == 1 and re.match(r"^\(EngineCore pid=([1-9]\d*)\)", configs[0])
+        if not owner:
+            raise SuiteError("expected one identifiable EngineCore for the attention inventory")
+        owners = {"EngineCore": owner[1]}
     if case.get("attention_backend") or kv != "auto":
         mtp, dense = case.get("verify_mtp_attention"), case.get("verify_dense_attention")
         observed = _attention_evidence(log, case.get("attention_backend"), mtp=mtp, dense=dense,
-                                       kv=kv, uniform_target_kv=uniform_target_kv,
+                                       kv=kv, worker_pids=owners, uniform_target_kv=uniform_target_kv,
                                        full_attention_layers=full_attention_layers)
         if mtp or dense:
             evidence["mtp_attention" if mtp else "dense_attention"] = observed
@@ -890,7 +899,6 @@ def runtime_evidence(case, log, model_config, *, served_path=None, uniform_targe
     paired = _paired_ops(compiler)
     if case.get("eager"):
         compiler = paired
-    configs = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
     moe = case.get("moe_backend", "auto")
     if moe != "auto":
         for line in configs:
@@ -940,14 +948,17 @@ def runtime_evidence(case, log, model_config, *, served_path=None, uniform_targe
                 if not match or match[1] != compiler["backend"]:
                     raise SuiteError("engine did not confirm compilation backend")
             evidence["compilation_backend"] = compiler["backend"]
-        for field, target in (("dtype", expected), ("kv_cache_dtype", kv)):
-            if not target or target == "auto":
-                continue
-            prefix = r"torch\." if field == "dtype" else ""
-            pattern = re.compile(r"\b" + field + "=" + prefix + re.escape(target) + r"(?=,|\s|$)")
-            if not all(pattern.search(line) for line in configs):
-                raise SuiteError(f"engine config did not confirm {field}={target}")
-            evidence[field] = target
+        precision = {k: v for k, v in (("dtype", expected), ("kv_cache_dtype", kv)) if v and v != "auto"}
+        if precision:
+            for line in configs:
+                config = line.partition("Initializing a V1 LLM engine")[2]
+                config = re.sub(r"^(?: \(v[^()]+\) with config)?:?\s*", "", config)
+                fields = list(_engine_fields(config))
+                for field, target in precision.items():
+                    value = f"torch.{target}" if field == "dtype" else target
+                    if [v for k, v in fields if k == field] != [value]:
+                        raise SuiteError(f"engine config did not confirm {field}={target}")
+            evidence.update(precision)
     if "rust" in case or "expected_weight_format" in case:
         frontend = "rust" if case.get("rust") else "python"
         if not re.search(r"Frontend selection: frontend=" + frontend + r"\b", log):

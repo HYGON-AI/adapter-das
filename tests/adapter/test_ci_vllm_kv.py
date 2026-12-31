@@ -367,6 +367,10 @@ class KVQualificationTests(unittest.TestCase):
                     (row(35, "[0-16, 18-35]") + row(1, "[17]"), "PASS"),
                     (row(1, "[0]"), "FAIL"),
                     (row(1, "[99]"), "FAIL"),
+                    (full.replace(b"pid=17", b"pid=18"), "FAIL"),
+                    (full.replace(b"EngineCore", b"Worker_TP0"), "FAIL"),
+                    (full.split(b"INFO ")[1], "FAIL"),
+                    (full.replace(b"EngineCore", b"\x1b[32mEngineCore\x1b[0m"), "PASS"),
                     (row(18, "[0-17]") + row(18, "[18-35]").replace(b"pid=17", b"pid=18"), "FAIL"),
                     (row(36, "[0-35 (36)]"), "FAIL"),
                     (full + row(1, "[0]"), "FAIL"),
@@ -382,6 +386,23 @@ class KVQualificationTests(unittest.TestCase):
                         path.write_bytes(original.removesuffix(full) + rows)
                         self.assertEqual(kv.verify_report(out, "gfx936", "7", tmp)["verdict"], expected)
                 path.write_bytes(original)
+
+    def test_precision_requires_exactly_one_outer_value_per_engine(self):
+        for field, right, wrong in (("dtype", "torch.bfloat16", "torch.float16"),
+                                    ("kv_cache_dtype", "fp8_e5m2", "fp8_e4m3")):
+            key = f"{field}={right}"
+            bad = f"{field}={wrong}"
+            case = {"expected_dtype": "bfloat16"} if field == "dtype" else {field: right}
+            row = _attention_row(36, "[0-35]", "fp8_e5m2")
+            def engine(value):
+                return f"(EngineCore pid=17) INFO Initializing a V1 LLM engine (v0.36.0) with config: {value}\n"
+
+            good = engine(f"{key}, nested=Options(x=1, {bad}), note='ignore, {bad},'")
+            self.assertEqual(suite.runtime_evidence(case, good + row, {})[field], right.removeprefix("torch."))
+            for value in (f"{bad}, nested=Options({key}, x=0)", f"note='test, {key},'", f"{bad}, {key}",
+                          f"{key}, {bad}", f"{key}, {key}", f"{bad}, note='test, {key},'"):
+                with self.subTest(value=value), self.assertRaisesRegex(suite.SuiteError, field):
+                    suite.runtime_evidence(case, good + engine(value) + row, {})
 
     def test_replay_uses_checkpoint_layer_count(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -407,11 +428,15 @@ class KVQualificationTests(unittest.TestCase):
                 original = path.read_bytes()
                 eager = arm == "eager"
                 for field, wrong in (("tensor_parallel_size=1,", "tensor_parallel_size=2,"),
+                                     ("dtype=torch.bfloat16,", "dtype=torch.float16,"),
+                                     ("kv_cache_dtype=fp8_e5m2,", "kv_cache_dtype=fp8_e4m3,"),
                                      (f"enforce_eager={eager},", f"enforce_eager={not eager},")):
                     # Preserve graph-window offsets even on the default arm.
                     changes = [wrong] if eager else [wrong.ljust(len(field))]
                     if eager:
                         changes += ["", field + " " + field, "draft_" + field,
+                                    f"{wrong} nested=Options({field} y=1),",
+                                    f"{wrong} {field}", f"{field} {wrong}",
                                     f"nested=Options(x=0, {field} y=1),",
                                     f"note='text, {field} other',"]
                     for value in changes:

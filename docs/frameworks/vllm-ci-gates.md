@@ -38,7 +38,7 @@ DeepEP 管理器或 Mooncake 初始化 rank 不符都会失败。此处只验证
 
 联合验收从同一端口读取 Prometheus 原始字节，再用一次只读的
 `GET /v1/models` 把阶段、轮号和摘要写入该服务的访问日志。保持访问日志开启。
-保留原模型提示与采样参数。工具只向本机回环端口采集。
+保留原模型提示与采样参数。默认采集本机回环端口，也可指定本机单播地址。
 Python 前端的联合验收每端只接受一个 API 进程。DP 大于 1 且默认会启动多个
 API 进程时加 `--api-server-count 1`，保留原有 DP 数。该选项仅用于明确验收日志的来源。
 如服务端口为 8000，可省略 `--port`。每轮使用新目录。日志与指标应保留在受信环境内。
@@ -82,22 +82,53 @@ bootstrap 进程，其 PID 必须与 Mooncake 的零号 worker 一致。
 ### 分层 MTP 的双节点评测
 
 在不接收其他请求的服务上，先给每个 D 引擎做预热，确认草稿位置指标齐全。
-两端空闲后分别保存服务日志、指标和 RDMA 端口计数的起始快照。经代理运行
-EvalScope HumanEval 前 32 题，再等服务空闲和指标刷新后保存结束快照。
-P 端抓取 `port_xmit_data`，D 端抓取 `port_rcv_data`。使用原始值，工具负责换算字节。
-日志留在对应节点，在两个 Adapter 根目录各执行本端的命令。
+以下命令从两个节点各自的 Adapter 根目录执行。P 端监听本机 IB 地址，D 端用回环地址。
+将 `P_HCA` 和 `D_HCA` 设为两端 Mooncake 使用的设备名。HCA 端口默认用 1，
+其他端口在对应的 before 命令加 `--rdma-port` 和端口号。
+
+两端空闲后先在 P 端采集。记下输出的轮号。
 
 ```bash
+P_WINDOW=$(mktemp -d)
+python -m tools.vllm_metric_window before --host "$P_IP" --port "$P_PORT" \
+  --server-log "$P_LOG" --out "$P_WINDOW" --rdma-side prefill --rdma-device "$P_HCA"
+```
+
+在 D 端输入同一轮号，再采集 D 端起点。
+
+```bash
+read -r ROUND
+D_WINDOW=$(mktemp -d)
+python -m tools.vllm_metric_window before --port "$D_PORT" --round "$ROUND" \
+  --server-log "$D_LOG" --out "$D_WINDOW" --rdma-side decode --rdma-device "$D_HCA"
+```
+
+两端起点都采集成功后，经代理运行 EvalScope HumanEval 前 32 题。等两端空闲、
+指标和图表刷新后，回到 P 端原终端采集终点并检查角色调度。
+
+```bash
+python -m tools.vllm_metric_window after --host "$P_IP" --port "$P_PORT" \
+  --server-log "$P_LOG" --out "$P_WINDOW"
 python -m tools.vllm_parallel_profile --side prefill --model "$MODEL" \
   --size 8 --width 3 --rdma-device "$P_HCA" \
-  --before-log pgraph.before --server-log pgraph.after
+  --before-log "$P_WINDOW/evalgraph.before" --server-log "$P_WINDOW/evalgraph.after"
 ```
 
+回到 D 端原终端执行以下两条命令。
+
 ```bash
+python -m tools.vllm_metric_window after --port "$D_PORT" \
+  --server-log "$D_LOG" --out "$D_WINDOW"
 python -m tools.vllm_parallel_profile --side decode --model "$MODEL" \
   --size 8 --width 3 --rdma-device "$D_HCA" \
-  --before-log dgraph.before --server-log dgraph.after
+  --before-log "$D_WINDOW/evalgraph.before" --server-log "$D_WINDOW/evalgraph.after"
 ```
+
+采集器在 P 端读 `port_xmit_data`，在 D 端读 `port_rcv_data`。结束时沿用起点的
+角色、设备和端口。原始计数随指标一起写入快照，由服务访问日志里的摘要校验。
+双节点检查使用本轮轮号和 Linux 启动标识的组合摘要，快照不保存原始启动标识。
+同一端重启、两端来自同一次系统启动、用旧轮次的独立计数文件代替快照都会失败。
+端口增量可能包含其他流量，仍须同时核对 Mooncake 传输量和外部 KV 命中。
 
 `role_dispatch` 只回答该端的工作是否命中预期图。P 要看到实际 PIECEWISE，
 D 要看到按 `1 + 草稿宽度` 分组的 FULL，两个窗口都不能混入 NONE。每端独立检查
@@ -108,6 +139,7 @@ P 端可能另有引导服务，只有已核实的第 0 号 worker 可以提供�
 直连预热不得拼入计分窗口。单端报告不证明端到端精度或传输成功。
 
 当 CI 已能在同一受信目录读取两端记录时，可用一次命令联合复核。
+`P_WINDOW`、`D_WINDOW` 在验收机上分别指向本轮两端的快照目录。
 `RUN` 指向 EvalScope 结果目录。不要把服务日志或请求内容贴到 MR。
 使用 `--expected-generation` 校验本次实验的采样配置，示例对应 16K 上下文。
 
@@ -115,10 +147,11 @@ P 端可能另有引导服务，只有已核实的第 0 号 worker 可以提供�
 python -m tools.vllm_evalscope "$RUN" --model "$MODEL" \
   --require-thinking --require-reasoning-content --minimum-passed 32 \
   --expected-generation '{"max_tokens":15360,"temperature":1,"top_p":0.95,"seed":0,"timeout":3600,"retries":0,"enable_thinking":true,"batch_size":8}' \
-  --layerwise-mtp pgraph.before pgraph.after --graph-logs dgraph.before dgraph.after \
+  --layerwise-mtp "$P_WINDOW/evalgraph.before" "$P_WINDOW/evalgraph.after" \
+  --graph-logs "$D_WINDOW/evalgraph.before" "$D_WINDOW/evalgraph.after" \
   --rdma-devices "$P_HCA" "$D_HCA" --parallel-size 8 --draft-width 3 \
-  --mooncake-metrics p.before p.after d.before d.after \
-  --rdma-tx-counters tx.before tx.after --rdma-rx-counters rdma.before rdma.after
+  --mooncake-metrics "$P_WINDOW/eval.before" "$P_WINDOW/eval.after" \
+                     "$D_WINDOW/eval.before" "$D_WINDOW/eval.after"
 ```
 
 验证稀疏 MLA 的打包 KV 时，两端服务使用
@@ -129,13 +162,14 @@ Mooncake Worker 输出，进程号和并行组须匹配，两个角色都要标�
 索引器有独立的缓存格式，不计入这两行。计分期间若重新输出层表，需重新采集窗口。
 此检查不改变图覆盖和 RDMA 的通过条件。
 
-两端分开归档时，保留各自的图报告。对已有两端计数和两端日志的评测目录，
-将上述命令的 `--layerwise-mtp` 和 `--rdma-devices` 两行换成下列参数。
+同机 PD 或缺少绑定计数的历史快照可以单独复核普通 Mooncake 指标和图调度。
+将上述命令从 `--layerwise-mtp` 到 `--rdma-devices` 的三行换成下列参数。
+该结果不计作双节点分层 MTP 验收。
 缺少引擎、无外部 KV、草稿位置缺失或任意位置全程未被接受都会失败。
 
 ```text
---graph-logs dgraph.before dgraph.after --expected-graph-mode FULL_AND_PIECEWISE \
---prefill-logs pgraph.before pgraph.after \
+--graph-logs "$D_WINDOW/evalgraph.before" "$D_WINDOW/evalgraph.after" --expected-graph-mode FULL_AND_PIECEWISE \
+--prefill-logs "$P_WINDOW/evalgraph.before" "$P_WINDOW/evalgraph.after" \
 --verify-chat-window --expected-frontend python --expected-decode-engines 8 \
 --require-active-decode-engines --draft-width 3 --require-all-draft-positions \
 ```
@@ -512,6 +546,8 @@ batched 专家。每种工作区精度检查三种组合、每组连续三轮变
 两端允许端口不同，eager 必须有 `--enforce-eager`，图端必须启用图计数。
 Rust 图端额外加载 worker 探针。编译后端和预填充捕获尺寸只配置图端，
 显式算子配置要一致。模型路径、长度、注意力后端、KV 等其余参数必须匹配。
+Rust 探针读取拓扑时允许编译配置中的 Core 动态形状枚举。枚举不能充当并行维度。
+若两端都返回了 Top-5，先比较首个分歧位置的候选分数。同分但选词不同仍判失败。
 新版不接受两份相同的图报告、跨轮拼接或缺少配对记录的旧报告。
 需要重新跑完整对照，不能为已有结果事后补写别名。
 
@@ -947,7 +983,16 @@ CI 还会核对服务回显的输入 ID 与长度。若追加请求复用了预�
    其他参数错误、连接异常或缺失记录都不能通过。
 
 默认图和 eager 的剩余显存可能不同。两组分别以自己的最终上限为准，验收会
-核对启动别名、命令、有效长度和计数。FP8 KV 验收还会重新读取两侧的启动日志。
+核对启动别名、命令、有效长度和计数。单卡 FP8 KV 和双卡 G5 均要求每组只有
+一条引擎初始化记录，且其中的模型、别名、TP 和 `enforce_eager` 与该组一致。
+显式要求的 `dtype` 和 `kv_cache_dtype` 必须各有一个匹配的顶层字段。
+嵌套配置和字符串不参与匹配，顶层重复即失败。
+单卡 FP8 KV 汇总时还会从工作流指定的模型根目录重新读取 Safetensors 分片头，
+核对稠密 BF16 权重类型和数量。缺失分片或数量变化均视为验收失败。
+单卡的两组注意力层表各自对照模型配置中的 `num_hidden_layers`。
+每行须来自该组初始化日志中的 EngineCore，进程名与 PID 都要匹配。
+同一进程的分段行可以合并，每行的模块数须与列出的层数相符，全部层号从 0
+开始连续、无重复。只有首尾和数量的压缩摘要无法证明具体层号，不能通过。
 探针以本机服务的分词器生成有效 ID 序列，独立测试容量。长文检索和答案质量
 另用下文的 `tools.vllm_long_context` 和 HumanEval 验证。
 
@@ -1409,6 +1454,28 @@ python -m tools.vllm_model_suite dcp2-ep-mtp3 --manifest tests/manifests/vllm_hc
 
 按 TP × PP × PCP 计算进程数，DCP 复用 TP 组并要求整除。保留上游关于 KV 头、注意力后端和模型的限制。
 对照服务日志确认实际层后端、各 rank 和草稿接受量。另行记录 HumanEval 结果，不能用短请求替代。
+
+### MR 实测版本预检
+
+每个节点都在实际服务环境里执行，使用与服务相同的解释器、工作目录和搜索路径。
+先核对 `command -v vllm` 及其首行解释器。将 `A_SHA`、`P_SHA` 设为已确认包含目标
+修复的两仓完整提交号，`A_SRC`、`P_SRC` 指向从对应提交 `git archive` 解出的两个干净目录。
+`A_WHL`、`P_WHL` 是安装时用的两个 wheel 的绝对路径。预检失败就停止该组。
+
+```bash
+set -e
+command -v vllm
+head -n 1 "$(command -v vllm)"
+python "$A_SRC/tools/vllm_runtime_versions.py" \
+  --adapter-source "$A_SRC" --adapter-commit "$A_SHA" --adapter-wheel "$A_WHL" \
+  --plugin-source "$P_SRC" --plugin-commit "$P_SHA" --plugin-wheel "$P_WHL" \
+  > runtime-origin.json
+```
+
+预检比对归档、wheel 和安装目录的 Python 文件，核对导入路径、分发版本和已有的
+提交戳，记录 wheel 摘要、Core 路径和版本。归档与提交的对应关系由构建方保证。
+原生库、设备架构和退出仍要单独验证。用例控制器也会拒绝外部 `PYTHONPATH`
+遮蔽虚拟环境中安装的 Adapter、Plugin 或启动钩子。复用环境前重新核验。
 
 ### Rust 前端与语言层 Attention
 

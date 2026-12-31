@@ -8,6 +8,7 @@ from bisect import bisect_left
 from collections import Counter
 from contextlib import ExitStack
 import hashlib
+from importlib.machinery import PathFinder
 import importlib.metadata
 import importlib.util
 import io
@@ -341,6 +342,16 @@ def isolate_service_path(env: dict[str, str]) -> None:
     paths = env.pop("PYTHONPATH", "").split(os.pathsep)
     external = [p for p in paths if p and Path(p).resolve() != ROOT]
     if external:
+        # A container may export its system site-packages ahead of a new venv.
+        # Check the child's path, not the controller's already imported modules.
+        if sys.prefix != sys.base_prefix:
+            local = Path(sysconfig.get_path("purelib"))
+            for module in ("hcu_adapter", "hcu_vllm_das", "sitecustomize"):
+                expected = local / ("sitecustomize.py" if module == "sitecustomize" else f"{module}/__init__.py")
+                if expected.is_file():
+                    spec = PathFinder.find_spec(module, external)
+                    if spec and spec.origin and Path(spec.origin).resolve() != expected.resolve():
+                        raise SuiteError(f"installed {module} {expected} shadowed by {spec.origin}")
         env["PYTHONPATH"] = os.pathsep.join(external)
 
 
@@ -632,35 +643,55 @@ def _vllm_c_priorities(line, operators):
     return result
 
 
+def _attention_ranges(indices):
+    """Read exact Core layer ranges. A lossy min-max (count) cannot prove coverage."""
+    if indices.startswith("["):
+        indices = indices[1:-1]
+    for part in indices.split(","):
+        match = re.fullmatch(r"(\d+)(?:-(\d+))?", part.strip())
+        if not match:
+            raise SuiteError("expected exact attention layer indices")
+        first, last = int(match[1]), int(match[2] or match[1])
+        if last < first:
+            raise SuiteError("reversed attention layer range")
+        yield first, last
+
+
 def _attention_evidence(log, expected, *, mtp, dense=False, kv="auto", dense_mla=False,
-                        worker_pids=None):
+                        worker_pids=None, uniform_target_kv=False, full_attention_layers=None):
     """Check Core's language layer inventory, independent of CLI and prefill selection."""
     table = re.compile(
-        r"^(?:\(((?:Worker|EngineCore)\S* pid=\d+)\)[^\r\n]*?)?[ \t]*\battention[ \t]*\|[ \t]*[1-9]\d*[ \t]*\|"
+        r"^(?:\(((?:Worker|EngineCore)\S* pid=\d+)\)[^\r\n]*?)?[ \t]*\battention[ \t]*\|[ \t]*([1-9]\d*)[ \t]*\|"
         r"[ \t]*(\w+)(?:[ \t]+\[kv_cache=(\w+)\])?[ \t]*\|([^\r\n|]+)\r?$", re.MULTILINE,
     )
     # Core can group disjoint layer ranges (including commas) and several
     # module paths in one row. Ignore visual, GDN and sparse indexer layers.
     layer = re.compile(
-        r"(?:^|,)\s*(language_model\.)?model\.layers\.(?:\d+|\[[^\]]+\])\."
-        r"(mtp_block\.)?self_attn(?:\.attn|\.mla_attn(?:\.mla_attn)?)?(?=\s*(?:,|$))"
+        r"(?:^|,)\s*(language_model\.)?model\.layers\.(?P<indices>\d+|\[[^\]]+\])\."
+        r"(?P<draft>mtp_block\.)?self_attn(?:\.attn|\.mla_attn(?:\.mla_attn)?)?(?=\s*(?:,|$))"
     )
     workers = {}
     identities = {f"{name} pid={pid}" for name, pid in (worker_pids or {}).items()}
     tagged = False
     packed = kv == "fp8_ds_mla"
     kind = "MTP" if mtp else "dense" if dense else "language"
-    for worker, backend, dtype, paths in table.findall(strip_log_colors(log)):
+    ranges = []
+    for worker, count, backend, dtype, paths in table.findall(strip_log_colors(log)):
         if not worker and (mtp or dense):
             if (packed or dense_mla) and layer.search(paths):
                 raise SuiteError(f"{kind} attention requires a worker identity for MLA")
             continue  # The existing per-worker contracts require a process identity.
+        row_count = 0
         for match in layer.finditer(paths):
             # Both packed GLM and dense DeepSeek MLA put the target under
             # model.layers and the draft under mtp_block. Hybrid MTP uses
             # language_model to distinguish the target instead.
             hybrid_draft = mtp and not (packed or dense_mla) and not match[1]
-            role = "draft" if match[2] or hybrid_draft else "target"
+            role = "draft" if match["draft"] or hybrid_draft else "target"
+            if full_attention_layers is not None and role == "target":
+                for first, last in _attention_ranges(match["indices"]):
+                    ranges.append((first, last))
+                    row_count += last - first + 1
             if worker_pids is not None and not dense_mla and worker not in identities:
                 raise SuiteError(f"{kind} attention row belongs to an unexpected worker")
             if dense_mla:
@@ -672,12 +703,28 @@ def _attention_evidence(log, expected, *, mtp, dense=False, kv="auto", dense_mla
                     expected = backend  # Auto selection must agree across every subsequent row.
             if (dense_mla or expected) and backend != expected:
                 raise SuiteError(f"{kind} attention {role} expected {expected}, observed {backend}")
-            require_tag = packed and (role == "target" or mtp)
+            # Core omits the KV tag for auto layers, including intentional skips.
+            # Only homogeneous cases opt in to checking every target row.
+            require_tag = (packed or uniform_target_kv) if role == "target" else packed and mtp
             if (dtype or require_tag) and kv != "auto" and dtype != kv:
                 raise SuiteError(f"{kind} attention {role} expected KV {kv}, observed {dtype or 'auto'}")
             if role == "target" and dtype:
                 tagged = True
             workers.setdefault(worker, {})[role] = backend
+        if row_count and row_count != int(count):
+            raise SuiteError("attention count differs from the listed layer indices")
+    if full_attention_layers is not None:
+        # A single-device inventory must not combine partial reports from other workers.
+        if len([roles for roles in workers.values() if "target" in roles]) != 1:
+            raise SuiteError("expected one complete attention inventory")
+        # Require an exact partition without expanding untrusted ranges.
+        cursor = 0
+        for first, last in sorted(ranges):
+            if first != cursor:
+                raise SuiteError(f"missing or overlapping attention layers at {cursor}")
+            cursor = last + 1
+        if cursor != full_attention_layers:
+            raise SuiteError(f"expected {full_attention_layers} attention layers, observed {cursor}")
     # Core logs once globally and omits kv_cache for layers using auto.
     # An explicit KV format must still be visible on the target itself.
     if kv != "auto" and not tagged:
@@ -800,14 +847,62 @@ def _kv_allocation_evidence(case, log):
     return {"extended_blocks": next(iter(blocks.values()))}
 
 
-def runtime_evidence(case, log, model_config, *, served_path=None):
+def _engine_fields(config):
+    """Split Core's one-line repr at outer commas without evaluating logged code."""
+    start = depth = 0
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(config + ",").readline):
+            if token.string in ("(", "[", "{"):
+                depth += 1
+            elif token.string in (")", "]", "}"):
+                depth -= 1
+            elif token.string == "," and depth == 0:
+                key, _, value = config[start:token.start[1]].strip().partition("=")
+                yield key.strip(), value.strip()
+                start = token.end[1]
+    except (tokenize.TokenError, SyntaxError) as exc:
+        raise SuiteError("invalid engine initialization") from exc
+
+
+def paired_engine_config(log, case, path, alias, *, version=None):
+    """Bind one eager/graph arm to Core's actual startup, independently of argv."""
+    engines = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
+    if len(engines) != 1:
+        raise SuiteError("expected one engine initialization per arm")
+    engine = strip_log_colors(engines[0])
+    header = re.search(r"Initializing a V1 LLM engine \(v([^()]+)\) with config: ", engine)
+    if not header or (version is not None and header[1] != version):
+        raise SuiteError("missing or inconsistent engine version")
+    check_versions({"vllm": header[1]}, require_plugin=False)
+    config = engine[header.end():]
+    fields = list(_engine_fields(config))
+    for key, expected in (("model", repr(str(path))), ("tensor_parallel_size", case["tp"]),
+                          ("enforce_eager", case["eager"]), ("served_model_name", alias)):
+        if [value for name, value in fields if name == key] != [str(expected)]:
+            raise SuiteError(f"missing or inconsistent engine {key}")
+    return config
+
+
+def runtime_evidence(case, log, model_config, *, served_path=None, uniform_target_kv=False,
+                     full_attention_layers=None):
     """Require evidence from the engine, not just echoed CLI flags."""
     evidence = {}
     expected = case.get("expected_dtype")
     kv = case.get("kv_cache_dtype", "auto")
+    configs = [strip_log_colors(line) for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
+    owners = None
+    if full_attention_layers is not None:
+        # The single-device KV lane logs the table in the initializing EngineCore.
+        # A complete table from another process is not evidence for this arm.
+        owner = len(configs) == 1 and re.match(r"^\(EngineCore pid=([1-9]\d*)\)", configs[0])
+        if not owner:
+            raise SuiteError("expected one identifiable EngineCore for the attention inventory")
+        owners = {"EngineCore": owner[1]}
     if case.get("attention_backend") or kv != "auto":
         mtp, dense = case.get("verify_mtp_attention"), case.get("verify_dense_attention")
-        observed = _attention_evidence(log, case.get("attention_backend"), mtp=mtp, dense=dense, kv=kv)
+        observed = _attention_evidence(log, case.get("attention_backend"), mtp=mtp, dense=dense,
+                                       kv=kv, worker_pids=owners, uniform_target_kv=uniform_target_kv,
+                                       full_attention_layers=full_attention_layers)
         if mtp or dense:
             evidence["mtp_attention" if mtp else "dense_attention"] = observed
     performance = case.get("performance_mode")
@@ -815,7 +910,6 @@ def runtime_evidence(case, log, model_config, *, served_path=None):
     paired = _paired_ops(compiler)
     if case.get("eager"):
         compiler = paired
-    configs = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
     moe = case.get("moe_backend", "auto")
     if moe != "auto":
         for line in configs:
@@ -865,14 +959,17 @@ def runtime_evidence(case, log, model_config, *, served_path=None):
                 if not match or match[1] != compiler["backend"]:
                     raise SuiteError("engine did not confirm compilation backend")
             evidence["compilation_backend"] = compiler["backend"]
-        for field, target in (("dtype", expected), ("kv_cache_dtype", kv)):
-            if not target or target == "auto":
-                continue
-            prefix = r"torch\." if field == "dtype" else ""
-            pattern = re.compile(r"\b" + field + "=" + prefix + re.escape(target) + r"(?=,|\s|$)")
-            if not all(pattern.search(line) for line in configs):
-                raise SuiteError(f"engine config did not confirm {field}={target}")
-            evidence[field] = target
+        precision = {k: v for k, v in (("dtype", expected), ("kv_cache_dtype", kv)) if v and v != "auto"}
+        if precision:
+            for line in configs:
+                config = line.partition("Initializing a V1 LLM engine")[2]
+                config = re.sub(r"^(?: \(v[^()]+\) with config)?:?\s*", "", config)
+                fields = list(_engine_fields(config))
+                for field, target in precision.items():
+                    value = f"torch.{target}" if field == "dtype" else target
+                    if [v for k, v in fields if k == field] != [value]:
+                        raise SuiteError(f"engine config did not confirm {field}={target}")
+            evidence.update(precision)
     if "rust" in case or "expected_weight_format" in case:
         frontend = "rust" if case.get("rust") else "python"
         if not re.search(r"Frontend selection: frontend=" + frontend + r"\b", log):

@@ -78,23 +78,18 @@ def _arm(folder, case, arch, devices, kv, version):
 
     raw = (folder / "server.log").read_bytes()
     log = raw.decode(errors="replace")
-    if suite.runtime_evidence(config, log, {}) != run["runtime"]:
+    if suite.runtime_evidence(config, log, {}, uniform_target_kv=True) != run["runtime"]:
         raise ValueError("inconsistent engine evidence")
     # In addition to runtime_evidence's language rows, these homogeneous G5
     # cases require every tagged attention row to agree, including drafts.
     layers = re.findall(r"\battention\s*\|\s*[1-9]\d*\s*\|\s*(\w+)\s+\[kv_cache=(\w+)\]", log)
     if set(layers) != {(case["attention_backend"], kv)}:
         raise ValueError("missing or inconsistent attention implementation")
-    engines = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
-    required = (f"Initializing a V1 LLM engine (v{version}) with config: model={path!r},",
-                f"served_model_name={alias},", "tensor_parallel_size=2,", f"enforce_eager={eager},")
-    if not engines or any(field not in line for line in engines for field in required):
-        raise ValueError("inconsistent model, TP or eager mode")
+    engine = suite.paired_engine_config(log, config, path, alias, version=version)
     if case.get("mtp"):
         check_mtp_receipt(run["speculation"], case["mtp"])
         if (run["gates"]["MTP"] != "PASS"
-                or not all("SpeculativeConfig(method='mtp'" in line and "num_spec_tokens=3)" in line
-                           for line in engines)):
+                or "SpeculativeConfig(method='mtp'" not in engine or "num_spec_tokens=3)" not in engine):
             raise ValueError("missing MTP3 activity")
     inputs = suite._probe_inputs(run)
     if (run["gates"]["sampling"] != "PASS" or run["gates"]["probe-logprobs"] != "PASS"

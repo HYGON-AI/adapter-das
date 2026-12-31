@@ -33,8 +33,9 @@ def post(i):
     return access(f"/v1/chat/completions?hcu_probe={ROUND}.{i}", "POST")
 
 
-@pytest.mark.parametrize("host", [None, "10.0.0.12", "fd00::12"])
-def test_capture_and_replay_use_log_markers(monkeypatch, tmp_path, host):
+@pytest.mark.parametrize("host,side", [(None, None), ("10.0.0.12", None), ("fd00::12", None),
+                                       ("10.0.0.12", "prefill"), (None, "decode")])
+def test_capture_and_replay_use_log_markers(monkeypatch, tmp_path, host, side):
     log = tmp_path / "server.log"
     log.write_text("startup\n")
     out = tmp_path / "window"
@@ -73,7 +74,26 @@ def test_capture_and_replay_use_log_markers(monkeypatch, tmp_path, host):
             return b"{}"
 
     monkeypatch.setattr(metrics.urllib.request, "build_opener", lambda *handlers: Response())
-    metrics.main(["before", *args, "--round", ROUND])
+    options = []
+    if side:
+        from tools import vllm_mooncake_probe
+
+        boot = "12345678-1234-4321-bbbb-123456789abc"
+        monkeypatch.setattr(metrics, "_BOOT_ID", tmp_path / "boot_id")
+        metrics._BOOT_ID.write_text(boot)
+        options = ["--rdma-side", side, "--rdma-device", "mlx5_2"]
+        if side == "prefill":
+            options += ["--rdma-port", "2"]
+        port = 2 if side == "prefill" else 1
+        counter = "port_xmit_data" if side == "prefill" else "port_rcv_data"
+        raw = iter([901, 1002])
+
+        def read_counter(path):
+            assert path.as_posix() == f"/sys/class/infiniband/mlx5_2/ports/{port}/counters/{counter}"
+            return next(raw) * 4
+
+        monkeypatch.setattr(vllm_mooncake_probe, "read_rdma_bytes", read_counter)
+    metrics.main(["before", *args, "--round", ROUND, *options])
     assert (out / "eval.endpoint").read_text() == base
     # Reject even a switch to another local listener sharing the access log.
     for option in (["--port", "28682"], ["--host", "127.0.0.2"]):
@@ -85,16 +105,35 @@ def test_capture_and_replay_use_log_markers(monkeypatch, tmp_path, host):
         local.__enter__.return_value.connect.assert_called_with((host, 28681))
     start = (out / "evalgraph.before").read_text()
     end = (out / "evalgraph.after").read_text()
-    assert start == "startup\n" + marker("before", b"before\n")
-    assert end == start + "later message\n" + post(0) + marker("after", b"after\n")
-    assert metrics.verify_pair(start, end, (out / "eval.before").read_bytes(),
-                               (out / "eval.after").read_bytes()) == ROUND
+    first, last = (out / "eval.before").read_bytes(), (out / "eval.after").read_bytes()
+    if side:
+        assert boot.encode() not in first + last
+        a, b = metrics.rdma_pair(first, last, ROUND)
+        assert (a.side, a.device, a.port, a.raw, b.raw) == (side, "mlx5_2", port, 901, 1002)
+        assert first.endswith(b"\nbefore\n") and last.endswith(b"\nafter\n")
+    else:
+        assert (first, last) == (b"before\n", b"after\n")
+    assert start == "startup\n" + marker("before", first)
+    assert end == start + "later message\n" + post(0) + marker("after", last)
+    assert metrics.verify_pair(start, end, first, last) == ROUND
     with pytest.raises(ValueError, match="new directory"):
         metrics.main(["before", *args])
     # Reusing a round on the same service must not accept a previously
     # logged response, even when the next scrape would be byte-identical.
     with pytest.raises(ValueError, match="round"):
         metrics.snapshot(base, log, "before", ROUND)
+
+
+@pytest.mark.parametrize("phase,options", [
+    ("before", ["--rdma-side", "decode"]),
+    ("before", ["--rdma-device", "mlx5_1"]),
+    ("before", ["--rdma-port", "2"]),
+    ("before", ["--rdma-side", "decode", "--rdma-device", "mlx5_1", "--rdma-port", "0"]),
+    ("after", ["--rdma-side", "decode", "--rdma-device", "mlx5_1"]),
+])
+def test_rdma_options_only_on_before(tmp_path, phase, options):
+    with pytest.raises(SystemExit):
+        metrics.main([phase, "--server-log", "unused", "--out", str(tmp_path), *options])
 
 
 @pytest.mark.parametrize("base", [

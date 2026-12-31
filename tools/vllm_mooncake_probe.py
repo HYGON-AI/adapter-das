@@ -268,7 +268,7 @@ def metrics(text, *, position_width=None, request_window=False):
                 raise ValueError("invalid request histogram origin")
             values.origins[identity] = value
             continue
-        if name in (*_REQUESTS, _BUCKET) and not value.is_integer():
+        if name in (*TRANSFER_COUNTERS, *_REQUESTS, _BUCKET) and not value.is_integer():
             raise ValueError(f"non-integral counter {name}")
         if name == _BUCKET:
             bound = float(labels.get("le", "nan"))
@@ -543,12 +543,16 @@ def endpoints(args):
     return urls
 
 
+def parse_rdma_counter(raw):
+    """Parse the unsigned 64-bit port counter before converting to bytes."""
+    if not re.fullmatch(r"[0-9]{1,20}", raw) or int(raw) >= 1 << 64:
+        raise ValueError("expected one unsigned 64-bit integer RDMA counter")
+    return int(raw)
+
+
 def read_rdma_bytes(path):
     """Read one sysfs port counter, live or saved. Each unit is four octets."""
-    raw = path.read_text().strip()
-    if not re.fullmatch(r"[0-9]+", raw):
-        raise ValueError("expected one nonnegative integer RDMA counter")
-    return 4 * int(raw)
+    return 4 * parse_rdma_counter(path.read_text().strip())
 
 
 def rdma_delta_bytes(start, end, deltas):

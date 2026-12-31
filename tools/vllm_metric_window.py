@@ -8,6 +8,7 @@ import re
 import secrets
 import socket
 import time
+from typing import NamedTuple
 from urllib.parse import urlsplit
 import urllib.request
 
@@ -32,6 +33,60 @@ RUST_HTTP_TRACE = re.compile(
     r'request\{method=(?:GET|POST) uri=/\S+ version=HTTP/\d+(?:\.\d+)?\}: '
     r'(?(1)started processing request|finished processing request latency=\d+ ms status=\d{3})'
 )
+
+
+class _PortSample(NamedTuple):
+    side: str
+    device: str
+    port: int
+    node: str
+    raw: int
+
+
+_RDMA = b"# hcu_rdma "
+_BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+
+
+def _sample_port(run, side, device, port):
+    if __package__:
+        from tools.vllm_mooncake_probe import rdma_bytes
+    else:
+        from vllm_mooncake_probe import rdma_bytes
+
+    # Compare the two nodes only within this round. Never record a stable host ID.
+    boot = _BOOT_ID.read_text(encoding="ascii").strip()
+    if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", boot):
+        raise ValueError("missing Linux boot identity for two-node RDMA")
+    node = hashlib.sha256(f"{run}:{boot}".encode("ascii")).hexdigest()
+    return _PortSample(side, device, port, node, rdma_bytes(device, side, port) // 4)
+
+
+def _read_port(data, phase, run):
+    """Read the one reserved Prometheus comment covered by the HTTP digest."""
+    if _RDMA not in data:
+        return None
+    if __package__:
+        from tools.vllm_mooncake_probe import parse_rdma_counter
+    else:
+        from vllm_mooncake_probe import parse_rdma_counter
+    header = data.partition(b"\n")[0]
+    match = re.fullmatch(
+        _RDMA + rb"(before|after) ([0-9a-f]{32}) (prefill|decode) "
+        rb"([A-Za-z0-9_][A-Za-z0-9_.-]*) ([1-9][0-9]*) ([0-9a-f]{64}) ([0-9]+)", header)
+    if not match or data.count(_RDMA) != 1 or match.groups()[:2] != (phase.encode(), run.encode()):
+        raise ValueError("malformed, duplicate or mismatched RDMA metric window")
+    side, device, port, node, raw = (field.decode("ascii") for field in match.groups()[2:])
+    return _PortSample(side, device, int(port), node, parse_rdma_counter(raw))
+
+
+def rdma_pair(before, after, run):
+    first = _read_port(before, "before", run)
+    last = _read_port(after, "after", run)
+    if first is None or last is None or first[:-1] != last[:-1]:
+        raise ValueError("missing or changed RDMA source in metric window")
+    if last.raw < first.raw:
+        raise ValueError("RDMA counter reset")
+    return first, last
 
 
 def _markers(text):
@@ -110,7 +165,7 @@ def _check_endpoint(base):
             raise ValueError("cannot verify local metric endpoint") from exc
 
 
-def snapshot(base, server_log, phase, run):
+def snapshot(base, server_log, phase, run, *, rdma=None):
     """Make the same endpoint log a digest of the exact bytes just read."""
     if phase not in ("before", "after") or not re.fullmatch("[0-9a-f]{32}", run):
         raise ValueError("invalid metric phase or round")
@@ -128,7 +183,17 @@ def snapshot(base, server_log, phase, run):
     seen = [mark[2] for mark in _markers(original) if mark[3] == run]
     if seen != ([] if phase == "before" else ["before"]):
         raise ValueError("reused metric round or missing before record")
+    # Bracket both metric scrapes with local hardware readings.
+    if rdma and phase == "before":
+        sample = _sample_port(run, *rdma)
     data = fetch("/metrics")
+    if _RDMA in data:
+        raise ValueError("reserved RDMA metric comment in server response")
+    if rdma:
+        if phase == "after":
+            sample = _sample_port(run, *rdma)
+        header = " ".join((phase, run, *map(str, sample)))
+        data = _RDMA + header.encode("ascii") + b"\n" + data
     digest = hashlib.sha256(data).hexdigest()
     target = f"/v1/models?hcu_metric={phase}.{run}.{digest}"
     fetch(target)
@@ -157,7 +222,17 @@ def main(argv=None):
     parser.add_argument("--server-log", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--round", help="shared 32-digit lowercase hex ID for P and D before snapshots")
+    parser.add_argument("--rdma-side", choices=("prefill", "decode"),
+                        help="before only: bind the local producer TX or consumer RX counter")
+    parser.add_argument("--rdma-device", help="local RDMA device for --rdma-side")
+    parser.add_argument("--rdma-port", type=int, help="local HCA port (default 1)")
     args = parser.parse_args(argv)
+    rdma = None
+    if any(v is not None for v in (args.rdma_side, args.rdma_device, args.rdma_port)):
+        if (args.phase != "before" or not args.rdma_side or not args.rdma_device
+                or (args.rdma_port is not None and args.rdma_port < 1)):
+            parser.error("specify --rdma-side and --rdma-device only on before, with a positive port")
+        rdma = (args.rdma_side, args.rdma_device, args.rdma_port or 1)
     args.out.mkdir(parents=True, exist_ok=True)
     if args.phase == "before":
         run = args.round if args.round is not None else secrets.token_hex(16)
@@ -167,6 +242,9 @@ def main(argv=None):
         first = (args.out / "eval.before").read_bytes()
         start = (args.out / "evalgraph.before").read_text(encoding="utf-8")
         _, _, run = _begin(start, first)
+        sample = _read_port(first, "before", run)
+        if sample:
+            rdma = sample.side, sample.device, sample.port
     output = args.out / f"eval.{args.phase}"
     graph = args.out / f"evalgraph.{args.phase}"
     endpoint = args.out / "eval.endpoint"
@@ -178,9 +256,11 @@ def main(argv=None):
         not endpoint.is_file() or endpoint.read_text(encoding="ascii") != base
     ):
         raise ValueError("metric endpoint missing or changed since before")
-    data, log = snapshot(base, args.server_log, args.phase, run)
+    data, log = snapshot(base, args.server_log, args.phase, run, rdma=rdma)
     if args.phase == "after":
         verify_pair(start, log, first, data)
+        if rdma:
+            rdma_pair(first, data, run)
     else:
         _begin(log, data)
         with endpoint.open("x", encoding="ascii") as stream:

@@ -33,6 +33,10 @@ _MLA_ENUMS = {
     "<AttentionBackendEnum.FLASHMLA: 'vllm.v1.attention.backends.mla.flashmla.FlashMLABackend'>": "FLASHMLA",
     "<AttentionBackendEnum.TRITON_MLA: 'vllm.v1.attention.backends.mla.triton_mla.TritonMLABackend'>": "TRITON_MLA",
 }
+_DYNAMIC_SHAPES = tuple(
+    f"<DynamicShapesType.{kind.upper()}: '{kind}'>"
+    for kind in ("backed", "unbacked", "backed_size_oblivious")
+)
 _ATTENTION_FIELDS = frozenset("""
     backend minimax_m3_msa_decode_backend backend_per_kind flash_attn_version
     flash_attn_max_num_splits_for_cuda_graph tokenspeed_mla_min_split_kv
@@ -70,16 +74,19 @@ def _hisparse_config(node):
                     values=[kw.value for kw in node.keywords])
 
 
-def _startup_tree(text):
-    if "AttentionConfig(" not in text:
+def _startup_tree(text, *, topology_only=False):
+    if "AttentionConfig(" not in text and not (topology_only and "<DynamicShapesType." in text):
         return ast.parse(text, mode="eval").body
     # Enum reprs are not Python expressions. Mask only unquoted occurrences,
     # preserving source positions. An unresolved name still fails literal_eval.
     masked = list(text)
+    # Rust topology checks do not consume compilation_config. Leave these
+    # enums as unresolved names so they cannot masquerade as literal options.
+    enums = (*_MLA_ENUMS, *_DYNAMIC_SHAPES) if topology_only else _MLA_ENUMS
     for token in tokenize.generate_tokens(io.StringIO(text).readline):
         if token.string == "<":
             pos = token.start[1]
-            for raw in _MLA_ENUMS:
+            for raw in enums:
                 if text.startswith(raw, pos):
                     masked[pos:pos + len(raw)] = "_" * len(raw)
     node = ast.parse("".join(masked), mode="eval").body
@@ -125,7 +132,7 @@ def _startup(log, *, layerwise=False, fields=None):
     if len(entries) != 1 or len(entries[0]) > 65536:
         raise ValueError("expected one vLLM 0.36 server startup")
     try:
-        node = _startup_tree(entries[0])
+        node = _startup_tree(entries[0], topology_only=fields is not None)
         if fields is not None and isinstance(node, ast.Dict):
             # CLI options unrelated to topology may be dataclass reprs.
             # Read only requested literal values, never evaluate constructors.

@@ -151,8 +151,11 @@ def installed_inventory(root, kernels, arch, native):
 
 def run_native(path):
     import pytest
+    from hcu_adapter.infra import hcu_env
 
-    if (os.environ.get("HCU_ADAPTER_HOST") != "none"
+    # The native lane requires the launcher's explicit isolation, even if a
+    # deployment config also resolves to "none".
+    if (hcu_env.resolve("HCU_ADAPTER_HOST") != ("none", "explicit")
             or os.environ.get("VLLM_PLUGINS") != "none"):
         raise RuntimeError("native L1 requires a clean interpreter")
     arch = None

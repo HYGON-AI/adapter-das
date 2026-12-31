@@ -326,6 +326,10 @@ jobs:
               from ci.vllm_preload_report import validate_reuse
               value = validate_reuse(path.parent / 'reuse', os.environ['HCU_VLLM_MODEL_ROOT'],
                                      os.environ['HIP_VISIBLE_DEVICES'])
+          elif suite.startswith('vllm-kv-'):
+              from ci.vllm_kv_report import verify_report
+              value = verify_report(path.parent, suite.removeprefix('vllm-kv-'), os.environ['HIP_VISIBLE_DEVICES'],
+                                    os.environ.get('HCU_VLLM_MODEL_ROOT'))
           elif suite.startswith('vllm-g5-'):
               from ci.vllm_g5_report import verify_report
               arch = suite.removeprefix('vllm-g5-')
@@ -361,15 +365,6 @@ jobs:
           if suite.startswith('vllm-pp-mtp-'):
               from ci.vllm_parallel_report import validate_pp_mtp
               value = validate_pp_mtp(value, path.parent, suite)
-          if suite.startswith('vllm-kv-'):
-              target = suite.removeprefix('vllm-kv-')
-              models = value.get('models')
-              gates = models.get('q3-fp8') if isinstance(models, dict) else None
-              if (value.get('target_arch') != target or value.get('observed_architectures') != [target]
-                      or not isinstance(gates, dict) or gates.get('context-limit') != 'PASS'
-                      or value.get('status') != 'VERIFIED' or value.get('items') != {'q3-fp8': 'PASS'}):
-                  value.update(verdict='FAIL', items={'q3-fp8': 'FAIL'})
-                  value.setdefault('status', 'MISSING_EVIDENCE')
           if suite == 'vllm-mooncake':
               from tools.vllm_model_suite import transfer_checkpoint
               expected = os.environ.get('HCU_MOONCAKE_MODEL') or str(transfer_checkpoint(os.environ['HCU_VLLM_MODEL_ROOT']))

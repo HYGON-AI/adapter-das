@@ -69,8 +69,12 @@ def _chat_window(log_delta, expected, *, check_source=False):
     passed = not malformed and len(sources) == 1 and len(posts) == successful == expected
     result = {"expected": expected, "requests": len(posts), "successful_chat": successful,
               "verdict": "PASS" if passed else "FAIL"}
-    if check_source and len(sources) == 1:
-        result["access_source"], result["access_pid"] = sources.pop()
+    if len(sources) == 1:
+        source, pid = sources.pop()
+        # Rust access records always identify the frontend, even without
+        # metrics or a CLI hint. Legacy Uvicorn records can omit the PID.
+        if check_source or source == "rust":
+            result["access_source"], result["access_pid"] = source, pid
     return result
 
 
@@ -120,16 +124,24 @@ def _check_access(frontend, before, delta, window, *, bootstrap_pid=None):
     return pid, before, delta
 
 
+def _check_graph_source(frontend, delta, graphs):
+    rust = frontend == "rust"
+    if graphs.get("source") != ("worker_dispatch" if rust else None):
+        if rust and "**CUDAGraph Stats:**" not in delta:
+            raise ValueError(
+                "missing Rust worker dispatch statistics in this window. Start the server with "
+                "--cudagraph-metrics --worker-extension-cls tools.vllm_graph_worker.GraphDispatchWorker")
+        raise ValueError(f"wrong graph source for {frontend} frontend")
+
+
 def _check_frontend(frontend, before, delta, window, graphs, *, bootstrap_pid=None,
                     decode_window=None, require_active_decode_engines=False):
     """Bind one 0.36 launch to its actual HTTP responses and graph producer."""
     from tools.vllm_model_suite import _core_graph_rows
 
     pid, before, delta = _check_access(frontend, before, delta, window, bootstrap_pid=bootstrap_pid)
-    rust = frontend == "rust"
-    if graphs.get("source") != ("worker_dispatch" if rust else None):
-        raise ValueError("wrong graph source")
-    if rust:
+    _check_graph_source(frontend, delta, graphs)
+    if frontend == "rust":
         dispatch = worker_dispatches(before, delta)
         if decode_window is not None:
             # Match actual DP labels, not the engine count. Idle engines may
@@ -777,17 +789,23 @@ def validate(args):
         result["graphs"] = graph_evidence(after, previous_log=before, expected_mode=mode,
                                           exclude_buffered_table=True)
         observed_rust = result["graphs"].get("source") == "worker_dispatch"
-        if observed_rust and not (args.verify_chat_window or metrics):
-            worker_dispatches(before, after[len(before):])
-        if args.verify_chat_window or metrics:
-            delta = after[len(before):]
+        delta = after[len(before):]
+        selected = set(re.findall(r"Frontend selection: frontend=(rust|python)\b", before))
+        if not (args.verify_chat_window or metrics):
+            # Graph-only runs may lack HTTP logs. Honor Core's selection
+            # when available without requiring it from old Python logs.
+            for frontend in selected:
+                _check_graph_source(frontend, delta, result["graphs"])
+            if observed_rust:
+                worker_dispatches(before, delta)
+        else:
             window = _chat_window(delta, result["total"],
-                                  check_source=bool(args.expected_frontend or metrics or observed_rust))
+                                  check_source=bool(args.expected_frontend or metrics or observed_rust
+                                                    or "rust" in selected))
             frontend = args.expected_frontend
-            if (metrics or observed_rust) and not frontend:
-                # The request source has already been matched to the GET markers.
-                # Never let an omitted CLI hint bypass graph process ownership.
-                frontend = "rust" if window.get("access_source") == "rust" else "python"
+            if not frontend and window.get("access_source"):
+                # Infer the frontend from HTTP, independently of the graph producer.
+                frontend = "rust" if window["access_source"] == "rust" else "python"
             if frontend and window["verdict"] == "PASS":
                 try:
                     _check_frontend(frontend, before, delta, window, result["graphs"],

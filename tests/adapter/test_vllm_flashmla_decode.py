@@ -309,9 +309,10 @@ def test_late_drift_latches_failure(setup, monkeypatch, change):
 
 
 def test_host_orders_prefill_then_decode_then_extensions(setup, monkeypatch):
-    bridge, target, _, _ = setup
-    from hcu_adapter.bridges import vllm_flashmla
-    prefill = importlib.reload(vllm_flashmla)
+    from test_vllm_bridge import _stub_runtime_owners
+    from hcu_adapter.bridges import vllm_flashmla as prefill
+
+    bridge, _, _, _ = setup
     monkeypatch.setenv(bridge.MODE_VARIABLE, 'native')
     monkeypatch.setenv(prefill.MODE_VARIABLE, 'native')
     monkeypatch.setattr(host, '_RUNTIME_ACTIONS', host.ProcessLocalActions())
@@ -320,14 +321,8 @@ def test_host_orders_prefill_then_decode_then_extensions(setup, monkeypatch):
     monkeypatch.setattr(host, 'configure_vllm_hip_runtime_path', lambda: None)
     monkeypatch.setattr(host, '_require_vllm_hip_runtime_abi', lambda: None)
     monkeypatch.setattr(host, '_installed_adapter_version', lambda: 'test')
-    from hcu_adapter.bridges import vllm_fp8, vllm_scaled_mm, vllm_allreduce
-    from hcu_adapter.bridges import vllm_mhc, vllm_sparse_indexer
-    for owner, name in ((vllm_fp8, 'install'), (vllm_scaled_mm, 'install'),
-                        (vllm_allreduce, 'prepare_runtime'), (vllm_mhc, 'install'),
-                        (vllm_sparse_indexer, 'install')):
-        monkeypatch.setattr(owner, name, lambda: None)
-    monkeypatch.setattr(vllm_mhc, 'require_healthy', lambda: None)
-    monkeypatch.setattr(vllm_sparse_indexer, 'require_healthy', lambda: None)
+    # Keep unrelated process-wide publications out of the temporary registry.
+    _stub_runtime_owners(monkeypatch, preserve=('vllm_flashmla_decode',))
     order = []
     monkeypatch.setattr(prefill, 'install', lambda: order.append('prefill'))
     monkeypatch.setattr(bridge, 'install', lambda: order.append('decode'))

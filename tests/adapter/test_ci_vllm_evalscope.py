@@ -2286,6 +2286,53 @@ def test_rust_worker_binding_without_frontend_hint(tmp_path, check_chat, rank):
         assert suite.passed(args, suite.validate(args))
 
 
+@pytest.mark.parametrize("hint", [False, True])
+@pytest.mark.parametrize("source", ["worker", "capture_only", "python"])
+def test_rust_chat_requires_worker_statistics(tmp_path, hint, source):
+    from tools import vllm_evalscope as suite
+
+    make_run(tmp_path, complete=True)
+    start, access, rows = _frontend_logs("rust")
+    if source == "capture_only":
+        rows = ""
+    elif source == "python":
+        rows = _frontend_logs("python")[2]
+    before, after = tmp_path / "before", tmp_path / "after"
+    before.write_text(start)
+    after.write_text(start + access * 32 + rows)
+    args = suite.parse_args([str(tmp_path), "--model", "/models/model", "--verify-chat-window",
+                             "--graph-logs", str(before), str(after),
+                             "--expected-graph-mode", "FULL_AND_PIECEWISE"]
+                            + (["--expected-frontend", "rust"] if hint else []))
+    report = suite.validate(args)
+    if source == "worker":
+        assert suite.passed(args, report)
+        assert report["chat_window"]["frontend"] == "rust"
+        return
+    assert "graphs" not in report and report["unverified_graphs"]["captured"]
+    assert report["chat_window"]["successful_chat"] == 32
+    error = "GraphDispatchWorker" if source == "capture_only" else "wrong graph source"
+    with pytest.raises(ValueError, match=error):
+        suite.passed(args, report)
+
+
+@pytest.mark.parametrize("check_chat", [False, True])
+def test_rust_selection_rejects_foreign_python_window(tmp_path, check_chat):
+    from tools import vllm_evalscope as suite
+
+    make_run(tmp_path, complete=True)
+    start, _, _ = _frontend_logs("rust")
+    _, access, rows = _frontend_logs("python")
+    before, after = tmp_path / "before", tmp_path / "after"
+    before.write_text(start)
+    after.write_text(start + access * 32 + rows)
+    args = suite.parse_args([str(tmp_path), "--model", "/models/model", "--graph-logs",
+                             str(before), str(after), "--expected-graph-mode", "FULL_AND_PIECEWISE"]
+                            + (["--verify-chat-window"] if check_chat else []))
+    with pytest.raises(ValueError, match="wrong graph source|Unverified chat window"):
+        suite.passed(args, suite.validate(args))
+
+
 def test_rust_worker_topology_with_context_parallelism():
     from tools.vllm_parallel_profile import worker_dispatches
 

@@ -41,8 +41,7 @@ def _bf16_weights(path):
     return suite.dense_bf16_weight_count(config, suite._tensor_dtypes(path))
 
 
-def _verify_pair(root, arch, device, kv, case, model_root):
-    checkpoint = _checkpoint(model_root, case)
+def _verify_pair(root, arch, device, kv, case, checkpoint):
     digest = hashlib.sha256((checkpoint / "config.json").read_bytes()).hexdigest()
     runs = []
     for arm in ("eager", "default"):
@@ -52,6 +51,8 @@ def _verify_pair(root, arch, device, kv, case, model_root):
         port = command[command.index("--port") + 1]
         if (run["id"] != MODEL or run["architectures"] != [arch] or run["devices"] != [device]
                 or type(run["devices"][0]) is not int
+                or type(run["tp"]) is not int or run["tp"] != case["tp"]
+                or type(run["workers"]) is not int or run["workers"] != suite.worker_count(case)
                 or run["fp8_weights"] is not False or run["runtime"]["dtype"] != "bfloat16"
                 or run["requested_kv_cache_dtype"] != "fp8" or run["kv_cache_dtype"] != kv
                 or run["runtime"]["kv_cache_dtype"] != kv
@@ -61,11 +62,7 @@ def _verify_pair(root, arch, device, kv, case, model_root):
         raw = (root / arm / "server.log").read_bytes()
         log = raw.decode(errors="replace")
         verify_receipt(run)
-        engines = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
-        if not engines or any(f"with config: model={str(checkpoint)!r}," not in line
-                              or re.findall(r"\bserved_model_name=([^,\s]+)", line)
-                              != [run["served_model_name"]] for line in engines):
-            raise ValueError(f"{arm} served model does not match the engine log")
+        suite.paired_engine_config(log, config, checkpoint, run["served_model_name"])
         if suite.auto_fit_decisions(log) != run["context_length"]["decisions"]:
             raise ValueError(f"{arm} auto-fit log mismatch")
         if suite.runtime_evidence(config, log, {}, uniform_target_kv=True) != run["runtime"]:
@@ -96,7 +93,11 @@ def verify_report(root, arch, devices, model_root):
                 or type(report["bf16_weights"]) is not int or report["bf16_weights"] < 1
                 or report["verdict"] != "PASS" or report["items"] != {MODEL: "PASS"}):
             raise ValueError("unexpected KV target, reservation or validation status")
-        gates, dispatches = _verify_pair(root / "paired" / MODEL, arch, device, kv, _case(), model_root)
+        case = _case()
+        checkpoint = _checkpoint(model_root, case)
+        if _bf16_weights(checkpoint) != report["bf16_weights"]:
+            raise ValueError("BF16 weight count differs from checkpoint")
+        gates, dispatches = _verify_pair(root / "paired" / MODEL, arch, device, kv, case, checkpoint)
         if (report["models"] != {MODEL: gates} or report["dispatches"] != dispatches
                 or any(type(n) is not int for n in report["dispatches"].values())):
             raise ValueError("KV summary differs from paired evidence")
@@ -127,12 +128,13 @@ def main(argv=None):
         if observed != [args.arch]:
             raise ValueError(f"no evidence for {args.arch}: reserved device reports {observed}")
         case = _case()
-        report["bf16_weights"] = _bf16_weights(_checkpoint(args.model_root, case))
+        checkpoint = _checkpoint(args.model_root, case)
+        report["bf16_weights"] = _bf16_weights(checkpoint)
         report["status"] = "FAILED"
         if suite.main([MODEL, "--manifest", str(MANIFEST), "--model-root", str(args.model_root),
                        "--devices", device, "--out", str(paired), "--compare-graphs"]):
             raise ValueError("paired q3-fp8 run failed; see paired results")
-        gates, dispatches = _verify_pair(paired / MODEL, args.arch, args.device, kv, case, args.model_root)
+        gates, dispatches = _verify_pair(paired / MODEL, args.arch, args.device, kv, case, checkpoint)
         report.update(verdict="PASS", status="VERIFIED", items={MODEL: "PASS"},
                       models={MODEL: gates}, dispatches=dispatches)
     except ERRORS as exc:

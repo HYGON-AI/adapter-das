@@ -730,6 +730,10 @@ python -m tools.vllm_draft_preflight metrics.before --model "$SERVED_MODEL" --dr
 `Qwen3-8B`。用 `HCU_GPU_IDS=0 HCU_VLLM_MODEL_ROOT=/models OUTPUT_DIR=results/kv-gfx938 bash ci/vllm_extended.sh vllm-kv-gfx938`
 在独占的对应卡上执行。此处只向 CI 分配设备。错卡不能冒充实测，缺证据不能通过。
 两臂仅请求 `fp8`，核对解析后的格式、引擎生效值、实际图调度、自动长度和逐字一致性。
+单卡 KV 与双卡 G5 共用引擎初始化记录校验。每臂核对唯一的 Core 初始化行，
+将模型路径、服务别名、实际 TP 和 `enforce_eager` 与该臂的预期逐项比较。
+工作流汇总时重新从预期目录读取 BF16 权重分片头并核对数量。
+回归要保留启动参数不变，分别篡改引擎日志、报告计数、权重类型以及删除分片。
 
 遇到短文本门禁失败，先查 `finish_reason` 与 `completion_tokens`。
 若为 `length`，保留原预算失败结果，固定服务参数只改变请求预算做对照。

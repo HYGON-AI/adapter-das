@@ -802,6 +802,27 @@ def _kv_allocation_evidence(case, log):
     return {"extended_blocks": next(iter(blocks.values()))}
 
 
+def paired_engine_config(log, case, path, alias, *, version=None):
+    """Bind one eager/graph arm to Core's actual startup, independently of argv."""
+    engines = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
+    if len(engines) != 1:
+        raise SuiteError("expected one engine initialization per arm")
+    engine = strip_log_colors(engines[0])
+    header = re.search(r"Initializing a V1 LLM engine \(v([^()]+)\) with config: ", engine)
+    if not header or (version is not None and header[1] != version):
+        raise SuiteError("missing or inconsistent engine version")
+    check_versions({"vllm": header[1]}, require_plugin=False)
+    config = engine[header.end():]
+    if not config.startswith(f"model={str(path)!r},"):
+        raise SuiteError("engine checkpoint differs from launch")
+    for key, expected in (("tensor_parallel_size", case["tp"]),
+                          ("enforce_eager", case["eager"]), ("served_model_name", alias)):
+        # Match whole fields, including duplicate or conflicting values.
+        if re.findall(rf",\s*{key}=([^,]*)", config) != [str(expected)]:
+            raise SuiteError(f"missing or inconsistent engine {key}")
+    return config
+
+
 def runtime_evidence(case, log, model_config, *, served_path=None, uniform_target_kv=False):
     """Require evidence from the engine, not just echoed CLI flags."""
     evidence = {}

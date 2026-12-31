@@ -125,6 +125,17 @@ class PairedGate(unittest.TestCase):
                 self.assertEqual(row["probe_graph_window"]["dispatches"]["PIECEWISE"], 2)
                 self.assertEqual(row["dispatches"]["PIECEWISE"], 4)
 
+    def test_engine_config_is_unique_and_not_a_draft_field(self):
+        _, out = self.execute("gfx936")
+        path = out / "paired" / gate.LANES["gfx936"][1][0] / "eager" / "server.log"
+        log = path.read_bytes()
+        startup = next(line for line in log.splitlines(keepends=True) if b"Initializing a V1" in line)
+        for changed in (startup * 2, startup.replace(b"tensor_parallel_size=", b"draft_tensor_parallel_size="),
+                        startup.replace(b"enforce_eager=True", b"enforce_eager=False, enforce_eager=True")):
+            with self.subTest(line=changed), self.assertRaises(ValueError):
+                path.write_bytes(log.replace(startup, changed))
+                gate.verify_report(out, "gfx936", "2,3")
+
     def test_homogeneous_kv_rejects_a_single_auto_target_layer(self):
         for arch, (kv, ids) in gate.LANES.items():
             rc, out = self.execute(arch)

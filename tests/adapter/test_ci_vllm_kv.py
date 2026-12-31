@@ -25,6 +25,14 @@ GRAPH_LOG = ("Graph capturing finished in 2 secs\n- Mode: FULL_AND_PIECEWISE\n"
              "**CUDAGraph Stats:**\n| 1 | 1 | 0 | FULL | 12 |\n| 6 | 8 | 2 | PIECEWISE | 2 |\n")
 
 
+def _write_weight(path, dtype):
+    size = {"BF16": 2, "I8": 1}[dtype]
+    header = json.dumps({"layer.q_proj.weight": {"dtype": dtype, "shape": [1, 1],
+                                                  "data_offsets": [0, size]}}).encode()
+    header += b" " * (-len(header) % 8)
+    path.write_bytes(len(header).to_bytes(8, "little") + header + bytes(size))
+
+
 class KVQualificationTests(unittest.TestCase):
     def test_exact_context_and_first_overflow(self):
         from tools import vllm_context_limit as check
@@ -160,6 +168,7 @@ class KVQualificationTests(unittest.TestCase):
             # Both model paths, both CLI invocations and both engine logs agree.
             with self.subTest(fault="smaller model"):
                 suite.write_json(Path(tmp) / "Qwen3-4B/config.json", {})
+                _write_weight(Path(tmp) / "Qwen3-4B/model.safetensors", "BF16")
                 paths = [dest / "paired" / kv.MODEL / arm / filename
                          for arm in ("eager", "default") for filename in ("result.json", "server.log")]
                 originals = {p: p.read_bytes() for p in paths}
@@ -213,13 +222,17 @@ class KVQualificationTests(unittest.TestCase):
             owner = "different-run" if not case["eager"] and fault == "foreign-log" else alias
             checkpoint = (Path(root) / case["path"]).resolve()
             digest = hashlib.sha256((checkpoint / "config.json").read_bytes()).hexdigest()
-            log = (f"Initializing a V1 LLM engine (v0.36.0) with config: model={str(checkpoint)!r}, "
-                   f"dtype=torch.bfloat16, kv_cache_dtype={fmt}, "
+            log = ("\x1b[36m(EngineCore pid=17)\x1b[0m INFO 12-31 16:00:00 [v1/engine/core.py:162] "
+                   f"Initializing a V1 LLM engine (v0.36.0+dtk) with config: model={str(checkpoint)!r}, "
+                   "dtype=torch.bfloat16, tensor_parallel_size=1, pipeline_parallel_size=1, "
+                   "data_parallel_size=1, decode_context_parallel_size=1, "
+                   f"enforce_eager={case['eager']}, kv_cache_dtype={fmt}, "
                    f"served_model_name={owner}, enable_prefix_caching=True\n")
             log += "Auto-fit max_model_len: full context fits\n"
             row = (f"(EngineCore pid=17) INFO attention | 36 | FLASH_ATTN [kv_cache={fmt}] | "
                    "model.layers.[0-35].self_attn.attn\n")
-            record = dict(id=case["id"], devices=devices, architectures=[arch], fp8_weights=False, rust_requested=False,
+            record = dict(id=case["id"], devices=devices, architectures=[arch], tp=1, workers=1,
+                          fp8_weights=False, rust_requested=False,
                           requested_kv_cache_dtype="fp8", kv_cache_dtype=fmt, model_config_sha256=digest,
                           runtime=dict(dtype="bfloat16", kv_cache_dtype=fmt), graph_probes=[" 3", " 9"],
                           command=suite.server_argv(dict(case, kv_cache_dtype=fmt), checkpoint, 8000, alias),
@@ -304,9 +317,9 @@ class KVQualificationTests(unittest.TestCase):
             suite.write_json(root / "Qwen3-8B/config.json", {})
             out = root / "results" / ("vllm-kv-" + arch)
             dtype = "I8" if fault == "int8" else "BF16"
+            _write_weight(root / "Qwen3-8B/model.safetensors", dtype)
             observed = ["gfx938"] if fault == "wrong-runner" else [arch]
             with patch.object(suite, "_device_arches", return_value=observed) as probe, \
-                    patch.object(suite, "_tensor_dtypes", return_value=[("layer.q_proj.weight", dtype)]), \
                     patch.object(suite.importlib.metadata, "version", return_value="0.36.0"), \
                     patch.object(suite, "run_case", side_effect=launch) as run, patch("builtins.print"):
                 code = kv.main(["--arch", arch, "--device", "7", "--model-root", tmp, "--out", str(out)])
@@ -316,6 +329,7 @@ class KVQualificationTests(unittest.TestCase):
             self.assertEqual(report["items"], {"q3-fp8": "FAIL" if fault else "PASS"})
             self.assertEqual(kv.verify_report(out, arch, "7", root), report)
             if not fault:
+                self.assertEqual(report["bf16_weights"], 1)
                 self.assertEqual(report["dispatches"], {"FULL": 36, "PIECEWISE": 6, "NONE": 0})
             if fault in ("wrong-runner", "int8"):
                 run.assert_not_called()
@@ -329,6 +343,45 @@ class KVQualificationTests(unittest.TestCase):
         for arch in FORMATS:
             with self.subTest(arch=arch):
                 self.check_lane(arch)
+
+    def test_replay_checks_engine_mode_and_tp_independently_of_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.check_lane("gfx936", root=tmp)
+            out = Path(tmp) / "results/vllm-kv-gfx936"
+            for arm in ("eager", "default"):
+                path = out / "paired" / kv.MODEL / arm / "server.log"
+                original = path.read_bytes()
+                eager = arm == "eager"
+                for field, wrong in (("tensor_parallel_size=1,", "tensor_parallel_size=2,"),
+                                     (f"enforce_eager={eager},", f"enforce_eager={not eager},")):
+                    # Preserve graph-window offsets even on the default arm.
+                    changes = [wrong] if eager else [wrong.ljust(len(field))]
+                    if eager:
+                        changes += ["", field + " " + field, "draft_" + field]
+                    for value in changes:
+                        with self.subTest(arm=arm, field=field, value=value):
+                            self.assertEqual(original.count(field.encode()), 1)
+                            path.write_bytes(original.replace(field.encode(), value.encode()))
+                            self.assertEqual(kv.verify_report(out, "gfx936", "7", tmp)["verdict"], "FAIL")
+                path.write_bytes(original)
+
+    def test_replay_recounts_actual_checkpoint_after_successful_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.check_lane("gfx936", root=tmp)
+            root = Path(tmp)
+            out = root / "results/vllm-kv-gfx936"
+            summary = out / "summary.json"
+            report = json.loads(summary.read_text())
+            weight = root / "Qwen3-8B/model.safetensors"
+            for fault in ("count", "bool", "int8", "missing"):
+                with self.subTest(fault=fault):
+                    count = {"count": 999, "bool": True}.get(fault, report["bf16_weights"])
+                    suite.write_json(summary, dict(report, bf16_weights=count))
+                    if fault == "int8":
+                        _write_weight(weight, "I8")
+                    elif fault == "missing":
+                        weight.unlink()
+                    self.assertEqual(kv.verify_report(out, "gfx936", "7", root)["verdict"], "FAIL")
 
     def test_reject_wrong_runner_weights_or_incomplete_pair(self):
         for fault in ("wrong-runner", "int8", "wrong-kv", "wrong-device", "no-graphs", "parity",

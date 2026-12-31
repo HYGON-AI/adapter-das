@@ -1830,6 +1830,45 @@ def test_tp_ep_layout_is_not_pure_tp_and_rejects_new_processes():
             check_tp_ep_layout(log, log + change, "m", "tp-ep", 4, None, 3)
 
 
+@pytest.mark.parametrize("buffer,mirror,budget", [(None, True, 24.0), (4096, False, None)])
+def test_tp_ep_hisparse_startup(buffer, mirror, budget):
+    from tools.vllm_parallel_profile import _startup, check_tp_ep_layout
+
+    options = (f"AttentionConfig(backend=None, backend_per_kind={{}}, hisparse_config=HiSparseConfig("
+               f"device_buffer_size={buffer}, eager_host_mirror={mirror}, auto_total_host_mem_gib={budget}), "
+               "use_non_causal=False)")
+    log = _tp_ep_startup("m", "tp-ep").replace("'model': 'm'", f"'model': 'm', 'attention_config': {options}")
+    assert _startup(log)["attention_config"]["hisparse_config"] == {
+        "device_buffer_size": buffer, "eager_host_mirror": mirror, "auto_total_host_mem_gib": budget,
+    }
+    assert _startup(log, fields={"model"}) == {"model": "m"}
+    assert check_tp_ep_layout(log, log, "m", "tp-ep", 2, None, 3)["world_size"] == 2
+    wrong = log.replace("Worker_TP1_EP1", "Worker_TP1_EP0")
+    with pytest.raises(ValueError, match="worker ranks"):
+        check_tp_ep_layout(wrong, wrong, "m", "tp-ep", 2, None, 3)
+
+
+@pytest.mark.parametrize("old,new", [
+    ("HiSparseConfig(", "other.HiSparseConfig("), ("HiSparseConfig(", "OtherConfig("),
+    ("HiSparseConfig(", "HiSparseConfig(1, "), ("HiSparseConfig(", "HiSparseConfig(**{}, "),
+    ("device_buffer_size=None", "unknown=True"), ("device_buffer_size=None, ", ""),
+    ("device_buffer_size=None", "device_buffer_size=1, device_buffer_size=None"),
+    ("device_buffer_size=None", "device_buffer_size=0"), ("device_buffer_size=None", "device_buffer_size=True"),
+    ("eager_host_mirror=True", "eager_host_mirror=1"), ("24.0", "lookup()"),
+    ("24.0", "0.0"), ("24.0", "True"), ("24.0", "1e999"), ("24.0", "'24.0'"),
+    ("hisparse_config=", "use_non_causal="),
+])
+def test_hisparse_startup_rejects_malformed_options(old, new):
+    from tools.vllm_parallel_profile import _startup
+
+    log = ("[startup.py:96] non-default args: {'model': 'm', 'attention_config': AttentionConfig("
+           "hisparse_config=HiSparseConfig(device_buffer_size=None, eager_host_mirror=True, "
+           "auto_total_host_mem_gib=24.0))}\n")
+    for fields in (None, {"model"}):
+        with pytest.raises(ValueError, match="invalid vLLM startup arguments"):
+            _startup(log.replace(old, new), fields=fields)
+
+
 @pytest.mark.parametrize("aliases", ["ci-m", ["ci-m", "secondary"], "", [], None])
 @pytest.mark.parametrize("spec", [
     dict(spec_method="mtp", spec_tokens=3),

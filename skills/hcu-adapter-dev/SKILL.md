@@ -1326,6 +1326,8 @@ PP2 + MTP3 单独运行，保持默认图模式。核对两阶段 worker、Specu
 四卡 PP/MTP 复用 `tools.vllm_runtime_versions.check_versions`。逐一比对 eager 和默认图的
 Core 完整版本与 `summary.packages.vllm`，保留本地构建后缀。独立验收允许缺省 Plugin，
 安装后必须与目标版本匹配。Python、Rust 及各权重类型执行同一检查。
+验收 TP+EP 时，覆盖 Core 输出的嵌套 AttentionConfig 和 HiSparseConfig，校验字段及字面值类型。保留模型路径、Worker 秩、图调度、MTP 和请求窗口的交叉检查。仅重读同一轮证据时沿用原始分数，解析器修复不能记作新一轮推理。
+
 Rust 模型探针和 EvalScope 统一调用 `vllm_parallel_profile.worker_dispatches`。
 输出进程身份来自调度记录之外的独立启动日志。用启动时的 PP、PCP、TP 算出组内输出
 rank，核对最后一个 PP 阶段的进程名、PID、DP 和 rank。禁止仅凭日志中出现过 PID 放行。

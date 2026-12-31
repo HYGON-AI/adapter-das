@@ -4,6 +4,7 @@ import argparse
 import ast
 import io
 import json
+import math
 from pathlib import Path
 import re
 import tokenize
@@ -41,6 +42,26 @@ _ATTENTION_FIELDS = frozenset("""
     hisparse_config use_non_causal sparse_mla_force_mqa sparse_mla_prefill_workspace_factor
     flex_attn_block_m flex_attn_block_n flex_attn_q_block_size flex_attn_kv_block_size
 """.split())
+
+
+def _hisparse_config(node):
+    """Decode only Core 0.36's nested HiSparseConfig repr, never invoke it."""
+    if isinstance(node, ast.Constant) and node.value is None:
+        return node
+    fields = {"device_buffer_size", "eager_host_mirror", "auto_total_host_mem_gib"}
+    if (not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name)
+            or node.func.id != "HiSparseConfig" or node.args or len(node.keywords) != len(fields)
+            or {kw.arg for kw in node.keywords} != fields
+            or not all(isinstance(kw.value, ast.Constant) for kw in node.keywords)):
+        raise ValueError("invalid HiSparseConfig")
+    values = {kw.arg: kw.value.value for kw in node.keywords}
+    size, budget = values["device_buffer_size"], values["auto_total_host_mem_gib"]
+    if (type(values["eager_host_mirror"]) is not bool
+            or (size is not None and (type(size) is not int or size <= 0))
+            or (budget is not None and (type(budget) is not float or not math.isfinite(budget) or budget <= 0))):
+        raise ValueError("invalid HiSparseConfig option")
+    return ast.Dict(keys=[ast.Constant(kw.arg) for kw in node.keywords],
+                    values=[kw.value for kw in node.keywords])
 
 
 def _startup_tree(text):
@@ -84,6 +105,8 @@ def _startup_tree(text):
                         or [ast.literal_eval(k) for k in kw.value.keys] not in ([], ["mla_attention"])):
                     raise ValueError("invalid MLA attention override")
                 kw.value.values = [backend(v) for v in kw.value.values]
+            elif kw.arg == "hisparse_config":
+                kw.value = _hisparse_config(kw.value)
             elif not isinstance(kw.value, ast.Constant) or type(kw.value.value) not in (type(None), str, bool, int):
                 raise ValueError("expected a literal AttentionConfig option")
         node.values[index] = ast.Dict(keys=[ast.Constant(name) for name in names],

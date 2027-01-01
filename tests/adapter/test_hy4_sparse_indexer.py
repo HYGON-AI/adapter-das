@@ -7,6 +7,7 @@ from types import ModuleType, SimpleNamespace as NS
 
 import torch
 import pytest
+from vllm.v1.attention.backend import MultipleOf
 
 from hcu_adapter.features.dsv41 import v41_fp8_indexer as reference
 from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
@@ -48,6 +49,19 @@ def test_non_hy4_retains_original_rocm_path(monkeypatch):
 
 @pytest.mark.parametrize("override,expected", [
     ({}, True), ({"cache_layout": None}, False), ({"cache_layout": "SHUFFLE"}, False),
+    ({"cache_layout": None, "shuffled": False}, True),
+    ({"cache_layout": None, "shuffled": True}, False),
+    ({"cache_layout": "SHUFFLE", "shuffled": False}, False),
+    ({"cache_layout": "NORMAL", "shuffled": True}, False),
+    ({"cache_layout": None, "shuffled": False, "sizes": [1, MultipleOf(16)],
+      "block_size": 64}, True),
+    ({"cache_layout": None, "shuffled": False, "sizes": [1, MultipleOf(16)],
+      "block_size": 32}, False),
+    ({"cache_layout": None, "shuffled": False, "sizes": [1, MultipleOf(16)],
+      "block_size": 64, "custom_ops": False}, False),
+    ({"cache_layout": None, "shuffled": False, "sizes": [1, MultipleOf(16)]}, False),
+    ({"cache_layout": None, "shuffled": False, "sizes": [1, 32],
+      "block_size": 64}, False),
     ({"use_fp4_cache": True}, False), ({"compress_ratio": 4}, False),
     ({"skip_k_cache_insert": True}, False), ({"use_pcp": True}, False),
     ({"dcp_world_size": 2}, False), ({"candidate_blocks": object()}, False),
@@ -69,8 +83,11 @@ def test_normal_indexer_matches_cache_contract_at_construction(monkeypatch, over
     monkeypatch.setattr(owner, "op_disabled", lambda op: override.get("disabled", False))
     monkeypatch.setattr(native, "mqa_logits_use_mx_scales", lambda: override.get("mx", False))
     monkeypatch.setattr(native, "current_platform", NS(fp8_dtype=lambda: torch.float8_e4m3fn))
-    backend = NS(get_supported_kernel_block_sizes=lambda: override.get("sizes", [64]))
+    backend = NS(get_supported_kernel_block_sizes=lambda spec=None: override.get("sizes", [64]))
     cache = NS(head_dim=132, dtype=torch.uint8, get_attn_backend=lambda: backend)
+    if "shuffled" in override:
+        cache.uses_shuffled_layout = override["shuffled"]
+    cache.cache_config = NS(block_size=override.get("block_size"))
     prepared = []
     monkeypatch.setattr(owner, "prepare", prepared.append)
     monkeypatch.setattr(owner, "forward", lambda *args: "normal")
@@ -88,6 +105,22 @@ def test_normal_indexer_matches_cache_contract_at_construction(monkeypatch, over
     base.__init__(layer)
     assert prepared == ([cfg] if expected else [])
     assert layer.forward_hip(None, None, None, None) == ("normal" if expected else "native")
+
+
+def test_bound_page_checked_before_core_cache_write(monkeypatch):
+    from hcu_adapter.features.dsa import hy4_sparse_indexer as owner
+
+    calls = []
+    monkeypatch.setattr(owner, "prepare", lambda: lambda *args: calls.append("write"))
+    cache = NS(kv_cache=torch.empty((2, 32, 132), dtype=torch.uint8))
+    layer = NS(k_cache=cache, _hcu_normal_fp8=True, use_fp4_cache=False,
+               compress_ratio=1, dcp_world_size=1, candidate_blocks=None)
+    with pytest.raises(ValueError, match="page"):
+        owner.forward(layer, None, None, None, None)
+    assert not calls
+    cache.kv_cache = torch.empty((4, 64, 132), dtype=torch.uint8)[::2]
+    owner.forward(layer, None, None, None, None)
+    assert calls == ["write"]
 
 
 def test_v4_c4_routes_before_native_gfx938_rejection(monkeypatch):

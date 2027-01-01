@@ -18,6 +18,7 @@ def test_hy4_indexer_native_body_and_changed_input_graph(heads, insert):
     from vllm.forward_context import override_forward_context
     from vllm.v1.worker.workspace import init_workspace_manager
     from vllm.v1.attention.backends.mla.indexer import (
+        DeepseekV32IndexerBackend,
         DeepseekV32IndexerMetadata as Metadata,
         DeepseekV32IndexerPrefillMetadata as Prefill,
         DeepseekV32IndexerPrefillChunkMetadata as Chunk,
@@ -105,6 +106,15 @@ def test_hy4_indexer_native_body_and_changed_input_graph(heads, insert):
     assert not torch.equal(cache, before)
     metadata.slot_mapping = slots[selected]
     layer.skip_k_cache_insert = False
+    # Exercise both Core's implicit block-flat reader and the explicit layout.
+    layer.cache_layout = None if heads == 64 else "NORMAL"
+    layer.k_cache.uses_shuffled_layout = False
+    layer.k_cache.dtype = cache.dtype
+    layer.k_cache.head_dim = cache.shape[-1]
+    layer.k_cache.cache_config = NS(block_size=cache.shape[1])
+    layer.k_cache.get_attn_backend = lambda: DeepseekV32IndexerBackend
+    layer._hcu_normal_fp8 = owned.accepts_normal_fp8(layer)
+    assert layer._hcu_normal_fp8
     with override_forward_context(NS(attn_metadata={'probe.k_cache': metadata},
                                      cudagraph_runtime_mode=CUDAGraphMode.NONE)):
         result = owned.forward(layer, hidden, q, k[selected], w)

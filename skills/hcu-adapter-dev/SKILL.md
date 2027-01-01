@@ -24,6 +24,8 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
   各节点都通过后才启动多机服务。相同规则适用于关闭总控、Rust 和退出对照。
   使用 [MR 实测版本预检](../../docs/frameworks/vllm-ci-gates.md#mr-实测版本预检)
   保存核验记录。核对真实服务环境时不能只用隔离模式排查。
+  对照源码和已安装包跑单测时，启动钩子可能在 pytest 收集前已预加载旧包。
+  在执行测试的同一解释器核对目标模块的实际文件和摘要。仅校验工作目录不足以证明导入来源。
 - 单卡 KV 验收按每个服务的初始化记录绑定 EngineCore 进程和完整语言层集合。
   只认可唯一的顶层 dtype 与 kv_cache_dtype。异进程整表、重复字段、嵌套或
   字符串里的同名字段都不能代替本轮的配置。多卡继续按实际 Worker 拓扑验证。
@@ -2403,4 +2405,4 @@ modify vLLM's shared installation.
 - 区分权重读取、模型初始化、编译、就绪和第一条有效回复。记录实际命中日志、缓存冷热和 HumanEval 32 逐题差异，不能相加重叠阶段或把预取线程耗时当权重耗时。单次最快不改变全局默认。新策略必须通过同一批功能和精度检查。
 - 同配置复用一个服务完成健康检查、短长请求、图回放和精度。不同配置同时占用独立空闲卡，避免共享盘被并发读取压满。多轮同权重且显存充足可复用官方 `vllm preload` 和 `--load-format ipc_cache`。校验命中、禁用静默回退、单列守护进程初始化时间，结束时只回收本作业的服务、守护进程和私有缓存。
 
-- Dispatch an explicit NORMAL sparse indexer by the kernel page geometry, cache bytes, scale representation, write owner and parallel layout. Keep Core's insert, gather, metadata and Top-K. A packed manager block can span several kernel pages. Verify strided 64-token pages, a changed K, graph replay with changed queries and lengths, and disabled custom ops. Never emulate another architecture or enable a route by checkpoint name.
+- Dispatch the NORMAL sparse indexer by page geometry, cache bytes, scale representation, write owner and parallel layout. If Core omits the layout, require the cache to explicitly report `uses_shuffled_layout=False`. Reject conflicting declarations. Resolve flexible page sizes with Core and verify the bound page before writing K. A packed manager block can span several kernel pages. Keep Core's insert, gather, metadata and Top-K. Verify both layout forms, strided pages, a changed K, graph replay with changed queries and lengths, and disabled custom ops. Never emulate another architecture or enable a route by checkpoint name.

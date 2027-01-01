@@ -2304,6 +2304,10 @@ modify vLLM's shared installation.
   编译图中 `set_logical_topk_ready` 的生产者与消费者。普通 D576 同流转换须保留
   物理页跨度、有效计数、共享逻辑索引及逐层 KV 精度。HiSparse、PCP、DCP、D512
   独立验证。关闭 AOT 只用于对照，须恢复默认编译验证预热、图回放和 MTP。
+- V3.2 主干和 MTP 需核对实际索引缓存写入类、插入责任及索引头数。构造时 KV 仍是
+  占位张量，不能据此推断 NORMAL 或 SHUFFLE，也不能从专家量化格式猜测布局。
+  同一组权重名称下可能使用不同 Core 入口。H32 和 H64 分别验证首次前向和多步解码，
+  保留总控关闭、PCP 和已绑定算子路径。不能以加载成功代替预热和实际请求。
 - GLM5Next 的本机 Kpool 与 FlashMLA 应共享通道量化的布局检查。通过
   `supports_glm5next_packed_nope` 验证实际查询精度、KV 格式、维度和并行策略。
   分别测 INT4 和 INT8，不从权重位宽推断 KV 布局。保留独立的 P/D 和 MTP 约束。

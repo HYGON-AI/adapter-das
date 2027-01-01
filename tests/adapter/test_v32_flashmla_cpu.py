@@ -242,6 +242,57 @@ def test_skip_quantization_keeps_ordinary_v32_layer_unpacked(module):
     assert packed._fp8_kv
 
 
+@pytest.mark.parametrize("heads", [32, 64])
+@pytest.mark.parametrize("draft", [False, True])
+def test_core_shuffled_cache_uses_shared_indexer(monkeypatch, heads, draft):
+    from hcu_adapter.bridges import vllm_sparse_flashmla as provider
+    from hcu_adapter.features.dsa import glm_sparse_indexer as dsa
+
+    class Cache:
+        @property
+        def uses_shuffled_layout(self):
+            pytest.fail("cache is not allocated in the constructor")
+
+    class Layer(_CoreAttention):
+        def __init__(self, vllm_config):
+            super().__init__(vllm_config, None, None, None,
+                             attn_backend=ROCMAiterMLASparseBackend, index_group_builder=None)
+            self.indexer_op = vllm_config.op
+            self.indexer = NS(n_head=vllm_config.model_config.hf_text_config.index_n_heads)
+            self._fp8_kv_needs_view = False
+
+    cfg = _engine("deepseek_v32" if heads == 64 else "glm_moe_dsa", draft)
+    cfg.model_config.quantization = None
+    cfg.dtype, cfg.fp8_query = "fp8_ds_mla", False
+    cfg.selected_backend = NS(get_name=lambda: "FLASHMLA_SPARSE")
+    cfg.model_config.hf_text_config.index_n_heads = heads
+    cfg.op = NS(k_cache=Cache(), cache_layout=None, _hcu_glm_flashmla=False,
+                skip_k_cache_insert=True, use_pcp=False)
+    calls = []
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setattr(provider, "op_disabled", lambda op: False)
+    monkeypatch.setattr(provider, "require_available", lambda: None)
+    monkeypatch.setattr(dsa, "prepare", lambda op, config: calls.append((op, config)))
+    v32_flashmla.install(NS(DeepseekV32MLAAttention=Layer, DeepseekV32ROCmIndexerCache=Cache,
+                            ROCMAiterMLASparseBackend=ROCMAiterMLASparseBackend))
+    for obj, key, value in (
+        (cfg.op, "k_cache", object()), (cfg.op, "cache_layout", "NORMAL"),
+        (cfg.op, "use_pcp", True), (cfg.op, "skip_k_cache_insert", False),
+        (cfg.model_config.hf_text_config, "index_n_heads", 16),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, key, value)
+            assert not Layer(cfg).indexer_op._hcu_glm_flashmla
+    assert not calls
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert not Layer(cfg).indexer_op._hcu_glm_flashmla
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    assert Layer(cfg).indexer_op._hcu_glm_flashmla
+    assert cfg.op._hcu_index_heads == heads
+    Layer(cfg)
+    assert calls == [(cfg.op, cfg)]
+
+
 def test_auto_dual_banks_preserve_platform_boundaries(monkeypatch):
     from hcu_adapter.bridges import vllm_sparse_flashmla as bridge
 

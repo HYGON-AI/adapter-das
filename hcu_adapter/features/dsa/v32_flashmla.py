@@ -47,6 +47,25 @@ def _selected(config, *, packed_banks=False):
     return True
 
 
+def _bind_indexer(module, attention, config):
+    # Core's cache tensor is still a placeholder here. Identify its writer
+    # from the cache class, not uses_shuffled_layout or expert quantization.
+    op = getattr(attention, "indexer_op", None)
+    if (getattr(op, "_hcu_glm_flashmla", None) is not False
+            or type(op.k_cache) is not getattr(module, "DeepseekV32ROCmIndexerCache", None)
+            or op.cache_layout not in (None, "SHUFFLE")
+            or op.use_pcp or not op.skip_k_cache_insert):
+        return
+    heads = attention.indexer.n_head
+    if heads not in (32, 64):
+        return
+    from . import glm_sparse_indexer
+
+    glm_sparse_indexer.prepare(op, config)
+    op._hcu_index_heads = heads
+    op._hcu_glm_flashmla = True
+
+
 def install(module):
     """Keep Core's writer, indexer, PCP gather, weight loader and MTP owner."""
     owner = module.DeepseekV32MLAAttention
@@ -65,6 +84,7 @@ def install(module):
                 type(self), "supports_packed_sparse_banks", False)):
             return original(self, vllm_config, *args, **kwargs)
         select(self, vllm_config, *args, **kwargs)
+        _bind_indexer(module, self, vllm_config)
         # MLAAttention resolves kv_cache_dtype_skip_layers to "auto" before
         # selecting the reader. Leave its unquantized query flags untouched.
         if self.kv_cache_dtype == "auto" or (

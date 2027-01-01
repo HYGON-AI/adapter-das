@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""FP8 DSA indexer for the GLM FlashMLA deployment."""
+"""FP8 DSA scoring for Core's shuffled indexer cache."""
 import inspect
 import logging
 
@@ -118,7 +118,7 @@ def _register(dispatch_key):
     def forward(layer, hidden_states, q_quant, k, weights):
         if (
             not isinstance(q_quant, torch.Tensor)
-            or q_quant.shape != (hidden_states.shape[0], 32, 128)
+            or q_quant.shape != (hidden_states.shape[0], getattr(layer, "_hcu_index_heads", 32), 128)
             or q_quant.dtype != core.FP8_DTYPE or q_quant.stride(-1) != 1
             or layer.skip_k_cache_insert != (k is None)
             or (k is not None and k.shape != (hidden_states.shape[0], 128))
@@ -138,7 +138,7 @@ def _register(dispatch_key):
         fake_impl=fake, dispatch_key=dispatch_key,
     )
     _registered = forward
-    logger.info("GLM DSA uses the shared FP8 prefill scorer and SHUFFLE decode")
+    logger.debug("DSA uses the shared FP8 prefill scorer and SHUFFLE decode")
     return _registered
 
 

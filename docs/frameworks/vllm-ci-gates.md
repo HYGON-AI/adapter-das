@@ -477,6 +477,19 @@ xpass、过滤、超时或缺少执行统计均记 FAIL。传统宿主套件可�
 发现额外入口时根据报错切换环境，保留带 Plugin 的集成环境。修改 `VLLM_PLUGINS`
 无法清除已安装入口。清单查询和 `--summary` 不依赖这项预检。
 
+单独复查 Triton KV 时，在 Adapter 根目录用一张已分配的空卡执行以下命令。
+这里的环境变量仅供 L1 隔离测试使用。
+
+```bash
+HCU_ADAPTER_HOST=vllm VLLM_PLUGINS=none python -m pytest -p tools.vllm_lane \
+  tests/adapter/cases/vllm_triton_kv_device.py -q --no-header
+```
+
+核对 `VLLM-RESULT passed=3 incomplete=0`。第一项检查 E5M2 原始字节与无效槽。
+另两项分别用 BF16 和该架构对应的 FP8 缓存，跨页解码并更换前缀页、写入槽及
+Q/K/V 后回放。参考值按逻辑顺序在 CPU 上计算。此项不验证服务端的后端选择、
+整模图调度或生成精度。
+
 复测时使用构建 wheel 的同一提交。若在隔离目录中执行，请保留完整的
 `tests/` 及其夹具，包括 `tests/tools/` 的稀疏索引探针。环境变量契约还会读取
 `docs/env-vars.md`。只打包测试入口文件会导致运行中途找不到依赖。

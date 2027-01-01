@@ -39,6 +39,10 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
   用与服务相同的解释器和搜索路径检查两个包的实际导入文件。只用 `python -I`
   查版本可能掩盖旧的 `PYTHONPATH`。即使省略 `--expected-frontend`，也要按
   Rust 访问日志和启动记录核对统计来源。缺调度表时保留未通过并给出探针参数。
+- Rust 报多模态占位符缺失时，先核对权重配置、处理器和完整路径。用同一
+  `vllm-rs render` 和同一权重做[路径对照](../../docs/frameworks/vllm-ci-gates.md#rust-path-check)。
+  仅已确认为纯文本的对照允许用 `--language-model-only`。不要按模型名批量
+  改参数，也不要将渲染就绪计为推理、图回放或精度通过。
 - Rust 图对照同时覆盖 Core 默认参数和显式编译配置。只读拓扑时可识别
   Core 的动态形状枚举，仍须核对原始启动记录、并行维度和输出进程。
   区分探针解析失败与真实 token 分歧。同分但选词不同仍按 G5 失败处理。

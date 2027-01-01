@@ -1518,6 +1518,30 @@ python -m tools.vllm_model_suite rust-triton rust-flash --manifest tests/manifes
 python -m tools.vllm_model_suite rust-triton-graph rust-flash-graph --manifest tests/manifests/vllm_hcu_v036.json --model-root /model --devices 0 --out results/rust-graph
 ```
 
+<a id="rust-path-check"></a>
+
+#### Rust 误判纯文本模型时先检查路径
+
+0.36 锁定的 [Qwen3-VL 处理器](https://github.com/smg-project/smg/blob/f23bf087be275375580718c57067d5ad5e66fc49/crates/multimodal/src/registry/qwen3_vl.rs)
+会在模型标识中同时匹配 `qwen3` 和 `vl`。传入本地路径时，父目录中的
+`vllm` 也可能命中。若纯文本权重缺少图像和视频占位符，用以下命令隔离路径因素。
+在同一终端依次运行，服务就绪后按 Ctrl+C 再执行下一条。使用未占用的本机端口。
+
+```bash
+model=/llm-models/vllm-w8a8-models/Qwen3-32B.w8a8
+rs=$(python -c 'from importlib.util import find_spec; from pathlib import Path; print(Path(find_spec("vllm").origin).with_name("vllm-rs"))')
+probe=$(mktemp -d /tmp/render.XXXXXXXX)
+mkdir "$probe/vllm" "$probe/plain"
+ln -s "$model" "$probe/vllm/Qwen3-32B.w8a8"
+ln -s "$model" "$probe/plain/Qwen3-32B.w8a8"
+"$rs" render "$probe/vllm/Qwen3-32B.w8a8" --host 127.0.0.1 --port 19487
+"$rs" render "$probe/plain/Qwen3-32B.w8a8" --host 127.0.0.1 --port 19487
+```
+
+第一条报缺少占位符、第二条就绪时，保留原权重并使用不触发误判的路径。
+只有确认模型本身仅支持文本时，才可在原路径上加 `--language-model-only`。
+渲染不启动推理引擎，仍须单独验证服务请求和图调度。
+
 ## 0.36 CI 回归
 
 PR 使用单卡 L1.5。夜测使用四卡，前两卡各跑一部分单卡清单，后两卡同时跑 TP2 预加载。

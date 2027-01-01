@@ -1638,8 +1638,11 @@ DeepSeek-R1-Distill-Llama-70B W8A8 的干净 Core 迁移先读
 只带入已核对的 provider/调用链和回归。更新现有 PR 的主线基线时，保留上游
 已合入的 provider、生命周期和测试，不以旧模型验证结果替代合并后的运行时验收。
 
-DeepSeek V4 C4 的 TP8/DP1 与 TP1/DP8 路由、设备与缓存准入、共同 Core ABI
+DeepSeek V4 C4 的 TP 与独立 DP 路由、设备与缓存准入、共同 Core ABI
 契约见 [C4 共同准入](../../docs/frameworks/vllm033-c4-shared-admission.md)。
+对 Core 在各 TP rank 复制的索引器，按本地 Q、权重、缓存写入和压缩协议判断能力。
+Flash 的 packed KV 在 TP 并行时应覆盖单机与跨机 DP 分组，不按历史部署的卡数组合列白名单。
+单独核对 TP1、非 packed KV 和优化 provider 的约束。验证应区分通过建层、完成预热和图回放。
 非目标模型在读取拓扑前返回；两种拓扑保留各自 operator、工作区与编译身份。
 TP8 gfx938 仅在 Core 支持显式 provider 时使用 LightOp，否则与 gfx936 一样使用
 私有 TP 算子限制 Torch prefill 临时张量。分页 MQA 在注册时绑定实际计分实现和

@@ -2,6 +2,7 @@
 
 from threading import Lock
 
+from hcu_adapter.infra.hcu_env import vllm_custom_ops_allowed
 from hcu_adapter.infra.kill_switch import op_disabled
 
 _registration_lock = Lock()
@@ -32,7 +33,7 @@ def ensure_native_operator():
 def _matches_tp(config):
     model = config.model_config.hf_config
     if not (
-        not op_disabled('vllm_sparse_indexer')
+        not op_disabled('vllm_sparse_indexer') and vllm_custom_ops_allowed()
         and getattr(model, 'model_type', None) == 'deepseek_v4'
         and getattr(model, 'index_n_heads', None) == 64
         and getattr(model, 'index_head_dim', None) == 128
@@ -45,10 +46,13 @@ def _matches_tp(config):
     ep = getattr(parallel, 'enable_expert_parallel', False)
     dtype = getattr(cache, 'cache_dtype', None)
     shape = (getattr(model, 'hidden_size', None), getattr(model, 'index_topk', None))
-    # The C4 indexer operates on the local batch, independent of EP routing.
+    # Core replicates the C4 indexer (including wq_b) on each TP rank.
+    # DP changes the local batch, not the 64-head packed indexer ABI.
+    # TP1 has its own operator. Keep the separate per-tensor KV contract.
     flash = shape == (4096, 512) and ep and (
-        (tp == 8 and dp == 1 and dtype == 'fp8_ds_mla')
-        or (tp == 4 and dp == 4 and dtype in ('fp8_e4m3', 'fp8_ds_mla'))
+        (dtype == 'fp8_ds_mla' and type(tp) is int and tp > 1
+         and type(dp) is int and dp > 0)
+        or (tp == 4 and dp == 4 and dtype == 'fp8_e4m3')
     )
     pro = (shape == (7168, 1024) and tp == 16 and dp == 1 and not ep
            and dtype == 'fp8_ds_mla')
@@ -85,7 +89,8 @@ def prefill_provider_path(config):
     parallel = config.parallel_config
     if (
         not matches(config) or not detected.detected or detected.architecture != 'gfx938'
-        or parallel.tensor_parallel_size != 8 or not parallel.enable_expert_parallel
+        or parallel.tensor_parallel_size != 8 or getattr(parallel, 'data_parallel_size', 1) != 1
+        or not parallel.enable_expert_parallel
         or parallel.prefill_context_parallel_size != 1
         or parallel.decode_context_parallel_size != 1
         or config.cache_config.cache_dtype != 'fp8_ds_mla'
@@ -116,7 +121,7 @@ def prepare(layer, config):
         or parallel.decode_context_parallel_size != 1
         or not _matches_tp(config)
     ):
-        raise ValueError('DeepSeek-V4 C4 indexer requires FP8 source-owned K, TP8/EP, TP4/DP4/EP or TP16, PCP1/DCP1 and no candidates')
+        raise ValueError('DeepSeek-V4 C4 indexer requires FP8 source-owned K, supported TP layout, PCP1/DCP1 and no candidates')
     import inspect
     from vllm.v1.attention.ops.rocm_aiter_mla_sparse import rocm_aiter_sparse_attn_indexer
     from hcu_adapter.features.dsa.sparse_indexer_abi import require_indexer_abi

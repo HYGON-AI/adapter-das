@@ -6,7 +6,7 @@ from functools import wraps
 from hcu_adapter.infra.native_namespace import bind_native
 
 
-def _selected(config, *, packed_banks=False):
+def _selected(config, *, packed_banks=False, native_owner=False):
     attention = config.attention_config
     backend = getattr(attention.backend, "name", attention.backend)
     dtype = config.cache_config.cache_dtype
@@ -20,13 +20,17 @@ def _selected(config, *, packed_banks=False):
         return False
     model = config.model_config
     hf = model.hf_text_config
-    family = hf.model_type
-    if family == "deepseek_mtp":
+    target_hf = hf
+    if hf.model_type == "deepseek_mtp":
         target = getattr(config.speculative_config, "target_model_config", None)
-        family = getattr(getattr(target, "hf_text_config", None), "model_type", None)
+        target_hf = getattr(target, "hf_text_config", None)
+    # Core identifies V3.2 by its indexer even for older checkpoint metadata.
+    # Only the exact Core layer owns the single-bank writer by construction.
+    native_indexer = native_owner and hasattr(target_hf, "index_topk")
     # Recurrent layers must opt in to the same packed contract for *both*
     # banks. Older plugins have only the per-tensor window reader.
-    if family not in ("glm_moe_dsa", "deepseek_v32") and not packed_banks:
+    if not (native_indexer or packed_banks
+            or getattr(target_hf, "model_type", None) in ("glm_moe_dsa", "deepseek_v32")):
         return False
     from hcu_adapter.bridges import vllm_sparse_flashmla as provider
     from hcu_adapter.infra.hcu_env import vllm_custom_ops_allowed
@@ -80,8 +84,10 @@ def install(module):
 
     @wraps(original)
     def initialize(self, vllm_config, *args, **kwargs):
-        if not _selected(vllm_config, packed_banks=getattr(
-                type(self), "supports_packed_sparse_banks", False)):
+        if not _selected(
+            vllm_config, native_owner=type(self) is owner,
+            packed_banks=getattr(type(self), "supports_packed_sparse_banks", False),
+        ):
             return original(self, vllm_config, *args, **kwargs)
         select(self, vllm_config, *args, **kwargs)
         _bind_indexer(module, self, vllm_config)

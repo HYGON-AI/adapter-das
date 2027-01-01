@@ -45,6 +45,23 @@ def test_other_owners_keep_their_cache_protocol(family, draft):
     assert not v32_flashmla._selected(_engine(family, draft))
 
 
+@pytest.mark.parametrize("draft", [False, True])
+def test_core_v32_uses_target_indexer_even_with_legacy_model_type(monkeypatch, draft):
+    from hcu_adapter.bridges import vllm_sparse_flashmla as bridge
+
+    monkeypatch.setattr(bridge, "require_available", lambda: None)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    cfg = _engine("deepseek_v3", draft)
+    target = cfg.speculative_config.target_model_config if draft else cfg.model_config
+    assert not v32_flashmla._selected(cfg, native_owner=True)
+    target.hf_text_config.index_topk = 2048
+    assert v32_flashmla._selected(cfg, native_owner=True)
+    # A subclass with a second KV bank cannot inherit this permission.
+    assert not v32_flashmla._selected(cfg, native_owner=False)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert not v32_flashmla._selected(cfg, native_owner=True)
+
+
 @pytest.mark.parametrize("family", ["glm_loop_text", "glm_loop_mtp"])
 def test_recurrent_layers_require_explicit_dual_bank_capability(monkeypatch, family):
     from hcu_adapter.bridges import vllm_sparse_flashmla as bridge
@@ -118,7 +135,7 @@ def module(monkeypatch):
             self._fp8_kv_needs_view = getattr(
                 vllm_config, "needs_view", self._fp8_kv and self.kv_cache_dtype != "fp8_ds_mla")
 
-    monkeypatch.setattr(v32_flashmla, "_selected", lambda cfg, *, packed_banks: cfg.selected)
+    monkeypatch.setattr(v32_flashmla, "_selected", lambda cfg, **kwargs: cfg.selected)
     return NS(DeepseekV32MLAAttention=DeepseekV32MLAAttention,
               ROCMAiterMLASparseBackend=ROCMAiterMLASparseBackend)
 

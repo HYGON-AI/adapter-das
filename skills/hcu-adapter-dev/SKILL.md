@@ -417,6 +417,10 @@ gfx938 的可扩展 KV 回归要覆盖 TP1 和 TP2。使用带线性注意力的
 
 扩展上下文时，先核对 `/v1/models` 的有效长度，再用独占服务运行
 `python -m tools.vllm_long_context`。详见 `docs/frameworks/vllm-ci-gates.md`。
+用服务的模型 ID 和 `/tokenize` 校准，不能假定本地存在同名路径或 `tokenizer.json`。
+长文默认检查每条回复的思考内容。只有预先指定的非思考组可用 `--no-thinking`。
+分开报告精确取码、思考、前缀隔离、图调度和每个草稿位置的接受数。短回复未覆盖
+所有草稿位置时保留联合失败，不得借用其他请求的命中数或事后移除检查。
 按部署计划预先确定验收模式，默认要求 FULL_AND_PIECEWISE。只验收解码图时，
 在长文探针显式传 `--expected-graph-mode FULL_DECODE_ONLY`。不能在失败后按
 日志降档。仅计本次请求的调度，排除 Python 首张可能跨窗口的缓冲表。

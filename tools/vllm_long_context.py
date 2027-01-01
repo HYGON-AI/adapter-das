@@ -41,10 +41,23 @@ def ledger(count, target):
     raise ValueError("could not calibrate ledger within input budget")
 
 
-def get(port, path):
+def prompt_size(port, model, prompt):
+    """Use the serving tokenizer, including custom tokenizers and model aliases."""
+    encoded = json.loads(local_request(port, "/tokenize", dict(
+        model=model, prompt=prompt, add_special_tokens=False)))
+    if (not isinstance(encoded, dict) or not _token_ids(encoded.get("tokens"))
+            or type(encoded.get("count")) is not int or encoded["count"] != len(encoded["tokens"])):
+        raise ValueError("invalid token count from served tokenizer")
+    return encoded["count"]
+
+
+def local_request(port, path, payload=None):
     conn = HTTPConnection("127.0.0.1", port, timeout=30)
     try:
-        conn.request("GET", path)
+        if payload is None:
+            conn.request("GET", path)
+        else:
+            conn.request("POST", path, json.dumps(payload), {"Content-Type": "application/json"})
         response = conn.getresponse()
         if response.status != 200:
             raise ValueError(f"{path} HTTP {response.status}")
@@ -118,7 +131,7 @@ def collect(args, limit, questions, send, fetch):
     for name, (question, answer) in zip(CASES, (*questions, questions[-1], questions[-1]), strict=True):
         body = dict(model=args.model, messages=[dict(role="user", content=question)],
                     temperature=0, max_tokens=args.max_tokens, return_token_ids=True,
-                    chat_template_kwargs={"enable_thinking": True},
+                    chat_template_kwargs={"enable_thinking": args.thinking},
                     cache_salt=secrets.token_hex(32) if name == "isolated" else salt)
         start = time.monotonic()
         row = {"case": name}
@@ -153,7 +166,9 @@ def audit(args, result, prompts, start, end):
         raise ValueError("incomplete request evidence")
     result["allocator_warnings"] = log1[len(log0):].count("memory allocation failed with OOM")
     check_totals(rows, counters(data0.decode(), args.model, 0), counters(data1.decode(), args.model, 0))
-    result["retrieval"] = all(r["correct"] and r["finish"] == "stop" and r["reasoning"] for r in rows)
+    result["retrieval"] = all(r["correct"] and r["finish"] == "stop" for r in rows)
+    result["require_thinking"] = args.thinking
+    result["reasoning"] = all(r["reasoning"] for r in rows)
     result["prefix"] = False
     try:
         verify_prefix(prompts, [r["hits"] for r in rows])
@@ -169,7 +184,9 @@ def audit(args, result, prompts, start, end):
     result["window"] = window
     if args.draft_width:
         result["speculative"] = probe.speculative_deltas(a, b, args.draft_width)
-        result["speculative"].update(probe.draft_position_deltas(a, b, args.draft_width))
+        # Keep the position counts and graph evidence even when coverage is incomplete.
+        result["speculative"].update(probe.draft_position_deltas(
+            a, b, args.draft_width, require_all_accepted=False))
         if result["speculative"][probe.ACCEPTED] > window["output_tokens"]:
             raise ValueError("accepted drafts exceed total generated tokens")
     delta = log1[len(log0):]
@@ -181,10 +198,19 @@ def audit(args, result, prompts, start, end):
     _check_frontend(args.frontend, log0, delta, chats, graphs, decode_window=window,
                     require_active_decode_engines=True)
     result["graphs"] = graphs
+    errors = []
     if not result["prefix"]:
-        raise ValueError(result["prefix_error"])
-    if graphs["verdict"] != "PASS" or not result["retrieval"]:
-        raise ValueError("graph dispatch or exact retrieval failed")
+        errors.append(result["prefix_error"])
+    if graphs["verdict"] != "PASS":
+        errors.append("graph dispatch failed")
+    if not result["retrieval"]:
+        errors.append("exact retrieval failed")
+    if args.thinking and not result["reasoning"]:
+        errors.append("missing reasoning content")
+    if args.draft_width and not all(result["speculative"]["accepted_by_position"]):
+        errors.append("not all draft positions were accepted in the window")
+    if errors:
+        raise ValueError(", ".join(errors))
 
 
 def finish(args, result, prompts, start, capture):
@@ -210,15 +236,12 @@ def finish(args, result, prompts, start, capture):
 
 
 def run(args):
-    from tokenizers import Tokenizer
-
-    models = json.loads(get(args.port, "/v1/models"))["data"]
+    models = json.loads(local_request(args.port, "/v1/models"))["data"]
     limit, = [m["max_model_len"] for m in models if m["id"] == args.model]
     if type(limit) is not int or limit < args.input_tokens + args.max_tokens:
         raise ValueError("insufficient advertised context")
-    tok = Tokenizer.from_file(str(Path(args.model) / "tokenizer.json"))
-    questions = ledger(lambda s: len(tok.encode(s, add_special_tokens=False).ids), args.input_tokens)
     base = f"http://127.0.0.1:{args.port}"
+    questions = ledger(lambda s: prompt_size(args.port, args.model, s), args.input_tokens)
     run_id = secrets.token_hex(16)
 
     def capture(phase):
@@ -232,7 +255,7 @@ def run(args):
     start = capture("before")
     result["requests"], prompts = collect(
         args, limit, questions, lambda body: request(args.port, 1200, body),
-        lambda: counters(get(args.port, "/metrics"), args.model, 0),
+        lambda: counters(local_request(args.port, "/metrics"), args.model, 0),
     )
     time.sleep(12)  # Core emits graph dispatch tables on a periodic timer.
     finish(args, result, prompts, start, capture)
@@ -244,6 +267,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--no-thinking", action="store_false", dest="thinking",
+                        help="Use only for a planned non-thinking run. Still require exact answers.")
     parser.add_argument("--server-log", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--frontend", choices=("python", "rust"), default="python")

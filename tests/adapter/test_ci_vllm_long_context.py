@@ -15,7 +15,8 @@ class LongContextTests(unittest.TestCase):
     def setUp(self):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.args = SimpleNamespace(model="demo", input_tokens=4, max_tokens=8, out=Path(folder.name))
+        self.args = SimpleNamespace(model="demo", input_tokens=4, max_tokens=8, out=Path(folder.name),
+                                    thinking=True)
 
     def reply(self, code="123456", last=2):
         return dict(model="demo", prompt_token_ids=[1, 1, 1, last],
@@ -33,6 +34,67 @@ class LongContextTests(unittest.TestCase):
         self.assertEqual(first[0].splitlines()[:-1], second[0].splitlines()[:-1])
         with self.assertRaises(ValueError):
             lc.ledger(lambda _: 1, 4096)
+
+    def test_calibration_uses_served_tokenizer_without_a_model_directory(self):
+        with patch.object(lc, "local_request", return_value='{"count":2,"tokens":[0,5]}') as post:
+            self.assertEqual(lc.prompt_size(8000, "alias", "abc"), 2)
+            post.assert_called_once_with(8000, "/tokenize",
+                                         dict(model="alias", prompt="abc", add_special_tokens=False))
+            for count, ids in ((1, [1, 2]), (True, [1]), (0, []), (1, [False]), (1, [-1])):
+                post.return_value = json.dumps(dict(count=count, tokens=ids))
+                with self.subTest(count=count, ids=ids), self.assertRaises(ValueError):
+                    lc.prompt_size(8000, "alias", "abc")
+
+    def test_no_thinking_is_explicit_and_does_not_relax_other_checks(self):
+        prompts = [[1, 2], [1, 3], [1, 4], [1, 4], [1, 4]]
+        for index, (options, exact, accepted, passed) in enumerate((
+            ([], True, [4, 3, 1], False),
+            (["--no-thinking"], True, [4, 3, 1], True),
+            (["--no-thinking"], False, [4, 3, 1], False),
+            (["--no-thinking"], True, [5, 3, 0], False),
+        )):
+            rows = [dict(case=name, hits=h, prompt=2, generated=3, correct=exact,
+                         finish="stop", reasoning=False)
+                    for name, h in zip(lc.CASES, (0, 1, 1, 1, 0), strict=True)]
+            out = self.args.out / str(index)
+            argv = ["probe", "--model", "demo", "--server-log", "server.log",
+                    "--out", str(out), "--draft-width", "3", *options]
+            metrics = Mock(ACCEPTED="accepted")
+            metrics.request_window.return_value = {"output_tokens": 15}
+            metrics.speculative_deltas.return_value = {"accepted": sum(accepted)}
+            metrics.draft_position_deltas.return_value = {"accepted_by_position": accepted}
+
+            def replay(args):
+                result = {"requests": rows}
+                lc.finish(args, result, prompts, (b"", ""), lambda _: (b"", ""))
+                return result
+
+            with (self.subTest(options=options, exact=exact, accepted=accepted),
+                  patch("sys.argv", argv),
+                  patch.multiple(lc, run=replay, verify_pair=Mock(return_value="run"), probe=metrics,
+                                 counters=Mock(side_effect=[(0, 0), (3, 10)]), _check_frontend=Mock(),
+                                 _chat_window=Mock(return_value={"verdict": "PASS"}),
+                                 graph_evidence=Mock(return_value={"verdict": "PASS"}))):
+                with self.assertRaises(SystemExit) as exit_code:
+                    lc.main()
+                self.assertEqual(exit_code.exception.code, int(not passed))
+                report = json.loads((out / "result.json").read_text())
+                self.assertEqual(report["retrieval"], exact)
+                self.assertFalse(report["reasoning"])
+                self.assertEqual(report["require_thinking"], not options)
+                self.assertEqual(report["graphs"]["verdict"], "PASS")
+                self.assertEqual(report["speculative"]["accepted_by_position"], accepted)
+                if not all(accepted):
+                    self.assertIn("draft positions", report["error"])
+
+    def test_non_thinking_request_does_not_enable_thinking(self):
+        self.args.thinking = False
+        send = Mock(side_effect=TimeoutError())
+        with redirect_stdout(io.StringIO()):
+            lc.collect(self.args, 12, (("prompt", "123456"),) * 3, send, lambda: (0, 0))
+        self.assertEqual(send.call_count, 5)
+        for call in send.call_args_list:
+            self.assertIs(call.args[0]["chat_template_kwargs"]["enable_thinking"], False)
 
     def test_expected_graph_mode_requires_current_window_dispatch(self):
         prompts = [[1, 2], [1, 3], [1, 4], [1, 4], [1, 4]]
@@ -152,6 +214,7 @@ class LongContextTests(unittest.TestCase):
         self.assertEqual(calls[0]["cache_salt"], calls[1]["cache_salt"])
         self.assertNotEqual(calls[3]["cache_salt"], calls[4]["cache_salt"])
         self.assertEqual(calls[3]["messages"], calls[4]["messages"])
+        self.assertTrue(calls[0]["chat_template_kwargs"]["enable_thinking"])
         self.assertTrue(rows[0]["correct"] and rows[2]["correct"])
         self.assertEqual(rows[1]["error"], "TimeoutError")
         raw = (self.args.out / "requests.jsonl").read_text(encoding="utf-8")

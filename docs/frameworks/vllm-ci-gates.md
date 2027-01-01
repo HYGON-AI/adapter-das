@@ -1055,10 +1055,12 @@ python -m tools.vllm_context_limit \
 
 ### 长输入检索与前缀复用
 
-在独占的单引擎服务上单独计量。模型目录需要 `tokenizer.json`，服务需开启
-访问日志、思考解析和 `--cudagraph-metrics`，并支持返回输入 token ID。
-在 Adapter 源码根目录运行。以下示例连接本机 8000 端口，服务日志为
-`server.log`，模型路径和 `/v1/models` 的 ID 相同。
+在独占的单引擎服务上单独计量。启用访问日志和 `--cudagraph-metrics`，
+确保服务支持 `/tokenize` 并能在对话结果中返回输入 token ID。探针在计量前使用
+服务端分词器校准，按 `/v1/models` 的实际 ID 请求，也可以使用已注册的模型别名。
+默认请求开启思考，并要求每条回复都有思考内容。仅对事先确认的非思考组加
+`--no-thinking`，不能用它掩盖思考解析失败。精确取码和思考内容分别记录。
+在 Adapter 源码根目录运行。以下示例连接本机 8000 端口，服务日志为 `server.log`。
 
 ```bash
 MODEL=/llm-models-qua/Hy4.1-flash/Hy4.1-flash-Channel-INT4-w4a8
@@ -1066,7 +1068,9 @@ python -m tools.vllm_long_context --model "$MODEL" --server-log server.log \
   --input-tokens 120000 --max-tokens 4096 --out "long-$(date +%s)"
 ```
 
-MTP3 组追加 `--draft-width 3`。Rust 组追加 `--frontend rust`，
+MTP3 组追加 `--draft-width 3`。短答案可能没有覆盖全部草稿位置，检查本轮
+`speculative.accepted_by_position`。任一位置为零时联合验收失败，即使取码全部正确。
+Rust 组追加 `--frontend rust`，
 服务端使用同一版本的 `--worker-extension-cls tools.vllm_graph_worker.GraphDispatchWorker`。
 先从 `/v1/models` 读有效长度，包括 `--max-model-len -1` 的自动配置结果。
 报告以实际输入计数为准，允许模板在目标以上增加至多 1,024 个 token，

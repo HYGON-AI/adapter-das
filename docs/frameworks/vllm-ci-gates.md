@@ -1413,6 +1413,24 @@ PyNCCL 组允许跨尺寸舍入差异，固定顺序和 AITER 两组要求逐位
 vLLM 0.36 禁止在带 GDN_ATTN 的投机解码或 ReplaySSM 服务上开启批次不变。
 算子形状不变不能替代整模 G5。保留默认组的逐 token 结论，切换后端时另跑整模对照。
 
+#### 前缀命中与冷启动的归约对照
+
+长文命中前缀后若输出变化，先从真实调度记录取冷启动最后一块的行数、命中后
+补齐行数和有效行数。TP2/4/8 可用 `--prefill-rows COLD PADDED LIVE` 比较冷块
+末尾与命中块开头的相同有效输入，要求 `0 < LIVE < PADDED < COLD`。
+下面以 120098 个输入 token、2048 行分块、命中 120064 个 token、补齐到 40 行为例。
+
+```bash
+python -B -m torch.distributed.run --standalone --nproc-per-node=8 \
+  -m tools.vllm_tp_reduction --hidden-size 3072 --prefill-rows 1314 40 34 --rounds 2
+VLLM_BATCH_INVARIANT=1 python -B -m torch.distributed.run --standalone --nproc-per-node=8 \
+  -m tools.vllm_tp_reduction --hidden-size 3072 --prefill-rows 1314 40 34 --rounds 2
+```
+
+此专项在所有后端严格检查 `shape_invariant`。若仅这项失败，分别检查
+`eager_cold_vs_hit` 和 `graph_cold_vs_hit` 的差异数。BF16 在舍入界内仍可能
+跨尺寸不一致。记录实际后端，用同一服务配置另测整模，保留默认组结果。
+
 ### 本机复测
 
 也可在已准备好 vLLM、DTK、Adapter 和 native wheel 的环境执行脚本。使用调度器

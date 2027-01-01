@@ -1470,6 +1470,12 @@ HCU_AITER_AR=1 python -B -m torch.distributed.run --standalone --nproc-per-node=
 单列，固定顺序归约和 AITER 组要求 `shape_invariant=true`。算子形状不变不能替代
 整模 G5，保留默认组结论并单独报告后端对照。参考 `docs/frameworks/vllm-ci-gates.md`。
 
+长文命中前缀后若取码变化，记录实际分块、命中长度、补齐行数和 TP 后端。
+用 `--prefill-rows COLD PADDED LIVE` 分别验证 eager 与图回放的有效行，
+分开报告舍入误差、跨尺寸逐位一致性与整模正确率。先对照官方批次不变模式，
+保留不兼容算子的能力检查，变更 MoE 后端须另列结果。限定 AllReduce 算法
+只用于独立进程诊断，复核 AllGather 和 ReduceScatter，禁止改全局通信默认值。
+
 验证时记录当前 Python 与 vllm 入口所在环境、安装的两仓版本和实际命中路径，禁止从 PATH 借用另一版本的 CLI。默认启动先做真实请求，再单独测有显存上限的边界条件。从新终端复验，既查 CLI 位置也查包导入来源，防止镜像的 PYTHONPATH 遮蔽本地 wheel。并发测试隔离各自的打包目录。
 
 v0.36 的 Qwen4 QSA 从官方 qsa_indexer 取得元数据和缓存，沿用 get_kv_cache_config 的 manager_config，仅替换必要的 spec。图调度分别验按解码宽度和按 token 数索引的路径。HCU FP8 KV 匹配复用 Adapter 的 FP8_KV_DTYPE。架构匹配后还要检查本地算子可用性。配置测试、设备测试、模型精度分开记录。

@@ -9,6 +9,10 @@ The probe does not override the Adapter policy or Core's platform checks.
 For TP2/4/8 dispatch at the 8 MiB limit, replace --hidden-size with
 --check-boundary. Compare --backend aiter against --backend default (Core
 disable flag) or --backend veto (Adapter control independently disabled AR).
+
+With --hidden-size, add --prefill-rows COLD PADDED LIVE on TP2/4/8 to
+compare the end of a prefill chunk with the start of a padded prefix hit.
+This diagnostic requires bitwise invariance even on the default backend.
 """
 
 import argparse
@@ -21,10 +25,22 @@ from datetime import timedelta
 from unittest.mock import patch
 
 
-def within_roundoff(actual, reference, magnitude):
-    # Four BF16 inputs, at most three rounded additions. gamma_3 = 3u/(1-3u)
+def within_roundoff(actual, reference, magnitude, world=4):
+    # At most world - 1 rounded BF16 additions. gamma_n = nu/(1-nu)
     # for u=2^-8. Use the sum of magnitudes, including near cancellation.
-    return abs(actual - reference) <= magnitude * (3 / 253)
+    n = world - 1
+    return abs(actual - reference) <= magnitude * (n / (256 - n))
+
+
+def _layout(world, prefill):
+    if prefill is None:
+        if world != 4:
+            raise ValueError("Padding control requires TP4")
+        return 5, 8, 5, "five", "5_vs_8"
+    cold, padded, live = prefill
+    if world not in (2, 4, 8) or not 0 < live < padded < cold:
+        raise ValueError("Require TP2/4/8 and 0 < LIVE < PADDED < COLD")
+    return cold, padded, live, "cold", "cold_vs_hit"
 
 
 def _backend(fixed, aiter):
@@ -47,27 +63,30 @@ def _require_veto(state, disabled):
         raise RuntimeError("Expected an installed Adapter veto and Core custom AR disabled")
 
 
-def summarize(ranks, rounds, fixed, hidden_size, *, aiter=False):
-    if len(ranks) != 4 or sorted(r["rank"] for r in ranks) != [0, 1, 2, 3]:
-        raise ValueError("Expected ranks 0..3 exactly once")
+def summarize(ranks, rounds, fixed, hidden_size, *, aiter=False, world=4, prefill=None):
+    cold, padded, rows, first, pair = _layout(world, prefill)
+    if (any(type(r["rank"]) is not int for r in ranks)
+            or sorted(r["rank"] for r in ranks) != list(range(world))):
+        raise ValueError("Expected every TP rank exactly once")
     backend = _backend(fixed, aiter)
     # Three warmups and one capture per size, then three eager calls per round.
     cycles = rounds + 1  # One extra exact-sum control, after the random inputs.
     if any(r["backend"] != backend or type(r["calls"]) is not int or r["calls"] != 8 + 3 * cycles
            or (aiter and (type(r.get("pynccl_calls")) is not int or r["pynccl_calls"] != 0))
-           or r["replays"] != {"5": cycles, "8": 2 * cycles} for r in ranks):
+           or r["replays"] != {str(cold): cycles, str(padded): 2 * cycles} for r in ranks):
         raise ValueError("Incomplete TP capture, replay or backend evidence")
 
-    # Both modes reduce 5, 8 and 8 rows. Only row 0 and (when present)
-    # row 5 carry sentinels. Shape and tail checks use the five live rows.
-    live = 5 * hidden_size * cycles
+    # Eager and replay each see one cold input and two different tails.
+    live = rows * hidden_size * cycles
+    elements = 2 * (cold + 2 * padded) * hidden_size
     expected = dict(
-        exact_sum=42 * hidden_size, random_sum=42 * hidden_size * rounds,
-        sentinels=10 * cycles, eager_vs_graph_five=live,
-        eager_vs_graph_zero=8 * hidden_size * cycles,
-        eager_vs_graph_changed=8 * hidden_size * cycles,
-        eager_5_vs_8=live, graph_5_vs_8=live, eager_tail_change=live, graph_tail_change=live,
+        exact_sum=elements, random_sum=elements * rounds, sentinels=10 * cycles,
+        eager_vs_graph_zero=padded * hidden_size * cycles,
+        eager_vs_graph_changed=padded * hidden_size * cycles,
+        eager_tail_change=live, graph_tail_change=live,
     )
+    expected[f"eager_vs_graph_{first}"] = cold * hidden_size * cycles
+    expected[f"eager_{pair}"] = expected[f"graph_{pair}"] = live
     for rank in ranks:
         digest = rank.get("output_sha256")
         if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
@@ -87,11 +106,11 @@ def summarize(ranks, rounds, fixed, hidden_size, *, aiter=False):
     result = dict(
         numerics_ok=equal("exact_sum", "random_sum", "sentinels"),
         rank_consistent=len({r["output_sha256"] for r in ranks}) == 1,
-        replay_equal=equal("eager_vs_graph_five", "eager_vs_graph_zero", "eager_vs_graph_changed"),
+        replay_equal=equal(f"eager_vs_graph_{first}", "eager_vs_graph_zero", "eager_vs_graph_changed"),
         tail_independent=equal("eager_tail_change", "graph_tail_change"),
     )
-    shape_invariant = equal("eager_5_vs_8", "graph_5_vs_8")
-    passed = all(result.values()) and (not (fixed or aiter) or shape_invariant)
+    shape_invariant = equal(f"eager_{pair}", f"graph_{pair}")
+    passed = all(result.values()) and (not (fixed or aiter or prefill) or shape_invariant)
     return dict(**result, shape_invariant=shape_invariant, passed=passed,
                 backend=backend, rounds=rounds, exact_rounds=1, ranks=ranks)
 
@@ -221,7 +240,9 @@ def summarize_boundary(ranks, world, rounds, limit, backend):
     return dict(passed=passed, mode="boundary", backend=backend, limit_bytes=limit, ranks=ranks)
 
 
-def probe(torch, tp, width, rounds, fixed, *, aiter=False):
+def probe(torch, tp, width, rounds, fixed, *, aiter=False, prefill=None):
+    world = tp.world_size
+    cold, padded, live, first, pair = _layout(world, prefill)
     backend = _backend(fixed, aiter)
     if aiter:
         from vllm.distributed.device_communicators.aiter_custom_all_reduce import AiterCustomAllreduce
@@ -229,7 +250,7 @@ def probe(torch, tp, width, rounds, fixed, *, aiter=False):
         comm = tp.device_communicator
         owner, method = comm.aiter_ar_comm, "custom_all_reduce"
         if not comm.use_aiter_allreduce or not isinstance(owner, AiterCustomAllreduce) or owner.disabled:
-            raise RuntimeError("An enabled vLLM AITER communicator is required for TP4")
+            raise RuntimeError("An enabled vLLM AITER communicator is required")
     elif fixed:
         from vllm.model_executor.determinism import batch_invariant
 
@@ -247,35 +268,40 @@ def probe(torch, tp, width, rounds, fixed, *, aiter=False):
         if magnitude is None:
             mismatch = a.contiguous().view(torch.int16) != b.contiguous().view(torch.int16)
         else:
-            mismatch = ~within_roundoff(a.double(), b, magnitude)
+            mismatch = ~within_roundoff(a.double(), b, magnitude, world)
         stat = checks.setdefault(name, dict(elements=0, unequal=0, max_abs=0.0))
         stat["elements"] += a.numel()
         stat["unequal"] += mismatch.sum().item()
         stat["max_abs"] = max(stat["max_abs"], (a.double() - b.double()).abs().max().item())
 
     digest = hashlib.sha256()
-    replays = {"5": 0, "8": 0}
+    replays = {str(cold): 0, str(padded): 0}
     generator = torch.Generator(device="cpu").manual_seed(2530)
     with _trace(tp, owner, method, aiter=aiter) as (reduce, evidence):
         graphs = {
             n: _capture(torch, tp, torch.zeros((n, width), dtype=torch.bfloat16, device=tp.device), reduce)
-            for n in (5, 8)
+            for n in (cold, padded)
         }
         for step in range(rounds + 1):
             exact = step == rounds
+            shape = (world, max(cold, padded), width)
             if exact:
                 # Every partial sum of these dyadic inputs is exact in BF16.
-                src = torch.randint(-32, 33, (4, 8, width), generator=generator).bfloat16() / 32
+                src = torch.randint(-32, 33, shape, generator=generator).bfloat16() / 32
             else:
-                src = torch.randn(4, 8, width, generator=generator).bfloat16()
-            src[:, 0, 0] = torch.arange(1, 5) + step % 16
-            src[:, 5, 0] = torch.arange(1, 5)
+                src = torch.randn(shape, generator=generator).bfloat16()
+            chunk = src[:, :cold]
+            hit = src[:, :padded].clone()
+            hit[:, :live] = chunk[:, -live:]
+            marker = torch.arange(1, world + 1)
+            chunk[:, -live, 0] = hit[:, 0, 0] = marker + step % 16
+            hit[:, live, 0] = marker
             reduced = {}
-            for label, n in (("five", 5), ("zero", 8), ("changed", 8)):
-                inputs = src[:, :n]
+            for label, inputs in ((first, chunk), ("zero", hit), ("changed", hit)):
+                n = inputs.shape[1]
                 if label == "zero":
                     inputs = inputs.clone()
-                    inputs[:, 5:].zero_()
+                    inputs[:, live:].zero_()
                 # Match Core's fixed-order kernel: rank order in FP32, round once.
                 ordered = torch.zeros_like(inputs[0], dtype=torch.float32)
                 for part in inputs:
@@ -293,16 +319,17 @@ def probe(torch, tp, width, rounds, fixed, *, aiter=False):
                         raise RuntimeError("Invalid TP reduction output")
                     # All ranks traverse the same (step, label, mode) order.
                     digest.update(result.contiguous().view(torch.uint8).numpy().tobytes())
-                    compare("sentinels", result[::5, 0], expected[::5, 0])
+                    sentinels = [-live] if label == first else [0, live]
+                    compare("sentinels", result[sentinels, 0], expected[sentinels, 0])
                     if exact or fixed:
                         compare("exact_sum" if exact else "random_sum", result, expected)
                     else:
                         compare("random_sum", result, inputs.double().sum(0),
                                 inputs.double().abs().sum(0))
-                    reduced[mode, label] = result[:5]
+                    reduced[mode, label] = result[-live:] if label == first else result[:live]
                 compare(f"eager_vs_graph_{label}", eager, replay)
             for mode in ("eager", "graph"):
-                compare(f"{mode}_5_vs_8", reduced[mode, "five"], reduced[mode, "zero"])
+                compare(f"{mode}_{pair}", reduced[mode, first], reduced[mode, "zero"])
                 compare(f"{mode}_tail_change", reduced[mode, "zero"], reduced[mode, "changed"])
 
     return dict(rank=tp.rank_in_group, checks=checks, output_sha256=digest.hexdigest(),
@@ -316,6 +343,8 @@ def main(argv=None):
     mode.add_argument("--check-boundary", type=int, nargs="?", const=8, metavar="MIB",
                       help="Expect this dispatch limit in MiB (default 8), without changing it")
     parser.add_argument("--rounds", type=int, default=8)
+    parser.add_argument("--prefill-rows", type=int, nargs=3, metavar=("COLD", "PADDED", "LIVE"),
+                        help="Require bitwise agreement of the cold suffix and prefix-hit outputs")
     parser.add_argument("--backend", choices=("default", "aiter", "veto"), default="default",
                         help="default disables custom AR in Core, veto requires an Adapter veto")
     args = parser.parse_args(argv)
@@ -325,9 +354,16 @@ def main(argv=None):
     if args.backend == "veto" and not boundary:
         parser.error("--backend veto requires --check-boundary")
     size = os.getenv("WORLD_SIZE")
-    if size not in (("2", "4", "8") if boundary else ("4",)) or os.getenv("LOCAL_WORLD_SIZE") != size:
-        parser.error("Launch on one node with TP4 (TP2/4/8 for --check-boundary)")
+    if size not in ("2", "4", "8") or os.getenv("LOCAL_WORLD_SIZE") != size:
+        parser.error("Launch on one node with TP2/4/8")
     world = int(size)
+    if boundary and args.prefill_rows:
+        parser.error("--prefill-rows requires --hidden-size")
+    if not boundary:
+        try:
+            _layout(world, args.prefill_rows)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     import torch
     import torch.distributed as dist
@@ -376,7 +412,8 @@ def main(argv=None):
                     raise RuntimeError("Expected one local TP group spanning every rank")
                 local = probe_boundary(torch, tp, args.rounds, limit, aiter=aiter)
             else:
-                local = probe(torch, tp, args.hidden_size, args.rounds, fixed, aiter=aiter)
+                local = probe(torch, tp, args.hidden_size, args.rounds, fixed, aiter=aiter,
+                              prefill=args.prefill_rows)
             ranks = [None] * world
             dist.all_gather_object(ranks, local, group=tp.cpu_group)
             if boundary:
@@ -384,8 +421,10 @@ def main(argv=None):
                 summary.update(tp=world, rounds=args.rounds,
                                disable_custom_all_reduce=parallel.disable_custom_all_reduce)
             else:
-                summary = summarize(ranks, args.rounds, fixed, args.hidden_size, aiter=aiter)
-                summary.update(hidden_size=args.hidden_size, seed=2530)
+                summary = summarize(ranks, args.rounds, fixed, args.hidden_size, aiter=aiter,
+                                    world=world, prefill=args.prefill_rows)
+                summary.update(hidden_size=args.hidden_size, seed=2530, tp=world,
+                               prefill_rows=args.prefill_rows)
             if tp.rank_in_group == 0:
                 summary.update(vllm=vllm.__version__, torch=torch.__version__, hip=torch.version.hip,
                                dtype="bf16")

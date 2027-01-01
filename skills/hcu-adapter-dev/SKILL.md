@@ -85,6 +85,9 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
   手动复测 L1 保留仓库文档（含 `docs/env-vars.md`），按目标工作流设置超时倍率，整轮独立汇总。
   SGLang 两个测试段移交依赖 Core 的用例时，混合文件精确到测试函数，必须验证
   `tools.vllm_lane` 的实际执行清单、原生参数组和各卡型归属。保留失败与缺报告判定。
+  新增、重命名或删除混合文件中的测试时，同步更新 `sglang_lane_vllm_host_exclusions.txt`。
+  运行 `python -m pytest -q tests/adapter/test_ci_vllm_lane.py`，核对旧名称和遗漏的
+  Core 导入。辅助函数间接依赖也要人工核对，不能只检查测试文件存在。
 
 - **服务验收必须使用指定的安装包**。Rust 默认图只提供图统计模块，不把仓库根目录
   注入服务搜索路径。分别验证普通 CLI、Mooncake 与 Preload 客户端，保留外部 SDK。

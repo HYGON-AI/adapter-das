@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the real per-file pytest hook without requiring a GPU."""
 
+import ast
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
@@ -50,6 +51,32 @@ def test_device_inventory():
         "tests/kernels/test_other.py": "shared GPU",
         "tests/adapter/test_vllm_example.py": "host",
     }}) == ["tests/kernels/test_vllm_new.py"]
+
+
+def test_mixed_suite_transfers_match_real_core_tests():
+    """Check selectors without importing GPU modules into CPU CI."""
+    root = Path(__file__).resolve().parents[2]
+    transfers = {}
+    for line in (root / vllm_lane.TRANSFERS).read_text(encoding="utf-8").splitlines():
+        fields = line.partition("#")[0].split()
+        if fields and fields[0] == "deselect":
+            path, name = fields[1].split("::")
+            transfers.setdefault(path, set()).add(name)
+
+    for path, selected in transfers.items():
+        body = ast.parse((root / path).read_bytes(), filename=path).body
+        tests = {f.name: f for f in body if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
+                 and f.name.startswith("test_")}
+        # Only unconditional imports in the test body. Optional imports under
+        # try/except ImportError must not move host-independent tests.
+        required = {name for name, test in tests.items() for stmt in test.body
+                    if (isinstance(stmt, ast.ImportFrom) and not stmt.level
+                        and stmt.module.split(".")[0] == "vllm")
+                    or (isinstance(stmt, ast.Import) and any(
+                        alias.name.split(".")[0] == "vllm" for alias in stmt.names))}
+        stale = selected - tests.keys()
+        missing = required - selected
+        assert not (stale or missing), (path, sorted(stale), sorted(missing))
 
 
 def test_all_exclusions_have_exactly_one_vllm_owner():

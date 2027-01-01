@@ -1615,7 +1615,10 @@ DeepSeek V4 C4 的 TP8/DP1 与 TP1/DP8 路由、设备与缓存准入、共同 C
 契约见 [C4 共同准入](../../docs/frameworks/vllm033-c4-shared-admission.md)。
 非目标模型在读取拓扑前返回；两种拓扑保留各自 operator、工作区与编译身份。
 TP8 gfx938 仅在 Core 支持显式 provider 时使用 LightOp，否则与 gfx936 一样使用
-私有 TP 算子限制 Torch prefill 临时张量；DP8 独立使用 reduced workspace。
+私有 TP 算子限制 Torch prefill 临时张量。分页 MQA 在注册时绑定实际计分实现和
+对应的预热预算。核内归约走 Core 的二维 logits 加 TopK 临时区；保留两阶段实现的
+逐头预算。不得只改预热、截断上下文或依据模型名推断工作区。回归测试覆盖普通
+解码、MTP 多行、页跨度和图回放，并验证其他算子的 Core 全局配置保持不变。
 不得伪装架构、全局开启 AITER 或改写共享 Core callable；沿用既有 kill switch。
 CPU 契约不是设备、Graph、并发或完整精度验收。各候选历史服务结果、截断与
 配套 Core/native 交付限制仍以本分支已有验证文档为准，不因本次修复自动转绿。

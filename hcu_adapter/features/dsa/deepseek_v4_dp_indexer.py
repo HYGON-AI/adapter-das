@@ -1,5 +1,6 @@
-"""Private C4 scoring bindings and DP8-only workspace reduction."""
+"""Bind C4 scoring and its matching Core workspace profile together."""
 
+from functools import partial
 from threading import Lock
 from types import FunctionType
 
@@ -33,14 +34,21 @@ class _C4Workspace:
 
 
 def _c4_paged_logits(q_fp8, cache, weights, lengths, tables, metadata,
-                     max_model_len, *, compress_ratio=1, cache_layout=None,
-                     dcp_world_size=1):
+                     max_model_len, *, tp, use_aiter, compress_ratio=1,
+                     cache_layout=None, dcp_world_size=1):
     if dcp_world_size != 1 or cache_layout not in (None, 'NORMAL'):
         raise ValueError('HCU C4 requires local block-flat indexer storage')
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as core
 
+    # Core's two-row fallback assumes interleaved scales, unlike C4.
+    if use_aiter and (compress_ratio != 4 or q_fp8.shape[1] != 2):
+        return core.rocm_fp8_paged_mqa_logits(
+            q_fp8, cache, weights, lengths, tables, metadata, max_model_len,
+            compress_ratio=compress_ratio)
     if compress_ratio != 4 or cache.shape[1] <= 1:
         raise ValueError('The HCU C4 operator cannot execute a different cache layout')
+    if tp and cache.shape[1] % 64:
+        raise ValueError('C4 Triton decode requires 64-aligned pages')
     kernel = (core.rocm_fp8_paged_mqa_logits_triton if cache.shape[1] % 64 == 0
               else core.fp8_paged_mqa_logits_torch)
     return kernel(q_fp8, cache, weights, lengths, tables, max_model_len)
@@ -58,27 +66,6 @@ def _has_aiter_paged_mqa(core):
         if error.name in ('aiter', 'aiter.ops', 'aiter.ops.triton', 'aiter.ops.triton.attention'):
             return False
         raise
-
-
-def _tp_paged_logits(q_fp8, kv_cache_fp8, weights, context_lens, block_tables,
-                     schedule_metadata, max_model_len, *, compress_ratio=1, cache_layout=None,
-                     dcp_world_size=1):
-    if dcp_world_size != 1 or cache_layout not in (None, 'NORMAL'):
-        raise ValueError('HCU C4 requires local block-flat indexer storage')
-    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as core
-
-    # Core's Torch fallback reads lengths on the host for single rows (including
-    # flattened speculative batches), and assumes interleaved scales for pairs.
-    if compress_ratio == 4 and (
-        q_fp8.shape[1] == 2 or (q_fp8.shape[1] == 1 and not _has_aiter_paged_mqa(core))
-    ):
-        if kv_cache_fp8.shape[1] % 64:
-            raise ValueError('C4 Triton decode requires 64-aligned pages')
-        return core.rocm_fp8_paged_mqa_logits_triton(
-            q_fp8, kv_cache_fp8, weights, context_lens, block_tables, max_model_len)
-    return core.rocm_fp8_paged_mqa_logits(
-        q_fp8, kv_cache_fp8, weights, context_lens, block_tables,
-        schedule_metadata, max_model_len, compress_ratio=compress_ratio)
 
 
 def _bounded_prefill(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke):
@@ -103,13 +90,19 @@ def _native_operator(*, tp=False):
         required.add('current_workspace_manager')
     if not isinstance(original, FunctionType) or not required <= set(original.__code__.co_names):
         raise RuntimeError('Core sparse indexer no longer exposes the inspected C4 call sites')
+    # Resolve once. A scorer chosen after profiling could request per-head
+    # storage after Core has locked a smaller, reduced-logits workspace.
+    use_aiter = tp and _has_aiter_paged_mqa(core)
     bindings = {
-        'rocm_fp8_paged_mqa_logits': _tp_paged_logits if tp else _c4_paged_logits,
+        'rocm_fp8_paged_mqa_logits': partial(_c4_paged_logits, tp=tp, use_aiter=use_aiter),
         'rocm_fp8_mqa_logits': bind_native(core.rocm_fp8_mqa_logits, {
             'fp8_mqa_logits_torch': _bounded_prefill,
         }),
     }
-    if not tp:
+    if not use_aiter and '_USE_FUSED_PAGED_MQA_LOGITS' in original.__code__.co_names:
+        # Let Core account for both radix top-k scratch and reduced logits.
+        bindings['_USE_FUSED_PAGED_MQA_LOGITS'] = True
+    elif not tp:  # Older Core without the fused profiling branch.
         bindings['current_workspace_manager'] = lambda: _C4Workspace(core.current_workspace_manager())
     implementation = bind_native(original, bindings)
     return eager_break_during_capture(implementation)

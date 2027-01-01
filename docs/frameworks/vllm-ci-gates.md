@@ -475,11 +475,12 @@ python -B -m tools.vllm_tool_probe 8000 /model/Qwen2.5-VL-72B-Instruct-quantized
   --without-thinking --check-tool-render --compute-order
 ```
 
-探针发起一次正常生成，并通过 Core 的 `/v1/chat/completions/render` 单独检查
-工具名和参数名的变化能否改变输入 token。此选项仅用于自动工具选择，默认关闭。
-`changed` 表示两个对照均有变化且原请求重放一致，仍需真实调用的结构和参数正确。
+探针请求生成时返回输入 token，核对数量，再与 Core 默认提供的 `/tokenize`
+逐项比较。仅在一致时分别改变工具名和参数名，检查输入是否变化。
+此选项仅用于自动工具选择，默认关闭，不需要开启额外路由。
+`changed` 表示两个对照均有变化，仍需真实调用的结构和参数正确。
 `name_unchanged` 或 `parameter_unchanged` 表示对应变化未影响输入，应复核聊天模板。
-`unstable` 表示原始输入不能稳定重现，`unavailable` 表示接口不可用或返回无效。
+`prompt_mismatch` 表示分词结果与真实生成输入不一致，`unavailable` 表示接口不可用或返回无效。
 两者都不能证明模板忽略了工具。记录中不保存 token、模板内容或模型的回答。
 
 ## L1 设备用例

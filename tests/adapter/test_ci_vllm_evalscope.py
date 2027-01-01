@@ -774,10 +774,10 @@ def test_calculated_order_keeps_tool_schema_and_sampling(monkeypatch, capsys, op
 
 
 @pytest.mark.parametrize("expected,ids", [
-    ("changed", [[1], [2], [3], [1]]),
+    ("changed", [[1], [2], [3]]),
     ("name_unchanged", [[1], [1]]),
     ("parameter_unchanged", [[1], [2], [1]]),
-    ("unstable", [[1], [2], [3], [4]]),
+    ("prompt_mismatch", [[4]]),
     ("unavailable", [[]]),
     ("unavailable", [[False]]),
     ("unavailable", [[-1]]),
@@ -795,32 +795,48 @@ def test_tool_render_checks_input_not_echoed_schema(monkeypatch, expected, ids, 
         calls.append(payload)
         if len(calls) == 1:
             assert request.full_url.endswith("/v1/chat/completions")
+            assert payload["return_token_ids"] is True
             if stream:
-                return _tool_sse(_tool_events("tool_calls"))
+                events = _tool_events("tool_calls")
+                events[0]["prompt_token_ids"] = [1]
+                events[-1]["usage"]["prompt_tokens"] = 1
+                return _tool_sse(events)
             function = dict(name="lookup_order", arguments='{"order_id":4731}')
             message = dict(tool_calls=[dict(type="function", function=function)])
-            return io.BytesIO(json.dumps(dict(choices=[
+            return io.BytesIO(json.dumps(dict(prompt_token_ids=[1], usage=dict(prompt_tokens=1), choices=[
                 dict(message=message, finish_reason="tool_calls")])).encode())
-        assert request.full_url.endswith("/v1/chat/completions/render")
+        assert request.full_url == "http://127.0.0.1:8000/tokenize"
+        assert set(payload) == {"messages", "model", "tools", "chat_template_kwargs"}
+        assert payload["chat_template_kwargs"] == calls[0]["chat_template_kwargs"]
         assert payload["messages"] == calls[0]["messages"]
         pos = len(calls) - 2
-        if pos in (0, 3):
-            assert payload == calls[0]
+        if pos == 0:
+            assert payload["tools"] == calls[0]["tools"]
         fn = payload["tools"][0]["function"]
         assert fn["name"] == ("lookup_invoice" if pos == 1 else "lookup_order")
         key = "invoice_id" if pos == 2 else "order_id"
         assert fn["parameters"]["required"] == [key]
         assert fn["parameters"]["properties"] == {key: {"type": "integer"}}
         return io.BytesIO(json.dumps(dict(request_id=pos, tools=payload["tools"],
-                                          token_ids=ids[pos])).encode())
+                                          count=1, tokens=ids[pos])).encode())
 
     monkeypatch.setattr(probe.urllib.request, "urlopen", reply)
-    args = ["8000", "model", "--check-tool-render", "--without-thinking"]
+    args = ["8000", "model", "--check-tool-render", "--without-thinking", "--effort", "high"]
     receipt = probe.run_probe(args + (["--stream"] if stream else []))
     assert len(calls) == 1 + len(ids)
     assert receipt["structured_ok"] and receipt["tool_render"] == expected
     assert receipt["tool_ok"] is (expected == "changed")
     assert not any(k in json.dumps(receipt) for k in ("token_ids", "invoice", "4731"))
+
+
+@pytest.mark.parametrize("prompts,count", [
+    ([], 1), ([[1], [1]], 1), ([[True]], 1), ([[1]], True), ([[1]], 2), ([[1]], None),
+])
+def test_tool_render_requires_unique_generation_prompt(monkeypatch, prompts, count):
+    from tools import vllm_tool_probe as probe
+
+    monkeypatch.setattr(probe.urllib.request, "urlopen", lambda *a, **kw: pytest.fail("unexpected IO"))
+    assert probe._render_check("", {}, prompts, {"prompt_tokens": count}) == "unavailable"
 
 
 @pytest.mark.parametrize("mode", ["named", "required"])

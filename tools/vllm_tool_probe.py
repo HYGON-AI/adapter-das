@@ -54,7 +54,7 @@ def _unique_object(pairs):
     return obj
 
 
-def stream_reply(response, *, markers=None):
+def stream_reply(response, *, markers=None, prompt_ids=None):
     """Reassemble one OpenAI chat stream without exporting assistant text."""
     reasoning, fragments = [], []
     finish = usage = None
@@ -72,6 +72,8 @@ def stream_reply(response, *, markers=None):
         chunk = json.loads(data, object_pairs_hook=_unique_object)
         if not isinstance(chunk, dict) or "error" in chunk:
             raise ValueError("invalid stream chunk")
+        if prompt_ids is not None and chunk.get("prompt_token_ids") is not None:
+            prompt_ids.append(chunk["prompt_token_ids"])
         choices = chunk.get("choices")
         if choices == []:
             # include_usage emits a chunk with no choices after the finish.
@@ -200,19 +202,28 @@ def check_call(reply, *, require_thinking=True, tool_choice="auto", require_reas
     return result
 
 
-def _render_check(url, payload):
-    """Compare actual model inputs, ignoring echoed tools and per-request IDs."""
+def _render_check(base_url, payload, prompts, usage):
+    """Bind the tokenizer controls to the prompt used for generation."""
+    def valid(ids, count):
+        return (isinstance(ids, list) and type(count) is int and len(ids) == count > 0
+                and all(type(i) is int and i >= 0 for i in ids))
+
+    if (len(prompts) != 1 or not isinstance(usage, dict)
+            or not valid(prompts[0], usage.get("prompt_tokens"))):
+        return "unavailable"
+
     def render(body):
         request = urllib.request.Request(
-            url + "/render", json.dumps(body).encode(), {"Content-Type": "application/json"}
+            base_url + "/tokenize", json.dumps(body).encode(), {"Content-Type": "application/json"}
         )
         with urllib.request.urlopen(request, timeout=30) as response:
             rendered = json.load(response, object_pairs_hook=_unique_object)
-        ids = rendered.get("token_ids") if isinstance(rendered, dict) else None
-        if not isinstance(ids, list) or not ids or any(type(i) is not int or i < 0 for i in ids):
+        if not isinstance(rendered, dict) or not valid(rendered.get("tokens"), rendered.get("count")):
             raise ValueError("invalid render response")
-        return ids
+        return rendered["tokens"]
 
+    payload = {k: payload[k] for k in ("model", "messages", "tools", "chat_template_kwargs")
+               if k in payload}
     renamed = deepcopy(payload)
     renamed["tools"][0]["function"]["name"] = "lookup_invoice"
     changed = deepcopy(payload)
@@ -221,12 +232,13 @@ def _render_check(url, payload):
     params["required"] = ["invoice_id"]
     try:
         original = render(payload)
+        if original != prompts[0]:
+            return "prompt_mismatch"
         if render(renamed) == original:
             return "name_unchanged"
         if render(changed) == original:
             return "parameter_unchanged"
-        # A request-specific prefix could otherwise satisfy both comparisons.
-        return "changed" if render(payload) == original else "unstable"
+        return "changed"
     except (OSError, ValueError, IncompleteRead):
         return "unavailable"
 
@@ -315,21 +327,24 @@ def run_probe(argv=None):
     if args.presence_penalty is not None:
         payload["presence_penalty"] = args.presence_penalty
     markers = None
+    if args.tool_start_token_id is not None or args.check_tool_render:
+        payload["return_token_ids"] = True
     if args.tool_start_token_id is not None:
         markers = _ToolMarkers(args.tool_start_token_id)
-        payload["return_token_ids"] = True
     if args.effort:
         payload["chat_template_kwargs"] = {"reasoning_effort": args.effort}
     if args.stream:
         payload.update(stream=True, stream_options=dict(include_usage=True))
+    prompts = [] if args.check_tool_render else None
+    base_url = f"http://{args.host}:{args.port}"
     request = urllib.request.Request(
-        f"http://{args.host}:{args.port}/v1/chat/completions",
+        base_url + "/v1/chat/completions",
         json.dumps(payload).encode(),
         {"Content-Type": "application/json"},
     )
     with urllib.request.urlopen(request, timeout=420) as response:
         try:
-            reply = (stream_reply(response, markers=markers) if args.stream else
+            reply = (stream_reply(response, markers=markers, prompt_ids=prompts) if args.stream else
                      json.load(response, object_pairs_hook=_unique_object))
         except (ValueError, TypeError, IncompleteRead):
             raise ValueError("invalid or incomplete SSE response" if args.stream
@@ -338,7 +353,9 @@ def run_probe(argv=None):
                         tool_choice=args.tool_choice, require_reasoning_usage=args.require_reasoning_usage)
     result["tool_choice"] = args.tool_choice
     if args.check_tool_render:
-        result["tool_render"] = _render_check(request.full_url, payload)
+        if not args.stream:
+            prompts.append(reply.get("prompt_token_ids"))
+        result["tool_render"] = _render_check(base_url, payload, prompts, result["tokens"])
         result["tool_ok"] &= result["tool_render"] == "changed"
     if args.presence_penalty is not None:
         result["presence_penalty"] = args.presence_penalty

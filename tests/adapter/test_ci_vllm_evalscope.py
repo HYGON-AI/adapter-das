@@ -431,10 +431,33 @@ def test_multiple_calls_are_counted_and_still_fail(monkeypatch, capsys, stream, 
     output = capsys.readouterr().out
     result = json.loads(output)
     assert not result["tool_ok"] and not result["structured_ok"]
+    assert result["call_error"] == "call_count"
     assert result["tool_call_count"] == 2
     assert result["matching_call_count"] == (2 if duplicate else 1)
     for private in ("lookup_order", "private", "hidden", "call-b", "4731"):
         assert private not in output
+
+
+@pytest.mark.parametrize("arguments,issue", [
+    ('{"order_id":4721}', "argument_value"),
+    ('{"order_id":"4731"}', "argument_type"),
+    ('{"order_id":4731.0}', "argument_type"),
+    ('{"order_id":true}', "argument_type"),
+    ('{"order_id":4731,"private":1}', "argument_keys"),
+    ('[["order_id",4731]]', "argument_keys"),
+    ('{"order_id":4721,"order_id":4731}', "argument_json"),
+    ('not json', "argument_json"),
+    (None, "argument_json"),
+])
+def test_tool_failure_category_hides_response(arguments, issue):
+    from tools.vllm_tool_probe import check_call
+
+    call = dict(type="function", function=dict(name="lookup_order", arguments=arguments))
+    message = dict(reasoning="private", tool_calls=[call])
+    result = check_call(dict(choices=[dict(message=message, finish_reason="tool_calls")]))
+    assert not result["tool_ok"] and result["matching_call_count"] == 0
+    assert result["call_error"] == issue
+    assert all(key not in json.dumps(result) for key in ("private", "4721", "4731", "order_id"))
 
 
 def test_parsed_tool_call_requires_one_typed_argument_and_reasoning():
@@ -459,11 +482,13 @@ def test_parsed_tool_call_requires_one_typed_argument_and_reasoning():
     assert not check_call(reply)["tool_ok"]
     assert check_call(reply)["structured_ok"] and not check_call(reply)["has_reasoning"]
     call["type"] = "other"
-    assert not check_call(reply, require_thinking=False)["structured_ok"]
+    result = check_call(reply, require_thinking=False)
+    assert not result["structured_ok"] and result["call_error"] == "call_type"
     call["type"] = "function"
     assert check_call(reply, require_thinking=False)["tool_ok"]
     function["name"] = "other_tool"
-    assert not check_call(reply, require_thinking=False)["tool_ok"]
+    result = check_call(reply, require_thinking=False)
+    assert not result["tool_ok"] and result["call_error"] == "function_name"
 
 
 @pytest.mark.parametrize("mode,finish", [
@@ -498,12 +523,14 @@ def test_tool_finish_matches_official_choice(monkeypatch, capsys, mode, finish, 
     probe.main()
     result = json.loads(capsys.readouterr().out)
     assert result["tool_ok"]
+    assert "call_error" not in result
     assert result.get("parallel_tool_calls") is (False if single else None)
     for bad in {"stop", "tool_calls", "length"} - {finish}:
         choice["finish_reason"] = bad
         with pytest.raises(SystemExit):
             probe.main()
-        assert not json.loads(capsys.readouterr().out)["tool_ok"]
+        result = json.loads(capsys.readouterr().out)
+        assert not result["tool_ok"] and result["call_error"] == "finish_reason"
 
 
 @pytest.mark.parametrize("host,authority", [
@@ -607,6 +634,23 @@ def _tool_sse(events, done=True):
     import io
     chunks = "".join(f"data: {json.dumps(event)}\r\n\r\n" for event in events)
     return io.BytesIO((": keep-alive\n\n" + chunks + ("data: [DONE]\n\n" if done else "")).encode())
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_tool_rejects_duplicate_wire_fields(monkeypatch, stream):
+    import io
+    from tools import vllm_tool_probe as probe
+
+    if stream:
+        raw = _tool_sse(_tool_events()).read()
+    else:
+        call = dict(type="function", function=dict(name="lookup_order", arguments='{"order_id":4731}'))
+        message = dict(tool_calls=[call], reasoning="private")
+        raw = json.dumps(dict(choices=[dict(message=message, finish_reason="tool_calls")])).encode()
+    raw = raw.replace(b'"choices":', b'"choices": [], "choices":', 1)
+    monkeypatch.setattr(probe.urllib.request, "urlopen", lambda *a, **kw: io.BytesIO(raw))
+    with pytest.raises(ValueError, match="invalid"):
+        probe.run_probe(["8000", "model"] + (["--stream"] if stream else []))
 
 
 @pytest.mark.parametrize("mode,finish", [

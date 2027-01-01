@@ -46,6 +46,13 @@ class _ToolMarkers:
         return None
 
 
+def _unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return obj
+
+
 def stream_reply(response, *, markers=None):
     """Reassemble one OpenAI chat stream without exporting assistant text."""
     reasoning, fragments = [], []
@@ -61,7 +68,7 @@ def stream_reply(response, *, markers=None):
         if data == "[DONE]":
             done = True
             continue
-        chunk = json.loads(data)
+        chunk = json.loads(data, object_pairs_hook=_unique_object)
         if not isinstance(chunk, dict) or "error" in chunk:
             raise ValueError("invalid stream chunk")
         choices = chunk.get("choices")
@@ -127,17 +134,22 @@ def _usage_counts(usage):
     return counts
 
 
-def _matches_order(call):
+def _call_error(call):
+    """Return a fixed category only. Never copy peer-provided names or arguments."""
     if not isinstance(call, dict) or call.get("type") != "function":
-        return False
+        return "call_type"
     function = call.get("function")
     if not isinstance(function, dict) or function.get("name") != "lookup_order":
-        return False
+        return "function_name"
     try:
-        arguments = json.loads(function.get("arguments", "{}"))
+        arguments = json.loads(function.get("arguments"), object_pairs_hook=_unique_object)
     except (TypeError, ValueError):
-        return False
-    return arguments == {"order_id": 4731} and type(arguments["order_id"]) is int
+        return "argument_json"
+    if not isinstance(arguments, dict) or arguments.keys() != {"order_id"}:
+        return "argument_keys"
+    if type(arguments["order_id"]) is not int:
+        return "argument_type"
+    return None if arguments["order_id"] == 4731 else "argument_value"
 
 
 def check_call(reply, *, require_thinking=True, tool_choice="auto", require_reasoning_usage=False):
@@ -154,7 +166,8 @@ def check_call(reply, *, require_thinking=True, tool_choice="auto", require_reas
     calls = message.get("tool_calls") or []
     reasoning = message.get("reasoning") or message.get("reasoning_content") or ""
     calls = calls if isinstance(calls, list) else []
-    matching = sum(_matches_order(call) for call in calls)
+    errors = [_call_error(call) for call in calls]
+    matching = errors.count(None)
     # Mirror vLLM's resolve_finish_reason for a forced single function.
     expected_finish = "stop" if tool_choice == "named" else "tool_calls"
     finish = choice.get("finish_reason")
@@ -168,6 +181,12 @@ def check_call(reply, *, require_thinking=True, tool_choice="auto", require_reas
                   tool_ok=structured and (not require_thinking or has_reasoning),
                   finish_reason=finish if finish in ("stop", "tool_calls", "length", "content_filter") else None,
                   tokens=_usage_counts(reply.get("usage")))
+    if len(calls) != 1:
+        result["call_error"] = "call_count"
+    elif errors[0]:
+        result["call_error"] = errors[0]
+    elif finish != expected_finish:
+        result["call_error"] = "finish_reason"
     if require_reasoning_usage:
         usage = reply.get("usage")
         details = usage.get("completion_tokens_details") if isinstance(usage, dict) else None
@@ -274,7 +293,8 @@ def run_probe(argv=None):
     )
     with urllib.request.urlopen(request, timeout=420) as response:
         try:
-            reply = stream_reply(response, markers=markers) if args.stream else json.load(response)
+            reply = (stream_reply(response, markers=markers) if args.stream else
+                     json.load(response, object_pairs_hook=_unique_object))
         except (ValueError, TypeError, IncompleteRead):
             raise ValueError("invalid or incomplete SSE response" if args.stream
                              else "empty or invalid JSON response") from None

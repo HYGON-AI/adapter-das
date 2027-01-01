@@ -1111,9 +1111,45 @@ def check_mtp(case, server, output, base, name, *, before=None):
         time.sleep(1)
 
 
-def auto_fit_decisions(log):
-    return [line.strip() for line in log.splitlines()
-            if "Auto-fit max_model_len:" in line or "reduced max_model_len from" in line]
+def auto_fit_decisions(log, served):
+    """Bind the served limit to the final Core decision, including a post-warmup re-fit."""
+    decisions = []
+    owner = final = None
+    for raw in log.splitlines():
+        if "Initializing a V1 LLM engine" in raw:
+            match = re.match(r"^\(EngineCore(?:_DP\d+)? pid=[1-9]\d*\)", strip_log_colors(raw))
+            if owner or not match:
+                raise SuiteError("ambiguous auto-fit engine")
+            owner = match[0]
+        if "Auto-fit max_model_len:" not in raw and "reduced max_model_len from" not in raw:
+            continue
+        line = strip_log_colors(raw).strip()
+        if not owner or not line.startswith(owner) or final is not None:
+            raise SuiteError("unexpected auto-fit decision source or order")
+        source = re.match(r"\s+(?:INFO|WARNING)\s+[^[]*\[(?:[\w/]+/)?kv_cache_planning\.py:\d+\]\s+",
+                          line[len(owner):])
+        if not source:
+            raise SuiteError("unexpected auto-fit decision logger")
+        message = line[len(owner) + source.end():]
+        decisions.append(raw.strip())
+        if message.endswith("; the final length is set after CUDA graph capture and warmup"):
+            if len(decisions) != 1 or not message.startswith("Auto-fit max_model_len:"):
+                raise SuiteError("unexpected tentative auto-fit decision")
+            continue
+        match = re.fullmatch(
+            r"Auto-fit max_model_len: full model context length (\d+) fits in available KV cache memory \([^)]+\)|"
+            r"Auto-fit max_model_len: using max_model_len=(\d+), which fits in the KV cache memory left "
+            r"after CUDA graph capture and warmup \([^)]+\)\.|"
+            r"Auto-fit max_model_len: attention-free model, using derived max_model_len=(\d+)|"
+            r"--max-model-len auto reduced max_model_len from \d+ to (\d+) \([^)]+\)\.(?: Requests longer than .*)?",
+            message,
+        )
+        if not match:
+            raise SuiteError("unrecognized auto-fit decision")
+        final = int(match[match.lastindex])
+    if final is None or final != served:
+        raise SuiteError("missing final auto-fit decision or served max_model_len mismatch")
+    return decisions
 
 
 def auto_fit_evidence(models, name, log):
@@ -1122,9 +1158,7 @@ def auto_fit_evidence(models, name, log):
                if isinstance(row, dict) and row.get("id") == name]
     if len(lengths) != 1 or type(lengths[0]) is not int or lengths[0] <= 0:
         raise SuiteError("missing or ambiguous served max_model_len")
-    decisions = auto_fit_decisions(log)
-    if not decisions:
-        raise SuiteError("missing engine auto-fit decision")
+    decisions = auto_fit_decisions(log, lengths[0])
     return {"requested": -1, "served": lengths[0], "decisions": decisions}
 
 

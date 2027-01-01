@@ -1824,12 +1824,33 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         case = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_autofit_v036.json"))[0]
         cmd = suite.server_argv(case, "model", 8888, "q")
         self.assertEqual(cmd[cmd.index("--max-model-len") + 1], "-1")
-        dump = "Auto-fit max_model_len: reduced from 40960 to 32768 to fit in available KV cache memory"
-        dump += "\n--max-model-len auto reduced max_model_len from 40960 to 16384 (2 GiB)."
+        owner = "(EngineCore pid=17) INFO 01-01 21:05:26 "
+        init = owner + "[core.py:162] Initializing a V1 LLM engine (v0.36.0) with config: served_model_name=q\n"
+        prefix = owner + "[v1/core/kv_cache_planning.py:1220] "
+        tentative = (prefix + "Auto-fit max_model_len: reduced from 40960 to 32768 to fit in available KV cache "
+                     "memory (3 GiB GPU); the final length is set after CUDA graph capture and warmup\n")
+        final = prefix + "--max-model-len auto reduced max_model_len from 40960 to 16384 (2 GiB)."
+        dump = init + tentative + final
         models = {"data": [{"id": "other", "max_model_len": 7}, {"id": "q", "max_model_len": 16384}]}
         evidence = suite.auto_fit_evidence(models, "q", dump)
         self.assertEqual(evidence["served"], 16384)
         self.assertEqual(len(evidence["decisions"]), 2)
+        full = prefix + "Auto-fit max_model_len: full model context length 16384 fits in available KV cache memory (2 GiB GPU)"
+        warmed = (prefix + "Auto-fit max_model_len: using max_model_len=16384, which fits in the KV cache "
+                  "memory left after CUDA graph capture and warmup (4.87 GiB GPU).")
+        for decision in (full, final, tentative + warmed,
+                         prefix + "Auto-fit max_model_len: attention-free model, using derived max_model_len=16384",
+                         final.replace("INFO", "WARNING") + " Requests longer than 16384 tokens will be rejected."):
+            with self.subTest(decision=decision):
+                self.assertEqual(suite.auto_fit_evidence(models, "q", init + decision)["served"], 16384)
+        for bad in (init + tentative, init + full + "; the final length is set after CUDA graph capture and warmup",
+                    init + final.replace("16384", "8192"), init + warmed.replace("pid=17", "pid=18"),
+                    init + warmed + "\n" + final, init + final + "\n" + tentative, final + "\n" + init,
+                    init + prefix + "Auto-fit max_model_len: using max_model_len=16384",
+                    init + warmed + " " + final, init + warmed.replace("INFO", "DEBUG"),
+                    init + final.replace("kv_cache_planning.py", "other.py")):
+            with self.subTest(log=bad), self.assertRaises(suite.SuiteError):
+                suite.auto_fit_evidence(models, "q", bad)
         with self.assertRaises(suite.SuiteError):
             suite.auto_fit_evidence(models, "q", "--max-model-len -1")
         for value in (None, -1, 0, True, "16384"):

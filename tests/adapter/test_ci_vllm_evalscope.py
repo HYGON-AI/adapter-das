@@ -1502,6 +1502,33 @@ def test_eval_layerwise_mtp_same_window(tmp_path, monkeypatch, full_only, task_c
         assert suite.passed(args, report)
 
 
+@pytest.mark.parametrize("fault", [None, "bad_width", "fallback", "worker_override"])
+def test_layerwise_decode_ignores_buffered_piecewise_for_role_only(tmp_path, monkeypatch, fault):
+    from tools import vllm_evalscope as suite
+
+    monkeypatch.chdir(tmp_path)
+    args = suite.parse_args(_layerwise_case(tmp_path, fault=fault))
+    log = tmp_path / "d.end"
+    before = "| 1 | 1 | 0 | NONE | 1 |"
+    assert log.read_text().count(before) == 1
+    log.write_text(log.read_text().replace(before, "| 10 | 16 | 6 | PIECEWISE | 1 |"))
+    if fault == "worker_override":
+        warning = ("CUDAGraphMode.FULL_AND_PIECEWISE is not supported with TestBackend "
+                   "backend (support: AttentionCGSupport.NEVER); setting cudagraph_mode=NONE\n")
+        for path in (tmp_path / "d.start", log):
+            path.write_text(warning + path.read_text())
+    report = suite.validate(args)
+    graphs = report["graphs"]
+    assert graphs["dispatches"]["PIECEWISE"] == 0
+    assert graphs["excluded_boundary_dispatches"] == {"PIECEWISE": 1}
+    assert graphs["verdict"] == "FAIL"
+    if fault == "worker_override":
+        assert "missing_dispatches_only" not in graphs
+    assert report["layerwise"]["role_dispatch"] == ("FAIL" if fault else "PASS")
+    with pytest.raises(ValueError, match="PIECEWISE dispatch only in excluded boundary table"):
+        suite.passed(args, report)
+
+
 @pytest.mark.parametrize("fault", ["override", "protocol", "bootstrap", "worker", "missing_p",
                                     "missing_d", "idle", "position", "bad_width", "bad_row",
                                     "fallback", "different_role", "wrong_device", "mixed_protocol",
@@ -2976,8 +3003,13 @@ def test_only_boundary_dispatch_never_proves_coverage(mode, missing):
     assert report["dispatches"][missing] == 0
     assert report["excluded_boundary_dispatches"][missing] == 1
     assert report["coverage_issues"] == [f"{missing} dispatch only in excluded boundary table"]
+    assert report["missing_dispatches_only"] == [missing]
+    no_capture = graph_evidence(header + f"| 32 | 32 | 0 | {later} | 7 |\n", expected_mode=mode)
+    assert "no capture completion recorded" in no_capture["coverage_issues"]
+    assert "missing_dispatches_only" not in no_capture
     fresh = check(log + header + boundary)
     assert fresh["verdict"] == "PASS"
+    assert "missing_dispatches_only" not in fresh
     assert fresh["dispatches"][missing] == 1
     assert "coverage_issues" not in fresh
 

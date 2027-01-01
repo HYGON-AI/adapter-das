@@ -701,7 +701,8 @@ def inspect_layerwise_endpoint(start, end, *, model, side, size, draft_width, de
             b["tokens"] % width == b["padded"] % width == 0 for b in batches)
         # An external KV hit can leave only a fixed-width verify batch on D.
         # This does not prove PIECEWISE coverage or change the strict verdict.
-        observed &= graphs.get("coverage_issues", []) in ([], ["no PIECEWISE dispatch observed"])
+        observed &= (graphs["verdict"] == "PASS"
+                     or graphs.get("missing_dispatches_only") == ["PIECEWISE"])
     return dict(graphs=graphs, chat_window=window, core_pcp_restriction=override,
                 role_dispatch="PASS" if observed and not hits["NONE"] else "FAIL", **inventory)
 

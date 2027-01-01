@@ -1299,11 +1299,13 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
     if set(modes) != {expected_mode}:
         logged = ", ".join(sorted(set(modes))) or "no mode"
         issues.append(f"expected {expected_mode}, logged {logged}")
-    for mode in sorted(expected[expected_mode] - used):
+    missing = sorted(expected[expected_mode] - used)
+    missing_issues = []
+    for mode in missing:
         if excluded[mode]:
-            issues.append(f"{mode} dispatch only in excluded boundary table")
+            missing_issues.append(f"{mode} dispatch only in excluded boundary table")
         else:
-            issues.append(f"no {mode} dispatch observed")
+            missing_issues.append(f"no {mode} dispatch observed")
     for mode in sorted(used - expected[expected_mode]):
         issues.append(f"unexpected {mode} dispatch")
     result = {"captured": captured, "modes": sorted(set(modes)), "dispatches": counts}
@@ -1326,9 +1328,13 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
         for requested, backend, resolved in sorted(adjustments):
             if resolved != expected_mode:
                 issues.append(f"{backend} changed {requested} to {resolved}")
-    if issues:
-        result["coverage_issues"] = issues
-    result["verdict"] = "FAIL" if issues else "PASS"
+    # A role can demonstrate its own dispatch without proving full coverage.
+    # Never grant this exception for malformed evidence or a worker downgrade.
+    if missing and not issues:
+        result["missing_dispatches_only"] = missing
+    if missing or issues:
+        result["coverage_issues"] = missing_issues + issues
+    result["verdict"] = "FAIL" if missing or issues else "PASS"
     return result
 
 
@@ -1569,6 +1575,7 @@ def probe_graph_window(before, after, *, output_rank=0):
             evidence["verdict"] = "FAIL"
     # Keep the replay receipt independent of human-readable diagnostics.
     evidence.pop("coverage_issues", None)
+    evidence.pop("missing_dispatches_only", None)
     evidence.update(start_byte=len(before), end_byte=len(after),
                     sha256=hashlib.sha256(after[len(before):]).hexdigest())
     return evidence

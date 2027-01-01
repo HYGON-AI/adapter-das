@@ -2192,6 +2192,41 @@ def test_tp_ep_layout_binds_core_groups(layout, old, new):
         check_tp_ep_layout(bad, bad, "m", layout, 2, None if layout == "tp-ep" else 2, 3)
 
 
+@pytest.mark.parametrize("layout", ["tp-ep", "pp", "dcp"])
+@pytest.mark.parametrize("old,new", [
+    ("num_spec_tokens=3", "num_spec_tokens=1, note=Other(num_spec_tokens=3)"),
+    ("num_spec_tokens=3", "num_spec_tokens=1, num_spec_tokens=3"),
+    ("method='mtp', model='m'", "method='mtp', model='m', method='ngram'"),
+    ("method='mtp', model='m'", "method='mtp', model='m', model='other'"),
+    ("method='mtp', model='m'", "method='mtp', model=None"),
+    ("method='mtp', model='m'", "method='mtp', model=lookup()"),
+    ("enforce_eager=False", "speculative_config=None, enforce_eager=False"),
+    ("tensor_parallel_size=2", "tensor_parallel_size=4, tensor_parallel_size=2"),
+    ("dcp_comm_backend=ag_rs", "dcp_comm_backend=ag_rs, dcp_comm_backend=a2a"),
+    ("served_model_name=m", "note='x, served_model_name=m, y'"),
+])
+def test_mtp_layout_rejects_shadowed_engine_fields(layout, old, new):
+    from tools.vllm_parallel_profile import check_tp_ep_layout
+
+    log = _tp_ep_startup("m", layout)
+    assert log.count(old) == 1
+    bad = log.replace(old, new)
+    with pytest.raises(ValueError):
+        check_tp_ep_layout(bad, bad, "m", layout, 2, None if layout == "tp-ep" else 2, 3)
+
+
+def test_mtp_layout_binds_explicit_draft_and_ignores_nested_controls():
+    from tools.vllm_parallel_profile import check_tp_ep_layout
+
+    log = _tp_ep_startup("m", "tp-ep", spec=dict(spec_method="mtp", spec_tokens=3, spec_model="draft"))
+    log = log.replace("model='m', num_spec_tokens=3", "model='draft', num_spec_tokens=3")
+    log = log.replace("enforce_eager=False", "extra=Other(num_spec_tokens=1), enforce_eager=False")
+    assert check_tp_ep_layout(log, log, "m", "tp-ep", 2, None, 3)["world_size"] == 2
+    bad = log.replace("model='draft'", "model='m'")
+    with pytest.raises(ValueError):
+        check_tp_ep_layout(bad, bad, "m", "tp-ep", 2, None, 3)
+
+
 def test_tp_ep_layout_is_not_pure_tp_and_rejects_new_processes():
     from tools.vllm_parallel_profile import check_layout, check_tp_ep_layout
 

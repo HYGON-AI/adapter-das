@@ -1014,7 +1014,7 @@ def _mtp_snapshot(text, name, width):
     return counters
 
 
-def _mtp_engine_fields(config, width):
+def _mtp_engine_fields(config, width, *, requested_spec=None):
     """Only one top-level Core spec may supply both the MTP method and width."""
     fields = list(_engine_fields(config))
     specs = [v for k, v in fields if k == "speculative_config"]
@@ -1024,6 +1024,17 @@ def _mtp_engine_fields(config, width):
     if ([v for k, v in spec if k == "method"] != ["'mtp'"]
             or [v for k, v in spec if k == "num_spec_tokens"] != [str(width)]):
         raise SuiteError("engine did not select the requested MTP width and method")
+    if requested_spec is not None:
+        drafts = [v for k, v in spec if k == "model"]
+        # Core may resolve a subfolder or model_weights for an implicit draft.
+        # Only an explicit draft path must match the CLI literally.
+        try:
+            draft = ast.literal_eval(drafts[0]) if len(drafts) == 1 else None
+        except (SyntaxError, ValueError) as exc:
+            raise SuiteError("invalid MTP draft model") from exc
+        requested = requested_spec.get("model")
+        if not isinstance(draft, str) or not draft or (requested is not None and draft != requested):
+            raise SuiteError("missing or conflicting MTP draft model")
     return fields
 
 

@@ -278,6 +278,10 @@ EngineCore 初始化、rank 0 的实际进程组和全部 Worker 的名称与 PI
 `--mtp-layout pp` 或 `--mtp-layout dcp`，同时传布局轴大小和 `--tensor-parallel-size`。
 PP 的总卡数等于 PP × TP，DCP 在 TP 内分组，DCP 大小必须整除 TP。
 核对独立的权重路径、首个服务别名、引擎生效配置和所有 worker 分组。
+TP+EP、PP、DCP 的 EvalScope 验收复用 L2 的 MTP 配置解析。并行轴、通信后端、
+eager 开关和服务名只取唯一顶层字段。方法、草稿路径和宽度必须来自同一个
+`SpeculativeConfig` 的直接字段。显式草稿路径与命令核对，自动选择保留 Core
+解析子目录和独立权重路径的能力。用重复、嵌套和正常别名三类日志回归。
 两种布局均为单个 DP 引擎，不能借用 DP 或 PCP 服务的通信记录。
 复核时保留原服务日志、前后指标、`checkpoint.json`
 和 `answers.json`。原始运行和 `--replay` 都要核对全部预热和正式请求的序号、

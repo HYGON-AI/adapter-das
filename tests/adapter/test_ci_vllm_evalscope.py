@@ -773,6 +773,66 @@ def test_calculated_order_keeps_tool_schema_and_sampling(monkeypatch, capsys, op
     assert result['tool_ok'] and result['structured_ok'] and result['has_reasoning']
 
 
+@pytest.mark.parametrize("expected,ids", [
+    ("changed", [[1], [2], [3], [1]]),
+    ("name_unchanged", [[1], [1]]),
+    ("parameter_unchanged", [[1], [2], [1]]),
+    ("unstable", [[1], [2], [3], [4]]),
+    ("unavailable", [[]]),
+    ("unavailable", [[False]]),
+    ("unavailable", [[-1]]),
+    ("unavailable", [None]),
+])
+@pytest.mark.parametrize("stream", [False, True])
+def test_tool_render_checks_input_not_echoed_schema(monkeypatch, expected, ids, stream):
+    import io
+    from tools import vllm_tool_probe as probe
+
+    calls = []
+
+    def reply(request, timeout):
+        payload = json.loads(request.data)
+        calls.append(payload)
+        if len(calls) == 1:
+            assert request.full_url.endswith("/v1/chat/completions")
+            if stream:
+                return _tool_sse(_tool_events("tool_calls"))
+            function = dict(name="lookup_order", arguments='{"order_id":4731}')
+            message = dict(tool_calls=[dict(type="function", function=function)])
+            return io.BytesIO(json.dumps(dict(choices=[
+                dict(message=message, finish_reason="tool_calls")])).encode())
+        assert request.full_url.endswith("/v1/chat/completions/render")
+        assert payload["messages"] == calls[0]["messages"]
+        pos = len(calls) - 2
+        if pos in (0, 3):
+            assert payload == calls[0]
+        fn = payload["tools"][0]["function"]
+        assert fn["name"] == ("lookup_invoice" if pos == 1 else "lookup_order")
+        key = "invoice_id" if pos == 2 else "order_id"
+        assert fn["parameters"]["required"] == [key]
+        assert fn["parameters"]["properties"] == {key: {"type": "integer"}}
+        return io.BytesIO(json.dumps(dict(request_id=pos, tools=payload["tools"],
+                                          token_ids=ids[pos])).encode())
+
+    monkeypatch.setattr(probe.urllib.request, "urlopen", reply)
+    args = ["8000", "model", "--check-tool-render", "--without-thinking"]
+    receipt = probe.run_probe(args + (["--stream"] if stream else []))
+    assert len(calls) == 1 + len(ids)
+    assert receipt["structured_ok"] and receipt["tool_render"] == expected
+    assert receipt["tool_ok"] is (expected == "changed")
+    assert not any(k in json.dumps(receipt) for k in ("token_ids", "invoice", "4731"))
+
+
+@pytest.mark.parametrize("mode", ["named", "required"])
+def test_tool_render_rejects_forced_choice_before_io(monkeypatch, mode):
+    from tools import vllm_tool_probe as probe
+
+    monkeypatch.setattr(probe.urllib.request, "urlopen", lambda *a, **kw: pytest.fail("unexpected IO"))
+    with pytest.raises(SystemExit) as error:
+        probe.run_probe(["8000", "model", "--check-tool-render", "--tool-choice", mode])
+    assert error.value.code == 2
+
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("ids,count", [
     ([82783, 88321, 4], 1), ([88321, 88321, 4], 2), ([82783, 4, 4], 0),

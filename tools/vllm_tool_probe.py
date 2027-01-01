@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check structured tool use via a vLLM service without logging reasoning."""
 import argparse
+from copy import deepcopy
 from http.client import IncompleteRead
 import ipaddress
 import json
@@ -199,6 +200,37 @@ def check_call(reply, *, require_thinking=True, tool_choice="auto", require_reas
     return result
 
 
+def _render_check(url, payload):
+    """Compare actual model inputs, ignoring echoed tools and per-request IDs."""
+    def render(body):
+        request = urllib.request.Request(
+            url + "/render", json.dumps(body).encode(), {"Content-Type": "application/json"}
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            rendered = json.load(response, object_pairs_hook=_unique_object)
+        ids = rendered.get("token_ids") if isinstance(rendered, dict) else None
+        if not isinstance(ids, list) or not ids or any(type(i) is not int or i < 0 for i in ids):
+            raise ValueError("invalid render response")
+        return ids
+
+    renamed = deepcopy(payload)
+    renamed["tools"][0]["function"]["name"] = "lookup_invoice"
+    changed = deepcopy(payload)
+    params = changed["tools"][0]["function"]["parameters"]
+    params["properties"]["invoice_id"] = params["properties"].pop("order_id")
+    params["required"] = ["invoice_id"]
+    try:
+        original = render(payload)
+        if render(renamed) == original:
+            return "name_unchanged"
+        if render(changed) == original:
+            return "parameter_unchanged"
+        # A request-specific prefix could otherwise satisfy both comparisons.
+        return "changed" if render(payload) == original else "unstable"
+    except (OSError, ValueError, IncompleteRead):
+        return "unavailable"
+
+
 def run_probe(argv=None):
     """Run one CLI or model-suite request and return only the safe receipt."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -208,6 +240,8 @@ def run_probe(argv=None):
                         help="vLLM hostname or IP address (default: 127.0.0.1)")
     parser.add_argument("--cache-salt", help="optional unique prefix cache salt for this request")
     parser.add_argument("--tool-choice", choices=("auto", "required", "named"), default="auto")
+    parser.add_argument("--check-tool-render", action="store_true",
+                        help="Also verify auto tool name and parameter affect rendered tokens")
     parser.add_argument("--no-parallel-tool-calls", action="store_true",
                         help="request at most one call without changing tool choice")
     parser.add_argument("--temperature", type=float, default=0)
@@ -229,6 +263,8 @@ def run_probe(argv=None):
     parser.add_argument("--compute-order", action="store_true",
                         help="Derive the ID before making the same structured call")
     args = parser.parse_args(argv)
+    if args.check_tool_render and args.tool_choice != "auto":
+        parser.error("--check-tool-render requires automatic tool choice")
     if args.cache_salt == "":
         parser.error("--cache-salt must be a non-empty string")
     if args.presence_penalty is not None and not -2 <= args.presence_penalty <= 2:
@@ -301,6 +337,9 @@ def run_probe(argv=None):
     result = check_call(reply, require_thinking=not args.without_thinking,
                         tool_choice=args.tool_choice, require_reasoning_usage=args.require_reasoning_usage)
     result["tool_choice"] = args.tool_choice
+    if args.check_tool_render:
+        result["tool_render"] = _render_check(request.full_url, payload)
+        result["tool_ok"] &= result["tool_render"] == "changed"
     if args.presence_penalty is not None:
         result["presence_penalty"] = args.presence_penalty
     if markers is not None:

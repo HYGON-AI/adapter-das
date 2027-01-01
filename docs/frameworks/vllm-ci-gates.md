@@ -466,6 +466,22 @@ python -m tools.vllm_tool_probe 8000 /model/GLM-4-32B-0414 --without-thinking
 python -m tools.vllm_tool_probe 8000 /model/GLM-4-32B-0414 --without-thinking --host 192.0.2.10 --cache-salt "$(cat /proc/sys/kernel/random/uuid)"
 ```
 
+#### 自动工具调用的模板检查
+
+对于正在验证的新模板，在独立于精度测评的窗口执行以下命令。按实际服务替换模型路径和端口。
+
+```bash
+python -B -m tools.vllm_tool_probe 8000 /model/Qwen2.5-VL-72B-Instruct-quantized.w8a8 \
+  --without-thinking --check-tool-render --compute-order
+```
+
+探针发起一次正常生成，并通过 Core 的 `/v1/chat/completions/render` 单独检查
+工具名和参数名的变化能否改变输入 token。此选项仅用于自动工具选择，默认关闭。
+`changed` 表示两个对照均有变化且原请求重放一致，仍需真实调用的结构和参数正确。
+`name_unchanged` 或 `parameter_unchanged` 表示对应变化未影响输入，应复核聊天模板。
+`unstable` 表示原始输入不能稳定重现，`unavailable` 表示接口不可用或返回无效。
+两者都不能证明模板忽略了工具。记录中不保存 token、模板内容或模型的回答。
+
 ## L1 设备用例
 
 单卡 BW1100 车道从 `cpu_contracts.json` 的 `gpu` 分类自动选取

@@ -169,9 +169,19 @@ class LongContextTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 lc.inspect_reply({**self.reply(), **change}, "123456", self.args, 12)
 
-    def test_not_a_substring_match(self):
-        _, row = lc.inspect_reply(self.reply("code: 123456"), "123456", self.args, 12)
-        self.assertFalse(row["correct"])
+    def test_answer_diagnostics_never_relax_exact_match_or_log_content(self):
+        for code, status in (
+            (" 123456\n", "exact"), ("987654", "wrong_code"),
+            ("code: 123456.", "expected_with_text"), ("1123456", "other"),
+            ("123456 or 987654", "other"), ("１２３４５６", "other"),
+            ("  ", "empty"), (None, "empty"), (["123456"], "other"),
+        ):
+            with self.subTest(status=status, code=code):
+                _, row = lc.inspect_reply(self.reply(code), "123456", self.args, 12)
+                self.assertEqual(row["answer_status"], status)
+                self.assertIs(row["correct"], status == "exact")
+                for secret in ("123456", "987654", "private"):
+                    self.assertNotIn(secret, json.dumps(row))
 
     def test_changed_suffix(self):
         prompts = [[1, 2], [1, 3], [1, 4], [1, 4], [1, 4]]

@@ -6,6 +6,7 @@ from http.client import HTTPConnection, HTTPException
 import json
 from pathlib import Path
 import random
+import re
 import secrets
 import time
 
@@ -66,6 +67,24 @@ def local_request(port, path, payload=None):
         conn.close()
 
 
+def answer_status(content, expected):
+    """Describe the failure without persisting either code or the response."""
+    if content is None:
+        return "empty"
+    if not isinstance(content, str):
+        return "other"
+    answer = content.strip()
+    if not answer:
+        return "empty"
+    if answer == expected:
+        return "exact"
+    if re.fullmatch(r"[0-9]{6}", answer):
+        return "wrong_code"
+    if re.findall(r"\d+", answer) == [expected]:
+        return "expected_with_text"
+    return "other"
+
+
 def inspect_reply(reply, expected, args, limit):
     if type(reply) is int:
         raise ValueError(f"chat HTTP {reply}")
@@ -86,10 +105,10 @@ def inspect_reply(reply, expected, args, limit):
     if not _token_ids(tokens) or len(tokens) != size:
         raise ValueError("missing or invalid served prompt IDs")
     reasoning = msg.get("reasoning") or msg.get("reasoning_content")
-    content = msg.get("content")
+    status = answer_status(msg.get("content"), expected)
     return tokens, dict(prompt=size, generated=generated, total=total, finish=choice["finish_reason"],
                         reasoning=isinstance(reasoning, str) and bool(reasoning.strip()),
-                        correct=isinstance(content, str) and content.strip() == expected)
+                        correct=status == "exact", answer_status=status)
 
 
 def prefix_delta(fetch, before, size):

@@ -188,10 +188,18 @@ def _check_experts(monkeypatch, dtype, activation_name, geometry, ep_size=1, ep_
 @pytest.mark.skipif(
     torch.version.hip is None or not torch.cuda.is_available(), reason="requires HCU"
 )
-@pytest.mark.parametrize("geometry", ((128, 2048, 768, 8), (256, 2048, 512, 8)))
+@pytest.mark.parametrize("size,geometry", (
+    (2, (128, 2048, 768, 8)), (2, (256, 2048, 512, 8)),
+    (4, (512, 4096, 1024, 10)), (8, (512, 4096, 1024, 10)),
+))
 @torch.inference_mode()
-def test_gfx938_ep2_changed_input_graph(monkeypatch, geometry):
+def test_gfx938_ep_changed_input_graph(monkeypatch, size, geometry):
     if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx938":
         pytest.skip("requires gfx938")
-    for rank in range(2):
-        _check_experts(monkeypatch, torch.bfloat16, "SILU", geometry, 2, rank)
+    if size > 2:
+        from hcu_adapter.bridges.vllm_moe_aiter import get_compatibility
+
+        if not get_compatibility().raw_experts:
+            pytest.skip("requires the raw EP provider")
+    for rank in range(size):
+        _check_experts(monkeypatch, torch.bfloat16, "SILU", geometry, size, rank)

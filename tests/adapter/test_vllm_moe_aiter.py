@@ -241,6 +241,7 @@ def test_padding_policy_preserves_non_hcu_platform(monkeypatch, architecture):
         (8, 256, 3072, 1024, 8),
         (8, 128, 4096, 1536, 8),
         (8, 512, 2560, 640, 10),
+        (8, 512, 4096, 1024, 10),
     ],
 )
 @pytest.mark.parametrize("arch", ["gfx936", "gfx938"])
@@ -261,9 +262,6 @@ def test_bf16_ep_contract(arch, monkeypatch, ep4_method, size, experts, hidden, 
         return True, None
 
     monkeypatch.setattr(bridge, "_raw_layout_support", record_layout)
-    if arch == "gfx938" and size != 2:
-        assert not provider.supports_config(moe)[0]
-        return
     assert provider.supports_config(moe) == (True, None)
     assert calls[0][3:7] == (experts // size, hidden, width, topk)
     assert calls[0][-1] == experts + 1
@@ -279,23 +277,23 @@ def test_bf16_ep_contract(arch, monkeypatch, ep4_method, size, experts, hidden, 
     assert not provider.requires_expert_mask(experts - 1, hidden, width, topk, parallel)
     assert not provider.requires_expert_mask(experts, hidden, width, 0, parallel)
     assert len(calls) == 1
-    if arch == "gfx936":
-        # An aligned, different width must reach the vendor, even when the
-        # installed router refuses it. A static geometry table cannot decide.
-        rejected = (False, "no raw vendor layout")
 
-        def reject_layout(*args):
-            calls.append(args)
-            return rejected
+    # An aligned, different width must reach the vendor, even when the
+    # installed router refuses it. A static geometry table cannot decide.
+    rejected = (False, "no raw vendor layout")
 
-        monkeypatch.setattr(bridge, "_raw_layout_support", reject_layout)
-        other = config(
-            num_experts=experts, num_logical_experts=experts, num_local_experts=experts // size,
-            hidden_dim=hidden, intermediate_size=width + 128, experts_per_token=topk,
-            moe_parallel_config=parallel,
-        )
-        assert provider.supports_config(other) == rejected
-        assert calls[-1][3:7] == (experts // size, hidden, width + 128, topk)
+    def reject_layout(*args):
+        calls.append(args)
+        return rejected
+
+    monkeypatch.setattr(bridge, "_raw_layout_support", reject_layout)
+    other = config(
+        num_experts=experts, num_logical_experts=experts, num_local_experts=experts // size,
+        hidden_dim=hidden, intermediate_size=width + 128, experts_per_token=topk,
+        moe_parallel_config=parallel,
+    )
+    assert provider.supports_config(other) == rejected
+    assert calls[-1][3:7] == (experts // size, hidden, width + 128, topk)
 
 
 def ep4_config(experts):
@@ -313,12 +311,13 @@ def ep4_config(experts):
 
 
 @pytest.mark.parametrize("release,raw", [("0.33.0", False), ("0.36.0+hcu", True)])
-def test_ep_partition_is_scoped_to_raw_provider(monkeypatch, release, raw):
+@pytest.mark.parametrize("arch", ["gfx936", "gfx938"])
+def test_ep_partition_is_scoped_to_raw_provider(monkeypatch, release, raw, arch):
     from hcu_adapter.bridges import vllm
     from hcu_adapter.infra import hcu_env
 
     monkeypatch.setattr(vllm, "_installed_vllm_version", lambda: release)
-    monkeypatch.setattr(hcu_env, "arch_name", lambda: "gfx936")
+    monkeypatch.setattr(hcu_env, "arch_name", lambda: arch)
     provider = bridge._compatibility_for_process.__wrapped__(0)
     for size in (2, 4, 8):
         p = replace(FusedMoEParallelConfig.make_no_parallel(), use_ep=True, ep_size=size,
@@ -353,8 +352,10 @@ def test_ep4_geometry_and_ipc_admission(monkeypatch, ep4_method, experts):
     assert provider.supports_pre_processed_weights_for_config(moe)
     assert provider.supports_config(moe) == (True, None)
     assert provider.requires_expert_mask(experts, hidden, intermediate, 8, parallel)
-    assert not provider.requires_expert_mask(experts, hidden, intermediate, 7, parallel)
-    assert not provider.requires_expert_mask(experts, hidden, intermediate // 2, 8, parallel)
+    legacy = HcuUnquantizedAiterCompatibility("gfx938", raw_experts=False)
+    assert legacy.requires_expert_mask(experts, hidden, intermediate, 8, parallel)
+    assert not legacy.requires_expert_mask(experts, hidden, intermediate, 7, parallel)
+    assert not legacy.requires_expert_mask(experts, hidden, intermediate // 2, 8, parallel)
     assert not provider.supports_pre_processed_weights_for_config(
         replace(moe, num_local_experts=moe.num_local_experts - 1)
     )

@@ -45,17 +45,25 @@ class LongContextTests(unittest.TestCase):
                 with self.subTest(count=count, ids=ids), self.assertRaises(ValueError):
                     lc.prompt_size(8000, "alias", "abc")
 
-    def test_no_thinking_is_explicit_and_does_not_relax_other_checks(self):
+    def test_thinking_options_do_not_relax_other_checks(self):
         prompts = [[1, 2], [1, 3], [1, 4], [1, 4], [1, 4]]
-        for index, (options, exact, accepted, passed) in enumerate((
-            ([], True, [4, 3, 1], False),
-            (["--no-thinking"], True, [4, 3, 1], True),
-            (["--no-thinking"], False, [4, 3, 1], False),
-            (["--no-thinking"], True, [5, 3, 0], False),
+        budget = ["--thinking-token-budget", "2"]
+        for index, (options, exact, accepted, last_count, passed) in enumerate((
+            ([], True, [4, 3, 1], None, False),
+            (["--no-thinking"], True, [4, 3, 1], None, True),
+            (["--no-thinking"], False, [4, 3, 1], None, False),
+            (["--no-thinking"], True, [5, 3, 0], None, False),
+            (budget, True, [4, 3, 1], 2, True),
+            (budget, True, [4, 3, 1], 3, False),
+            (budget, True, [4, 3, 1], None, False),
+            (budget, True, [4, 3, 1], 0, False),
+            (budget, False, [4, 3, 1], 2, False),
         )):
             rows = [dict(case=name, hits=h, prompt=2, generated=3, correct=exact,
-                         finish="stop", reasoning=False)
+                         finish="stop", reasoning=options == budget,
+                         reasoning_tokens=2 if options == budget else None)
                     for name, h in zip(lc.CASES, (0, 1, 1, 1, 0), strict=True)]
+            rows[-1]["reasoning_tokens"] = last_count
             out = self.args.out / str(index)
             argv = ["probe", "--model", "demo", "--server-log", "server.log",
                     "--out", str(out), "--draft-width", "3", *options]
@@ -80,12 +88,38 @@ class LongContextTests(unittest.TestCase):
                 self.assertEqual(exit_code.exception.code, int(not passed))
                 report = json.loads((out / "result.json").read_text())
                 self.assertEqual(report["retrieval"], exact)
-                self.assertFalse(report["reasoning"])
-                self.assertEqual(report["require_thinking"], not options)
+                self.assertEqual(report["reasoning"], options == budget)
+                self.assertEqual(report["require_thinking"], "--no-thinking" not in options)
                 self.assertEqual(report["graphs"]["verdict"], "PASS")
                 self.assertEqual(report["speculative"]["accepted_by_position"], accepted)
                 if not all(accepted):
                     self.assertIn("draft positions", report["error"])
+
+    def test_thinking_budget_is_opt_in_and_applies_to_every_request(self):
+        for budget in (None, 4):
+            self.args.thinking_token_budget = budget
+            send = Mock(side_effect=TimeoutError())
+            with redirect_stdout(io.StringIO()):
+                lc.collect(self.args, 12, (("prompt", "123456"),) * 3, send, lambda: (0, 0))
+            self.assertEqual(send.call_count, 5)
+            for call in send.call_args_list:
+                payload = call.args[0]
+                self.assertIs(payload["chat_template_kwargs"]["enable_thinking"], True)
+                self.assertEqual("thinking_token_budget" in payload, budget is not None)
+                self.assertEqual(payload.get("thinking_token_budget"), budget)
+                self.assertEqual(payload["max_tokens"], self.args.max_tokens)
+
+    def test_invalid_thinking_budget_never_submits_requests(self):
+        for options in (["0"], ["-1"], ["8"], ["9"], ["4", "--no-thinking"]):
+            argv = ["probe", "--model", "demo", "--server-log", "serve.log",
+                    "--out", str(self.args.out / "invalid"), "--max-tokens", "8",
+                    "--thinking-token-budget", *options]
+            with (patch("sys.argv", argv), patch("sys.stderr", io.StringIO()),
+                  patch.object(lc, "run") as run, self.assertRaises(SystemExit) as fail):
+                lc.main()
+            self.assertEqual(fail.exception.code, 2)
+            run.assert_not_called()
+            self.assertFalse((self.args.out / "invalid").exists())
 
     def test_non_thinking_request_does_not_enable_thinking(self):
         self.args.thinking = False
@@ -182,6 +216,18 @@ class LongContextTests(unittest.TestCase):
                 self.assertIs(row["correct"], status == "exact")
                 for secret in ("123456", "987654", "private"):
                     self.assertNotIn(secret, json.dumps(row))
+
+    def test_optional_reasoning_usage_is_bounded_and_never_replaces_the_answer(self):
+        reply = self.reply(None)
+        for count in (None, 0, 1, 2, True, -1, 3, 1.5):
+            reply["usage"]["completion_tokens_details"] = {"reasoning_tokens": count}
+            if count is not None and (type(count) is not int or not 0 <= count <= 2):
+                with self.assertRaises(ValueError):
+                    lc.inspect_reply(reply, "123456", self.args, 12)
+                continue
+            _, row = lc.inspect_reply(reply, "123456", self.args, 12)
+            self.assertEqual(row["reasoning_tokens"], count)
+            self.assertFalse(row["correct"])
 
     def test_changed_suffix(self):
         prompts = [[1, 2], [1, 3], [1, 4], [1, 4], [1, 4]]

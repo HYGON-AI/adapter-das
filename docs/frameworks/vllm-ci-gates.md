@@ -1071,6 +1071,13 @@ python -m tools.vllm_long_context --model "$MODEL" --server-log server.log \
   --input-tokens 120000 --max-tokens 4096 --out "long-$(date +%s)"
 ```
 
+若思考占满生成上限且未返回答案，先保留默认组的失败记录。另用新输出目录，
+在同一条命令中追加 `--thinking-token-budget 1024` 做对照。此参数通过 Core
+请求的 `thinking_token_budget` 发送，默认不传。预算须大于零、小于 `--max-tokens`，
+不可与 `--no-thinking` 同用。服务须支持思考预算和逐请求用量统计。
+对照组要求每条都有思考内容，且服务报告的 `reasoning_tokens` 为正并且不超过预算。
+不保存思考原文。即使预算生效，缺失或错误的最终答案仍判失败。
+
 MTP3 组追加 `--draft-width 3`。短答案可能没有覆盖全部草稿位置，检查本轮
 `speculative.accepted_by_position`。任一位置为零时联合验收失败，即使取码全部正确。
 Rust 组追加 `--frontend rust`，

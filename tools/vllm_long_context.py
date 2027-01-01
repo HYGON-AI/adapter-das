@@ -105,9 +105,18 @@ def inspect_reply(reply, expected, args, limit):
     if not _token_ids(tokens) or len(tokens) != size:
         raise ValueError("missing or invalid served prompt IDs")
     reasoning = msg.get("reasoning") or msg.get("reasoning_content")
+    details = usage.get("completion_tokens_details")
+    if details is not None and not isinstance(details, dict):
+        raise ValueError("invalid completion token details")
+    reasoning_tokens = (details or {}).get("reasoning_tokens")
+    if reasoning_tokens is not None and (
+        type(reasoning_tokens) is not int or not 0 <= reasoning_tokens <= generated
+    ):
+        raise ValueError("invalid reasoning token count")
     status = answer_status(msg.get("content"), expected)
     return tokens, dict(prompt=size, generated=generated, total=total, finish=choice["finish_reason"],
                         reasoning=isinstance(reasoning, str) and bool(reasoning.strip()),
+                        reasoning_tokens=reasoning_tokens,
                         correct=status == "exact", answer_status=status)
 
 
@@ -152,6 +161,8 @@ def collect(args, limit, questions, send, fetch):
                     temperature=0, max_tokens=args.max_tokens, return_token_ids=True,
                     chat_template_kwargs={"enable_thinking": args.thinking},
                     cache_salt=secrets.token_hex(32) if name == "isolated" else salt)
+        if (budget := getattr(args, "thinking_token_budget", None)) is not None:
+            body["thinking_token_budget"] = budget
         start = time.monotonic()
         row = {"case": name}
         try:
@@ -226,6 +237,12 @@ def audit(args, result, prompts, start, end):
         errors.append("exact retrieval failed")
     if args.thinking and not result["reasoning"]:
         errors.append("missing reasoning content")
+    budget = getattr(args, "thinking_token_budget", None)
+    if budget is not None and any(
+        type(row.get("reasoning_tokens")) is not int or not 0 < row["reasoning_tokens"] <= budget
+        for row in rows
+    ):
+        errors.append("missing or out-of-budget reasoning usage")
     if args.draft_width and not all(result["speculative"]["accepted_by_position"]):
         errors.append("not all draft positions were accepted in the window")
     if errors:
@@ -271,6 +288,8 @@ def run(args):
 
     result = dict(model=args.model, frontend=args.frontend, context=limit, target=args.input_tokens,
                   max_tokens=args.max_tokens, verdict="FAIL")
+    if (budget := getattr(args, "thinking_token_budget", None)) is not None:
+        result["thinking_token_budget"] = budget
     start = capture("before")
     result["requests"], prompts = collect(
         args, limit, questions, lambda body: request(args.port, 1200, body),
@@ -296,7 +315,13 @@ def main():
     parser.add_argument("--draft-width", type=int)
     parser.add_argument("--input-tokens", type=int, default=120000)
     parser.add_argument("--max-tokens", type=int, default=4096)
+    parser.add_argument("--thinking-token-budget", type=int,
+                        help="Optional Core reasoning budget within --max-tokens for a separate run.")
     args = parser.parse_args()
+    if args.thinking_token_budget is not None and (
+        not args.thinking or not 0 < args.thinking_token_budget < args.max_tokens
+    ):
+        parser.error("thinking budget requires thinking and must leave room for an answer")
     if (args.input_tokens < 4096 or args.max_tokens < 1 or not 0 < args.port <= 65535
             or (args.draft_width is not None and args.draft_width < 1)):
         parser.error("invalid input, generation, port or draft budget")

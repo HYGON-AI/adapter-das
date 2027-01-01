@@ -234,10 +234,17 @@ def _render_check(base_url, payload, prompts, usage):
         original = render(payload)
         if original != prompts[0]:
             return "prompt_mismatch"
-        if render(renamed) == original:
+        name_ids = render(renamed)
+        if name_ids == original:
             return "name_unchanged"
-        if render(changed) == original:
+        parameter_ids = render(changed)
+        if parameter_ids == original:
             return "parameter_unchanged"
+        if parameter_ids == name_ids:
+            return "indistinguishable"
+        # A changing template (e.g. current time) can mimic a schema change.
+        if render(payload) != original:
+            return "unstable"
         return "changed"
     except (OSError, ValueError, IncompleteRead):
         return "unavailable"

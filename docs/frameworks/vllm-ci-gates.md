@@ -478,7 +478,10 @@ python -B -m tools.vllm_tool_probe 8000 /model/Qwen2.5-VL-72B-Instruct-quantized
 探针请求生成时返回输入 token，核对数量，再与 Core 默认提供的 `/tokenize`
 逐项比较。仅在一致时分别改变工具名和参数名，检查输入是否变化。
 此选项仅用于自动工具选择，默认关闭，不需要开启额外路由。
-`changed` 表示两个对照均有变化，仍需真实调用的结构和参数正确。
+`changed` 表示原始输入和两个对照的 token 序列两两不同，且再次分词原请求得到相同序列。
+此检查不重复生成，仍需真实调用的结构和参数正确。
+`indistinguishable` 表示两个对照产生同一序列，`unstable` 表示原请求再次分词时发生变化。
+两种情况均无法将变化归因于对应字段，检查不通过。
 `name_unchanged` 或 `parameter_unchanged` 表示对应变化未影响输入，应复核聊天模板。
 `prompt_mismatch` 表示分词结果与真实生成输入不一致，`unavailable` 表示接口不可用或返回无效。
 两者都不能证明模板忽略了工具。记录中不保存 token、模板内容或模型的回答。

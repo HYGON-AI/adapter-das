@@ -774,7 +774,9 @@ def test_calculated_order_keeps_tool_schema_and_sampling(monkeypatch, capsys, op
 
 
 @pytest.mark.parametrize("expected,ids", [
-    ("changed", [[1], [2], [3]]),
+    ("changed", [[1], [2], [3], [1]]),
+    ("indistinguishable", [[1], [2], [2]]),
+    ("unstable", [[1], [2], [3], [4]]),
     ("name_unchanged", [[1], [1]]),
     ("parameter_unchanged", [[1], [2], [1]]),
     ("prompt_mismatch", [[4]]),
@@ -810,7 +812,7 @@ def test_tool_render_checks_input_not_echoed_schema(monkeypatch, expected, ids, 
         assert payload["chat_template_kwargs"] == calls[0]["chat_template_kwargs"]
         assert payload["messages"] == calls[0]["messages"]
         pos = len(calls) - 2
-        if pos == 0:
+        if pos in (0, 3):
             assert payload["tools"] == calls[0]["tools"]
         fn = payload["tools"][0]["function"]
         assert fn["name"] == ("lookup_invoice" if pos == 1 else "lookup_order")

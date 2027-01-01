@@ -659,6 +659,19 @@ allgather_reducescatter。后两项都要检查每个解码引擎。指标中每
 只有同一服务在窗口开始前明确记录 Core 的 PCP 限制，才按 PIECEWISE 验收。
 此时无需再传 `--expected-graph-mode`。该检查不用于分离的 P/D 服务。
 
+验证 Python 的 FULL_AND_PIECEWISE 时，把正式请求分散到多个统计周期。
+例如 HumanEval 32 题可以先用上面的 `--eval-batch-size 8`，让首批请求完成后还有
+短预填充。这个参数控制评测客户端并发，不改变服务的 `--max-num-seqs`。
+一次并发提交全部题目时，预填充可能集中在首张统计表。此时即使等到解码结束，
+后续表也可能只有 FULL。按下列证据分别处理。
+
+- `PIECEWISE dispatch only in excluded boundary table` 表示首表有分段调度，
+  但它可能包含窗口前的调度。保留失败结果，单独检查并发和请求到达时间。
+- `no PIECEWISE dispatch observed` 表示窗口内没有观测到分段调度。
+  检查实际批次大小、捕获范围和 worker 的降级记录。若同时有
+  `Core changed FULL_AND_PIECEWISE to FULL_DECODE_ONLY`，须排查编译子模块
+  和可中断图支持。不能通过修改验收模式让降级结果通过。
+
 独立 EvalScope 评测支持 `--expected-graph-mode FULL_DECODE_ONLY`。
 仅当服务实际选择了这个模式时使用，例如 [Ling-3.3-flash 官方配方](https://recipes.vllm.ai/inclusionAI/Ling-3.3-flash)。
 Python Core 会延迟汇总调度。首张新增表只做边界检查，计数单列在

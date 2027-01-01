@@ -2951,6 +2951,37 @@ def test_prefill_log_requirements(tmp_path, capsys, fault):
     assert "--prefill-logs" in capsys.readouterr().err.split("error:")[-1]
 
 
+@pytest.mark.parametrize("mode,missing", [
+    ("FULL_AND_PIECEWISE", "PIECEWISE"),
+    ("FULL_AND_PIECEWISE", "FULL"),
+    ("FULL_DECODE_ONLY", "FULL"),
+    ("PIECEWISE", "PIECEWISE"),
+])
+def test_only_boundary_dispatch_never_proves_coverage(mode, missing):
+    from tools.vllm_model_suite import graph_evidence
+
+    before = "Graph capturing finished in 24 secs\n"
+    header = f"- Mode: {mode}\n**CUDAGraph Stats:**\n"
+    boundary = f"| 208 | 208 | 0 | {missing} | 1 |\n"
+    other = "FULL" if missing == "PIECEWISE" else "PIECEWISE"
+    later = other if mode == "FULL_AND_PIECEWISE" else "NONE"
+    log = before + header + boundary + "| 6409 | 6409 | 0 | NONE | 1 |\n"
+    log += header + f"| 32 | 32 | 0 | {later} | 7 |\n"
+
+    def check(end):
+        return graph_evidence(end, previous_log=before, expected_mode=mode, exclude_buffered_table=True)
+
+    report = check(log)
+    assert report["verdict"] == "FAIL"
+    assert report["dispatches"][missing] == 0
+    assert report["excluded_boundary_dispatches"][missing] == 1
+    assert report["coverage_issues"] == [f"{missing} dispatch only in excluded boundary table"]
+    fresh = check(log + header + boundary)
+    assert fresh["verdict"] == "PASS"
+    assert fresh["dispatches"][missing] == 1
+    assert "coverage_issues" not in fresh
+
+
 def test_eval_graph_failure_preserves_isolated_shapes(tmp_path, monkeypatch, capsys):
     from tools.vllm_evalscope import main
 

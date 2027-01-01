@@ -1300,7 +1300,10 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
         logged = ", ".join(sorted(set(modes))) or "no mode"
         issues.append(f"expected {expected_mode}, logged {logged}")
     for mode in sorted(expected[expected_mode] - used):
-        issues.append(f"no {mode} dispatch observed")
+        if excluded[mode]:
+            issues.append(f"{mode} dispatch only in excluded boundary table")
+        else:
+            issues.append(f"no {mode} dispatch observed")
     for mode in sorted(used - expected[expected_mode]):
         issues.append(f"unexpected {mode} dispatch")
     result = {"captured": captured, "modes": sorted(set(modes)), "dispatches": counts}

@@ -1809,12 +1809,18 @@ python -m tools.vllm_pd_checkpoint compare /tmp/p.json /tmp/d.json
 文件流式读取两遍以检查扫描期间的变化，避免与加载计时重叠。CPU CI 运行
 `tests/adapter/test_ci_vllm_pd_checkpoint.py`，不需要模型和 HCU。
 
-### 旧 FP8 检查点的比例因子索引
+### 双机检查点索引复核
 
-默认扫描会拒绝 `weight_map` 与真实分片头不一致的模型。仅当旧索引写作
-`.scale`，同一分片内的实际张量名为 `.weight_scale_inv`，且其余键、分片和
-声明的字节数完全匹配时，才可显式导出新索引。张量名及数据以分片头为准，
-工具不做数值转换。重复张量、冲突、错片、漏项均应停止，重新核对模型来源。
+默认扫描拒绝与分片头不符的 `weight_map` 和 `metadata.total_size`。先确认
+两端的模型来源和版本。若扫描失败，只在下列两种情况之一导出独立索引。
+
+- `scale-index` 只处理同片旧名 `.scale` 与实际名称 `.weight_scale_inv` 的一一映射。
+  其余键、分片和声明的字节数必须完全匹配。
+- `header-index` 适用于量化或重新分片后索引仍记录旧文件位置或旧载荷大小的情况。
+  所有张量名和分片文件名集合必须分别一致。按真实分片头更新位置和已有的总字节数，
+  保留其他元数据。若索引多列了某个尺度，即使对应权重是 BF16，也应停止并核对来源。
+
+两种操作都不转换数据，不处理重复张量、缺失分片或截断，也不连用。
 
 以下步骤适用于只有一层目录的模型。两台机器分别在 Adapter 仓库根目录中
 执行。将 `MODEL` 设为本机原始目录的绝对路径，保留已有索引及所有权重。
@@ -1824,13 +1830,14 @@ python -m tools.vllm_pd_checkpoint compare /tmp/p.json /tmp/d.json
 python -S -m tools.vllm_pd_checkpoint scan "$MODEL"
 ```
 
-确认上述失败由旧比例因子名导致后再执行。不将输出重定向到原模型目录。
+确认原因后执行下列命令。若只有同片比例因子旧名的问题，将 `header-index`
+替换为 `scale-index`。不要将输出重定向到原模型目录。
 
 ```bash
 set -eu
 VIEW=$(mktemp -d)
 INDEX=model.safetensors.index.json
-python -S -m tools.vllm_pd_checkpoint scale-index "$MODEL" > "$VIEW/$INDEX"
+python -S -m tools.vllm_pd_checkpoint header-index "$MODEL" > "$VIEW/$INDEX"
 find "$MODEL" -mindepth 1 -maxdepth 1 ! -name "$INDEX" -exec ln -s -t "$VIEW" -- {} +
 python -S -m tools.vllm_pd_checkpoint scan "$VIEW" --full --workers 8 > "$VIEW.full.json"
 echo "$VIEW"

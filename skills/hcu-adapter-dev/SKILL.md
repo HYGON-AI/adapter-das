@@ -903,10 +903,11 @@ JUnit、summary.json 和测试进程退出。不能仅以 observe 作业的退�
 先核对安装包与源码内容，在独立目录按预期路径加载，再运行全量分片和汇总。
 换卡型或更换安装包后，保留旧结果的版本和设备信息，单独列出尚未复测项。
 
-旧 FP8 的默认扫描若报索引不一致，先查分片头。仅限同片 `.scale` 旧名与
-`.weight_scale_inv` 实名逐一匹配时，按 `docs/frameworks/vllm-ci-gates.md`
-的 `scale-index` 操作导出独立索引，禁止改原件或跳过重复张量。两端都用
-严格复检后的路径启动。区分 D 端纯解码窗口和直连预填充窗口，分别验图。
+默认扫描若报索引不一致，先核对来源和分片头。按 `docs/frameworks/vllm-ci-gates.md`
+导出独立索引。同片 `.scale` 旧名与 `.weight_scale_inv` 实名逐一匹配用 `scale-index`。
+张量名和分片集合均相同、仅分片归属或载荷字节数过期用 `header-index`。缺项、
+重复或截断立即停止，禁止改原件。两端都用严格复检后的路径启动。区分 D 端纯解码
+窗口和直连预填充窗口，分别验图。
 
 双机先在 P、D 各运行 `python -S -m tools.vllm_pd_checkpoint scan "$MODEL" --full --workers 8`，
 分别保存 JSON，再运行 `python -S -m tools.vllm_pd_checkpoint compare p.json d.json`。
@@ -2415,6 +2416,7 @@ modify vLLM's shared installation.
 - 日常使用官方 `vllm serve /models/Qwen3-8B`。不要默认加加载参数、平台选择变量或可见卡掩码。CI 仅在隔离并发作业时指定分配的卡。按实际挂载点确认文件系统，不能根据目录名或卡型猜测。
 - 注意力后端和量化适配保留 Core 的权重读取配置。未指定策略时保留 `None`，让 Core 根据文件系统和主存选择。不要从模型名称或卡型推断存储。对模型配置改写的回归测试应构造真实 `DefaultModelLoader`，覆盖默认、显式多线程、lazy、prefetch 和 eager。
 - 对同一个 checkpoint、精度、TP、图模式和 KV 预算轮换四组。默认不传参数，多线程只传 `--model-loader-extra-config '{"enable_multithread_load":true}'`，预取只传 `--safetensors-load-strategy prefetch`，顺序读只传 `--safetensors-load-strategy eager`。多线程默认 8 个线程，受分片数限制。禁止与 prefetch 或 eager 组合。加载 eager 不关闭图，不能换成 `--enforce-eager`。
+- Core 0.36 多线程 safetensors 迭代器不接收本地专家列表，勿叠加 `--enable-ep-weight-filter`。验证 EP 过滤时用默认读取做开关对照，核实跳过非本地专家权重且保留尺度。升级时重新核查迭代器参数和实际读取结果。
 - 主干和 MTP 草稿分别记录权重加载、MoE 后端与量化格式。草稿省略 `moe_backend` 时继承主干设置。主干指定 `deep_gemm` 且草稿使用 Core INT8 时，用草稿 `"moe_backend":"auto"` 避免传入不支持的后端。先检查展开或重排后的权重大小，再分配并行任务。预取耗时、最慢 rank 的模型加载耗时和服务就绪耗时要分别记录。
 - 本地 NVMe 保留默认。两台机器 Qwen3-8B 的 8 线程比预取快 0.01–0.72 秒，35B MoE 换卡后排序会反转。ParaStor 上 8B 预取约 137–140 秒，多线程约 140–185 秒，主机内存足够时优先试顺序读（11–17 秒）。按并发 rank、同时启动实例和最大分片预留主机内存。更换文件系统、存储负载、分片或版本后重测。
 - 区分权重读取、模型初始化、编译、就绪和第一条有效回复。记录实际命中日志、缓存冷热和 HumanEval 32 逐题差异，不能相加重叠阶段或把预取线程耗时当权重耗时。单次最快不改变全局默认。新策略必须通过同一批功能和精度检查。

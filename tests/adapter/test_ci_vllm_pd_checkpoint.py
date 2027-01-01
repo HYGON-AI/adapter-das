@@ -97,6 +97,53 @@ class CheckpointTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no stale"):
             pd.scale_index(self.p)
 
+    def test_header_index_repairs_only_derived_metadata(self):
+        for location, size in ((False, True), (True, False), (True, True)):
+            with self.subTest(location=location, size=size):
+                source = self.p / pd.INDEX
+                stale = dict(self.mapping)
+                if location:
+                    stale["bias"] = stale["w"]
+                    stale["w"] = "b.safetensors"
+                source.write_text(json.dumps({"weight_map": stale, "metadata": {
+                    "total_size": 16 if size else 8, "format": "pt"}}))
+                original = source.read_bytes()
+                with self.assertRaises(ValueError):
+                    pd.signature(self.p)
+                result = subprocess.run(
+                    [sys.executable, "-S", "-m", "tools.vllm_pd_checkpoint",
+                     "header-index", str(self.p)], capture_output=True, text=True, check=True)
+                self.assertEqual(source.read_bytes(), original)
+                self.assertEqual(json.loads(result.stdout), {
+                    "weight_map": self.mapping, "metadata": {"total_size": 8, "format": "pt"}})
+                (self.d / pd.INDEX).write_text(result.stdout)
+                self.assertEqual(pd.signature(self.d, full=True)["payload_bytes"], 8)
+
+    def test_header_index_cannot_hide_missing_or_unlisted_tensors(self):
+        for mapping in (self.mapping, {"w": "a.safetensors"},
+                        {"w": "a.safetensors", "bias": "a.safetensors"},
+                        {**self.mapping, "extra.scale": "a.safetensors"},
+                        {"w": "a.safetensors", "wrong": "b.safetensors"},
+                        {**self.mapping, "bias": "missing.safetensors"}):
+            with self.subTest(mapping=mapping), self.assertRaises(ValueError):
+                (self.p / pd.INDEX).write_text(json.dumps({"weight_map": mapping}))
+                pd.header_index(self.p)
+        self.scale_fixture()
+        with self.assertRaises(ValueError):
+            pd.header_index(self.p)
+
+    def test_header_index_requires_intact_payload_and_numeric_size(self):
+        for size in (True, -1, "8"):
+            (self.p / pd.INDEX).write_text(json.dumps({
+                "weight_map": self.mapping, "metadata": {"total_size": size}}))
+            with self.subTest(size=size), self.assertRaisesRegex(ValueError, "invalid index"):
+                pd.header_index(self.p)
+        (self.p / pd.INDEX).write_text(json.dumps({
+            "weight_map": self.mapping, "metadata": {"total_size": 16}}))
+        shard(self.p / "a.safetensors", {"w": self.w}, payload=b"abc")
+        with self.assertRaisesRegex(ValueError, "payload size mismatch"):
+            pd.header_index(self.p)
+
     def test_only_full_mode_detects_changed_payload(self):
         shard(self.d / "a.safetensors", {"w": self.w}, b"abce")
         with patch.object(pd.checkpoint_files, "fingerprint", side_effect=AssertionError):

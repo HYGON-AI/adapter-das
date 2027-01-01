@@ -224,7 +224,7 @@ def _pcp_query_rows(cfg):
     return local_profile_tokens(cfg) if matches(cfg) else None
 
 
-def _glm_current_stream_topk(logical_topk, metadata, *, block_stride_rows, return_valid_counts):
+def _current_stream_topk(logical_topk, metadata, *, block_stride_rows, return_valid_counts):
     from vllm.v1.attention.backends.mla.sparse_utils import (
         triton_convert_req_index_to_global_index,
     )
@@ -259,8 +259,13 @@ def build_backend(vendor):
             FlashMLASparseImpl.__init__, _pcp_query_rows)
 
     class HcuSparseFlashMLAImpl(NativeImpl, HcuQueryCapacityImpl, HcuIndexCapacityImpl):
+        _sync_topk = False
+
         def __init__(self, *args, **kwargs):
             from vllm.config import get_current_vllm_config
+            from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroup
+            from hcu_adapter.infra.hcu_env import vllm_custom_ops_allowed
+            from hcu_adapter.infra.kill_switch import op_disabled
             cfg = get_current_vllm_config()
             # Core's selector cache does not distinguish ordinary MTP from
             # no speculation. Recheck before allocating any native workspace.
@@ -282,17 +287,17 @@ def build_backend(vendor):
                                      'and 8/16 local heads without MTP or a supported P/D configuration')
             super().__init__(*args, **kwargs)
             parallel = cfg.parallel_config
-            self._glm_current_stream = (
-                head_size != 512 and cfg.model_config is not None
-                and cfg.model_config.hf_text_config.model_type in (
-                    "glm_moe_dsa", "glm_loop_text", "glm_loop_mtp")
-                and cfg.cache_config.cache_dtype == "fp8_ds_mla"
+            # Dynamo cannot restore logical_topk_ready's external Event across
+            # AOT graphs. Convert the same logical rows on the consumer stream.
+            # Only plain groups can be detached: HiSparse owns host cache state.
+            self._sync_topk = (
+                head_size == 576
+                and type(getattr(self, 'index_group', None)) is SparseMLAIndexGroup
                 and cfg.attention_config.hisparse_config is None
                 and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
+                and vllm_custom_ops_allowed() and not op_disabled('vllm_sparse_flashmla')
             )
-            if self._glm_current_stream:
-                # Use Core's per-layer synchronous conversion for the same
-                # logical top-k. No cross-stream Event enters Dynamo's graph.
+            if self._sync_topk:
                 self.group_conversion_decode_only = True
                 self.index_group = None
 
@@ -313,7 +318,7 @@ def build_backend(vendor):
             pages = rows.view(-1, 64, rows.shape[-1])
             # A window and a prefix may share the query but never a page
             # table, top-k conversion workspace or width-dependent schedule.
-            slots = _glm_current_stream_topk(
+            slots = _current_stream_topk(
                 logical, metadata, block_stride_rows=stride, return_valid_counts=False)
             kernel = FlashMLASparseMetadata.FP8KernelMetadata(
                 scheduler_metadata=vendor.get_mla_metadata()[0],
@@ -327,12 +332,12 @@ def build_backend(vendor):
         def _convert_logical_to_physical_topk(
             self, logical_topk_indices, attn_metadata, *, block_stride_rows, return_valid_counts
         ):
-            if not self._glm_current_stream:
+            if not self._sync_topk:
                 return super()._convert_logical_to_physical_topk(
                     logical_topk_indices, attn_metadata,
                     block_stride_rows=block_stride_rows, return_valid_counts=return_valid_counts,
                 )
-            return _glm_current_stream_topk(
+            return _current_stream_topk(
                 logical_topk_indices, attn_metadata,
                 block_stride_rows=block_stride_rows, return_valid_counts=return_valid_counts,
             )

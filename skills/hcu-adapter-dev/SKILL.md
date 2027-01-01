@@ -2297,6 +2297,11 @@ modify vLLM's shared installation.
   只有实际在内核内完成头归约的打分路径才能按行预留。保留分阶段后端的按头缓冲，
   不全局修改平台标志。单步与 MTP 均需覆盖每请求和每步长度、图回放及锁定工作区。
   使用原始并发和最大长度重测，分别报告工作区峰值、实际扩容日志和整模请求结果。
+- 稀疏 MLA 的 Top-K 同步按索引组和并行方式选路，禁止使用模型名白名单。
+  默认图启动时若出现 `cannot pickle 'torch.Event'` 或外部事件索引失效，核对实际
+  编译图中 `set_logical_topk_ready` 的生产者与消费者。普通 D576 同流转换须保留
+  物理页跨度、有效计数、共享逻辑索引及逐层 KV 精度。HiSparse、PCP、DCP、D512
+  独立验证。关闭 AOT 只用于对照，须恢复默认编译验证预热、图回放和 MTP。
 - GLM5Next 的本机 Kpool 与 FlashMLA 应共享通道量化的布局检查。通过
   `supports_glm5next_packed_nope` 验证实际查询精度、KV 格式、维度和并行策略。
   分别测 INT4 和 INT8，不从权重位宽推断 KV 布局。保留独立的 P/D 和 MTP 约束。

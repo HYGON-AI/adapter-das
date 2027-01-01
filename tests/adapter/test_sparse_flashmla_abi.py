@@ -327,31 +327,60 @@ def test_prefill_larger_than_decode_capacity_uses_native_temporary_converter(mon
     assert 'out' not in calls[0][1]
 
 
-@pytest.mark.parametrize('model_type,expected', [('glm_moe_dsa', True), ('other', False)])
-def test_main_glm_constructor_delegates_then_scopes_current_stream(monkeypatch, model_type, expected):
+@pytest.mark.parametrize('case,expected', [
+    ('packed', True), ('skip_layer', True), ('bf16', True), ('follower', True),
+    ('hisparse', False), ('subclass', False), ('no_group', False),
+    ('pcp', False), ('dcp', False), ('disabled', False), ('op_disabled', False),
+])
+def test_plain_sparse_topk_is_not_bound_to_a_model_name(monkeypatch, case, expected):
     from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseImpl as Native
+    from vllm.v1.attention.backends.mla import index_group, sparse_utils
     import vllm.config as config
+    from hcu_adapter.infra import hcu_env, kill_switch
+
+    monkeypatch.setattr(hcu_env, 'vllm_custom_ops_allowed', lambda: case != 'disabled')
+    monkeypatch.setattr(kill_switch, 'op_disabled', lambda op: case == 'op_disabled')
+    group_cls = (index_group.HiSparseMLAIndexGroup if case == 'subclass'
+                 else index_group.SparseMLAIndexGroup)
+    group = None if case == 'no_group' else object.__new__(group_cls)
+    dtype = {'skip_layer': 'auto', 'bf16': 'bfloat16'}.get(case, 'fp8_ds_mla')
     calls = []
     def native_init(self, *args, **kwargs):
         calls.append((args, kwargs))
-        self.index_group = 'original'
+        self.index_group = group
+        self.index_group_index = int(case == 'follower')
+        self.kv_cache_dtype = kwargs['kv_cache_dtype']
         self.group_conversion_decode_only = False
     monkeypatch.setattr(Native, '__init__', native_init)
     cfg = SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type)),
-        cache_config=SimpleNamespace(cache_dtype='fp8_ds_mla'),
-        attention_config=SimpleNamespace(hisparse_config=None),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1))
+        attention_config=SimpleNamespace(hisparse_config=object() if case == 'hisparse' else None),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=2 if case == 'pcp' else 1,
+                                        decode_context_parallel_size=2 if case == 'dcp' else 1))
     monkeypatch.setattr(config, 'get_current_vllm_config', lambda: cfg)
     vendor = SimpleNamespace(flash_mla_sparse_fwd=vendor_sparse,
         flash_mla_with_kvcache=lambda **kwargs: None,
         get_mla_metadata=lambda *args, **kwargs: None)
     impl = kernel.build_backend(vendor).get_impl_cls()
-    value = impl('sentinel', marker=1)
-    assert calls == [(('sentinel',), {'marker': 1})]
-    assert value._glm_current_stream is expected
+    value = impl(16, 576, kv_cache_dtype=dtype)
+    assert calls == [((16, 576), {'kv_cache_dtype': dtype})]
+    assert value.kv_cache_dtype == dtype
+    assert value._sync_topk is expected
     assert value.group_conversion_decode_only is expected
-    assert value.index_group == (None if expected else 'original')
+    assert value.index_group is (None if expected else group)
+    if not expected:
+        return
+    # AOT tracing must not reach a stream event. Preserve physical stride,
+    # effective query rows and valid counts, including for a reused logical row.
+    value.record_logical_topk_ready()
+    logical = torch.empty((2, 8), device='meta', dtype=torch.int32)
+    metadata = SimpleNamespace(req_id_per_token=[0, 1, 2], block_table=object(), block_size=64)
+    monkeypatch.setattr(sparse_utils, 'triton_convert_req_index_to_global_index',
+                        lambda *a, **kw: (a, kw))
+    args, kwargs = value._convert_logical_to_physical_topk(
+        logical, metadata, block_stride_rows=80, return_valid_counts=True)
+    assert args == ([0, 1], metadata.block_table, logical)
+    assert kwargs == dict(BLOCK_SIZE=64, BLOCK_STRIDE_ROWS=80,
+                          NUM_TOPK_TOKENS=8, return_valid_counts=True)
 
 
 @pytest.mark.parametrize('dtype', [None, 'auto', 'float16', 'bfloat16', 'fp8_e5m2', 'fp8_ds_mla'])

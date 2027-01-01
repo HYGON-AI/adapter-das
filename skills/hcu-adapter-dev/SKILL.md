@@ -967,6 +967,8 @@ gfx928、gfx936 用 E5M2，gfx92a、gfx938、gfx946 用 E4M3。显式格式不�
 混合注意力及草稿层按各自的配置验收。
 检查每份新增清单的默认选择、工作流预留卡、命令、引擎日志和 summary.json 的
 placements。禁止比较不同设备分配或 KV 格式下的前端和图模式。
+所有 L2 分支均保留 TP 和 EP，按清单逐端核对，不依赖是否开启 AITER 专家清单。
+多卡 MTP 也要在普通 TP、TP+EP 下核对 Core 参数、进程组和实际 Worker，不能只看接受率。
 双机正式窗口与短探针分开。按 `graphs.batches` 区分实际和补齐 token 数。
 使用配套 Plugin 时，DeepSeek V4.1 Flash 生产端先测
 `vllm serve "$MODEL" -pcp 8 --enable-expert-parallel --enable-layer-split --enforce-eager`，

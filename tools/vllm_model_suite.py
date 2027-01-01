@@ -1072,7 +1072,7 @@ def mtp_evidence(case, log, before, after):
     pp, width = case.get("pp", 1), case["mtp"]
     log = strip_log_colors(log)
     ranks = []
-    if max(pp, case.get("pcp", 1), case.get("dcp", 1)) > 1:
+    if max(case.get("tp", 1), pp, case.get("pcp", 1), case.get("dcp", 1)) > 1:
         ranks = _mtp_parallel_ranks(case, log)
     else:
         fields = _mtp_engine_fields(_single_engine_config(log), width)
@@ -1847,9 +1847,10 @@ def _paired_gates(first, second):
 
 
 def _placement(run):
-    fields = ("devices", "architectures", "requested_kv_cache_dtype", "kv_cache_dtype")
+    fields = ("devices", "tp", "enable_expert_parallel", "architectures",
+              "requested_kv_cache_dtype", "kv_cache_dtype")
     if "aiter-experts" in run.get("gates", {}):
-        fields += ("tp", "enable_expert_parallel", "fp8_weights")
+        fields += ("fp8_weights",)
     return {key: run[key] for key in fields if key in run}
 
 
@@ -2412,6 +2413,8 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
             finally:
                 startup_log = (output/"server.log").read_text(errors="replace")
                 result["startup"] = startup_metrics(startup_log, case.get("weight_loading", "default"), ready)
+            if "_graph_services" in case:
+                paired_engine_config(startup_log, case, path, name)
             verify = ("rust" in case or "expected_weight_format" in case or case.get("expected_dtype")
                       or case.get("kv_cache_dtype", "auto") != "auto"
                       or any(case.get(k) for k in ("numa_bind", "extensible_kv", "awq", "compilation_config",

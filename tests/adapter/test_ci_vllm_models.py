@@ -1496,11 +1496,14 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
     def test_mtp_parallel_layout_requires_the_requested_core_group(self):
         before = suite._mtp_snapshot(self._mtp_metrics(2, (2, 1, 0)), "ci-test", 3)
         after = suite._mtp_snapshot(self._mtp_metrics(), "ci-test", 3)
-        cases = {c["id"]: c for filename in ("vllm_hcu_v036.json", "vllm_pp_mtp_v036.json")
+        cases = {c["id"]: c for filename in ("vllm_hcu_v036.json", "vllm_pp_mtp_v036.json",
+                                              "vllm_qwen_mtp_v036.json")
                  for c in suite.load_models(suite.DEFAULT_MANIFEST.with_name(filename))}
         # Core prints the rank assignment before renaming the workers. TP1
         # has no _TP0 suffix. DCP partitions TP, it does not multiply world size.
         profiles = {
+            "q36-35b-a3b-bf16-fa": ({"tensor_parallel_size": 2}, ("TP0_EP0", "TP1_EP1")),
+            "q38-next-int8": ({"tensor_parallel_size": 4}, ("TP0_EP0", "TP1_EP1", "TP2_EP2", "TP3_EP3")),
             "pcp2-ep-mtp3": ({"prefill_context_parallel_size": 2}, ("PCP0_EP0", "PCP1_EP1")),
             "dcp2-ep-mtp3": ({"tensor_parallel_size": 2, "decode_context_parallel_size": 2},
                              ("TP0_DCP0_EP0", "TP1_DCP1_EP1")),
@@ -1545,6 +1548,24 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             for idx, bad in enumerate(wrong):
                 with self.subTest(mid=mid, mutation=idx), self.assertRaises(suite.SuiteError):
                     suite.mtp_evidence(case, bad, before, after)
+
+    def test_mtp_tp_only_checks_worker_group_and_implicit_ep_default(self):
+        case = dict(tp=2, mtp=3)
+        before = suite._mtp_snapshot(self._mtp_metrics(2, (2, 1, 0)), "ci-test", 3)
+        after = suite._mtp_snapshot(self._mtp_metrics(), "ci-test", 3)
+        log = ("[startup.py:96] non-default args: {'tensor_parallel_size': 2}\n"
+               "(EngineCore pid=3) INFO 12-27 18:11:19 [core.py:162] Initializing a V1 LLM engine "
+               "(v0.36.0) with config: speculative_config=SpeculativeConfig(method='mtp', num_spec_tokens=3), "
+               "tensor_parallel_size=2, pipeline_parallel_size=1, data_parallel_size=1, decode_context_parallel_size=1\n"
+               "(Worker pid=1) INFO 12-27 18:12:01 [parallel_state.py:2510] "
+               "rank 0 in world size 2 is assigned as DP rank 0, PP rank 0, PCP rank 0, "
+               "TP rank 0, ETP rank 0, EP rank N/A, EPLB rank N/A\n"
+               "(Worker_TP0 pid=1) INFO\n(Worker_TP1 pid=2) INFO")
+        suite.mtp_evidence(case, log, before, after)
+        for bad in (log.replace("TP1 pid", "TP1_EP1 pid"), log.replace("tensor_parallel_size=2", "tensor_parallel_size=1"),
+                    log.replace("size': 2", "size': 2, 'enable_expert_parallel': True")):
+            with self.subTest(bad=bad), self.assertRaises(suite.SuiteError):
+                suite.mtp_evidence(case, bad, before, after)
 
     def test_short_mtp_probe_checks_verification_even_without_tail_acceptance(self):
         log = ("Initializing a V1 LLM engine (v0.36.0) with config: speculative_config=SpeculativeConfig(method='mtp', "
@@ -2700,6 +2721,31 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                     # Retain the service-wide counters for existing reports.
                     self.assertEqual(run["graphs"], suite.graph_evidence(after.decode()))
                     self.assertEqual(run["graphs"]["verdict"], "PASS")
+
+    def test_graph_pair_rejects_foreign_engine_before_probes(self):
+        for eager in (True, False):
+            with self.subTest(eager=eager), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                (root / "config.json").write_text("{}")
+                case = dict(id="pair", path=".", tp=2, eager=eager, verify_graphs=True,
+                            _graph_services={"eager": "first", "graph": "second"})
+                alias = "first" if eager else "second"
+                startup = ("(EngineCore pid=3) INFO [core.py:162] Initializing a V1 LLM engine "
+                           f"(v0.36.0) with config: model={str(root)!r}, tensor_parallel_size=2, "
+                           f"enforce_eager={eager}, served_model_name={alias}")
+                for original, replacement in (("tensor_parallel_size=2", "tensor_parallel_size=1"),
+                                               (f"enforce_eager={eager}", f"enforce_eager={not eager}"),
+                                               (alias, "foreign"), (repr(str(root)), "'other'")):
+                    (root / "server.log").write_text(startup.replace(original, replacement))
+                    with patch.object(suite, "OwnedServer") as owner, patch.object(suite, "wait_ready"), \
+                            patch.object(suite, "require_free_port"), patch.object(suite, "chat") as chat:
+                        owner.return_value.__enter__.return_value.process.pid = 3
+                        chat.side_effect = suite.SuiteError("unexpected request before checking the engine")
+                        run = suite.run_case(case, root, root, devices=[0, 1], port=1234,
+                                             _command_builder=lambda *args: ["mock"])
+                    chat.assert_not_called()
+                    self.assertEqual(run["gates"]["G1-launch"], "FAIL")
+                    self.assertIn("inconsistent engine", run["error"])
 
     def test_graph_pair_binds_launch_roles_settings_and_service_names(self):
         ref = {"verdict": "PASS", "model_config_sha256": "a", "graph_probes": [" 3", " 9"],

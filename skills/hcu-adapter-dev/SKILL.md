@@ -1072,6 +1072,8 @@ Qwen3-0.6B 的 PP2 和 Rust TRITON_ATTN 使用
 组合并行优先对照同一权重的 eager 和默认图模式。核对 Core 的 PP 配置、
 每个流水线阶段的进程以及 MTP 各位置计数。多轴进程名如 `Worker_PP1_TP0_EP0`
 包含 TP 与 EP 后缀。只见一个阶段时不能用排布参数推断另一阶段存在。
+普通 MTP、组合并行和 AITER 专家清单共用 Core 启动配置解析。只认顶层唯一的
+`speculative_config`，方法和草稿宽度必须来自同一配置。用嵌套和重复字段做反例。
 对 HumanEval 的前后快照做差，另存短输入探针窗口。探针测到两类图时，
 仍要单列评测窗口实际使用的图模式。
 在 gfx938 上用 `tests/manifests/vllm_pp_mtp_v036.json`，对 BF16 和 Channel FP8

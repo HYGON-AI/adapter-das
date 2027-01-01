@@ -726,6 +726,9 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         valid = target + draft
         expected = dict(moe_backend="aiter", aiter_experts=spec)
         for old, new in (("v0.36.0", "v0.33.0"), ("method='mtp'", "method='ngram'"),
+                         ("method='mtp'", "method='mtp', method='ngram'"),
+                         ("tensor_parallel_size=2", "extra=Config(tensor_parallel_size=2), tensor_parallel_size=4"),
+                         ("speculative_config=", "speculative_config=None, speculative_config="),
                          ("num_spec_tokens=3", "num_spec_tokens=2"), ("tensor_parallel_size=2", "tensor_parallel_size=4"),
                          ("pipeline_parallel_size=1", "pipeline_parallel_size=2"),
                          ("data_parallel_size=1", "data_parallel_size=2"),
@@ -1533,7 +1536,7 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                     suite.mtp_evidence(case, bad, before, after)
 
     def test_short_mtp_probe_checks_verification_even_without_tail_acceptance(self):
-        log = ("Initializing a V1 LLM engine speculative_config=SpeculativeConfig(method='mtp', "
+        log = ("Initializing a V1 LLM engine (v0.36.0) with config: speculative_config=SpeculativeConfig(method='mtp', "
                "num_spec_tokens=3), pipeline_parallel_size=1")
         before = suite._mtp_snapshot(self._mtp_metrics(2, (2, 1, 0)), "ci-test", 3)
         text = self._mtp_metrics(6, (5, 3, 0))
@@ -1542,6 +1545,14 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         report = suite.mtp_evidence({"mtp": 3}, log, before, after)
         self.assertEqual(report["accepted_by_position"], [3, 2, 0])
         self.assertEqual(report["verified_by_position"], [4, 4, 4])
+        for bad in (log + "\n" + log, log + ", speculative_config=None",
+                    log + ", pipeline_parallel_size=2",
+                    log.replace("method='mtp'", "method='mtp', method='ngram'"),
+                    log.replace("num_spec_tokens=3", "num_spec_tokens=1, num_spec_tokens=3"),
+                    log.replace("num_spec_tokens=3", "extra=Config(num_spec_tokens=3)"),
+                    log.replace("pipeline_parallel_size=1", "nested=Config(pipeline_parallel_size=1)")):
+            with self.subTest(log=bad), self.assertRaises(suite.SuiteError):
+                suite.mtp_evidence({"mtp": 3}, bad, before, after)
         rows = text.splitlines()
         last = next(row for row in rows if 'verified_tokens_per_pos' in row and 'position="2"' in row)
         for altered in ("", last.replace('position="2"', 'position="02"'),
@@ -1568,7 +1579,7 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         server, output = MagicMock(), MagicMock()
         server.process.poll.return_value = None
         (output / "server.log").read_text.return_value = (
-            "Initializing a V1 LLM engine speculative_config=SpeculativeConfig(method='mtp', "
+            "Initializing a V1 LLM engine (v0.36.0) with config: speculative_config=SpeculativeConfig(method='mtp', "
             "num_spec_tokens=3), pipeline_parallel_size=1")
         empty = self._mtp_metrics(0, (0, 0, 0)).encode()
         warm = self._mtp_metrics(2, (2, 1, 0)).encode()

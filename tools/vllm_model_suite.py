@@ -758,13 +758,15 @@ def _aiter_inventory(log, configs, case, served_path):
         check_versions({"vllm": engine[1]}, require_plugin=False)
     except ValueError as exc:
         raise SuiteError("AITER engine version mismatch") from exc
-    if not re.search(r"speculative_config=SpeculativeConfig\(method='mtp', [^)]*\bnum_spec_tokens=3\)", config):
-        raise SuiteError("AITER experts require MTP3")
+    try:
+        fields = _mtp_engine_fields(config[engine.end():], 3)
+    except SuiteError as exc:
+        raise SuiteError("AITER experts require MTP3") from exc
     if served_path is not None and f"with config: model={str(served_path)!r}, speculative_config=" not in config:
         raise SuiteError("AITER engine checkpoint differs from launch")
     for axis in ("tensor", "pipeline", "data", "decode_context"):
         size = case["tp"] if axis == "tensor" else 1
-        if re.findall(rf"\b{axis}_parallel_size=(\d+)(?=,|$)", config) != [str(size)]:
+        if [v for k, v in fields if k == f"{axis}_parallel_size"] != [str(size)]:
             raise SuiteError(f"AITER engine has incorrect {axis} parallel size")
     worker_name = "Worker_TP0" if case["tp"] > 1 else "EngineCore"
     owner = role = None
@@ -864,8 +866,7 @@ def _engine_fields(config):
         raise SuiteError("invalid engine initialization") from exc
 
 
-def paired_engine_config(log, case, path, alias, *, version=None):
-    """Bind one eager/graph arm to Core's actual startup, independently of argv."""
+def _single_engine_config(log, version=None):
     engines = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
     if len(engines) != 1:
         raise SuiteError("expected one engine initialization per arm")
@@ -874,7 +875,12 @@ def paired_engine_config(log, case, path, alias, *, version=None):
     if not header or (version is not None and header[1] != version):
         raise SuiteError("missing or inconsistent engine version")
     check_versions({"vllm": header[1]}, require_plugin=False)
-    config = engine[header.end():]
+    return engine[header.end():]
+
+
+def paired_engine_config(log, case, path, alias, *, version=None):
+    """Bind one eager/graph arm to Core's actual startup, independently of argv."""
+    config = _single_engine_config(log, version)
     fields = list(_engine_fields(config))
     for key, expected in (("model", repr(str(path))), ("tensor_parallel_size", case["tp"]),
                           ("enforce_eager", case["eager"]), ("served_model_name", alias)):
@@ -1012,6 +1018,19 @@ def _mtp_snapshot(text, name, width):
     return counters
 
 
+def _mtp_engine_fields(config, width):
+    """Only one top-level Core spec may supply both the MTP method and width."""
+    fields = list(_engine_fields(config))
+    specs = [v for k, v in fields if k == "speculative_config"]
+    if len(specs) != 1 or not specs[0].startswith("SpeculativeConfig(") or not specs[0].endswith(")"):
+        raise SuiteError("missing or conflicting MTP engine configuration")
+    spec = list(_engine_fields(specs[0][len("SpeculativeConfig("):-1]))
+    if ([v for k, v in spec if k == "method"] != ["'mtp'"]
+            or [v for k, v in spec if k == "num_spec_tokens"] != [str(width)]):
+        raise SuiteError("engine did not select the requested MTP width and method")
+    return fields
+
+
 def _mtp_parallel_ranks(case, log):
     """Verify the requested group independently of the launch command."""
     from tools.vllm_parallel_profile import _startup, tp_process_group
@@ -1028,14 +1047,7 @@ def _mtp_parallel_ranks(case, log):
         args = _startup(log, fields=requested)
     except ValueError as exc:
         raise SuiteError(str(exc)) from exc
-    fields = list(_engine_fields(config))
-    specs = [v for k, v in fields if k == "speculative_config"]
-    if len(specs) != 1 or not specs[0].startswith("SpeculativeConfig(") or not specs[0].endswith(")"):
-        raise SuiteError("missing or conflicting MTP engine configuration")
-    spec = list(_engine_fields(specs[0][len("SpeculativeConfig("):-1]))
-    if ([v for k, v in spec if k == "method"] != ["'mtp'"]
-            or [v for k, v in spec if k == "num_spec_tokens"] != [str(case["mtp"])]):
-        raise SuiteError("engine did not select the requested MTP width and method")
+    fields = _mtp_engine_fields(config, case["mtp"])
     for key, value in requested.items():
         observed = args.get(key, False if key == "enable_expert_parallel" else 1)
         actual = [v for k, v in fields if k == key]
@@ -1052,14 +1064,12 @@ def mtp_evidence(case, log, before, after):
 
     pp, width = case.get("pp", 1), case["mtp"]
     log = strip_log_colors(log)
-    lines = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
     ranks = []
     if max(pp, case.get("pcp", 1), case.get("dcp", 1)) > 1:
         ranks = _mtp_parallel_ranks(case, log)
     else:
-        config = rf"\bspeculative_config=SpeculativeConfig\(method='mtp',[^)]*\bnum_spec_tokens={width}\b"
-        if not lines or not all(re.search(config, line) and re.search(
-                rf"\bpipeline_parallel_size={pp}\b", line) for line in lines):
+        fields = _mtp_engine_fields(_single_engine_config(log), width)
+        if [v for k, v in fields if k == "pipeline_parallel_size"] != [str(pp)]:
             raise SuiteError("engine did not select the requested PP and MTP configuration")
     delta = probe.speculative_deltas(before, after, width)
     if not delta[probe.ACCEPTED]:

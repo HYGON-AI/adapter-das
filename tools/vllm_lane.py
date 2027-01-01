@@ -10,6 +10,7 @@ import sys
 GLM = "tests/adapter/test_glm_flashmla_cpu.py"
 MLA = "tests/kernels/test_mla_sparse_decode.py"
 V4_DECODE_ROPE = "test_native_v4_decode_inverse_rope"
+NORMAL_INDEXER = "tests/kernels/test_vllm_normal_sparse_indexer.py"
 TRANSFERS = "tests/manifests/sglang_lane_vllm_host_exclusions.txt"
 
 
@@ -142,6 +143,9 @@ def installed_inventory(root, kernels, arch, native):
         if target == f"{MLA}::{V4_DECODE_ROPE}" or (arch and target in native_tests):
             continue
         path = target.partition("::")[0]
+        # Match the native sparse MLA device cohort, including the summary pass.
+        if path == NORMAL_INDEXER and MLA not in native:
+            continue
         if arch and arch != "gfx938" and (path in gfx938_files or target in gfx938_tests):
             continue
         yield target, kind

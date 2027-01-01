@@ -40,6 +40,7 @@ def test_device_inventory():
     assert "tests/kernels/test_vllm_deepgemm_mqa.py" in files
     assert "tests/kernels/test_vllm_deepgemm_paged_mqa.py" in files
     assert "tests/adapter/test_paged_deepgemm_cpu.py" in doc["cpu"]
+    assert vllm_lane.NORMAL_INDEXER in files
     assert "tests/kernels/test_vllm_paged_mqa_aiter.py" in files
     assert "tests/kernels/test_vllm_paged_mqa_mask.py" in files
     assert "tests/kernels/test_vllm_prefill_mqa_lightop.py" in files
@@ -72,12 +73,16 @@ def test_all_exclusions_have_exactly_one_vllm_owner():
             "contract") in inventory
 
 
-@pytest.mark.parametrize("arch", ["gfx938", "gfx936", "gfx928"])
+@pytest.mark.parametrize("arch", ["gfx938", "gfx936", "gfx928", "gfx92a", "gfx946"])
 def test_sglang_transfers_keep_one_applicable_core_owner(arch, monkeypatch):
     root = Path(__file__).resolve().parents[2]
     monkeypatch.setattr(vllm_lane, "_hcu_arch", lambda: arch)
     _, native = vllm_lane.native_files("0.36.0")
-    inventory = list(vllm_lane.installed_inventory(root, [], arch, native))
+    indexer = vllm_lane.NORMAL_INDEXER
+    inventory = list(vllm_lane.installed_inventory(root, [indexer], arch, native))
+    assert [kind for path, kind in inventory if path == indexer] == (
+        ["device"] if arch in ("gfx936", "gfx938") else []
+    )
     targets = [target for target, kind in inventory if kind == "contract"]
     assert len(targets) == len(set(targets))
     native_owners = {n.partition("[")[0] for n in vllm_lane.native_nodes(vllm_lane.MLA, "gfx938")}

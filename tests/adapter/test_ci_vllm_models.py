@@ -701,8 +701,18 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 "kernel_config=KernelConfig(ir_op_priority=IrOpPriorityConfig(), "
                 "moe_backend='aiter', step5_attention_backend='native')\n")
         self.assertEqual(suite.runtime_evidence(case, line, {}), case)
+        prefix = line.partition("kernel_config=")[0]
+        kernel = "kernel_config=KernelConfig(moe_backend='aiter')"
+        nested = "kernel_config=KernelConfig(other=Config(x=1, moe_backend='triton'), moe_backend='aiter')"
+        self.assertEqual(suite.runtime_evidence(case, prefix + nested, {}), case)
         for bad in ("--moe-backend aiter", line.partition("kernel_config=")[0],
                     line.replace(", moe_backend='aiter'", ", moe_backend='triton'"),
+                    prefix + "other=Extra(" + kernel + "), kernel_config=None",
+                    prefix + kernel + ", kernel_config=None",
+                    prefix + "kernel_config=KernelConfig(other=Config(x=1, moe_backend='aiter'))",
+                    prefix + "kernel_config=KernelConfig(), moe_backend='aiter', x=None",
+                    prefix + "kernel_config=KernelConfig(moe_backend='aiter', moe_backend='aiter')",
+                    line + line,
                     line + line.replace("aiter", "auto")):
             with self.subTest(bad=bad), self.assertRaisesRegex(suite.SuiteError, "MoE"):
                 suite.runtime_evidence(case, bad, {})
@@ -726,6 +736,7 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         valid = target + draft
         expected = dict(moe_backend="aiter", aiter_experts=spec)
         for old, new in (("v0.36.0", "v0.33.0"), ("method='mtp'", "method='ngram'"),
+                         ("tensor_parallel_size=2", "model='/other', tensor_parallel_size=2"),
                          ("method='mtp'", "method='mtp', method='ngram'"),
                          ("tensor_parallel_size=2", "extra=Config(tensor_parallel_size=2), tensor_parallel_size=4"),
                          ("speculative_config=", "speculative_config=None, speculative_config="),

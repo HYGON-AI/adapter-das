@@ -745,24 +745,15 @@ _AITER_EXPERTS = {
 }
 
 
-def _aiter_inventory(log, configs, case, served_path):
+def _aiter_inventory(log, config, case, served_path):
     """Core logs one global inventory per model. It proves layer selection, not kernel calls."""
     expected = case["aiter_experts"]
-    if len(configs) != 1:
-        raise SuiteError("AITER experts require a single MTP3 engine")
-    config = configs[0]
-    engine = re.search(r"Initializing a V1 LLM engine \(v([^()]+)\) with config: ", config)
-    if not engine:
-        raise SuiteError("AITER engine version missing")
     try:
-        check_versions({"vllm": engine[1]}, require_plugin=False)
-    except ValueError as exc:
-        raise SuiteError("AITER engine version mismatch") from exc
-    try:
-        fields = _mtp_engine_fields(config[engine.end():], 3)
+        fields = _mtp_engine_fields(config, 3)
     except SuiteError as exc:
         raise SuiteError("AITER experts require MTP3") from exc
-    if served_path is not None and f"with config: model={str(served_path)!r}, speculative_config=" not in config:
+    paths = [v for k, v in fields if k == "model"]
+    if len(paths) != 1 or (served_path is not None and paths != [repr(str(served_path))]):
         raise SuiteError("AITER engine checkpoint differs from launch")
     for axis in ("tensor", "pipeline", "data", "decode_context"):
         size = case["tp"] if axis == "tensor" else 1
@@ -780,7 +771,7 @@ def _aiter_inventory(log, configs, case, served_path):
             raise SuiteError("AITER experts require the same worker for both models")
         owner = worker[1]
         if header:
-            if role is not None or f"model={header[2]!r}, speculative_config=" not in configs[0]:
+            if role is not None or repr(header[2]) != paths[0]:
                 raise SuiteError("AITER experts have missing rows or mismatched model paths")
             role = "draft" if header[1].endswith("MTP") else "target"
             continue
@@ -917,16 +908,21 @@ def runtime_evidence(case, log, model_config, *, served_path=None, uniform_targe
     if case.get("eager"):
         compiler = paired
     moe = case.get("moe_backend", "auto")
-    if moe != "auto":
-        for line in configs:
-            kernel = line.partition("kernel_config=KernelConfig(")[2]
-            if re.findall(r"(?:^|,\s*)moe_backend='(\w+)'(?=,|\))", kernel) != [moe]:
-                raise SuiteError(f"engine did not confirm MoE backend {moe}")
-        if not configs:
-            raise SuiteError("missing MoE engine configuration")
+    if moe != "auto" or "aiter_experts" in case:
+        try:
+            config = _single_engine_config(log)
+            kernels = [v for k, v in _engine_fields(config) if k == "kernel_config"]
+            if (len(kernels) != 1 or not kernels[0].startswith("KernelConfig(")
+                    or not kernels[0].endswith(")")):
+                raise SuiteError("expected one kernel_config")
+            fields = _engine_fields(kernels[0][len("KernelConfig("):-1])
+            if [v for k, v in fields if k == "moe_backend"] != [repr(moe)]:
+                raise SuiteError("missing or inconsistent moe_backend")
+        except ValueError as exc:
+            raise SuiteError(f"engine did not confirm MoE backend {moe.upper()}: {exc}") from exc
         evidence["moe_backend"] = moe
-    if "aiter_experts" in case:
-        evidence["aiter_experts"] = _aiter_inventory(log, configs, case, served_path)
+        if "aiter_experts" in case:
+            evidence["aiter_experts"] = _aiter_inventory(log, config, case, served_path)
     if expected or kv != "auto" or compiler or case.get("kernel_config") or performance:
         if not configs:
             raise SuiteError("missing engine configuration evidence")

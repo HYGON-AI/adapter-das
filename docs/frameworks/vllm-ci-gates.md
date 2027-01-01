@@ -508,10 +508,15 @@ HCU_ADAPTER_HOST=vllm VLLM_PLUGINS=none python -m pytest -p tools.vllm_lane \
   tests/adapter/cases/vllm_triton_kv_device.py -q --no-header
 ```
 
-核对 `VLLM-RESULT passed=3 incomplete=0`。第一项检查 E5M2 原始字节与无效槽。
-另两项分别用 BF16 和该架构对应的 FP8 缓存，跨页解码并更换前缀页、写入槽及
-Q/K/V 后回放。参考值按逻辑顺序在 CPU 上计算。此项不验证服务端的后端选择、
-整模图调度或生成精度。
+核对 `VLLM-RESULT passed=5 incomplete=0`。第一项检查 E5M2 原始字节与无效槽。
+其余两组各测 BF16 和该架构对应的 FP8 缓存。
+
+- 跨页解码时更换前缀页、写入槽及 Q/K/V 后回放。
+- 长文预填充使用 6 个查询头共享 1 个 KV 头，倒序物理页，分别重算最后
+  1,314 和 34 个 token。逻辑序列相同，长度为 120,098。查询分块边界两侧、
+  首尾页有不同的标记值。每个输出位置与独立的因果注意力参考值比较。
+
+这两组只验证算子。服务端的实际后端、图调度、路由和最终答案需要独立验证。
 
 复测时使用构建 wheel 的同一提交。若在隔离目录中执行，请保留完整的
 `tests/` 及其夹具，包括 `tests/tools/` 的稀疏索引探针。环境变量契约还会读取

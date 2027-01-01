@@ -21,15 +21,18 @@ def config(tensor=8, data=1):
 
 
 @pytest.mark.parametrize('architecture', ['gfx936', 'gfx938', 'gfx950', None])
-@pytest.mark.parametrize('tensor,data', [(8, 1), (1, 8), (4, 2), (8, 8)])
-def test_exclusive_topology_dispatch(monkeypatch, architecture, tensor, data):
+@pytest.mark.parametrize('tensor,data,route', [
+    (8, 1, 'tp'), (1, 8, 'dp'), (4, 1, 'tp'), (4, 2, 'tp'), (8, 8, 'tp'),
+    (1, 1, None), (1, 4, None), (0, 1, None), (4, 0, None),
+])
+def test_exclusive_topology_dispatch(monkeypatch, architecture, tensor, data, route):
     from hcu_adapter.bridges import vllm
 
     monkeypatch.setattr(vllm, 'detect_hcu', lambda: Namespace(
         detected=architecture is not None, architecture=architecture))
     settings = config(tensor, data)
-    expect_tp = (tensor, data) == (8, 1) and architecture in ('gfx936', 'gfx938')
-    expect_dp = (tensor, data) == (1, 8) and architecture == 'gfx938'
+    expect_tp = route == 'tp' and architecture in ('gfx936', 'gfx938')
+    expect_dp = route == 'dp' and architecture == 'gfx938'
     assert owner._matches_tp(settings) == expect_tp
     assert dp.matches(settings) == expect_dp
     assert owner.matches(settings) == (expect_tp or expect_dp)
@@ -48,7 +51,7 @@ def test_early_non_target_and_disabled_gate(module, monkeypatch):
     ('cache_dtype', 'bfloat16'), ('enable_expert_parallel', False),
     ('prefill_context_parallel_size', 2), ('decode_context_parallel_size', 2),
 ])
-@pytest.mark.parametrize('tensor,data', [(8, 1), (1, 8)])
+@pytest.mark.parametrize('tensor,data', [(8, 1), (1, 8), (4, 1), (4, 2)])
 def test_unqualified_cache_or_parallel_returns_to_original_route(monkeypatch, field, value, tensor, data):
     from hcu_adapter.bridges import vllm
 

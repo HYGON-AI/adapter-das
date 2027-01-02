@@ -2,6 +2,7 @@
 """Measure automatic prefix caching on one isolated local vLLM engine."""
 import argparse
 import hashlib
+import itertools
 import json
 import math
 from pathlib import Path
@@ -481,6 +482,22 @@ def _dcp_long_suffix(base, model, port, log, tp, backend, generate):
                 verdict="PASS" if all(row["verdict"] == "PASS" for row in rounds) else "FAIL")
 
 
+def _shared_input(encoded, size):
+    """Keep the original tokenization and extend short archives for large cache blocks."""
+    tokens = encoded.get("tokens") if isinstance(encoded, dict) else None
+    if type(size) is not int or size < 1 or not _token_ids(tokens) or len(tokens) < 2:
+        raise ValueError("invalid shared prefix or tokenizer reply")
+    needed = size + 1  # Include the changed suffix.
+    limit = encoded.get("max_model_len")
+    if (limit is not None or needed > len(tokens)) and (type(limit) is not int or needed + 8 > limit):
+        raise ValueError("need max_model_len covering prefix, suffix and eight outputs")
+    if needed <= len(tokens):
+        return tokens
+    # The initial token may be BOS. Do not repeat it when filling the archive.
+    tail = itertools.islice(itertools.cycle(tokens[1:]), needed - len(tokens))
+    return [*tokens, *tail]
+
+
 def run(model, port, rank=0, *, extend_prompt=False, shared_prefix_tokens=None,
         sweep_match_unit=None, sweep_suffix_unit=None,
         sweep_origins_unit=None, dcp_long_suffix=None, tp=None, expected_moe_backend=None):
@@ -524,9 +541,10 @@ def run(model, port, rank=0, *, extend_prompt=False, shared_prefix_tokens=None,
     unit = sweep_origins_unit if sweep_origins_unit is not None else sweep_suffix_unit
     if shared_prefix_tokens is not None or sweep_match_unit is not None or unit is not None:
         encoded = json.loads(request(base + "/tokenize", dict(model=model, prompt=extended)))
-        tokens = encoded.get("tokens") if isinstance(encoded, dict) else None
         if shared_prefix_tokens is not None:
+            tokens = _shared_input(encoded, shared_prefix_tokens)
             return shared_prefix(fetch, generate, tokens, shared_prefix_tokens)
+        tokens = encoded.get("tokens") if isinstance(encoded, dict) else None
         if unit is not None:
             # Tokenize a separate tail without BOS. Never retokenize or modify
             # the input shared with the text and adjacent-boundary controls.

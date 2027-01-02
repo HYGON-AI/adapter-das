@@ -96,6 +96,39 @@ class PrefixProbeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 probe.shared_prefix(None, None, list(range(100)), size)
 
+    def test_shared_prefix_outgrows_tokenized_archive(self):
+        # Two 1536-token match units, one suffix token and eight outputs.
+        for size, count in ((3072, 2999), (96, 17), (64, 65), (64, 110)):
+            with self.subTest(size=size, count=count):
+                original = list(range(count))
+                reply = json.dumps(dict(tokens=original, max_model_len=size + 9))
+                with patch.object(probe, "request", return_value=reply), \
+                        patch.object(probe, "shared_prefix") as measure:
+                    probe.run("local", 8000, shared_prefix_tokens=size)
+                    tokens, requested = measure.call_args.args[2:]
+                    self.assertEqual(requested, size)
+                    self.assertGreaterEqual(len(tokens), size + 1)
+                    self.assertEqual(tokens[:count], original)
+                    self.assertEqual(tokens.count(0), 1)
+                    self.assertTrue(set(tokens) <= set(original))
+
+    def test_shared_prefix_rejects_insufficient_capacity_before_generation(self):
+        for limit in (None, True, 72, "73"):
+            reply = json.dumps(dict(tokens=list(range(18)), max_model_len=limit))
+            with self.subTest(limit=limit), patch.object(probe, "request", return_value=reply), \
+                    patch.object(probe, "shared_prefix") as measure:
+                with self.assertRaisesRegex(ValueError, "max_model_len"):
+                    probe.run("local", 8000, shared_prefix_tokens=64)
+                measure.assert_not_called()
+
+    def test_shared_prefix_preserves_legacy_reply_and_checks_input(self):
+        archive = list(range(65))
+        self.assertEqual(probe._shared_input(dict(tokens=archive), 64), archive)
+        for bad in (None, {}, dict(tokens=[1]), dict(tokens=[True, 1]),
+                    dict(tokens=archive, max_model_len=72)):
+            with self.subTest(reply=bad), self.assertRaises(ValueError):
+                probe._shared_input(bad, 64)
+
     def test_extension_compares_only_the_longer_prompt(self):
         def run(hits=(0, 64, 0, 128), sizes=(96, 151, 151, 151), mismatch=None, shift=None):
             counts, salts = [0, 0], []

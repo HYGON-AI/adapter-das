@@ -136,29 +136,59 @@ def test_private_operator_preserves_core_function_and_platform_flags():
 
 def test_tp_preserves_core_workspace_and_single_token_decode(monkeypatch):
     import inspect
-    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as core
-
-    private = inspect.unwrap(owner._native_operator(tp=True)).__globals__
-    scorer = private['rocm_fp8_paged_mqa_logits']
-    assert scorer is owner._tp_paged_logits
     from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as core
 
     monkeypatch.setattr(rocm_aiter_ops, 'is_enabled', lambda: True)
     monkeypatch.setattr(core, 'paged_mqa_logits_module', lambda: object())
+    monkeypatch.setattr(core, '_USE_FUSED_PAGED_MQA_LOGITS', False)
+    private = inspect.unwrap(owner._native_operator(tp=True)).__globals__
+    scorer = private['rocm_fp8_paged_mqa_logits']
+    assert not private['_USE_FUSED_PAGED_MQA_LOGITS']
     monkeypatch.setattr(core, 'rocm_fp8_paged_mqa_logits', lambda *args, **kwargs: 'core')
     cache = torch.empty(1, 64, 1, 132, dtype=torch.uint8)
-    for tokens, ratio in ((1, 4), (2, 1)):
+    for tokens, ratio in ((1, 4), (2, 1), (4, 4)):
         q = torch.empty(1, tokens, 64, 128)
         assert scorer(q, cache, None, None, None, None, 64, compress_ratio=ratio) == 'core'
     monkeypatch.setattr(core, 'rocm_fp8_paged_mqa_logits_triton', lambda *args: 'flat')
+    q = torch.empty(1, 2, 64, 128)
     assert scorer(q, cache, None, None, None, None, 64, compress_ratio=4) == 'flat'
     with pytest.raises(ValueError, match='64-aligned'):
         scorer(q, cache[:, :32], None, None, None, None, 64, compress_ratio=4)
     assert private['current_workspace_manager'] is core.current_workspace_manager
 
 
+@pytest.mark.parametrize('tp,aiter', [(False, False), (True, False), (True, True)])
+def test_c4_profile_reserves_only_the_selected_scorer_workspace(monkeypatch, tp, aiter):
+    import inspect
+    from vllm.model_executor.layers.indexer_topk import RADIX_TOPK_WORKSPACE_SIZE
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as core
+
+    calls = []
+
+    def reserve(*requests):
+        calls.append(requests)
+        return [torch.empty(shape, dtype=dtype, device='meta') for shape, dtype in requests]
+
+    monkeypatch.setattr(owner, '_has_aiter_paged_mqa', lambda _: aiter)
+    monkeypatch.setattr(core, '_USE_FUSED_PAGED_MQA_LOGITS', False)
+    monkeypatch.setattr(core, 'get_forward_context', lambda: Namespace(attn_metadata=None))
+    monkeypatch.setattr(core, 'current_workspace_manager', lambda: Namespace(get_simultaneous=reserve))
+    indexer = inspect.unwrap(owner._native_operator(tp=tp))
+    rows, width = 1024, 1048576
+    with torch.device('meta'):
+        indexer(torch.empty(rows, 1), 'c4', None, torch.empty(rows, 64, 128),
+                None, torch.empty(rows, 64), 128, 'ue8m0', 512, 128, width,
+                8192, None, skip_k_cache_insert=True, compress_ratio=4)
+    expected = (((64, rows, width), torch.float32),) if aiter else (
+        ((RADIX_TOPK_WORKSPACE_SIZE,), torch.uint8), ((rows, width), torch.float32))
+    assert calls[-1] == expected
+    assert core._USE_FUSED_PAGED_MQA_LOGITS is False
+
+
 @pytest.mark.parametrize('enabled', [False, True])
-def test_tp_single_token_without_paged_aiter(monkeypatch, enabled):
+def test_tp_without_paged_aiter_binds_reduced_profile_and_scorer(monkeypatch, enabled):
+    import inspect
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as core
 
@@ -170,21 +200,32 @@ def test_tp_single_token_without_paged_aiter(monkeypatch, enabled):
     monkeypatch.setattr(rocm_aiter_ops, 'is_rdna_aiter_enabled', lambda: False)
     monkeypatch.setattr(core, 'paged_mqa_logits_module', missing)
     monkeypatch.setattr(core, 'rocm_fp8_paged_mqa_logits_triton', lambda *args: 'flat')
-    q = torch.empty(6, 1, 64, 128)
+    monkeypatch.setattr(core, '_USE_FUSED_PAGED_MQA_LOGITS', False)
+    private = inspect.unwrap(owner._native_operator(tp=True)).__globals__
+    assert private['_USE_FUSED_PAGED_MQA_LOGITS'] is True
+    assert core._USE_FUSED_PAGED_MQA_LOGITS is False
+    assert private['_decode_logits_workspace'] is core._decode_logits_workspace
+    scorer = private['rocm_fp8_paged_mqa_logits']
+    # A late capability change must not switch to a per-head workspace.
+    monkeypatch.setattr(owner, '_has_aiter_paged_mqa', lambda _: pytest.fail('re-probe'))
     cache = torch.empty(1, 64, 1, 132, dtype=torch.uint8)
-    assert owner._tp_paged_logits(q, cache, None, None, None, None, 64, compress_ratio=4) == 'flat'
+    for tokens in (1, 2, 4, 6):
+        q = torch.empty(6, tokens, 64, 128)
+        assert scorer(q, cache, None, None, None, None, 64, compress_ratio=4) == 'flat'
     with pytest.raises(ValueError, match='64-aligned'):
-        owner._tp_paged_logits(q, cache[:, :32], None, None, None, None, 64, compress_ratio=4)
+        scorer(q, cache[:, :32], None, None, None, None, 64, compress_ratio=4)
 
 
 @pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(), reason='requires HCU')
 @pytest.mark.parametrize('stride', [8448, 8640])
 @pytest.mark.parametrize('batch,tokens,enabled', [
     (1, 2, False),
+    (2, 4, False),
     # Ordinary decode and flattened DSpark3/5 with AITER disabled or unavailable.
     *[(rows, 1, enabled) for rows in (1, 4, 6) for enabled in (False, True)],
 ])
 def test_tp_c4_graph(monkeypatch, stride, batch, tokens, enabled):
+    import inspect
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as core
 
@@ -196,6 +237,7 @@ def test_tp_c4_graph(monkeypatch, stride, batch, tokens, enabled):
     monkeypatch.setattr(core, 'paged_mqa_logits_module', lambda: None)
 
     monkeypatch.setattr(core, 'rocm_fp8_paged_mqa_logits', unexpected)
+    scorer = inspect.unwrap(owner._native_operator(tp=True)).__globals__['rocm_fp8_paged_mqa_logits']
     rows = batch * tokens
     # Core 0.36 reserves both radix TopK scratch and logits. Keep the real
     # manager alive across warmup, capture and changed-input replays.
@@ -216,8 +258,7 @@ def test_tp_c4_graph(monkeypatch, stride, batch, tokens, enabled):
     lengths.fill_(2048)
 
     def run():
-        return owner._tp_paged_logits(q, cache, weights, lengths, tables, None, 2560,
-                                      compress_ratio=4)
+        return scorer(q, cache, weights, lengths, tables, None, 2560, compress_ratio=4)
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())

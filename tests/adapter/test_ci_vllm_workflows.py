@@ -222,6 +222,33 @@ class WorkflowTests(unittest.TestCase):
                 gates.pop("aiter-experts")
                 self.assertFalse(check_summary(report, request, "0,1"))
 
+    def test_l2_layout_is_mandatory_without_an_aiter_inventory(self):
+        from ci.vllm_l2_report import _required_gates, check_summary
+        from tools import vllm_model_suite as suite
+
+        cases = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_qwen_mtp_v036.json"))
+        for case in cases:
+            if not case.get("manual_l2") or "aiter_experts" in case:
+                continue
+            mid, tp = case["id"], case["tp"]
+            mask = ",".join(map(str, range(tp)))
+            request = mid + ":frontends"
+            args = dict(devices=list(range(tp)), tp=tp, enable_expert_parallel=case.get("enable_expert_parallel", False))
+            arms = {arm: suite._placement(args) for arm in ("python", "rust")}
+            report = dict(verdict="PASS", packages={"vllm": "0.36.0"}, items={mid: "PASS"},
+                          placements={mid: arms}, models={mid: dict.fromkeys(_required_gates(case), "PASS")})
+            with self.subTest(mid=mid):
+                self.assertTrue(check_summary(report, request, mask))
+                for arm in arms.values():
+                    for key, value in (("tp", 1), ("tp", float(tp)),
+                                       ("enable_expert_parallel", not args["enable_expert_parallel"]),
+                                       ("enable_expert_parallel", int(args["enable_expert_parallel"]))):
+                        with mock.patch.dict(arm, {key: value}):
+                            self.assertFalse(check_summary(report, request, mask))
+                        with mock.patch.dict(arm):
+                            arm.pop(key)
+                            self.assertFalse(check_summary(report, request, mask))
+
     def test_manual_l2_report_requires_opt_in_and_fp8_weight_placement(self):
         from ci.vllm_l2_report import check_summary
 
@@ -306,7 +333,8 @@ class WorkflowTests(unittest.TestCase):
                   "packages": {"vllm": "0.36.0+dtk2610.torch2130"}}
         self.assertFalse(check_summary(report, ids, ""))
         report.update(probe_logprobs=True, placements={
-            mid: {"eager": {"devices": [0]}, "default": {"devices": [0]}} for mid in passed})
+            mid: {name: dict(devices=[0], tp=1, enable_expert_parallel=False)
+                  for name in ("eager", "default")} for mid in passed})
         for gates in report["models"].values():
             gates.update({"G5-graph": "PASS", "probe-logprobs": "PASS"})
         self.assertFalse(check_summary(report, ids, ""))
@@ -345,7 +373,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("steps.l2_models.outcome", summary["env"]["OUTCOME"])
         gates = dict.fromkeys(("G1-launch", "G2-generation", "G3-precision", "G4-long",
                                "MTP", "tools", "prefix-cache", "G5-graph", "probe-logprobs"), "PASS")
-        placements = dict.fromkeys(("eager", "default"), {"devices": [0, 1]})
+        placements = dict.fromkeys(("eager", "default"), dict(devices=[0, 1], tp=2, enable_expert_parallel=True))
         result = {"items": {model: "PASS"}, "models": {model: gates}, "verdict": "PASS",
                   "packages": {"vllm": "0.36.0", "hcu-vllm-das-plugin": "0.36.0+git.1"},
                   "placements": {model: placements}, "graph_frontend": "rust", "probe_logprobs": True}

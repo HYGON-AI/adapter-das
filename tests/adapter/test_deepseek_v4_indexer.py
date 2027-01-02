@@ -114,8 +114,23 @@ def test_unsupported_layer_fails_before_native_execution(monkeypatch, field, val
         owner.prepare(candidate, config())
 
 
+@pytest.mark.parametrize('tp,dp', [(2, 1), (4, 1), (4, 2), (8, 2)])
+def test_replicated_c4_packed_tp_is_independent_of_batch_sharding(monkeypatch, tp, dp):
+    candidate = config()
+    candidate.parallel_config.tensor_parallel_size = tp
+    candidate.parallel_config.data_parallel_size = dp
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '1')
+    assert owner.matches(candidate)
+    assert owner.prefill_provider_path(candidate) is None
+    candidate.cache_config.cache_dtype = 'fp8_e4m3'
+    assert not owner.matches(candidate)
+    candidate.cache_config.cache_dtype = 'fp8_ds_mla'
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '0')
+    assert not owner.matches(candidate)
+
+
 @pytest.mark.parametrize('field,value', [
-    ('tensor_parallel_size', 4), ('enable_expert_parallel', False),
+    ('tensor_parallel_size', 1), ('data_parallel_size', 0), ('enable_expert_parallel', False),
     ('prefill_context_parallel_size', 2), ('decode_context_parallel_size', 2),
 ])
 def test_unsupported_parallelism_is_not_silently_admitted(monkeypatch, field, value):
@@ -124,7 +139,7 @@ def test_unsupported_parallelism_is_not_silently_admitted(monkeypatch, field, va
     monkeypatch.setattr(vllm, 'detect_hcu', lambda: NS(detected=True, architecture='gfx938'))
     candidate = config()
     setattr(candidate.parallel_config, field, value)
-    with pytest.raises(ValueError, match='TP8/EP'):
+    with pytest.raises(ValueError, match='supported TP layout'):
         owner.prepare(layer(), candidate)
 
 

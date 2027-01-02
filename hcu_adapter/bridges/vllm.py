@@ -14,7 +14,7 @@ from pathlib import Path
 
 from packaging.version import InvalidVersion, Version
 
-from hcu_adapter.bridges.vllm_capabilities import SUPPORTED_HCU_ARCHES
+from hcu_adapter.bridges.vllm_capabilities import DENSE_FLASHMLA_BACKENDS, SUPPORTED_HCU_ARCHES
 from hcu_adapter.infra.extensions import (
     ExtensionContext,
     ExtensionReport,
@@ -750,12 +750,18 @@ def _hcu_platform_class() -> type:
             ):
                 if (not hcu_env.vllm_custom_ops_allowed()
                         and attn_selector_config.kv_cache_dtype != "fp8_e5m2"):
-                    if not selected_backend.is_overridden():
+                    if (not selected_backend.is_overridden()
+                            or selected_backend.get_path() in DENSE_FLASHMLA_BACKENDS.values()):
                         selected_backend = _dense_triton_mla_fallback()
                 else:
                     from hcu_adapter.kernels.vllm_dense_flashmla_dtk import register_backend
 
-                    register_backend(attn_selector_config.kv_cache_dtype)
+                    layer_path = register_backend(
+                        attn_selector_config.kv_cache_dtype,
+                        selector=attn_selector_config, platform=cls,
+                    )
+                    if layer_path is not None:
+                        return layer_path
             if selected_backend == AttentionBackendEnum.FLASHMLA_SPARSE:
                 from hcu_adapter.bridges.vllm_sparse_flashmla import require_available
 

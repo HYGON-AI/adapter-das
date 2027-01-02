@@ -29,6 +29,7 @@ from vllm.v1.attention.backends.utils import (
     reshape_query_for_spec_decode,
 )
 
+from hcu_adapter.bridges.vllm_capabilities import DENSE_FLASHMLA_BACKENDS as BACKENDS
 from hcu_adapter.bridges.vllm_dcp_mtp import DCPVerificationRows
 from hcu_adapter.bridges.vllm_mla_prefill_dtype import (
     install_w8a8_prefill_proj_dtype,
@@ -39,30 +40,40 @@ from hcu_adapter.kernels.vllm_dense_e5m2_cache_triton import (
     store_dense_e5m2,
 )
 
-BACKENDS = {
-    'auto': f'{__name__}.HcuDenseBF16FlashMLABackend',
-    'bfloat16': f'{__name__}.HcuDenseBF16FlashMLABackend',
-    'fp8_e5m2': f'{__name__}.HcuDenseFlashMLABackend',
-    'fp8_e4m3': f'{__name__}.HcuDenseE4M3FlashMLABackend',
-}
 
-
-def register_backend(kv_cache_dtype='fp8_e5m2'):
+def register_backend(kv_cache_dtype='fp8_e5m2', *, selector=None, platform=None):
+    """Keep the first owner stable. Return a path only for a different layer dtype."""
     from vllm import _custom_ops
     from vllm.v1.attention.backends import registry
 
     backend = registry.AttentionBackendEnum.FLASHMLA
     path = BACKENDS[kv_cache_dtype]
-    if backend.is_overridden():
-        if backend.get_path() != path:
-            raise RuntimeError('FLASHMLA already has a different backend owner')
+    current = backend.get_path() if backend.is_overridden() else None
+    if current == path:
         return
-    registry.register_backend(backend, path)
-    if kv_cache_dtype == 'fp8_e5m2':
+    if current is not None and (selector is None or current not in BACKENDS.values()
+                                or BACKENDS['auto'] not in (current, path)):
+        raise RuntimeError('FLASHMLA already has a different backend owner')
+    # Core passes 'auto' for skipped layers. Validate the concrete class before
+    # publishing an owner or installing process-wide prefix cache hooks.
+    if selector is not None:
+        from vllm.utils.import_utils import resolve_obj_by_qualname
+
+        reasons = resolve_obj_by_qualname(path).validate_configuration(
+            device_capability=platform.get_device_capability(), **selector._asdict(),
+        )
+        if reasons:
+            raise ValueError(f'FLASHMLA rejects this layer: {reasons}')
+    if current is None:
+        registry.register_backend(backend, path)
+    if (kv_cache_dtype == 'fp8_e5m2'
+            and not getattr(_custom_ops.gather_and_maybe_dequant_cache, '_hcu_e5m2', False)):
         _custom_ops.gather_and_maybe_dequant_cache = wrap_dense_prefix_gather(
             _custom_ops.gather_and_maybe_dequant_cache
         )
     install_w8a8_prefill_proj_dtype()
+    if current is not None:
+        return path
 
 
 def wrap_dense_prefix_gather(stock_gather):
@@ -81,6 +92,7 @@ def wrap_dense_prefix_gather(stock_gather):
             num_tokens, kv_cache_dtype, scale, seq_starts,
         )
 
+    gather._hcu_e5m2 = True
     return gather
 
 

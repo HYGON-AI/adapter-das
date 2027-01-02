@@ -10,70 +10,152 @@ Remove these bindings when Core exposes an operator-provider seam.
 """
 from __future__ import annotations
 
+from contextvars import ContextVar
 from copy import copy
 
 from hcu_adapter.infra.native_namespace import bind_native
 
 
-def supports_glm5next_packed_nope(cfg, architecture):
-    """Core pads the absent RoPE slot for packed KV and the DTK D576 reader."""
+def _packed_nope_layout(cfg):
+    """Core pads BF16 NoPE queries for the DTK D576 packed-cache reader.
+
+    The sparse bridge validates the device and vendor ABI at registration.
+    Projection weights never enter this attention kernel.
+    """
     import torch
 
     from hcu_adapter.infra.hcu_env import vllm_custom_ops_allowed
+    from hcu_adapter.infra.kill_switch import op_disabled
 
     model = getattr(cfg, 'model_config', None)
     text = getattr(model, 'hf_text_config', None)
-    if (architecture == 'gfx938' and getattr(text, 'model_type', None) == 'glm5_next_text'
-            and getattr(cfg, 'kv_transfer_config', None) is not None):
-        pc = cfg.parallel_config
-        kv = getattr(cfg, 'kv_transfer_config', None)
-        role = getattr(kv, 'kv_role', None)
-        if not (getattr(model, 'quantization', None) == 'hcu_glm5next_pd_channel_fp8'
-                and getattr(kv, 'kv_connector', None) == 'MooncakeConnector'
-                and ((role == 'kv_producer' and model.enforce_eager
-                      and (pc.prefill_context_parallel_size, pc.data_parallel_size) == (8, 1))
-                     or (role == 'kv_consumer'
-                         and (pc.prefill_context_parallel_size, pc.data_parallel_size) == (1, 8)))):
-            return False
-        return (
-            vllm_custom_ops_allowed()
-            and pc.tensor_parallel_size == pc.pipeline_parallel_size == pc.decode_context_parallel_size == 1
-            and pc.enable_expert_parallel and pc.all2all_backend == 'deepep_low_latency'
-            and cfg.kernel_config.moe_backend == 'deep_gemm'
-            and model.dtype == torch.bfloat16 and cfg.cache_config.cache_dtype == 'fp8_ds_mla'
-            and cfg.attention_config.hisparse_config is None
-            and (text.kv_lora_rank, text.qk_rope_head_dim, text.index_kpool) == (512, 0, 4)
-            and getattr(text, 'n_routed_experts', None) == 288
-        )
-    if architecture not in ('gfx936', 'gfx938') or getattr(text, 'model_type', None) != 'glm5_next_text':
-        return False
-    # Unsplit inference shares the same padded cache reader. Keep the
-    # GLM5Next PD profile above separate from ordinary tensor parallelism.
-    if architecture == 'gfx938':
-        # Channel INT weights feed the same BF16 query and packed KV ABI.
-        method = getattr(model, 'quantization', None)
-        if method not in ('fp8', 'hcu_channel_w4a8') and not (
-            method == 'compressed-tensors'
-            and getattr(getattr(cfg, 'quant_config', None), 'quant_format', None) == 'int-quantized'
-        ):
-            return False
-    parallel = cfg.parallel_config
-    attention = cfg.attention_config
-    return (
-        vllm_custom_ops_allowed()
-        and getattr(attention.backend, 'name', attention.backend) == 'FLASHMLA_SPARSE'
-        and cfg.cache_config.cache_dtype == 'fp8_ds_mla'
-        and model.dtype == torch.bfloat16 and cfg.speculative_config is None
-        and attention.hisparse_config is None
-        and parallel.tensor_parallel_size == (4 if architecture == 'gfx938' else 8)
-        and parallel.pipeline_parallel_size == parallel.data_parallel_size == 1
-        and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
-        and (text.kv_lora_rank, text.qk_rope_head_dim, text.num_attention_heads) == (512, 0, 64)
-        # Only qualify the compressed index layout exercised with the HCU
-        # Kpool indexer. Core's HIP fallback can require global AITER.
+    if not (
+        getattr(cfg, 'kv_transfer_config', None) is None
+        and getattr(text, 'kv_lora_rank', None) == 512
+        and getattr(text, 'qk_rope_head_dim', None) == 0
         and getattr(text, 'index_n_heads', None) == 32
+        and getattr(text, 'index_head_dim', None) == 128
+        and getattr(text, 'index_topk', None) == 2048
+        and getattr(text, 'index_kpool', None) == 4
         and getattr(text, 'index_kpool_compress', False)
-        and (text.index_kpool, text.index_head_dim, text.index_topk) == (4, 128, 2048)
+        and model.dtype == torch.bfloat16
+        and cfg.cache_config.cache_dtype == 'fp8_ds_mla'
+        and cfg.attention_config.hisparse_config is None
+        and vllm_custom_ops_allowed() and not op_disabled('vllm_sparse_flashmla')
+    ):
+        return False
+
+    pc = cfg.parallel_config
+    backend = cfg.attention_config.backend
+    # TP shards the query heads. The compressed index has 32 replicated heads.
+    heads = getattr(text, 'num_attention_heads', None)
+    tp = pc.tensor_parallel_size
+    return (
+        getattr(backend, 'name', backend) == 'FLASHMLA_SPARSE'
+        and isinstance(heads, int) and tp > 0 and heads % tp == 0
+        and heads // tp in (8, 16)
+        and getattr(pc, 'nnodes', 1) == 1
+        and pc.pipeline_parallel_size == pc.data_parallel_size == 1
+        and pc.prefill_context_parallel_size == pc.decode_context_parallel_size == 1
+        and cfg.speculative_config is None
+    )
+
+
+_legacy_probe = ContextVar('packed_nope_legacy_probe', default=None)
+
+
+def _registered_kpool_supports(cfg, topk):
+    """Check the indexer Core will instantiate, without importing the Plugin."""
+    import sys
+
+    from vllm.model_executor.custom_op import maybe_get_oot_by_class, op_registry
+
+    original = op_registry.get('sparse_attn_indexer_kpool')
+    if original is None:
+        return False
+    owner = maybe_get_oot_by_class(original)
+    if (owner is original or not isinstance(owner, type)
+            or not issubclass(owner, original) or owner.name != original.name):
+        return False
+    supports = getattr(owner, 'supports_packed_kpool', None)
+    if callable(supports):
+        return supports(cfg)
+    # Older automatic providers may ask us to check the reader layout again.
+    legacy = getattr(sys.modules.get(owner.__module__), '_eligible', None)
+    if topk != 'auto' or not callable(legacy):
+        return False
+    token = _legacy_probe.set(cfg)
+    try:
+        return legacy(cfg)
+    finally:
+        _legacy_probe.reset(token)
+
+
+def _kpool_rejection(cfg):
+    import torch
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    topk = cfg.kernel_config.sparse_indexer_topk_backend
+    native = rocm_aiter_ops.is_enabled()
+    if topk not in ('auto', 'per_row', 'torch', 'persistent') and not (
+        topk == 'aiter' and native and rocm_aiter_ops.is_indexer_top_k_enabled()
+    ):
+        return f'HCU NoPE D512 KPool cannot use sparse_indexer_topk_backend={topk!r}'
+    # Prefill uses the native row kernel independently of the decode choice.
+    decode = {'auto': 'top_k_per_row_decode', 'per_row': 'top_k_per_row_decode',
+              'persistent': 'persistent_topk'}.get(topk)
+    for op in ('top_k_per_row_prefill', decode):
+        if op and not hasattr(torch.ops._C, op):
+            return f'HCU NoPE D512 KPool requires vLLM _C.{op}'
+    if native or _legacy_probe.get() is cfg or _registered_kpool_supports(cfg, topk):
+        return None
+    return (f'HCU NoPE D512 requires a registered KPool indexer for '
+            f'sparse_indexer_topk_backend={topk!r} when Core AITER is disabled. '
+            'Install a compatible Plugin.')
+
+
+def supports_packed_nope(cfg):
+    return _packed_nope_layout(cfg) and _kpool_rejection(cfg) is None
+
+
+def supports_glm5next_packed_nope(cfg, architecture=None):
+    """Keep the dedicated Mooncake/DeepEP path outside ordinary TP dispatch."""
+    kv = getattr(cfg, 'kv_transfer_config', None)
+    if kv is None:
+        return supports_packed_nope(cfg)
+
+    import torch
+
+    from hcu_adapter.infra.hcu_env import vllm_custom_ops_allowed
+    from hcu_adapter.infra.kill_switch import op_disabled
+
+    model = cfg.model_config
+    text = model.hf_text_config
+    if (getattr(model, 'quantization', None) != 'hcu_glm5next_pd_channel_fp8'
+            or getattr(text, 'model_type', None) != 'glm5_next_text'
+            or getattr(kv, 'kv_connector', None) != 'MooncakeConnector'):
+        return False
+    if architecture is None:
+        from hcu_adapter.bridges.vllm import detect_hcu
+        architecture = detect_hcu().architecture
+    pc = cfg.parallel_config
+    dims = pc.prefill_context_parallel_size, pc.data_parallel_size
+    role = getattr(kv, 'kv_role', None)
+    spec = getattr(cfg, 'speculative_config', None)
+    return (
+        architecture == 'gfx938' and vllm_custom_ops_allowed()
+        and not op_disabled('vllm_sparse_flashmla')
+        and model.dtype == torch.bfloat16 and cfg.cache_config.cache_dtype == 'fp8_ds_mla'
+        and cfg.attention_config.hisparse_config is None
+        and (text.kv_lora_rank, text.qk_rope_head_dim, text.index_kpool) == (512, 0, 4)
+        and getattr(text, 'n_routed_experts', None) == 288
+        and pc.tensor_parallel_size == pc.pipeline_parallel_size == pc.decode_context_parallel_size == 1
+        and pc.enable_expert_parallel and pc.all2all_backend == 'deepep_low_latency'
+        and cfg.kernel_config.moe_backend == 'deep_gemm'
+        and (spec is None or (spec.method == 'mtp' and spec.num_speculative_tokens == 3))
+        and ((role == 'kv_producer' and model.enforce_eager and dims == (8, 1)
+              and getattr(kv, 'kv_connector_module_path', None) == 'hcu_vllm_das.glm_pcp')
+             or (role == 'kv_consumer' and dims == (1, 8)))
     )
 
 
@@ -142,7 +224,7 @@ def _pcp_query_rows(cfg):
     return local_profile_tokens(cfg) if matches(cfg) else None
 
 
-def _glm_current_stream_topk(logical_topk, metadata, *, block_stride_rows, return_valid_counts):
+def _current_stream_topk(logical_topk, metadata, *, block_stride_rows, return_valid_counts):
     from vllm.v1.attention.backends.mla.sparse_utils import (
         triton_convert_req_index_to_global_index,
     )
@@ -177,39 +259,45 @@ def build_backend(vendor):
             FlashMLASparseImpl.__init__, _pcp_query_rows)
 
     class HcuSparseFlashMLAImpl(NativeImpl, HcuQueryCapacityImpl, HcuIndexCapacityImpl):
+        _sync_topk = False
+
         def __init__(self, *args, **kwargs):
             from vllm.config import get_current_vllm_config
+            from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroup
+            from hcu_adapter.infra.hcu_env import vllm_custom_ops_allowed
+            from hcu_adapter.infra.kill_switch import op_disabled
             cfg = get_current_vllm_config()
             # Core's selector cache does not distinguish ordinary MTP from
             # no speculation. Recheck before allocating any native workspace.
             head_size = args[1] if len(args) > 1 else kwargs.get('head_size')
             if head_size == 512:
-                from hcu_adapter.bridges.vllm import detect_hcu
-
                 dtype = args[6] if len(args) > 6 else kwargs.get('kv_cache_dtype')
                 if dtype != 'fp8_ds_mla':
-                    raise ValueError('HCU GLM5Next NoPE D512 requires fp8_ds_mla for this layer')
-                arch = detect_hcu().architecture
-                if not supports_glm5next_packed_nope(cfg, arch):
-                    if arch == 'gfx936':
-                        raise ValueError('HCU GLM5Next NoPE D512 on gfx936 requires packed KV without MTP')
-                    if arch == 'gfx938':
-                        raise ValueError('HCU GLM5Next NoPE D512 on gfx938 requires a supported '
-                                         'TP4 or P/D configuration with fp8_ds_mla')
-                    raise ValueError(f'HCU GLM5Next NoPE D512 is unsupported on {arch}')
+                    raise ValueError('HCU NoPE D512 requires fp8_ds_mla for this layer')
+                if _packed_nope_layout(cfg):
+                    reason = _kpool_rejection(cfg)
+                    if reason:
+                        raise ValueError(reason)
+                    heads = args[0] if args else kwargs.get('num_heads')
+                    total = cfg.model_config.hf_text_config.num_attention_heads
+                    if heads != total // cfg.parallel_config.tensor_parallel_size:
+                        raise ValueError('HCU NoPE D512 local query heads disagree with TP sharding')
+                elif not supports_glm5next_packed_nope(cfg):
+                    raise ValueError('HCU NoPE D512 requires BF16 queries, packed KV, compressed KPool '
+                                     'and 8/16 local heads without MTP or a supported P/D configuration')
             super().__init__(*args, **kwargs)
             parallel = cfg.parallel_config
-            self._glm_current_stream = (
-                cfg.model_config is not None
-                and cfg.model_config.hf_text_config.model_type in (
-                    "glm_moe_dsa", "glm_loop_text", "glm_loop_mtp")
-                and cfg.cache_config.cache_dtype == "fp8_ds_mla"
+            # Dynamo cannot restore logical_topk_ready's external Event across
+            # AOT graphs. Convert the same logical rows on the consumer stream.
+            # Only plain groups can be detached: HiSparse owns host cache state.
+            self._sync_topk = (
+                head_size == 576
+                and type(getattr(self, 'index_group', None)) is SparseMLAIndexGroup
                 and cfg.attention_config.hisparse_config is None
                 and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
+                and vllm_custom_ops_allowed() and not op_disabled('vllm_sparse_flashmla')
             )
-            if self._glm_current_stream:
-                # Use Core's per-layer synchronous conversion for the same
-                # logical top-k. No cross-stream Event enters Dynamo's graph.
+            if self._sync_topk:
                 self.group_conversion_decode_only = True
                 self.index_group = None
 
@@ -230,7 +318,7 @@ def build_backend(vendor):
             pages = rows.view(-1, 64, rows.shape[-1])
             # A window and a prefix may share the query but never a page
             # table, top-k conversion workspace or width-dependent schedule.
-            slots = _glm_current_stream_topk(
+            slots = _current_stream_topk(
                 logical, metadata, block_stride_rows=stride, return_valid_counts=False)
             kernel = FlashMLASparseMetadata.FP8KernelMetadata(
                 scheduler_metadata=vendor.get_mla_metadata()[0],
@@ -244,12 +332,12 @@ def build_backend(vendor):
         def _convert_logical_to_physical_topk(
             self, logical_topk_indices, attn_metadata, *, block_stride_rows, return_valid_counts
         ):
-            if not self._glm_current_stream:
+            if not self._sync_topk:
                 return super()._convert_logical_to_physical_topk(
                     logical_topk_indices, attn_metadata,
                     block_stride_rows=block_stride_rows, return_valid_counts=return_valid_counts,
                 )
-            return _glm_current_stream_topk(
+            return _current_stream_topk(
                 logical_topk_indices, attn_metadata,
                 block_stride_rows=block_stride_rows, return_valid_counts=return_valid_counts,
             )
@@ -315,12 +403,8 @@ def build_backend(vendor):
         def get_supported_head_sizes(cls):
             from vllm.config import get_current_vllm_config_or_none
 
-            from hcu_adapter.bridges.vllm import detect_hcu
-
-            cfg = get_current_vllm_config_or_none()
-            if (getattr(getattr(cfg, 'cache_config', None), 'cache_dtype', None) == 'fp8_ds_mla'
-                    and 512 in super().get_supported_head_sizes()
-                    and supports_glm5next_packed_nope(cfg, detect_hcu().architecture)):
+            if (512 in super().get_supported_head_sizes()
+                    and supports_glm5next_packed_nope(get_current_vllm_config_or_none())):
                 return [576, 512]
             return [576]
 
@@ -328,8 +412,19 @@ def build_backend(vendor):
         def supports_combination(cls, head_size, dtype, kv_cache_dtype, *args, **kwargs):
             # Core resolves skipped layers to 'auto' even if the global cache
             # uses the packed D576 layout. Only that layout pads NoPE queries.
-            if head_size == 512 and kv_cache_dtype != 'fp8_ds_mla':
-                return 'HCU GLM5Next NoPE D512 requires fp8_ds_mla for this layer'
+            if head_size == 512:
+                import torch
+                from vllm.config import get_current_vllm_config_or_none
+
+                if kv_cache_dtype != 'fp8_ds_mla':
+                    return 'HCU NoPE D512 requires fp8_ds_mla for this layer'
+                if dtype != torch.bfloat16:
+                    return 'HCU NoPE D512 requires BF16 queries for this layer'
+                cfg = get_current_vllm_config_or_none()
+                if _packed_nope_layout(cfg):
+                    reason = _kpool_rejection(cfg)
+                    if reason:
+                        return reason
             return super().supports_combination(head_size, dtype, kv_cache_dtype, *args, **kwargs)
 
         @staticmethod

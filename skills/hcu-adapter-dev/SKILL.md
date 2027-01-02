@@ -10,9 +10,13 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 - 新增或改名 `tests/adapter` 文件时，同一提交更新 `tests/manifests/cpu_contracts.json`。
   无卡用例列入 `cpu`，需设备的列入 `gpu` 并写明原因。提交前用候选文件集执行
   `python ci/l0_gate.py` 和对应测试，确认实际收集，不能把跳过计为通过。
-- 每台机器、每个容器、每次换包或复用环境，先从远端核对两仓目标提交和修复所在分支。
-  分开记录验证工具、Core、Adapter、Plugin 的版本。报告 MR 结论前复查远端，
-  若提交前移，保留原提交结果并复测新版本。基线、候选补丁和正式 MR 分开记账。
+- 排卡前先对照验证清单、`config.json`、量化配置和权重索引。跨目录别名核实分片来源，
+  有疑问时比对分片摘要。不同量化格式分列，不能凭同名或别名沿用成绩。
+  同一权重只计一次，按前端、并行、算子路径和所需设备能力查缺口。换机器、卡或包
+  先复核环境，不重跑已有有效结果。只补缺项、失败项和有明确改动影响的最小回归。
+- 每台机器、每个容器先从远端核对两仓目标提交和修复所在分支，报告 MR 前复查。
+  分开记录验证工具、Core、Adapter、Plugin 的版本。保留历史结果的原提交归属，
+  基线、候选补丁和正式 MR 分开记账。
 - 启动前在服务实际目录和环境核对 `vllm` 入口解释器、模块导入路径及两仓源码、
   wheel、安装目录的文件清单和内容。用对应提交的干净归档，记录完整 SHA、wheel
   SHA256 和核对结果。仅有安装成功、版本号相同或切换了虚拟环境均不足以验收。
@@ -20,9 +24,22 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
   各节点都通过后才启动多机服务。相同规则适用于关闭总控、Rust 和退出对照。
   使用 [MR 实测版本预检](../../docs/frameworks/vllm-ci-gates.md#mr-实测版本预检)
   保存核验记录。核对真实服务环境时不能只用隔离模式排查。
+  对照源码和已安装包跑单测时，启动钩子可能在 pytest 收集前已预加载旧包。
+  在执行测试的同一解释器核对目标模块的实际文件和摘要。仅校验工作目录不足以证明导入来源。
 - 单卡 KV 验收按每个服务的初始化记录绑定 EngineCore 进程和完整语言层集合。
   只认可唯一的顶层 dtype 与 kv_cache_dtype。异进程整表、重复字段、嵌套或
   字符串里的同名字段都不能代替本轮的配置。多卡继续按实际 Worker 拓扑验证。
+- 显式 MoE 选型只取同一引擎唯一的顶层 `kernel_config` 中直接声明的
+  `moe_backend`。草稿、嵌套配置和相邻字段不能代替主干。核对 AITER 层表时，
+  主干与草稿都要对应同一个顶层模型路径。用字段冲突和合法嵌套两类日志回归。
+- 工具验收区分直接给参数和先计算再调用。失败时保存首轮结果与固定的错误类别，
+  不回显函数名、原始参数、回答或思考内容。流式和非流式都拒绝重复 JSON 字段，
+  校验参数名称、类型和数值。直接给参或同配置复查成功不能覆盖首轮失败。
+- 新模板、量化副本或自动调用缺失时，用 `--check-tool-render` 将 Core 默认
+  `/tokenize` 的结果与生成请求的输入 token 逐项核对，不要求开启额外路由。
+  保持消息不变，分别改变函数名和参数名。三组 token 序列须两两不同，原请求
+  再次分词须与首次一致。仅比较长度或检查响应回显的工具定义不算输入证据。
+  多模态模板替换后还要验证图像请求。单独记录模板来源、服务参数和原模板结果。
 - 非量化 MoE 在分配权重前同时检查配置和实际层的路由语义。显式 AITER
   不支持的语义要明确拒绝。自动模式即便打开了 AITER 环境开关也要能回退。
   用独立配置请求 Core 选择相应的 Triton 实现，确认实际专家类、首次分配和
@@ -35,18 +52,23 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
   用与服务相同的解释器和搜索路径检查两个包的实际导入文件。只用 `python -I`
   查版本可能掩盖旧的 `PYTHONPATH`。即使省略 `--expected-frontend`，也要按
   Rust 访问日志和启动记录核对统计来源。缺调度表时保留未通过并给出探针参数。
+- Rust 报多模态占位符缺失时，先核对权重配置、处理器和完整路径。用同一
+  `vllm-rs render` 和同一权重做[路径对照](../../docs/frameworks/vllm-ci-gates.md#rust-path-check)。
+  仅已确认为纯文本的对照允许用 `--language-model-only`。不要按模型名批量
+  改参数，也不要将渲染就绪计为推理、图回放或精度通过。
 - Rust 图对照同时覆盖 Core 默认参数和显式编译配置。只读拓扑时可识别
   Core 的动态形状枚举，仍须核对原始启动记录、并行维度和输出进程。
   区分探针解析失败与真实 token 分歧。同分但选词不同仍按 G5 失败处理。
 - FlashMLA 安装顺序测试隔离无关的注册项，轮换执行预填充和解码文件核对结果。
   临时注册表退出时不能留下指向它的全局发布状态，生产的所有权检查要保留。
-- EvalScope 按窗口验收图回放时，Python 首张新增聚合表可能包含窗口前的调度。校验表中每行和模式，但只用后续完整表证明本轮所需的图模式。只有首张表时证据不足。短探针在取快照前排空统计，Rust 逐次日志按实际进程验收，保留首条记录。
+- EvalScope 按窗口验收图回放时，Python 首张新增聚合表可能包含窗口前的调度。校验表中每行和模式，但只用后续完整表证明本轮所需的图模式。验证 FULL_AND_PIECEWISE 时让短预填充分布在多个统计周期，优先调整客户端并发，保留服务容量。区分仅首表出现、完全未观察到和 worker 明确降级，三者均不能算通过。短探针在取快照前排空统计，Rust 逐次日志按实际进程验收，保留首条记录。
+- 分层 Mooncake 的 MTP 解码角色与完整双图分别判定。角色检查只可容许唯一缺项为 PIECEWISE，仍须有窗口内符合草稿宽度的 FULL 且无 NONE。按结构化字段判断，不匹配诊断文案。验证首表有无 PIECEWISE 不改变角色判定，混入降级或无效统计必须失败。
 - 主干和草稿的后端证据要来自语言层，不能用视觉层的 FLASH_ATTN 代替 QSA。
 - CI 按实际宿主划分。真实 Core ABI 用例归 vLLM，核对 SGLang 普通和独立进程两处收集以及 vLLM 的唯一执行归属。SGLang 启动只检验自身路由。历史 wrapper 使用本地 fixture，不依赖已安装的 vLLM。
 
-- 禁止按模型名或卡号强行指定注意力后端。保留用户显式选择，让 Core 验证真实层参数。
-  稀疏 MLA 的自动选择只在提供者已注册、总开关及算子开关开启、Core 认可层配置时
-  优先 FLASHMLA_SPARSE。保留 E5M2 的独立缓存布局，分别核对默认、显式及回退路径。
+- 保留用户显式选择，让 Core 验证真实层参数。仅在提供者已注册、总控和算子开关
+  开启且 Core 认可层配置时，自动选择才优先 FLASHMLA_SPARSE。保留 E5M2 的
+  独立缓存布局，分别核对默认、显式及回退路径。
 
 - **避免冗余操作**。先核对官方默认值、镜像预装包和现有 CI 步骤。
   新增下载、构建、安装或检查前，说明已有流程缺什么。同一环境复用已核验的结果，
@@ -60,8 +82,12 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
   `HCU_ADAPTER_HOST=none python3 -I ci/vllm_runtime_check.py`。构建成功只证明 Adapter
   产物可用，Core 环境错误单独报告。
 - 仅 L1 宿主发现测试隔离 Plugin 的已安装入口，L1.5、模型、精度及通信保留 Plugin。
+  手动复测 L1 保留仓库文档（含 `docs/env-vars.md`），按目标工作流设置超时倍率，整轮独立汇总。
   SGLang 两个测试段移交依赖 Core 的用例时，混合文件精确到测试函数，必须验证
   `tools.vllm_lane` 的实际执行清单、原生参数组和各卡型归属。保留失败与缺报告判定。
+  新增、重命名或删除混合文件中的测试时，同步更新 `sglang_lane_vllm_host_exclusions.txt`。
+  运行 `python -m pytest -q tests/adapter/test_ci_vllm_lane.py`，核对旧名称和遗漏的
+  Core 导入。辅助函数间接依赖也要人工核对，不能只检查测试文件存在。
 
 - **服务验收必须使用指定的安装包**。Rust 默认图只提供图统计模块，不把仓库根目录
   注入服务搜索路径。分别验证普通 CLI、Mooncake 与 Preload 客户端，保留外部 SDK。
@@ -99,6 +125,10 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
   `TRITON_MLA` 作为原生对照单独运行。禁止把 Triton 的结果写成 FlashMLA 通过。
   按本机算子检查 KV 格式、页长、分片、LSE 和多 token 解码。当前稠密 DCP2
   使用 BF16 计算和默认 BF16 KV。遇到不支持的组合，记录限制与复现命令。
+  混合精度用 `--kv-cache-dtype-skip-layers 0` 覆盖 BF16 与 FP8 两种建层顺序。
+  保持同一注册所有者，逐层核对 KV 规格、解码实现、元数据构造器和并行能力。
+  不支持的格式或并行方式必须在注册和安装全局钩子前拒绝，检查失败前后对象一致。
+  总控关闭时 BF16、E4M3 走原生 Triton，E5M2 保留必要的缓存兼容路径。
 - 检查同一服务、同一 Worker 的主干及启用的 MTP 层表，核对实际后端与显式请求。
   DCP2 探针按 Core 的 AttentionConfig 解析命令行参数。省略或任意大小写的
   `auto` 均从实际层表取值。只有命令行名称可以忽略大小写，实际层表仍须完整、
@@ -136,10 +166,12 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ### 跨模型算子接入与评审
 
-- 接入前先列出官方接口、已有公开入口和至少两个可复用的调用场景。优先沿用
-  Core 已满足要求的实现与参数。Adapter 统一维护厂商包探测、接口转换、设备和
-  张量能力检查、分派和回退。模型只处理自身语义并传入标准参数。评审遇到按
-  模型名选择通用算子、在模型文件导入厂商包或复制分派逻辑时，要求改到公共层。
+- 接入前列出官方接口、已有公开入口和至少两个调用场景。优先复用 Core 实现与参数。
+  模型只传入自身语义，Adapter 统一处理厂商包探测、接口转换、分派和回退。
+  普通路径的选择器与运行时复用同一能力判断，按实际算子和每卡分片维度选路。
+  注意力还要核对 Q 与 KV 各自的精度和布局、索引格式。禁止按模型名、权重名选路
+  或按卡型写死 TP。各厂商 ABI 独立校验，保留真实硬件、对齐及拓扑限制。
+  用满足条件的不同 TP 和同一 TP 下维度或格式不符的反例核对选路与实际调用。
 - 沿用现有配置与总控。对缺包、版本接口不同、总控或单算子关闭、布局或精度不符
   验证原路径。启动计算后的异常须上报，避免静默重算。变更会影响编译时选择时，
   同步更新缓存身份。保留一个不依赖模型的接口用例和真实调用方的回归用例。
@@ -159,6 +191,8 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
   不凭 shape 推测字节布局，分别验证空行、跨页、页跨度、无效列和输出所有权。
   分开记录配置选择与实际执行。DeepGEMM 成功返回才计为命中，回退需给出原因与
   接收调用的实现。Triton 接口仍可转交 Torch，不能仅凭接口名判定设备内核。
+  分页 MQA 在 L1 覆盖连续页和共享大跨度页。分别核实 eager、捕获时的真实入口，
+  回放要变更查询、权重、有效长度和页表，逐次对照数值，不能把回退记成 AITER 命中。
   分别测试首次命中、首次回退、异常和图捕获，禁止在捕获期间补记执行结果。
 - 服务命令默认省略 `speculative-config` 中的 `moe_backend`，让 MTP 继承主干配置。
   主干指定了后端时，先核对草稿的实际权重与后端兼容性。只有需要独立选路时才写
@@ -241,10 +275,19 @@ EvalScope 对应用 `--mtp-layout ifb`。优先省略 `--all2all-backend`，仅�
 用 `--parallel-size` 指定实际 TP 组大小，`--draft-width` 指定实际草稿长度。
 仅开启 TP 时保留 `--mtp-layout tp`。不要根据 MoE 模型或 EP rank 字样推断 EP
 已开启。核对启动参数、引擎配置和同轮日志里的每个 TP、EP rank 与进程。
+L2 验收 PP、PCP、DCP 叠加 MTP 时，用同一份服务日志核对启动参数、唯一的
+EngineCore 初始化、rank 0 的实际进程组和全部 Worker 的名称与 PID。TP1 不带
+`_TP0`。总卡数为 PP × PCP × TP，DCP 在 TP 内分组，EP 编号按流水线阶段独立。
+不得用无关日志中的 rank 文本补缺，也不得用捕获日志代替本轮请求的图调度和接受计数。
+
 单机 Python 的 PP 或 DCP 叠加 TP、EP 和 MTP3 时，用 EvalScope 的
 `--mtp-layout pp` 或 `--mtp-layout dcp`，同时传布局轴大小和 `--tensor-parallel-size`。
 PP 的总卡数等于 PP × TP，DCP 在 TP 内分组，DCP 大小必须整除 TP。
 核对独立的权重路径、首个服务别名、引擎生效配置和所有 worker 分组。
+TP+EP、PP、DCP 的 EvalScope 验收复用 L2 的 MTP 配置解析。并行轴、通信后端、
+eager 开关和服务名只取唯一顶层字段。方法、草稿路径和宽度必须来自同一个
+`SpeculativeConfig` 的直接字段。显式草稿路径与命令核对，自动选择保留 Core
+解析子目录和独立权重路径的能力。用重复、嵌套和正常别名三类日志回归。
 两种布局均为单个 DP 引擎，不能借用 DP 或 PCP 服务的通信记录。
 复核时保留原服务日志、前后指标、`checkpoint.json`
 和 `answers.json`。原始运行和 `--replay` 都要核对全部预热和正式请求的序号、
@@ -258,8 +301,9 @@ PP 的总卡数等于 PP × TP，DCP 在 TP 内分组，DCP 大小必须整除 T
 联合验收即使省略前端选项也要核验请求来源和图表 PID。覆盖彩色日志与同端口重启，
 重复轮号不得重用历史标记，采集时只接受本次请求发出后新追加的访问记录。
 即使模型、引擎数、输出长度一致，混用其他服务或另一轮的日志和指标也必须失败。
-EvalScope 联合验收先用 `python -m tools.vllm_metric_window before --server-log "$LOG" --out "$WINDOW"`，
-只提交该轮请求，等图表和指标刷新后用同样参数执行 `after`。保留访问日志。
+EvalScope 联合验收先用 `python -m tools.vllm_metric_window before --server-log "$LOG" --out "$WINDOW"`。
+定宽草稿验收按下文在单机或 D 端的 `before` 增加逐位预检参数。成功后只提交该轮请求，
+等图表和指标刷新后用相同服务地址、日志和窗口目录执行 `after`。保留访问日志。
 下面示例的日志和指标均指工具生成的 `evalgraph.before/after`、`eval.before/after`。
 普通 Mooncake 联合验收加 `--prefill-logs P_BEFORE P_AFTER`，分层 MTP 用
 `--layerwise-mtp`。P 和 D 的 before 使用同一轮号，第二端用 `--round` 指定第一端
@@ -376,9 +420,26 @@ gfx938 的可扩展 KV 回归要覆盖 TP1 和 TP2。使用带线性注意力的
 传入服务别名和有效上限 L。正例须逐个核对 L−1 个输入 ID 和 1 个输出的用量，
 负例须确认为超限 1 个 token。将预期的 400 请求放在计分窗口之外。
 各组单独保留服务身份、自动调整日志和上限证据，禁止跨前端或模式借用结果。
+启动与报告复核须将本轮 EngineCore 的最终容量决策与 `/v1/models` 返回的长度逐项核对。
+可扩展 KV 的预热前估算不能代替最终值。记录的服务上限与实际发送过的最长请求分别报告。
 
 扩展上下文时，先核对 `/v1/models` 的有效长度，再用独占服务运行
 `python -m tools.vllm_long_context`。详见 `docs/frameworks/vllm-ci-gates.md`。
+用服务的模型 ID 和 `/tokenize` 校准，不能假定本地存在同名路径或 `tokenizer.json`。
+长文默认检查每条回复的思考内容。只有预先指定的非思考组可用 `--no-thinking`。
+遇到截断空答，保留默认组，再用长文探针的 `--thinking-token-budget` 向 Core
+传递请求级预算。对照时固定题目、输入长度和生成上限。逐条核对思考用量和最终答案，
+不得用预算组替代默认组，或从思考原文中提取答案计分。
+分开报告精确取码、思考、前缀隔离、图调度和每个草稿位置的接受数。短回复未覆盖
+所有草稿位置时保留联合失败，不得借用其他请求的命中数或事后移除检查。
+长文取码失败时按请求记录 `answer_status`，区分错码、正确数字夹带文本、空答和其他格式。
+超时先核对 `error_stage`。区分聊天请求与前后两次指标读取，不能把超时算作错码，
+也不能用引擎累计生成数推算单条未完成请求的思考用量。
+同题在前缀命中与独立缓存盐下表现不同时，核对逐层后端、实际输入与命中长度、
+预填充分块和图调度。先用同一逻辑 KV 对照冷请求末块与命中后缀的逐行注意力，
+覆盖非二次幂 GQA 分组、部分尾页和非连续页表。算子通过仍须保留整模失败记录，
+不得单凭命中计数推断缓存或精度格式是根因。
+不保存回复原文。只有精确命中且正常停止才通过。旧记录只有布尔结果时不得推断失败原因。
 按部署计划预先确定验收模式，默认要求 FULL_AND_PIECEWISE。只验收解码图时，
 在长文探针显式传 `--expected-graph-mode FULL_DECODE_ONLY`。不能在失败后按
 日志降档。仅计本次请求的调度，排除 Python 首张可能跨窗口的缓冲表。
@@ -700,8 +761,8 @@ Python 默认 Uvicorn 访问行没有 PID，用启动 PID 对照 Core 图表。R
 此参数只用于评测验收，服务启动不加额外环境变量。
 
 ```bash
---graph-logs graph.before graph.after --expected-graph-mode FULL_AND_PIECEWISE --verify-chat-window \
---expected-frontend python --speculative-metrics metrics.before metrics.after --draft-width 7 \
+--graph-logs "$WINDOW/evalgraph.before" "$WINDOW/evalgraph.after" --expected-graph-mode FULL_AND_PIECEWISE --verify-chat-window \
+--expected-frontend python --speculative-metrics "$WINDOW/eval.before" "$WINDOW/eval.after" --draft-width 7 \
 --expected-decode-engines 1 --require-active-decode-engines --require-all-draft-positions --minimum-passed 32
 ```
 
@@ -732,19 +793,25 @@ PIECEWISE，且每组均达到 32/32。权重路径、TP8+EP、上游回移版�
 仍需由启动记录独立确认。其他定宽草稿模型使用单独的清单，沿用双前端验收入口。
 
 Rust 前端首次生成前可能只暴露总数。先用真实生成预热各解码引擎，等服务空闲，
-再保存 `metrics.before`。在提交 32 题前检查模型、引擎、空闲状态和逐位指标。
-缺失时重新预热并重新取样，禁止补零。预检不计入精度或接受率。多引擎服务的预检
-和评分均将 `--expected-decode-engines` 设为实际引擎数。Rust 的 `--enable-auto-tool-choice`
+再用正式 `before` 快照检查模型、引擎、空闲状态和逐位指标，无需单独抓取 `/metrics`。
+以下以单引擎 DFly7 为例。MTP3 改用 `--draft-width 3`，多引擎预检和评分都加
+`--expected-decode-engines` 并填写实际引擎数。P 端、非草稿评测和 `after` 均省略预检参数。
+
+```bash
+python -m tools.vllm_metric_window before --port "$PORT" --server-log "$LOG" --out "$WINDOW" \
+  --model "$SERVED_MODEL" --draft-width 7
+# 仅在上一步成功后提交本轮 32 题，等服务空闲、图表和指标刷新。
+python -m tools.vllm_metric_window after --port "$PORT" --server-log "$LOG" --out "$WINDOW"
+```
+
+逐位计数齐全时允许零基线。缺失时禁止补零，须重新预热并用新轮号取样，P/D 两端同步重取。
+预检失败不会保存起始快照或端点文件。预检不计入精度或接受率，评分仍须核验逐位增量。
+Rust 的 `--enable-auto-tool-choice`
 若被上游明确忽略就省略，仍须检查实际结构化工具返回。双图探针用
 `--worker-extension-cls tools.vllm_graph_worker.GraphDispatchWorker` 记录调度。
 Rust DEBUG 下同一请求可出现两条 tower-http 跟踪和一条访问记录。仅用
 `access_log.rs` 的 INFO 响应计数和划定窗口，核对前端 PID、轮次、指标摘要和实际
 Worker 调度。兼容 Core 的短文件名和完整模块路径，重复或畸形访问记录仍须拒绝。
-
-```bash
-curl -fsS "$BASE_URL/metrics" >metrics.before
-python -m tools.vllm_draft_preflight metrics.before --model "$SERVED_MODEL" --draft-width 7
-```
 
 验证 gfx928 总控关闭时，用 BF16 分别核对 TritonExperts、TRITON_ATTN 和 TRITON_MLA。
 MLA 解码与预填充单独记录，解码使用 Triton 时预填充仍可使用本地 FlashAttention。
@@ -849,10 +916,11 @@ JUnit、summary.json 和测试进程退出。不能仅以 observe 作业的退�
 先核对安装包与源码内容，在独立目录按预期路径加载，再运行全量分片和汇总。
 换卡型或更换安装包后，保留旧结果的版本和设备信息，单独列出尚未复测项。
 
-旧 FP8 的默认扫描若报索引不一致，先查分片头。仅限同片 `.scale` 旧名与
-`.weight_scale_inv` 实名逐一匹配时，按 `docs/frameworks/vllm-ci-gates.md`
-的 `scale-index` 操作导出独立索引，禁止改原件或跳过重复张量。两端都用
-严格复检后的路径启动。区分 D 端纯解码窗口和直连预填充窗口，分别验图。
+默认扫描若报索引不一致，先核对来源和分片头。按 `docs/frameworks/vllm-ci-gates.md`
+导出独立索引。同片 `.scale` 旧名与 `.weight_scale_inv` 实名逐一匹配用 `scale-index`。
+张量名和分片集合均相同、仅分片归属或载荷字节数过期用 `header-index`。缺项、
+重复或截断立即停止，禁止改原件。两端都用严格复检后的路径启动。区分 D 端纯解码
+窗口和直连预填充窗口，分别验图。
 
 双机先在 P、D 各运行 `python -S -m tools.vllm_pd_checkpoint scan "$MODEL" --full --workers 8`，
 分别保存 JSON，再运行 `python -S -m tools.vllm_pd_checkpoint compare p.json d.json`。
@@ -913,6 +981,8 @@ gfx928、gfx936 用 E5M2，gfx92a、gfx938、gfx946 用 E4M3。显式格式不�
 混合注意力及草稿层按各自的配置验收。
 检查每份新增清单的默认选择、工作流预留卡、命令、引擎日志和 summary.json 的
 placements。禁止比较不同设备分配或 KV 格式下的前端和图模式。
+所有 L2 分支均保留 TP 和 EP，按清单逐端核对，不依赖是否开启 AITER 专家清单。
+多卡 MTP 也要在普通 TP、TP+EP 下核对 Core 参数、进程组和实际 Worker，不能只看接受率。
 双机正式窗口与短探针分开。按 `graphs.batches` 区分实际和补齐 token 数。
 使用配套 Plugin 时，DeepSeek V4.1 Flash 生产端先测
 `vllm serve "$MODEL" -pcp 8 --enable-expert-parallel --enable-layer-split --enforce-eager`，
@@ -1046,6 +1116,8 @@ Qwen3-0.6B 的 PP2 和 Rust TRITON_ATTN 使用
 组合并行优先对照同一权重的 eager 和默认图模式。核对 Core 的 PP 配置、
 每个流水线阶段的进程以及 MTP 各位置计数。多轴进程名如 `Worker_PP1_TP0_EP0`
 包含 TP 与 EP 后缀。只见一个阶段时不能用排布参数推断另一阶段存在。
+普通 MTP、组合并行和 AITER 专家清单共用 Core 启动配置解析。只认顶层唯一的
+`speculative_config`，方法和草稿宽度必须来自同一配置。用嵌套和重复字段做反例。
 对 HumanEval 的前后快照做差，另存短输入探针窗口。探针测到两类图时，
 仍要单列评测窗口实际使用的图模式。
 在 gfx938 上用 `tests/manifests/vllm_pp_mtp_v036.json`，对 BF16 和 Channel FP8
@@ -1072,6 +1144,13 @@ HumanEval 优先用 EvalScope，按模型官方配置开启思考、推理解析
 `--no-parallel-tool-calls` 请求 `parallel_tool_calls=false`，独立验证 auto、named、
 required，并保留未设置该字段的对照结果。单函数通过不代表并行工具调用通过。
 核对 `empty_answers` 和 `truncated` 两个独立集合，两者可以重叠。
+EvalScope 1.16 的 `status=success` 只表示评分完成。逐题对齐预测、样本、评分和
+`execution_result` 的题号，核对执行结果、布尔 `passed`、`acc` 和汇总分。
+按 EvalScope 的 `ChatMessage.text` 规则用换行拼接最终文本，逐字核对
+`score.prediction`，避免同题号的其他轮次替换当前判分。
+分别记录判题超时、代码测试失败和生成达到上限，不在报告中复制异常正文或模型回答。
+图模式对照出现分差时，先核查同题的结束原因和提取结果。保留两轮独立成绩，
+不能凭一轮采样差异认定算子错误或修改默认图策略。
 即使返回 stop 或达到分数阈值，缺失最终文本也必须阻断。按同一模型、同一采样参数
 分别测试 DCP+EP、TP+EP+MTP3 和 DCP+EP+MTP3，不能用对照组代替组合的精度。
 对 DCP+EP+MTP 出现的空答案，保留默认图模式和默认调度结果，再单独加
@@ -1177,6 +1256,8 @@ GLM-5.4 用 glm47 解析推理和工具，先检查权重中的模板是否默�
 复用 Core 0.36 的 GLM5 Next 多模态处理器时，服务使用 `VLLM_USE_RUST_FRONTEND=1`。
 对 `FLASHMLA_SPARSE` 和 `fp8_ds_mla`，检查目标层与 MTP 层均声明双路读取能力。
 Core V32 索引器按实际线性层格式选择。SlimQuant W4A8 沿用 CT 动态 INT8 的检查，主干与 MTP 都要覆盖。保留 HiSparse、DCP、PCP 写入和总控限制。分别验证索引权重加载和预热执行。
+
+检查稀疏注意力选路时同时核对 Core 实例类型和主干索引器配置。旧权重可能保留 `deepseek_v3`，Core 已按 `index_topk` 使用 V3.2 层。覆盖主干、MTP、无索引器的普通 V3 和旧版双缓存子类。仅 Core 原层可按索引器识别单缓存协议，双缓存实现须显式声明能力。
 首轮复用 Core 的稀疏索引与缓存写入。后续轮次的前缀、滑窗使用各自页表、
 实际页步长和调度元数据，合并前核对自然对数 LSE。用非连续物理页和变化的
 逻辑索引回放默认图。核验 PCP 收集后的实际序列位置和空分片集合通信。
@@ -1398,6 +1479,12 @@ HCU_AITER_AR=1 python -B -m torch.distributed.run --standalone --nproc-per-node=
 单列，固定顺序归约和 AITER 组要求 `shape_invariant=true`。算子形状不变不能替代
 整模 G5，保留默认组结论并单独报告后端对照。参考 `docs/frameworks/vllm-ci-gates.md`。
 
+长文命中前缀后若取码变化，记录实际分块、命中长度、补齐行数和 TP 后端。
+用 `--prefill-rows COLD PADDED LIVE` 分别验证 eager 与图回放的有效行，
+分开报告舍入误差、跨尺寸逐位一致性与整模正确率。先对照官方批次不变模式，
+保留不兼容算子的能力检查，变更 MoE 后端须另列结果。限定 AllReduce 算法
+只用于独立进程诊断，复核 AllGather 和 ReduceScatter，禁止改全局通信默认值。
+
 验证时记录当前 Python 与 vllm 入口所在环境、安装的两仓版本和实际命中路径，禁止从 PATH 借用另一版本的 CLI。默认启动先做真实请求，再单独测有显存上限的边界条件。从新终端复验，既查 CLI 位置也查包导入来源，防止镜像的 PYTHONPATH 遮蔽本地 wheel。并发测试隔离各自的打包目录。
 
 v0.36 的 Qwen4 QSA 从官方 qsa_indexer 取得元数据和缓存，沿用 get_kv_cache_config 的 manager_config，仅替换必要的 spec。图调度分别验按解码宽度和按 token 数索引的路径。HCU FP8 KV 匹配复用 Adapter 的 FP8_KV_DTYPE。架构匹配后还要检查本地算子可用性。配置测试、设备测试、模型精度分开记录。
@@ -1540,6 +1627,10 @@ Mooncake Store 在发请求前和采样结束时都必须检查所有引擎的�
 图对照分别记下两次启动是否指定 `VLLM_BATCH_INVARIANT` 或 `FA_BATCH_INVARIANCE_ENABLE`。
 运行常规 G5 时两者均不设置，复核每份 result.json 的 `batch_invariance_env` 为空对象。
 只在批次不变性专项显式开启本地 FA 的开关，eager 与图模式使用同一设置，另存结果。
+比较布局时按题号对齐输入、正文、思考、停止原因及用量。遇到重复思考耗尽输出上限，
+保留原窗口，另开窗口只改请求级 `thinking_token_budget`。不得用预算组覆盖默认结果。
+固定探针在 eager 和图之间分叉时，核对各自的最高分及实际补齐形状。从该服务的预填充
+档位中只补缺失的探针长度，保持解码形状不变作对照。不要把诊断档位设成生产默认。
 环境设置只能说明请求了什么。实际是否支持批次不变性需要独立的算子或 Worker 验证。
 
 跨机 PD 分开记录题目通过数、每题传输次数、外部 KV 命中与 RDMA 收发增量。
@@ -1569,11 +1660,17 @@ DeepSeek-R1-Distill-Llama-70B W8A8 的干净 Core 迁移先读
 只带入已核对的 provider/调用链和回归。更新现有 PR 的主线基线时，保留上游
 已合入的 provider、生命周期和测试，不以旧模型验证结果替代合并后的运行时验收。
 
-DeepSeek V4 C4 的 TP8/DP1 与 TP1/DP8 路由、设备与缓存准入、共同 Core ABI
+DeepSeek V4 C4 的 TP 与独立 DP 路由、设备与缓存准入、共同 Core ABI
 契约见 [C4 共同准入](../../docs/frameworks/vllm033-c4-shared-admission.md)。
+对 Core 在各 TP rank 复制的索引器，按本地 Q、权重、缓存写入和压缩协议判断能力。
+Flash 的 packed KV 在 TP 并行时应覆盖单机与跨机 DP 分组，不按历史部署的卡数组合列白名单。
+单独核对 TP1、非 packed KV 和优化 provider 的约束。验证应区分通过建层、完成预热和图回放。
 非目标模型在读取拓扑前返回；两种拓扑保留各自 operator、工作区与编译身份。
 TP8 gfx938 仅在 Core 支持显式 provider 时使用 LightOp，否则与 gfx936 一样使用
-私有 TP 算子限制 Torch prefill 临时张量；DP8 独立使用 reduced workspace。
+私有 TP 算子限制 Torch prefill 临时张量。分页 MQA 在注册时绑定实际计分实现和
+对应的预热预算。核内归约走 Core 的二维 logits 加 TopK 临时区；保留两阶段实现的
+逐头预算。不得只改预热、截断上下文或依据模型名推断工作区。回归测试覆盖普通
+解码、MTP 多行、页跨度和图回放，并验证其他算子的 Core 全局配置保持不变。
 不得伪装架构、全局开启 AITER 或改写共享 Core callable；沿用既有 kill switch。
 CPU 契约不是设备、Graph、并发或完整精度验收。各候选历史服务结果、截断与
 配套 Core/native 交付限制仍以本分支已有验证文档为准，不因本次修复自动转绿。
@@ -1629,8 +1726,8 @@ MiniMax-M2.5 BF16 为 EP8、256/32 专家、H3072/N1536。
 只验证显式 AITER、BF16 SiLU、top8、DP/PCP/SP=1 的原配方。复用 Core 的
 placement 和已有 `das_hcu_aiter_ep4` 注册入口，不维护第二份按 rank 缓存的掩码。
 Core 传入包含末尾哨兵的掩码长度。raw layout 查询及执行统一调用
-`_vendor_mask_size`：gfx936 只计真实专家，gfx938 EP4 保留哨兵。不要在
-模型准入层提前扣除哨兵。先跑 `tests/adapter/test_vllm_moe_aiter*.py`，再验证
+`_vendor_mask_size`：gfx936 只计真实专家，gfx938 保留哨兵。不要在
+模型准入层提前扣除哨兵。v0.36 的 raw BF16 SiLU EP2/4/8 在 gfx936 和 gfx938 上按均分、`allgather_reducescatter` 和安装包的布局查询结果准入。新增形状不得按模型名或维度追加白名单。旧版平台和已支持的 EP4 IPC 保留原契约。单卡逐分片回放、跨卡通信和整模精度必须分别记录。先跑 `tests/adapter/test_vllm_moe_aiter*.py`，再验证
 真实 top-k、无本地命中、变输入 Graph、服务及固定题集。历史隔离测试不是
 新分支验收；重复 ID 合成输入曾超阈值，不据此声称支持重复路由或 IPC 加载。
 
@@ -2238,9 +2335,21 @@ modify vLLM's shared installation.
   只有实际在内核内完成头归约的打分路径才能按行预留。保留分阶段后端的按头缓冲，
   不全局修改平台标志。单步与 MTP 均需覆盖每请求和每步长度、图回放及锁定工作区。
   使用原始并发和最大长度重测，分别报告工作区峰值、实际扩容日志和整模请求结果。
+- 稀疏 MLA 的 Top-K 同步按索引组和并行方式选路，禁止使用模型名白名单。
+  默认图启动时若出现 `cannot pickle 'torch.Event'` 或外部事件索引失效，核对实际
+  编译图中 `set_logical_topk_ready` 的生产者与消费者。普通 D576 同流转换须保留
+  物理页跨度、有效计数、共享逻辑索引及逐层 KV 精度。HiSparse、PCP、DCP、D512
+  独立验证。关闭 AOT 只用于对照，须恢复默认编译验证预热、图回放和 MTP。
+- V3.2 主干和 MTP 需核对实际索引缓存写入类、插入责任及索引头数。构造时 KV 仍是
+  占位张量，不能据此推断 NORMAL 或 SHUFFLE，也不能从专家量化格式猜测布局。
+  同一组权重名称下可能使用不同 Core 入口。H32 和 H64 分别验证首次前向和多步解码，
+  保留总控关闭、PCP 和已绑定算子路径。不能以加载成功代替预热和实际请求。
 - GLM5Next 的本机 Kpool 与 FlashMLA 应共享通道量化的布局检查。通过
   `supports_glm5next_packed_nope` 验证实际查询精度、KV 格式、维度和并行策略。
   分别测 INT4 和 INT8，不从权重位宽推断 KV 布局。保留独立的 P/D 和 MTP 约束。
+  D512 准入须核对 Core 实际注册的索引器、所选 Top-K 所需算子和每卡头数。
+  同时覆盖旧版、缺失及新版 Plugin，总开关关闭和显式 Top-K。缺能力时在建层前
+  或构造时说明原因，禁止用型号、架构或版本白名单推断首次前向可执行。
 - 在 gfx936 上单独验证显式 `glm53-channel-int4` 的 TP8 路径。直接用未改写的
   `GlmMoeDsaForCausalLM` 配置验证索引器，确认 FP8 预填充和 SHUFFLE 解码。
   分开记录分片加载、首次前向、短请求、超过 2048 token 的预填充和后续解码。
@@ -2290,6 +2399,7 @@ modify vLLM's shared installation.
 - Use inference-cookbook-das 0.28.1 for model ideas only. Resolve CLI options and actual defaults against the installed 0.36 release. Keep normal serve examples free of HCU_ADAPTER_HOST, VLLM_PLUGINS and redundant card masks. Prefer BF16 compute and default graph mode. Record actual graph dispatch and the upstream reason for any fallback. Label isolated CI controls and eager diagnostics separately.
 
 - On 0.36, test actual cache bytes before accepting Triton E5M2. Use distinct K/V scales, padded slots and changed-input graph replay. E4M3 and E5M2 both encode ±2 identically. Check values like 1 and −4 and compare generation with BF16 and local FlashAttention.
+- Verify paged reads as well as writes in `tests/adapter/cases/vllm_triton_kv_device.py`. Reuse the architecture expectations in `ci.vllm_kv_report.ARCHES`. Compare BF16 and the target cache format to logical-order attention before and after changing the prefix page, append slot and Q/K/V. L1 isolates the kernels with plugin discovery disabled. Test platform selection separately and keep service graph coverage distinct from kernel replay.
 - Separate checkpoint format from expert execution. For packed, symmetric, per-channel CT INT4 weights with dynamic token INT8 activations, the generic HCU path expands codes once and uses Core INT8 MoE. Budget one byte per expert weight instead of half a byte. Confirm the resolved backend in the layer summary. Do not report native packed execution or throughput from this fallback.
 
 ### Offline EPLB, fake fill and synthetic speculation
@@ -2337,7 +2447,10 @@ modify vLLM's shared installation.
 - 日常使用官方 `vllm serve /models/Qwen3-8B`。不要默认加加载参数、平台选择变量或可见卡掩码。CI 仅在隔离并发作业时指定分配的卡。按实际挂载点确认文件系统，不能根据目录名或卡型猜测。
 - 注意力后端和量化适配保留 Core 的权重读取配置。未指定策略时保留 `None`，让 Core 根据文件系统和主存选择。不要从模型名称或卡型推断存储。对模型配置改写的回归测试应构造真实 `DefaultModelLoader`，覆盖默认、显式多线程、lazy、prefetch 和 eager。
 - 对同一个 checkpoint、精度、TP、图模式和 KV 预算轮换四组。默认不传参数，多线程只传 `--model-loader-extra-config '{"enable_multithread_load":true}'`，预取只传 `--safetensors-load-strategy prefetch`，顺序读只传 `--safetensors-load-strategy eager`。多线程默认 8 个线程，受分片数限制。禁止与 prefetch 或 eager 组合。加载 eager 不关闭图，不能换成 `--enforce-eager`。
+- Core 0.36 多线程 safetensors 迭代器不接收本地专家列表，勿叠加 `--enable-ep-weight-filter`。验证 EP 过滤时用默认读取做开关对照，核实跳过非本地专家权重且保留尺度。升级时重新核查迭代器参数和实际读取结果。
 - 主干和 MTP 草稿分别记录权重加载、MoE 后端与量化格式。草稿省略 `moe_backend` 时继承主干设置。主干指定 `deep_gemm` 且草稿使用 Core INT8 时，用草稿 `"moe_backend":"auto"` 避免传入不支持的后端。先检查展开或重排后的权重大小，再分配并行任务。预取耗时、最慢 rank 的模型加载耗时和服务就绪耗时要分别记录。
 - 本地 NVMe 保留默认。两台机器 Qwen3-8B 的 8 线程比预取快 0.01–0.72 秒，35B MoE 换卡后排序会反转。ParaStor 上 8B 预取约 137–140 秒，多线程约 140–185 秒，主机内存足够时优先试顺序读（11–17 秒）。按并发 rank、同时启动实例和最大分片预留主机内存。更换文件系统、存储负载、分片或版本后重测。
 - 区分权重读取、模型初始化、编译、就绪和第一条有效回复。记录实际命中日志、缓存冷热和 HumanEval 32 逐题差异，不能相加重叠阶段或把预取线程耗时当权重耗时。单次最快不改变全局默认。新策略必须通过同一批功能和精度检查。
 - 同配置复用一个服务完成健康检查、短长请求、图回放和精度。不同配置同时占用独立空闲卡，避免共享盘被并发读取压满。多轮同权重且显存充足可复用官方 `vllm preload` 和 `--load-format ipc_cache`。校验命中、禁用静默回退、单列守护进程初始化时间，结束时只回收本作业的服务、守护进程和私有缓存。
+
+- Dispatch the NORMAL sparse indexer by page geometry, cache bytes, scale representation, write owner and parallel layout. If Core omits the layout, require the cache to explicitly report `uses_shuffled_layout=False`. Reject conflicting declarations. Resolve flexible page sizes with Core and verify the bound page before writing K. A packed manager block can span several kernel pages. Keep Core's insert, gather, metadata and Top-K. Verify both layout forms, strided pages, a changed K, graph replay with changed queries and lengths, and disabled custom ops. Never emulate another architecture or enable a route by checkpoint name.

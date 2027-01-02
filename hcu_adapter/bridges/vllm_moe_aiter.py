@@ -168,6 +168,13 @@ class HcuUnquantizedAiterCompatibility:
         self.architecture = architecture
         self.raw_experts = raw_experts
 
+    def _legacy_ep4(self, experts, hidden, width, topk, parallel):
+        """Retain the original EP4 IPC contract, including auto and FP16."""
+        return (
+            self.architecture == "gfx938" and parallel.ep_size == 4 and topk == 8
+            and (experts, hidden, width) in ((128, 4096, 1536), (256, 3072, 1024))
+        )
+
     def requires_expert_mask(self, num_experts, hidden_size, intermediate_size, topk, parallel):
         """Validate the static EP partition before querying the installed router."""
         if (not parallel.use_ep or parallel.enable_eplb
@@ -177,14 +184,15 @@ class HcuUnquantizedAiterCompatibility:
                 or (parallel.tp_size, parallel.dp_size, parallel.pcp_size, parallel.sp_size)
                 != (1, 1, 1, 1)):
             return False
+        if self._legacy_ep4(num_experts, hidden_size, intermediate_size, topk, parallel):
+            return True
+        if parallel.all2all_backend != "allgather_reducescatter":
+            return False
+        if self.raw_experts:
+            # Both mask ABIs use equal shards. _vendor_mask_size handles
+            # the sentinel, and the installed router decides layout support.
+            return self.architecture in ("gfx936", "gfx938") and parallel.ep_size in (2, 4, 8)
         if self.architecture == "gfx936":
-            if parallel.all2all_backend != "allgather_reducescatter":
-                return False
-            # The raw BF16 provider consumes the same global mask for every
-            # equal shard. supports_config checks padding and queries the
-            # actual (local E, global E, H, N, topk) before any weight conversion.
-            if self.raw_experts:
-                return parallel.ep_size in (2, 4, 8)
             # Earlier Core platform providers own their kernel and layout.
             # Preserve the qualified legacy IPC cases on that seam.
             return (parallel.ep_size, num_experts, hidden_size, intermediate_size, topk) in (
@@ -195,27 +203,19 @@ class HcuUnquantizedAiterCompatibility:
                 (8, 128, 4096, 1536, 8),
                 (8, 512, 2560, 640, 10),
             )
-        # gfx938 uses a different vendor mask ABI (includes the sentinel).
-        if self.architecture == "gfx938" and parallel.ep_size == 2:
-            return (
-                (num_experts, hidden_size, intermediate_size, topk) in (
-                    (128, 2048, 768, 8), (256, 2048, 512, 8),
-                )
-                and parallel.all2all_backend == "allgather_reducescatter"
-            )
         return (
-            self.architecture == "gfx938"
-            and (num_experts, hidden_size, intermediate_size) in (
-                (128, 4096, 1536),
-                (256, 3072, 1024),
+            self.architecture == "gfx938" and parallel.ep_size == 2
+            and (num_experts, hidden_size, intermediate_size, topk) in (
+                (128, 2048, 768, 8), (256, 2048, 512, 8),
             )
-            and topk == 8
-            and parallel.ep_size == 4
         )
 
     def supports_pre_processed_weights_for_config(self, moe):
         parallel = moe.moe_parallel_config
-        if parallel.use_ep and (self.architecture == "gfx936" or parallel.ep_size == 2):
+        if parallel.use_ep and not self._legacy_ep4(
+            moe.num_logical_experts, moe.hidden_dim, moe.intermediate_size_per_partition,
+            moe.experts_per_token, parallel,
+        ):
             from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
             if (moe.moe_backend != "aiter" or moe.in_dtype != torch.bfloat16

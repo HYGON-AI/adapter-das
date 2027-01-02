@@ -6,6 +6,7 @@ from http.client import HTTPConnection, HTTPException
 import json
 from pathlib import Path
 import random
+import re
 import secrets
 import time
 
@@ -41,16 +42,47 @@ def ledger(count, target):
     raise ValueError("could not calibrate ledger within input budget")
 
 
-def get(port, path):
+def prompt_size(port, model, prompt):
+    """Use the serving tokenizer, including custom tokenizers and model aliases."""
+    encoded = json.loads(local_request(port, "/tokenize", dict(
+        model=model, prompt=prompt, add_special_tokens=False)))
+    if (not isinstance(encoded, dict) or not _token_ids(encoded.get("tokens"))
+            or type(encoded.get("count")) is not int or encoded["count"] != len(encoded["tokens"])):
+        raise ValueError("invalid token count from served tokenizer")
+    return encoded["count"]
+
+
+def local_request(port, path, payload=None):
     conn = HTTPConnection("127.0.0.1", port, timeout=30)
     try:
-        conn.request("GET", path)
+        if payload is None:
+            conn.request("GET", path)
+        else:
+            conn.request("POST", path, json.dumps(payload), {"Content-Type": "application/json"})
         response = conn.getresponse()
         if response.status != 200:
             raise ValueError(f"{path} HTTP {response.status}")
         return response.read().decode()
     finally:
         conn.close()
+
+
+def answer_status(content, expected):
+    """Describe the failure without persisting either code or the response."""
+    if content is None:
+        return "empty"
+    if not isinstance(content, str):
+        return "other"
+    answer = content.strip()
+    if not answer:
+        return "empty"
+    if answer == expected:
+        return "exact"
+    if re.fullmatch(r"[0-9]{6}", answer):
+        return "wrong_code"
+    if re.findall(r"\d+", answer) == [expected]:
+        return "expected_with_text"
+    return "other"
 
 
 def inspect_reply(reply, expected, args, limit):
@@ -73,10 +105,19 @@ def inspect_reply(reply, expected, args, limit):
     if not _token_ids(tokens) or len(tokens) != size:
         raise ValueError("missing or invalid served prompt IDs")
     reasoning = msg.get("reasoning") or msg.get("reasoning_content")
-    content = msg.get("content")
+    details = usage.get("completion_tokens_details")
+    if details is not None and not isinstance(details, dict):
+        raise ValueError("invalid completion token details")
+    reasoning_tokens = (details or {}).get("reasoning_tokens")
+    if reasoning_tokens is not None and (
+        type(reasoning_tokens) is not int or not 0 <= reasoning_tokens <= generated
+    ):
+        raise ValueError("invalid reasoning token count")
+    status = answer_status(msg.get("content"), expected)
     return tokens, dict(prompt=size, generated=generated, total=total, finish=choice["finish_reason"],
                         reasoning=isinstance(reasoning, str) and bool(reasoning.strip()),
-                        correct=isinstance(content, str) and content.strip() == expected)
+                        reasoning_tokens=reasoning_tokens,
+                        correct=status == "exact", answer_status=status)
 
 
 def prefix_delta(fetch, before, size):
@@ -118,17 +159,25 @@ def collect(args, limit, questions, send, fetch):
     for name, (question, answer) in zip(CASES, (*questions, questions[-1], questions[-1]), strict=True):
         body = dict(model=args.model, messages=[dict(role="user", content=question)],
                     temperature=0, max_tokens=args.max_tokens, return_token_ids=True,
-                    chat_template_kwargs={"enable_thinking": True},
+                    chat_template_kwargs={"enable_thinking": args.thinking},
                     cache_salt=secrets.token_hex(32) if name == "isolated" else salt)
+        if (budget := getattr(args, "thinking_token_budget", None)) is not None:
+            body["thinking_token_budget"] = budget
         start = time.monotonic()
         row = {"case": name}
+        stage = "metrics_before"
         try:
             before = fetch()
-            tokens, fields = inspect_reply(send(body), answer, args, limit)
+            stage = "chat"
+            reply = send(body)
+            stage = "reply"
+            tokens, fields = inspect_reply(reply, answer, args, limit)
             row.update(fields)
             prompts.append(tokens)
+            stage = "metrics_after"
             row["hits"] = prefix_delta(fetch, before, row["prompt"])
         except (HTTPException, OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+            row["error_stage"] = stage
             row["error"] = str(exc) if type(exc) is ValueError else type(exc).__name__
         row["seconds"] = round(time.monotonic() - start, 2)
         rows.append(row)
@@ -153,7 +202,9 @@ def audit(args, result, prompts, start, end):
         raise ValueError("incomplete request evidence")
     result["allocator_warnings"] = log1[len(log0):].count("memory allocation failed with OOM")
     check_totals(rows, counters(data0.decode(), args.model, 0), counters(data1.decode(), args.model, 0))
-    result["retrieval"] = all(r["correct"] and r["finish"] == "stop" and r["reasoning"] for r in rows)
+    result["retrieval"] = all(r["correct"] and r["finish"] == "stop" for r in rows)
+    result["require_thinking"] = args.thinking
+    result["reasoning"] = all(r["reasoning"] for r in rows)
     result["prefix"] = False
     try:
         verify_prefix(prompts, [r["hits"] for r in rows])
@@ -169,7 +220,9 @@ def audit(args, result, prompts, start, end):
     result["window"] = window
     if args.draft_width:
         result["speculative"] = probe.speculative_deltas(a, b, args.draft_width)
-        result["speculative"].update(probe.draft_position_deltas(a, b, args.draft_width))
+        # Keep the position counts and graph evidence even when coverage is incomplete.
+        result["speculative"].update(probe.draft_position_deltas(
+            a, b, args.draft_width, require_all_accepted=False))
         if result["speculative"][probe.ACCEPTED] > window["output_tokens"]:
             raise ValueError("accepted drafts exceed total generated tokens")
     delta = log1[len(log0):]
@@ -181,10 +234,25 @@ def audit(args, result, prompts, start, end):
     _check_frontend(args.frontend, log0, delta, chats, graphs, decode_window=window,
                     require_active_decode_engines=True)
     result["graphs"] = graphs
+    errors = []
     if not result["prefix"]:
-        raise ValueError(result["prefix_error"])
-    if graphs["verdict"] != "PASS" or not result["retrieval"]:
-        raise ValueError("graph dispatch or exact retrieval failed")
+        errors.append(result["prefix_error"])
+    if graphs["verdict"] != "PASS":
+        errors.append("graph dispatch failed")
+    if not result["retrieval"]:
+        errors.append("exact retrieval failed")
+    if args.thinking and not result["reasoning"]:
+        errors.append("missing reasoning content")
+    budget = getattr(args, "thinking_token_budget", None)
+    if budget is not None and any(
+        type(row.get("reasoning_tokens")) is not int or not 0 < row["reasoning_tokens"] <= budget
+        for row in rows
+    ):
+        errors.append("missing or out-of-budget reasoning usage")
+    if args.draft_width and not all(result["speculative"]["accepted_by_position"]):
+        errors.append("not all draft positions were accepted in the window")
+    if errors:
+        raise ValueError(", ".join(errors))
 
 
 def finish(args, result, prompts, start, capture):
@@ -210,15 +278,12 @@ def finish(args, result, prompts, start, capture):
 
 
 def run(args):
-    from tokenizers import Tokenizer
-
-    models = json.loads(get(args.port, "/v1/models"))["data"]
+    models = json.loads(local_request(args.port, "/v1/models"))["data"]
     limit, = [m["max_model_len"] for m in models if m["id"] == args.model]
     if type(limit) is not int or limit < args.input_tokens + args.max_tokens:
         raise ValueError("insufficient advertised context")
-    tok = Tokenizer.from_file(str(Path(args.model) / "tokenizer.json"))
-    questions = ledger(lambda s: len(tok.encode(s, add_special_tokens=False).ids), args.input_tokens)
     base = f"http://127.0.0.1:{args.port}"
+    questions = ledger(lambda s: prompt_size(args.port, args.model, s), args.input_tokens)
     run_id = secrets.token_hex(16)
 
     def capture(phase):
@@ -229,10 +294,12 @@ def run(args):
 
     result = dict(model=args.model, frontend=args.frontend, context=limit, target=args.input_tokens,
                   max_tokens=args.max_tokens, verdict="FAIL")
+    if (budget := getattr(args, "thinking_token_budget", None)) is not None:
+        result["thinking_token_budget"] = budget
     start = capture("before")
     result["requests"], prompts = collect(
         args, limit, questions, lambda body: request(args.port, 1200, body),
-        lambda: counters(get(args.port, "/metrics"), args.model, 0),
+        lambda: counters(local_request(args.port, "/metrics"), args.model, 0),
     )
     time.sleep(12)  # Core emits graph dispatch tables on a periodic timer.
     finish(args, result, prompts, start, capture)
@@ -244,6 +311,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--no-thinking", action="store_false", dest="thinking",
+                        help="Use only for a planned non-thinking run. Still require exact answers.")
     parser.add_argument("--server-log", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--frontend", choices=("python", "rust"), default="python")
@@ -252,7 +321,13 @@ def main():
     parser.add_argument("--draft-width", type=int)
     parser.add_argument("--input-tokens", type=int, default=120000)
     parser.add_argument("--max-tokens", type=int, default=4096)
+    parser.add_argument("--thinking-token-budget", type=int,
+                        help="Optional Core reasoning budget within --max-tokens for a separate run.")
     args = parser.parse_args()
+    if args.thinking_token_budget is not None and (
+        not args.thinking or not 0 < args.thinking_token_budget < args.max_tokens
+    ):
+        parser.error("thinking budget requires thinking and must leave room for an answer")
     if (args.input_tokens < 4096 or args.max_tokens < 1 or not 0 < args.port <= 65535
             or (args.draft_width is not None and args.draft_width < 1)):
         parser.error("invalid input, generation, port or draft budget")

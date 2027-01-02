@@ -501,7 +501,7 @@ def test_dense_flashmla_registration_is_arch_dtype_scoped(
     monkeypatch.setattr(host, 'require_runtime_healthy', lambda: None)
     monkeypatch.setattr(host, 'HcuPlatform', None, raising=False)
     monkeypatch.setattr(host, 'detect_hcu', lambda: SimpleNamespace(architecture=architecture))
-    monkeypatch.setattr(dense, 'register_backend', lambda dtype='fp8_e5m2': calls.append(dtype))
+    monkeypatch.setattr(dense, 'register_backend', lambda dtype, **kw: calls.append(dtype))
     monkeypatch.setattr(RocmPlatform, 'get_attn_backend_cls', classmethod(lambda *args: 'stock'))
     config = SimpleNamespace(use_mla=True, use_sparse=use_sparse, kv_cache_dtype=cache_dtype)
 
@@ -509,6 +509,166 @@ def test_dense_flashmla_registration_is_arch_dtype_scoped(
         AttentionBackendEnum.FLASHMLA, config,
     ) == 'stock'
     assert calls == ([cache_dtype] if registered else [])
+
+
+@pytest.fixture
+def dense_mla_platform(monkeypatch):
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers.attention import mla_attention
+    from vllm.platforms.interface import DeviceCapability
+    from vllm.v1.attention.backends import registry as backends
+
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '1')
+    monkeypatch.setitem(host.__dict__, 'HcuPlatform', None)
+    monkeypatch.setattr(host, 'require_runtime_healthy', lambda: None)
+    monkeypatch.setattr(backends, '_ATTN_OVERRIDES', {})
+    monkeypatch.setattr(ops, 'gather_and_maybe_dequant_cache', lambda *args: None)
+    monkeypatch.setattr(mla_attention, '_get_kv_b_proj_input_dtype', lambda proj, fp8: None)
+    platform = host._hcu_platform_class()
+    monkeypatch.setattr(platform, 'get_device_capability', staticmethod(lambda: DeviceCapability(9, 0)))
+    return platform
+
+
+@pytest.mark.parametrize('arch,fp8', [('gfx936', 'fp8_e5m2'), ('gfx938', 'fp8_e4m3')])
+@pytest.mark.parametrize('order', [(0, 1), (1, 0)])
+def test_dense_flashmla_skip_layers(monkeypatch, dense_mla_platform, arch, fp8, order):
+    """Exercise real Core per-layer selection, cache specs and implementation classes."""
+    from functools import cache
+
+    import torch
+    from vllm import _custom_ops as ops, config, envs, platforms
+    from vllm.model_executor.layers.attention import mla_attention as mla
+    from vllm.v1.attention import selector
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    from hcu_adapter.kernels import vllm_dense_flashmla_dtk as dense
+
+    selected = AttentionBackendEnum.FLASHMLA
+    cfg = SimpleNamespace(
+        cache_config=SimpleNamespace(cache_dtype=fp8, kv_cache_dtype_skip_layers=['0'],
+                                     block_size=64, user_specified_block_size=True,
+                                     enable_prefix_caching=True),
+        attention_config=SimpleNamespace(backend=selected, backend_per_kind={},
+                                         use_non_causal=False, hisparse_config=None),
+        model_config=SimpleNamespace(dtype=torch.bfloat16, rswa_window=None),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1,
+                                        prefill_context_parallel_size=1,
+                                        pcp_shard_decode_requests=False),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        kernel_config=SimpleNamespace(enable_jit_warmup=False),
+        kv_transfer_config=None, speculative_config=None,
+    )
+    monkeypatch.setattr(host, 'detect_hcu', lambda: SimpleNamespace(architecture=arch))
+    monkeypatch.setattr(platforms.current_platform, 'get_attn_backend_cls',
+                        dense_mla_platform.get_attn_backend_cls)
+    monkeypatch.setattr(envs, 'VLLM_BATCH_INVARIANT', False)
+    monkeypatch.setattr(selector, '_cached_get_attn_backend',
+                        cache(selector._cached_get_attn_backend.__wrapped__))
+    monkeypatch.setattr(torch, 'get_default_dtype', lambda: torch.bfloat16)
+    monkeypatch.setattr(mla, '_DecodeConcatQuantFP8', SimpleNamespace)
+    monkeypatch.setattr(mla, 'QuantFP8', lambda **kw: SimpleNamespace(use_aiter=False))
+    gather = ops.gather_and_maybe_dequant_cache
+    for idx in order:
+        with config.set_current_vllm_config(cfg):
+            layer = mla.MLAAttention(
+                num_heads=16, scale=0.125, qk_nope_head_dim=128, qk_rope_head_dim=64,
+                v_head_dim=128, q_lora_rank=1536, kv_lora_rank=512, kv_b_proj=SimpleNamespace(),
+                cache_config=cfg.cache_config, prefix=f'model.layers.{idx}.self_attn',
+                prefill_backend_cls=SimpleNamespace,
+            )
+        name = fp8 if idx else 'auto'
+        spec = layer.get_kv_cache_config(cfg).spec
+        assert spec.cache_dtype_str == layer.kv_cache_dtype == name
+        assert spec.dtype == (torch.uint8 if idx else torch.bfloat16)
+        backend = layer.get_attn_backend()
+        assert selected.get_path() == dense.BACKENDS[fp8 if order[0] else 'auto']
+        assert backend.get_name() == 'FLASHMLA'
+        assert backend.get_builder_cls() is (dense.DenseMetadataBuilder if idx
+                                             else dense.DenseBF16MetadataBuilder)
+        quant_impl = dense.DenseE5M2Impl if fp8 == 'fp8_e5m2' else dense.DenseE4M3Impl
+        assert type(layer.impl) is (quant_impl if idx else dense.DenseBF16Impl)
+        assert cfg.cache_config.cache_dtype == fp8
+    dense_mla_platform.get_attn_backend_cls(
+        selected, selector.AttentionSelectorConfig(576, torch.bfloat16, fp8, 64, use_mla=True),
+    )
+    actual = ops.gather_and_maybe_dequant_cache
+    if fp8 == 'fp8_e5m2':
+        assert actual.__wrapped__ is gather
+    else:
+        assert actual is gather
+
+
+@pytest.mark.parametrize('arch,accepted,rejected', [
+    ('gfx936', 'fp8_e5m2', 'fp8_e4m3'),
+    ('gfx938', 'fp8_e4m3', 'fp8_e5m2'),
+])
+def test_dense_flashmla_mixed_layer_rejects_other_fp8(
+    monkeypatch, dense_mla_platform, arch, accepted, rejected,
+):
+    import torch
+    from vllm import _custom_ops as ops
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.attention.selector import AttentionSelectorConfig
+
+    monkeypatch.setattr(host, 'detect_hcu', lambda: SimpleNamespace(architecture=arch))
+    select = dense_mla_platform.get_attn_backend_cls
+    backend = AttentionBackendEnum.FLASHMLA
+    cfg = AttentionSelectorConfig(576, torch.bfloat16, 'auto', 64, use_mla=True)
+    owner = select(backend, cfg)
+    active = select(backend, cfg._replace(kv_cache_dtype=accepted))
+    assert active == host.DENSE_FLASHMLA_BACKENDS[accepted]
+    gather = ops.gather_and_maybe_dequant_cache
+    with pytest.raises(ValueError, match='kv_cache_dtype'):
+        select(backend, cfg._replace(kv_cache_dtype=rejected))
+    assert backend.get_path() == owner
+    assert ops.gather_and_maybe_dequant_cache is gather
+
+
+def test_dense_flashmla_mixed_layer_respects_core_and_owner(monkeypatch, dense_mla_platform):
+    import torch
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers.attention import mla_attention
+    from vllm.v1.attention.backends import registry as backends
+    from vllm.v1.attention.selector import AttentionSelectorConfig
+
+    monkeypatch.setattr(host, 'detect_hcu', lambda: SimpleNamespace(architecture='gfx936'))
+    select = dense_mla_platform.get_attn_backend_cls
+    backend = backends.AttentionBackendEnum.FLASHMLA
+    cfg = AttentionSelectorConfig(576, torch.bfloat16, 'auto', 64, use_mla=True)
+    fp8 = cfg._replace(kv_cache_dtype='fp8_e5m2')
+    gather = ops.gather_and_maybe_dequant_cache
+    projection = mla_attention._get_kv_b_proj_input_dtype
+    with pytest.raises(ValueError, match='DCP'):
+        select(backend, fp8._replace(use_dcp=True))
+    assert not backend.is_overridden()
+    assert ops.gather_and_maybe_dequant_cache is gather
+    assert mla_attention._get_kv_b_proj_input_dtype is projection
+    owner = select(backend, cfg)
+    projection = mla_attention._get_kv_b_proj_input_dtype
+    for invalid, reason in [('use_dcp', 'DCP'), ('use_pcp', 'PCP')]:
+        with pytest.raises(ValueError, match=reason):
+            select(backend, fp8._replace(**{invalid: True}))
+        assert backend.get_path() == owner
+        assert ops.gather_and_maybe_dequant_cache is gather
+        assert mla_attention._get_kv_b_proj_input_dtype is projection
+    backends.register_backend(backend, 'third.party.Backend')
+    with pytest.raises(RuntimeError, match='different backend owner'):
+        select(backend, fp8)
+    assert backend.get_path() == 'third.party.Backend'
+
+
+def test_master_off_skipped_layer_after_dense_e5m2(monkeypatch, dense_mla_platform):
+    import torch
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum as Backend
+    from vllm.v1.attention.selector import AttentionSelectorConfig
+
+    monkeypatch.setattr(host, 'detect_hcu', lambda: SimpleNamespace(architecture='gfx936'))
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '0')
+    select = dense_mla_platform.get_attn_backend_cls
+    fp8 = AttentionSelectorConfig(576, torch.bfloat16, 'fp8_e5m2', 64, use_mla=True)
+    owner = select(Backend.FLASHMLA, fp8)
+    assert select(Backend.FLASHMLA, fp8._replace(kv_cache_dtype='auto')) == Backend.TRITON_MLA.get_path()
+    assert Backend.FLASHMLA.get_path() == owner == select(Backend.FLASHMLA, fp8)
 
 
 @pytest.mark.parametrize('arch,dtype,sparse,request_backend,expected', [
@@ -530,7 +690,7 @@ def test_master_off_dense_selection(monkeypatch, arch, dtype, sparse, request_ba
     monkeypatch.setattr(host, 'require_runtime_healthy', lambda: None)
     monkeypatch.setattr(host, 'HcuPlatform', None, raising=False)
     monkeypatch.setattr(host, 'detect_hcu', lambda: SimpleNamespace(architecture=arch))
-    monkeypatch.setattr(dense, 'register_backend', calls.append)
+    monkeypatch.setattr(dense, 'register_backend', lambda dtype, **kw: calls.append(dtype))
     monkeypatch.setattr(mla_attention, '_get_kv_b_proj_input_dtype',
                         mla_attention._get_kv_b_proj_input_dtype)
     monkeypatch.setattr(AttentionBackendEnum, 'is_overridden', lambda self: False)
@@ -563,6 +723,9 @@ def test_master_off_keeps_w8a8_prefix_input_without_dtk(monkeypatch, arch, dtype
 
         def is_overridden(self):
             return self in overrides
+
+        def get_path(self):
+            return 'third.party.Backend'
 
     class Rocm:
         @classmethod

@@ -233,7 +233,10 @@ class KVQualificationTests(unittest.TestCase):
                    "data_parallel_size=1, decode_context_parallel_size=1, "
                    f"enforce_eager={case['eager']}, kv_cache_dtype={fmt}, "
                    f"served_model_name={owner}, enable_prefix_caching=True\n")
-            log += "Auto-fit max_model_len: full context fits\n"
+            length = 40960 if case["eager"] else 32768
+            log += ("(EngineCore pid=17) INFO 12-31 16:00:01 [kv_cache_planning.py:1220] "
+                    f"Auto-fit max_model_len: using max_model_len={length}, which fits in the KV cache "
+                    "memory left after CUDA graph capture and warmup (2 GiB GPU).\n")
             row = _attention_row(layers, f"[0-{layers - 1}]", fmt)
             record = dict(id=case["id"], devices=devices, architectures=[arch], tp=1, workers=1,
                           fp8_weights=False, rust_requested=False,
@@ -245,10 +248,9 @@ class KVQualificationTests(unittest.TestCase):
                           responses={g: {"usage": {"prompt_tokens": 9}, "choices": ["ok"]}
                                      for g in suite.GATES[1:]})
             # A different amount of KV memory can remain after graph capture.
-            length = 40960 if case["eager"] else 32768
             record.update(served_model_name=alias, graph_services=case["_graph_services"], model_path=str(checkpoint),
                           context_length=dict(requested=-1, served=length,
-                                              decisions=suite.auto_fit_decisions(log)),
+                                              decisions=suite.auto_fit_decisions(log, length)),
                           context_limit=dict(model=alias, verdict="PASS", prompt_ids_verified=True,
                                              overflow_reason="zero_output_budget",
                                              prompt_tokens=length - 1, completion_tokens=1,
@@ -418,6 +420,21 @@ class KVQualificationTests(unittest.TestCase):
                         path = out / "paired" / kv.MODEL / arm / "result.json"
                         suite.write_json(path, dict(json.loads(path.read_text()), model_config_sha256=digest))
                     self.assertEqual(kv.verify_report(out, "gfx936", "7", tmp)["verdict"], "FAIL")
+
+    def test_replay_rejects_consistent_but_stale_boundary_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.check_lane("gfx936", root=tmp)
+            out = Path(tmp) / "results/vllm-kv-gfx936"
+            for arm in ("eager", "default"):
+                path = out / "paired" / kv.MODEL / arm / "result.json"
+                original = path.read_bytes()
+                run = json.loads(original)
+                run["context_length"]["served"] = 999
+                run["context_limit"].update(prompt_tokens=998, total_tokens=999, overflow_prompt_tokens=999)
+                suite.write_json(path, run)
+                with self.subTest(arm=arm):
+                    self.assertEqual(kv.verify_report(out, "gfx936", "7", tmp)["verdict"], "FAIL")
+                path.write_bytes(original)
 
     def test_replay_checks_engine_mode_and_tp_independently_of_commands(self):
         with tempfile.TemporaryDirectory() as tmp:

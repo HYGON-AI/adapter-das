@@ -9,46 +9,71 @@ import torch
 from hcu_adapter.kernels import vllm_sparse_flashmla_dtk as kernel
 
 
-@pytest.mark.parametrize('ep', [False, True])
-def test_glm5next_packed_nope_requires_qualified_layout(monkeypatch, ep):
+@pytest.fixture
+def packed_config(monkeypatch):
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor import custom_op
     from hcu_adapter.infra import hcu_env
 
+    class Indexer:
+        name = 'sparse_attn_indexer_kpool'
+
+    class Pooled(Indexer):
+        supports_packed_kpool = staticmethod(lambda cfg: True)
+
+    monkeypatch.setitem(custom_op.op_registry, Indexer.name, Indexer)
+    monkeypatch.setitem(custom_op.op_registry_oot, Indexer.__name__, Pooled)
+    monkeypatch.setattr(rocm_aiter_ops, 'is_enabled', lambda: False)
+    for name in ('top_k_per_row_prefill', 'top_k_per_row_decode'):
+        if not hasattr(torch.ops._C, name):
+            monkeypatch.setattr(torch.ops._C, name, object(), raising=False)
+    monkeypatch.delenv('HCU_DISABLE_OPS', raising=False)
+    monkeypatch.setattr(hcu_env, 'vllm_custom_ops_allowed', lambda: True)
     ns = SimpleNamespace
-    text = ns(model_type='glm5_next_text', kv_lora_rank=512, qk_rope_head_dim=0,
+    text = ns(kv_lora_rank=512, qk_rope_head_dim=0,
               num_attention_heads=64, index_topk=2048, index_kpool=4, index_head_dim=128,
               index_n_heads=32, index_kpool_compress=True)
-    parallel = ns(tensor_parallel_size=8, pipeline_parallel_size=1, data_parallel_size=1,
+    parallel = ns(tensor_parallel_size=8, pipeline_parallel_size=1, data_parallel_size=1, nnodes=1,
                   prefill_context_parallel_size=1, decode_context_parallel_size=1,
-                  enable_expert_parallel=ep)
-    cfg = ns(model_config=ns(hf_text_config=text, dtype=torch.bfloat16),
-             parallel_config=parallel, speculative_config=None,
-             cache_config=ns(cache_dtype='fp8_ds_mla'),
-             attention_config=ns(backend='FLASHMLA_SPARSE', hisparse_config=None))
-    enabled = kernel.supports_glm5next_packed_nope
-    monkeypatch.setattr(hcu_env, 'vllm_custom_ops_allowed', lambda: True)
-    assert enabled(cfg, 'gfx936')
-    assert not enabled(None, 'gfx936')
-    assert not enabled(cfg, 'gfx938')
+                  enable_expert_parallel=True)
+    return ns(model_config=ns(hf_text_config=text, dtype=torch.bfloat16),
+              parallel_config=parallel, speculative_config=None,
+              kernel_config=ns(sparse_indexer_topk_backend='auto'),
+              cache_config=ns(cache_dtype='fp8_ds_mla'),
+              attention_config=ns(backend='FLASHMLA_SPARSE', hisparse_config=None))
+
+
+@pytest.mark.parametrize('tp,heads', [(4, 64), (8, 64), (2, 32), (8, 128)])
+@pytest.mark.parametrize('ep', [False, True])
+def test_packed_nope_requires_qualified_layout(monkeypatch, packed_config, tp, heads, ep):
+    from hcu_adapter.infra import hcu_env
+
+    cfg = packed_config
+    ns = SimpleNamespace
+    parallel = cfg.parallel_config
+    parallel.tensor_parallel_size, parallel.enable_expert_parallel = tp, ep
+    text = cfg.model_config.hf_text_config
+    text.num_attention_heads = heads
+    enabled = kernel.supports_packed_nope
+    assert enabled(cfg)
+    assert not enabled(None)
+    assert not enabled(ns(model_config=ns(hf_text_config=ns(kv_lora_rank=512))))
+    text.model_type = 'other'
+    for method in ('slimquant_w4a8', 'compressed-tensors', 'hcu_channel_w4a8', 'fp8', None):
+        cfg.model_config.quantization = method
+        assert enabled(cfg)
+    assert kernel.supports_glm5next_packed_nope(cfg, 'gfx938')
     with monkeypatch.context() as patch:
-        patch.setattr(cfg.model_config, 'quantization', 'fp8', raising=False)
-        assert not enabled(cfg, 'gfx938')
-        patch.setattr(parallel, 'tensor_parallel_size', 4)
-        assert enabled(cfg, 'gfx938')
-        patch.setattr(cfg.model_config, 'quantization', 'hcu_channel_w4a8')
-        assert enabled(cfg, 'gfx938')
-        patch.setattr(cfg.model_config, 'quantization', 'compressed-tensors')
-        assert not enabled(cfg, 'gfx938')
-        patch.setattr(cfg, 'quant_config', ns(quant_format='int-quantized'), raising=False)
-        assert enabled(cfg, 'gfx938')
         patch.setattr(cfg, 'kv_transfer_config', ns(kv_role='kv_consumer'), raising=False)
-        assert not enabled(cfg, 'gfx938')
+        assert not enabled(cfg)
     for obj, attr, value in (
-        (text, 'model_type', 'glm_moe_dsa'), (text, 'qk_rope_head_dim', 64),
+        (text, 'index_head_dim', 64), (text, 'qk_rope_head_dim', 64),
         (text, 'kv_lora_rank', 448), (text, 'index_topk', 1024),
         (text, 'index_n_heads', 16), (text, 'index_kpool_compress', False),
-        (text, 'index_kpool', 1), (text, 'num_attention_heads', 128),
+        (text, 'index_kpool', 1), (text, 'num_attention_heads', heads + 1),
+        (text, 'num_attention_heads', tp * 12),
         (cfg.model_config, 'dtype', torch.float16), (cfg, 'speculative_config', object()),
-        (parallel, 'tensor_parallel_size', 4), (parallel, 'data_parallel_size', 2),
+        (parallel, 'nnodes', 2), (parallel, 'tensor_parallel_size', 1), (parallel, 'data_parallel_size', 2),
         (parallel, 'prefill_context_parallel_size', 2),
         (parallel, 'decode_context_parallel_size', 2), (parallel, 'pipeline_parallel_size', 2),
         (cfg.cache_config, 'cache_dtype', 'bfloat16'),
@@ -57,9 +82,53 @@ def test_glm5next_packed_nope_requires_qualified_layout(monkeypatch, ep):
     ):
         with monkeypatch.context() as patch:
             patch.setattr(obj, attr, value)
-            assert not enabled(cfg, 'gfx936'), attr
+            assert not enabled(cfg), attr
+    with monkeypatch.context() as patch:
+        patch.setenv('HCU_DISABLE_OPS', 'vllm_sparse_flashmla')
+        assert not enabled(cfg)
     monkeypatch.setattr(hcu_env, 'vllm_custom_ops_allowed', lambda: False)
-    assert not enabled(cfg, 'gfx936')
+    assert not enabled(cfg)
+
+
+@pytest.mark.parametrize('tp', [4, 8])
+@pytest.mark.parametrize('topk', ['auto', 'torch', 'per_row'])
+def test_packed_nope_checks_registered_kpool(monkeypatch, packed_config, tp, topk):
+    import sys
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor import custom_op
+
+    cfg = packed_config
+    cfg.parallel_config.tensor_parallel_size = tp
+    cfg.kernel_config.sparse_indexer_topk_backend = topk
+    cfg.model_config.quantization = 'slimquant_w4a8'
+    enabled = kernel.supports_packed_nope
+    assert enabled(cfg)
+    impl = custom_op.op_registry_oot['Indexer']
+    monkeypatch.delattr(impl, 'supports_packed_kpool')
+
+    # The old automatic provider asks Adapter about the same reader layout.
+    def legacy(config):
+        return (config.parallel_config.tensor_parallel_size == 4
+                and kernel.supports_glm5next_packed_nope(config, 'gfx938'))
+
+    monkeypatch.setattr(sys.modules[impl.__module__], '_eligible', legacy, raising=False)
+    assert enabled(cfg) is (tp == 4 and topk == 'auto')
+    monkeypatch.delitem(custom_op.op_registry_oot, 'Indexer')
+    assert not enabled(cfg)
+    monkeypatch.setattr(rocm_aiter_ops, 'is_enabled', lambda: True)
+    assert enabled(cfg)
+    cfg.kernel_config.sparse_indexer_topk_backend = 'flashinfer'
+    assert not enabled(cfg)
+
+
+@pytest.mark.parametrize('op', ['top_k_per_row_prefill', 'top_k_per_row_decode'])
+def test_packed_nope_needs_core_topk(monkeypatch, packed_config, op):
+    ops = SimpleNamespace(top_k_per_row_prefill=object(), top_k_per_row_decode=object())
+    delattr(ops, op)
+    monkeypatch.setattr(torch.ops, '_C', ops)
+    assert not kernel.supports_packed_nope(packed_config)
+    packed_config.kernel_config.sparse_indexer_topk_backend = 'torch'
+    assert kernel.supports_packed_nope(packed_config) is (op == 'top_k_per_row_decode')
 
 
 def vendor_sparse(q, kv, indices, sm_scale, d_v=512, attn_sink=None,
@@ -258,31 +327,60 @@ def test_prefill_larger_than_decode_capacity_uses_native_temporary_converter(mon
     assert 'out' not in calls[0][1]
 
 
-@pytest.mark.parametrize('model_type,expected', [('glm_moe_dsa', True), ('other', False)])
-def test_main_glm_constructor_delegates_then_scopes_current_stream(monkeypatch, model_type, expected):
+@pytest.mark.parametrize('case,expected', [
+    ('packed', True), ('skip_layer', True), ('bf16', True), ('follower', True),
+    ('hisparse', False), ('subclass', False), ('no_group', False),
+    ('pcp', False), ('dcp', False), ('disabled', False), ('op_disabled', False),
+])
+def test_plain_sparse_topk_is_not_bound_to_a_model_name(monkeypatch, case, expected):
     from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseImpl as Native
+    from vllm.v1.attention.backends.mla import index_group, sparse_utils
     import vllm.config as config
+    from hcu_adapter.infra import hcu_env, kill_switch
+
+    monkeypatch.setattr(hcu_env, 'vllm_custom_ops_allowed', lambda: case != 'disabled')
+    monkeypatch.setattr(kill_switch, 'op_disabled', lambda op: case == 'op_disabled')
+    group_cls = (index_group.HiSparseMLAIndexGroup if case == 'subclass'
+                 else index_group.SparseMLAIndexGroup)
+    group = None if case == 'no_group' else object.__new__(group_cls)
+    dtype = {'skip_layer': 'auto', 'bf16': 'bfloat16'}.get(case, 'fp8_ds_mla')
     calls = []
     def native_init(self, *args, **kwargs):
         calls.append((args, kwargs))
-        self.index_group = 'original'
+        self.index_group = group
+        self.index_group_index = int(case == 'follower')
+        self.kv_cache_dtype = kwargs['kv_cache_dtype']
         self.group_conversion_decode_only = False
     monkeypatch.setattr(Native, '__init__', native_init)
     cfg = SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type)),
-        cache_config=SimpleNamespace(cache_dtype='fp8_ds_mla'),
-        attention_config=SimpleNamespace(hisparse_config=None),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1))
+        attention_config=SimpleNamespace(hisparse_config=object() if case == 'hisparse' else None),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=2 if case == 'pcp' else 1,
+                                        decode_context_parallel_size=2 if case == 'dcp' else 1))
     monkeypatch.setattr(config, 'get_current_vllm_config', lambda: cfg)
     vendor = SimpleNamespace(flash_mla_sparse_fwd=vendor_sparse,
         flash_mla_with_kvcache=lambda **kwargs: None,
         get_mla_metadata=lambda *args, **kwargs: None)
     impl = kernel.build_backend(vendor).get_impl_cls()
-    value = impl('sentinel', marker=1)
-    assert calls == [(('sentinel',), {'marker': 1})]
-    assert value._glm_current_stream is expected
+    value = impl(16, 576, kv_cache_dtype=dtype)
+    assert calls == [((16, 576), {'kv_cache_dtype': dtype})]
+    assert value.kv_cache_dtype == dtype
+    assert value._sync_topk is expected
     assert value.group_conversion_decode_only is expected
-    assert value.index_group == (None if expected else 'original')
+    assert value.index_group is (None if expected else group)
+    if not expected:
+        return
+    # AOT tracing must not reach a stream event. Preserve physical stride,
+    # effective query rows and valid counts, including for a reused logical row.
+    value.record_logical_topk_ready()
+    logical = torch.empty((2, 8), device='meta', dtype=torch.int32)
+    metadata = SimpleNamespace(req_id_per_token=[0, 1, 2], block_table=object(), block_size=64)
+    monkeypatch.setattr(sparse_utils, 'triton_convert_req_index_to_global_index',
+                        lambda *a, **kw: (a, kw))
+    args, kwargs = value._convert_logical_to_physical_topk(
+        logical, metadata, block_stride_rows=80, return_valid_counts=True)
+    assert args == ([0, 1], metadata.block_table, logical)
+    assert kwargs == dict(BLOCK_SIZE=64, BLOCK_STRIDE_ROWS=80,
+                          NUM_TOPK_TOKENS=8, return_valid_counts=True)
 
 
 @pytest.mark.parametrize('dtype', [None, 'auto', 'float16', 'bfloat16', 'fp8_e5m2', 'fp8_ds_mla'])
@@ -299,41 +397,45 @@ def test_nope_checks_effective_layer_cache_dtype(monkeypatch, dtype):
     result = backend.supports_combination(512, *args)
     if dtype == 'fp8_ds_mla':
         assert result == 'native reason'
+        assert 'BF16' in backend.supports_combination(512, torch.float16, *args[1:])
     else:
         assert 'fp8_ds_mla' in result
 
 
 @pytest.mark.parametrize('positional', [False, True])
-def test_cached_nope_backend_rechecks_current_config_before_native_init(monkeypatch, positional):
+def test_cached_nope_backend_rechecks_current_config_before_native_init(
+        monkeypatch, positional, packed_config):
     import vllm.config as config
+    from vllm.model_executor import custom_op
     from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseImpl as Native
-    from hcu_adapter.bridges import vllm as bridge
-    from hcu_adapter.infra import hcu_env
 
     ns = SimpleNamespace
-    cfg = ns(model_config=ns(dtype=torch.bfloat16, hf_text_config=ns(
-        model_type='glm5_next_text', kv_lora_rank=512, qk_rope_head_dim=0,
-        num_attention_heads=64, index_topk=2048, index_kpool=4, index_head_dim=128,
-        index_n_heads=32, index_kpool_compress=True)),
-        cache_config=ns(cache_dtype='fp8_ds_mla'), speculative_config=None,
-        attention_config=ns(backend='FLASHMLA_SPARSE', hisparse_config=None),
-        parallel_config=ns(tensor_parallel_size=8, pipeline_parallel_size=1, data_parallel_size=1,
-                           prefill_context_parallel_size=1, decode_context_parallel_size=1))
-    monkeypatch.setattr(hcu_env, 'vllm_custom_ops_allowed', lambda: True)
-    monkeypatch.setattr(bridge, 'detect_hcu', lambda: ns(architecture='gfx936'))
+    cfg = packed_config
+    cfg.model_config.hf_text_config.model_type = 'glm5_next_text'
     monkeypatch.setattr(config, 'get_current_vllm_config', lambda: cfg)
+    monkeypatch.setattr(config, 'get_current_vllm_config_or_none', lambda: cfg)
     calls = []
     monkeypatch.setattr(Native, '__init__', lambda self, *a, **kw: calls.append((a, kw)))
     vendor = ns(flash_mla_sparse_fwd=vendor_sparse, flash_mla_with_kvcache=lambda **kw: None,
                 get_mla_metadata=lambda: None)
-    impl = kernel.build_backend(vendor).get_impl_cls()
+    backend = kernel.build_backend(vendor)
+    impl = backend.get_impl_cls()
 
     def build(size, dtype='fp8_ds_mla'):
         if positional:
             return impl(8, size, 1., 1, None, None, dtype)
         return impl(num_heads=8, head_size=size, kv_cache_dtype=dtype)
 
+    assert 512 in backend.get_supported_head_sizes()
     build(512)
+    with pytest.raises(ValueError, match='local query heads'):
+        impl(num_heads=16, head_size=512, kv_cache_dtype='fp8_ds_mla')
+    with monkeypatch.context() as patch:
+        patch.setattr(custom_op, 'op_registry_oot', {})
+        assert backend.get_supported_head_sizes() == [576]
+        assert 'KPool' in backend.supports_combination(512, torch.bfloat16, 'fp8_ds_mla')
+        with pytest.raises(ValueError, match='D512.*KPool.*Plugin'):
+            build(512)
     with pytest.raises(ValueError, match='D512.*fp8_ds_mla.*layer'):
         build(512, 'auto')
     for attr, value in (('index_n_heads', 16), ('index_kpool_compress', False)):
@@ -342,14 +444,14 @@ def test_cached_nope_backend_rechecks_current_config_before_native_init(monkeypa
             with pytest.raises(ValueError, match='D512'):
                 build(512)
     cfg.speculative_config = ns(method='mtp', num_speculative_tokens=3, enable_adaptive_verification=False)
-    with pytest.raises(ValueError, match='gfx936.*without MTP'):
+    with pytest.raises(ValueError, match='D512.*without MTP'):
         build(512)
     build(576)
     assert len(calls) == 2
 
 
 @pytest.mark.parametrize("role,pcp,dp", [("kv_producer", 8, 1), ("kv_consumer", 1, 8)])
-def test_glm5next_gfx938_pd(monkeypatch, role, pcp, dp):
+def test_packed_nope_pd(monkeypatch, role, pcp, dp):
     from hcu_adapter.bridges import vllm as bridge
     from hcu_adapter.infra import hcu_env
     from vllm import config
@@ -373,8 +475,14 @@ def test_glm5next_gfx938_pd(monkeypatch, role, pcp, dp):
              cache_config=ns(cache_dtype="fp8_ds_mla"), attention_config=ns(hisparse_config=None),
              speculative_config=ns(method="mtp", num_speculative_tokens=3),
              kv_transfer_config=transfer)
+    assert not kernel.supports_packed_nope(cfg)
     assert kernel.supports_glm5next_packed_nope(cfg, "gfx938")
+    assert not kernel.supports_glm5next_packed_nope(cfg, "gfx936")
     for obj, key, value in [(cfg.model_config, "quantization", "compressed-tensors"),
+                            (cfg.kernel_config, "moe_backend", "auto"),
+                            (pc, "all2all_backend", "allgather_reducescatter"),
+                            (text, "n_routed_experts", 256),
+                            (cfg.speculative_config, "num_speculative_tokens", 1),
                             (pc, "data_parallel_size", 4), (text, "kv_lora_rank", 448),
                             (cfg.cache_config, "cache_dtype", "auto"),
                             (cfg.kv_transfer_config, "kv_connector", "other")]:
@@ -393,7 +501,7 @@ def test_glm5next_gfx938_pd(monkeypatch, role, pcp, dp):
         impl(head_size=512, kv_cache_dtype="auto")
     assert "without MTP" not in str(error.value)
     pc.data_parallel_size = 4
-    with pytest.raises(ValueError, match="gfx938.*P/D"):
+    with pytest.raises(ValueError, match="D512.*P/D"):
         impl(head_size=512, kv_cache_dtype="fp8_ds_mla")
 
 

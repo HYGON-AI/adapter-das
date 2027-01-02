@@ -139,8 +139,11 @@ def make_run(root, fault=None, *, model="/models/model", complete=False, task_co
             choice["message"] = {"content": parts}
         output = dict(usage=usage, choices=[choice])
         preds.append(dict(index=i, model=model, metadata=meta, model_output=output))
-        score = dict(status="success", metadata=meta, value=dict(acc=perfect or i > 0))
-        reviews.append(dict(index=i, sample_score=dict(score=score)))
+        passed = perfect or i > 0
+        execution = dict(**meta, passed=passed, result="passed" if passed else "failed: ")
+        score = dict(status="success", prediction="answer" if complete else "",
+                     metadata=dict(**meta, execution_result=execution), value=dict(acc=passed))
+        reviews.append(dict(index=i, sample_score=dict(score=score, sample_metadata=meta)))
     if fault == "duplicate":
         reviews[3] = reviews[2]
     if fault == "missing":
@@ -158,12 +161,92 @@ def make_run(root, fault=None, *, model="/models/model", complete=False, task_co
             "".join(json.dumps(r) + "\n" for r in rows))
 
 
+def set_review_answers(root, answers):
+    path = next(root.glob("reviews/*/*.jsonl"))
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    for row in rows:
+        if row["index"] in answers:
+            row["sample_score"]["score"]["prediction"] = answers[row["index"]]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+@pytest.mark.parametrize("task_count", [32, 64])
+@pytest.mark.parametrize("fault", [
+    "missing", "sample", "execution", "nonbool", "false_pass", "result", "missing_result", "other_run",
+])
+def test_evalscope_aggregate_cannot_override_execution(tmp_path, task_count, fault):
+    make_run(tmp_path, complete=True, task_count=task_count)
+    path = next(tmp_path.glob("reviews/*/*.jsonl"))
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    sample = rows[0]["sample_score"]
+    metadata = sample["score"]["metadata"]
+    execution = metadata["execution_result"]
+    if fault == "missing":
+        del metadata["execution_result"]
+    elif fault == "sample":
+        sample["sample_metadata"]["task_id"] = "HumanEval/0"
+    elif fault == "execution":
+        execution["task_id"] = "HumanEval/0"
+    elif fault == "nonbool":
+        execution["passed"] = 1
+    elif fault == "false_pass":
+        execution.update(passed=False, result="failed: ")
+    elif fault == "result":
+        execution["result"] = "timed out"
+    elif fault == "other_run":
+        sample["score"]["prediction"] = "answer from a different run"
+    else:
+        del execution["result"]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    with pytest.raises(ValueError, match="execution"):
+        inspect_run(tmp_path, "/models/model", task_count=task_count)
+
+
+@pytest.mark.parametrize("detail,status", [
+    ("failed: ", "failed"), ("failed: do not log this", "failed"), ("timed out", "timeout"),
+    ("passed", None), (None, None), ("", None),
+])
+def test_evalscope_failed_execution_is_sanitized(tmp_path, detail, status):
+    make_run(tmp_path, fault="low_score", complete=True)
+    path = next(tmp_path.glob("reviews/*/*.jsonl"))
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    rows[-1]["sample_score"]["score"]["metadata"]["execution_result"]["result"] = detail
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    if status is None:
+        with pytest.raises(ValueError, match="execution"):
+            inspect_run(tmp_path, "/models/model")
+        return
+    report = inspect_run(tmp_path, "/models/model")
+    assert report["passed"] == 31 and not report["truncated"]
+    assert report["results"][0]["execution"] == status
+    assert report["results"][1]["execution"] == "passed"
+    assert "do not log this" not in json.dumps(report)
+
+
 def test_unordered_reviews_and_truncation(tmp_path):
     make_run(tmp_path)
     report = inspect_run(tmp_path, "/models/model", require_thinking=True)
     assert report["truncated"] == ["HumanEval/0"]
     assert report["passed"] == 31
     assert "messages" not in report["results"][0]
+
+
+def test_evalscope_uses_only_final_text_with_exact_part_separators(tmp_path):
+    make_run(tmp_path, complete=True)
+    path = next(tmp_path.glob("predictions/*/*.jsonl"))
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    rows[0]["model_output"]["choices"][0]["message"]["content"] = [
+        dict(type="text", text="first"), dict(type="reasoning", reasoning="private"),
+        dict(type="text", text=" second "),
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    set_review_answers(tmp_path, {0: "first\n second "})
+    result = inspect_run(tmp_path, "/models/model")
+    assert result["passed"] == 32
+    assert not any(text in json.dumps(result) for text in ("private", "first", "second"))
+    set_review_answers(tmp_path, {0: "first second "})
+    with pytest.raises(ValueError, match="execution"):
+        inspect_run(tmp_path, "/models/model")
 
 
 @pytest.mark.parametrize("task_count", [32, 64])
@@ -178,6 +261,7 @@ def test_extracted_code_passes_do_not_imply_complete_answers(tmp_path, task_coun
     choices[1]["stop_reason"] = "max_tokens"  # First code block passed.
     choices[2]["message"]["content"] = []
     choices[-1].update(stop_reason="max_tokens", message={"content": ""})
+    set_review_answers(tmp_path, {2: "", task_count - 1: ""})
     path.write_text("".join(json.dumps(row) + "\n" for row in reversed(rows)))
 
     report = inspect_run(tmp_path, "/models/model", task_count=task_count)
@@ -194,21 +278,17 @@ def test_extracted_code_passes_do_not_imply_complete_answers(tmp_path, task_coun
 def test_stop_without_final_text_fails_even_above_minimum(tmp_path, monkeypatch, capsys):
     from tools.vllm_evalscope import main
 
-    make_run(tmp_path)
+    make_run(tmp_path, fault="low_score", complete=True)
     path = next(tmp_path.glob("predictions/*/*.jsonl"))
     rows = [json.loads(line) for line in path.read_text().splitlines()]
-    for row in rows:
-        choice = row["model_output"]["choices"][0]
-        choice.update(stop_reason="stop", message={"content": "answer"})
-    rows[1]["model_output"]["choices"][0]["message"]["content"] = [
-        {"type": "reasoning", "reasoning": "private"},
-        {"type": "text", "text": "answer"},
-    ]
     monkeypatch.setattr("sys.argv", ["check", str(tmp_path), "--model", "/models/model",
                                     "--minimum-passed", "31"])
-    for content in (None, "", "  ", [{"type": "reasoning", "reasoning": "private"}],
-                    [{"type": "text", "text": "  "}], [{"type": "reasoning", "text": "x"}]):
+    for content, answer in (
+        (None, ""), ("", ""), ("  ", "  "), ([{"type": "reasoning", "reasoning": "private"}], ""),
+        ([{"type": "text", "text": "  "}], "  "), ([{"type": "reasoning", "text": "x"}], ""),
+    ):
         rows[0]["model_output"]["choices"][0]["message"] = {"content": content}
+        set_review_answers(tmp_path, {0: answer})
         path.write_text("".join(json.dumps(r) + "\n" for r in rows))
         with pytest.raises(SystemExit) as exc:
             main()
@@ -219,6 +299,7 @@ def test_stop_without_final_text_fails_even_above_minimum(tmp_path, monkeypatch,
         assert result["passed"] == 31 and result["truncated"] == []
         assert "private" not in out
     rows[0]["model_output"]["choices"][0]["message"] = {"content": "wrong answer"}
+    set_review_answers(tmp_path, {0: "wrong answer"})
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
     main()
     assert json.loads(capsys.readouterr().out)["empty_answers"] == []
@@ -297,6 +378,7 @@ def test_humaneval_64_rejects_incomplete_or_inconsistent_artifacts(tmp_path, fau
 
 def test_structured_evidence_is_independent_of_token_accounting(tmp_path):
     make_run(tmp_path, "thinking")
+    set_review_answers(tmp_path, dict.fromkeys(range(32), "answer"))
     path = next(tmp_path.glob("predictions/*/*.jsonl"))
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     for row in rows:
@@ -374,23 +456,25 @@ def test_missing_usage_cannot_prove_zero_budget(tmp_path):
         inspect_run(tmp_path, "/models/model", expected_generation=expected)
 
 
-def test_generation_settings(tmp_path):
+@pytest.mark.parametrize("effort", ["high", "max"])
+def test_generation_settings(tmp_path, effort):
     make_run(tmp_path)
     directory = tmp_path / "configs"
     directory.mkdir()
     config = {"seed": 0, "timeout": 1800, "retries": 0,
               "temperature": 0.6, "max_tokens": 7168, "extra_body": {
-        "chat_template_kwargs": {"reasoning_effort": "high", "enable_thinking": True},
+        "chat_template_kwargs": {"reasoning_effort": effort, "enable_thinking": True},
         "private": "omit-this-value",
     }}
     (directory / "task_config.yaml").write_text(json.dumps({
         "generation_config": config, "api_key": "omit-this-value", "seed": 42,
     }))
     report = inspect_run(tmp_path, "/models/model", expected_generation={
-        "seed": 0, "reasoning_effort": "high", "enable_thinking": True,
+        "seed": 0, "reasoning_effort": effort, "enable_thinking": True,
         "timeout": 1800, "retries": 0,
     })
     assert report["generation"]["max_tokens"] == 7168
+    assert report["generation"]["reasoning_effort"] == effort
     assert "omit-this-value" not in json.dumps(report)
     assert report["repeated_tail"] == []
     for invalid in ({"seed": 42}, {"seed": False}, {"enable_thinking": 1},
@@ -429,10 +513,33 @@ def test_multiple_calls_are_counted_and_still_fail(monkeypatch, capsys, stream, 
     output = capsys.readouterr().out
     result = json.loads(output)
     assert not result["tool_ok"] and not result["structured_ok"]
+    assert result["call_error"] == "call_count"
     assert result["tool_call_count"] == 2
     assert result["matching_call_count"] == (2 if duplicate else 1)
     for private in ("lookup_order", "private", "hidden", "call-b", "4731"):
         assert private not in output
+
+
+@pytest.mark.parametrize("arguments,issue", [
+    ('{"order_id":4721}', "argument_value"),
+    ('{"order_id":"4731"}', "argument_type"),
+    ('{"order_id":4731.0}', "argument_type"),
+    ('{"order_id":true}', "argument_type"),
+    ('{"order_id":4731,"private":1}', "argument_keys"),
+    ('[["order_id",4731]]', "argument_keys"),
+    ('{"order_id":4721,"order_id":4731}', "argument_json"),
+    ('not json', "argument_json"),
+    (None, "argument_json"),
+])
+def test_tool_failure_category_hides_response(arguments, issue):
+    from tools.vllm_tool_probe import check_call
+
+    call = dict(type="function", function=dict(name="lookup_order", arguments=arguments))
+    message = dict(reasoning="private", tool_calls=[call])
+    result = check_call(dict(choices=[dict(message=message, finish_reason="tool_calls")]))
+    assert not result["tool_ok"] and result["matching_call_count"] == 0
+    assert result["call_error"] == issue
+    assert all(key not in json.dumps(result) for key in ("private", "4721", "4731", "order_id"))
 
 
 def test_parsed_tool_call_requires_one_typed_argument_and_reasoning():
@@ -457,11 +564,13 @@ def test_parsed_tool_call_requires_one_typed_argument_and_reasoning():
     assert not check_call(reply)["tool_ok"]
     assert check_call(reply)["structured_ok"] and not check_call(reply)["has_reasoning"]
     call["type"] = "other"
-    assert not check_call(reply, require_thinking=False)["structured_ok"]
+    result = check_call(reply, require_thinking=False)
+    assert not result["structured_ok"] and result["call_error"] == "call_type"
     call["type"] = "function"
     assert check_call(reply, require_thinking=False)["tool_ok"]
     function["name"] = "other_tool"
-    assert not check_call(reply, require_thinking=False)["tool_ok"]
+    result = check_call(reply, require_thinking=False)
+    assert not result["tool_ok"] and result["call_error"] == "function_name"
 
 
 @pytest.mark.parametrize("mode,finish", [
@@ -496,12 +605,14 @@ def test_tool_finish_matches_official_choice(monkeypatch, capsys, mode, finish, 
     probe.main()
     result = json.loads(capsys.readouterr().out)
     assert result["tool_ok"]
+    assert "call_error" not in result
     assert result.get("parallel_tool_calls") is (False if single else None)
     for bad in {"stop", "tool_calls", "length"} - {finish}:
         choice["finish_reason"] = bad
         with pytest.raises(SystemExit):
             probe.main()
-        assert not json.loads(capsys.readouterr().out)["tool_ok"]
+        result = json.loads(capsys.readouterr().out)
+        assert not result["tool_ok"] and result["call_error"] == "finish_reason"
 
 
 @pytest.mark.parametrize("host,authority", [
@@ -605,6 +716,23 @@ def _tool_sse(events, done=True):
     import io
     chunks = "".join(f"data: {json.dumps(event)}\r\n\r\n" for event in events)
     return io.BytesIO((": keep-alive\n\n" + chunks + ("data: [DONE]\n\n" if done else "")).encode())
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_tool_rejects_duplicate_wire_fields(monkeypatch, stream):
+    import io
+    from tools import vllm_tool_probe as probe
+
+    if stream:
+        raw = _tool_sse(_tool_events()).read()
+    else:
+        call = dict(type="function", function=dict(name="lookup_order", arguments='{"order_id":4731}'))
+        message = dict(tool_calls=[call], reasoning="private")
+        raw = json.dumps(dict(choices=[dict(message=message, finish_reason="tool_calls")])).encode()
+    raw = raw.replace(b'"choices":', b'"choices": [], "choices":', 1)
+    monkeypatch.setattr(probe.urllib.request, "urlopen", lambda *a, **kw: io.BytesIO(raw))
+    with pytest.raises(ValueError, match="invalid"):
+        probe.run_probe(["8000", "model"] + (["--stream"] if stream else []))
 
 
 @pytest.mark.parametrize("mode,finish", [
@@ -725,6 +853,96 @@ def test_calculated_order_keeps_tool_schema_and_sampling(monkeypatch, capsys, op
     assert 'private' not in output
     result = json.loads(output)
     assert result['tool_ok'] and result['structured_ok'] and result['has_reasoning']
+
+
+@pytest.mark.parametrize("expected,ids", [
+    ("changed", [[1], [2], [3], [1]]),
+    ("indistinguishable", [[1], [2], [2]]),
+    ("unstable", [[1], [2], [3], [4]]),
+    ("name_unchanged", [[1], [1]]),
+    ("parameter_unchanged", [[1], [2], [1]]),
+    ("prompt_mismatch", [[4]]),
+    ("unavailable", [[]]),
+    ("unavailable", [[False]]),
+    ("unavailable", [[-1]]),
+    ("unavailable", [None]),
+])
+@pytest.mark.parametrize("stream", [False, True])
+def test_tool_render_checks_input_not_echoed_schema(monkeypatch, expected, ids, stream):
+    import io
+    from tools import vllm_tool_probe as probe
+
+    calls = []
+
+    def reply(request, timeout):
+        payload = json.loads(request.data)
+        calls.append(payload)
+        if len(calls) == 1:
+            assert request.full_url.endswith("/v1/chat/completions")
+            assert payload["return_token_ids"] is True
+            if stream:
+                events = _tool_events("tool_calls")
+                events[0]["prompt_token_ids"] = [1]
+                events[-1]["usage"]["prompt_tokens"] = 1
+                return _tool_sse(events)
+            function = dict(name="lookup_order", arguments='{"order_id":4731}')
+            message = dict(tool_calls=[dict(type="function", function=function)])
+            return io.BytesIO(json.dumps(dict(prompt_token_ids=[1], usage=dict(prompt_tokens=1), choices=[
+                dict(message=message, finish_reason="tool_calls")])).encode())
+        assert request.full_url == "http://127.0.0.1:8000/tokenize"
+        assert set(payload) == {"messages", "model", "tools", "chat_template_kwargs"}
+        assert payload["chat_template_kwargs"] == calls[0]["chat_template_kwargs"]
+        assert payload["messages"] == calls[0]["messages"]
+        pos = len(calls) - 2
+        if pos in (0, 3):
+            assert payload["tools"] == calls[0]["tools"]
+        fn = payload["tools"][0]["function"]
+        assert fn["name"] == ("lookup_invoice" if pos == 1 else "lookup_order")
+        key = "invoice_id" if pos == 2 else "order_id"
+        assert fn["parameters"]["required"] == [key]
+        assert fn["parameters"]["properties"] == {key: {"type": "integer"}}
+        return io.BytesIO(json.dumps(dict(request_id=pos, tools=payload["tools"],
+                                          count=1, tokens=ids[pos])).encode())
+
+    monkeypatch.setattr(probe.urllib.request, "urlopen", reply)
+    args = ["8000", "model", "--check-tool-render", "--without-thinking", "--effort", "high"]
+    receipt = probe.run_probe(args + (["--stream"] if stream else []))
+    assert len(calls) == 1 + len(ids)
+    assert receipt["structured_ok"] and receipt["tool_render"] == expected
+    assert receipt["tool_ok"] is (expected == "changed")
+    assert not any(k in json.dumps(receipt) for k in ("token_ids", "invoice", "4731"))
+
+
+@pytest.mark.parametrize("reply", [None, [], {"choices": []}])
+def test_tool_render_invalid_reply_returns_failure(monkeypatch, reply):
+    import io
+    from tools import vllm_tool_probe as probe
+
+    response = Mock(return_value=io.BytesIO(json.dumps(reply).encode()))
+    monkeypatch.setattr(probe.urllib.request, "urlopen", response)
+    result = probe.run_probe(["8000", "model", "--check-tool-render"])
+    assert not result["tool_ok"] and result["tool_render"] == "unavailable"
+    response.assert_called_once()
+
+
+@pytest.mark.parametrize("prompts,count", [
+    ([], 1), ([[1], [1]], 1), ([[True]], 1), ([[1]], True), ([[1]], 2), ([[1]], None),
+])
+def test_tool_render_requires_unique_generation_prompt(monkeypatch, prompts, count):
+    from tools import vllm_tool_probe as probe
+
+    monkeypatch.setattr(probe.urllib.request, "urlopen", lambda *a, **kw: pytest.fail("unexpected IO"))
+    assert probe._render_check("", {}, prompts, {"prompt_tokens": count}) == "unavailable"
+
+
+@pytest.mark.parametrize("mode", ["named", "required"])
+def test_tool_render_rejects_forced_choice_before_io(monkeypatch, mode):
+    from tools import vllm_tool_probe as probe
+
+    monkeypatch.setattr(probe.urllib.request, "urlopen", lambda *a, **kw: pytest.fail("unexpected IO"))
+    with pytest.raises(SystemExit) as error:
+        probe.run_probe(["8000", "model", "--check-tool-render", "--tool-choice", mode])
+    assert error.value.code == 2
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -1500,6 +1718,33 @@ def test_eval_layerwise_mtp_same_window(tmp_path, monkeypatch, full_only, task_c
         assert suite.passed(args, report)
 
 
+@pytest.mark.parametrize("fault", [None, "bad_width", "fallback", "worker_override"])
+def test_layerwise_decode_ignores_buffered_piecewise_for_role_only(tmp_path, monkeypatch, fault):
+    from tools import vllm_evalscope as suite
+
+    monkeypatch.chdir(tmp_path)
+    args = suite.parse_args(_layerwise_case(tmp_path, fault=fault))
+    log = tmp_path / "d.end"
+    before = "| 1 | 1 | 0 | NONE | 1 |"
+    assert log.read_text().count(before) == 1
+    log.write_text(log.read_text().replace(before, "| 10 | 16 | 6 | PIECEWISE | 1 |"))
+    if fault == "worker_override":
+        warning = ("CUDAGraphMode.FULL_AND_PIECEWISE is not supported with TestBackend "
+                   "backend (support: AttentionCGSupport.NEVER); setting cudagraph_mode=NONE\n")
+        for path in (tmp_path / "d.start", log):
+            path.write_text(warning + path.read_text())
+    report = suite.validate(args)
+    graphs = report["graphs"]
+    assert graphs["dispatches"]["PIECEWISE"] == 0
+    assert graphs["excluded_boundary_dispatches"] == {"PIECEWISE": 1}
+    assert graphs["verdict"] == "FAIL"
+    if fault == "worker_override":
+        assert "missing_dispatches_only" not in graphs
+    assert report["layerwise"]["role_dispatch"] == ("FAIL" if fault else "PASS")
+    with pytest.raises(ValueError, match="PIECEWISE dispatch only in excluded boundary table"):
+        suite.passed(args, report)
+
+
 @pytest.mark.parametrize("fault", ["override", "protocol", "bootstrap", "worker", "missing_p",
                                     "missing_d", "idle", "position", "bad_width", "bad_row",
                                     "fallback", "different_role", "wrong_device", "mixed_protocol",
@@ -1817,7 +2062,61 @@ def _rust_debug_request(method, uri):
     return trace, info
 
 
-def test_rust_debug_capture_and_evaluate_32_chats(tmp_path, monkeypatch):
+@pytest.mark.parametrize("phase,options", [
+    ("before", ["--model", "m"]),
+    ("before", ["--draft-width", "3"]),
+    ("before", ["--expected-decode-engines", "1"]),
+    ("before", ["--model", " ", "--draft-width", "3"]),
+    ("before", ["--model", "m", "--draft-width", "0"]),
+    ("before", ["--model", "m", "--draft-width", "3", "--expected-decode-engines", "-1"]),
+    ("before", ["--model", "m", "--draft-width", "3", "--rdma-side", "prefill", "--rdma-device", "hca"]),
+    ("after", ["--model", "m", "--draft-width", "3"]),
+])
+def test_draft_preflight_options_fail_before_sampling(tmp_path, phase, options):
+    from tools import vllm_metric_window as metrics
+
+    with patch.object(metrics, "snapshot") as sample, pytest.raises(SystemExit) as error:
+        metrics.main([phase, "--server-log", "unused", "--out", str(tmp_path), *options])
+    assert error.value.code == 2
+    sample.assert_not_called()
+
+
+def test_decode_before_rejects_cold_engine_without_publishing_window(tmp_path, monkeypatch, capsys):
+    import runpy
+    from tools import vllm_metric_window as metrics
+
+    # Exercise script mode, where -ISB excludes both the project and tools from sys.path.
+    main = runpy.run_path(metrics.__file__)["main"]
+    samples = SpeculativeWindowTests()
+    zero = samples.positions(engine=1, drafts=0, accepted=(0, 0, 0))
+    cold = "".join(line for line in zero.splitlines(keepends=True) if "_per_pos_total" not in line)
+    flags = ["before", "--server-log", "unused", "--out", str(tmp_path),
+             "--rdma-side", "decode", "--rdma-device", "hca", "--model", samples.model,
+             "--draft-width", "3", "--expected-decode-engines", "2"]
+
+    def capture(base, log, phase, run, *, rdma):
+        assert rdma == ("decode", "hca", 1)
+        header = f"# hcu_rdma before {run} decode hca 1 {'f' * 64} 7\n"
+        data = (header + samples.positions() + next(scrapes)).encode()
+        target = f"/v1/models?hcu_metric=before.{run}.{hashlib.sha256(data).hexdigest()}"
+        return data, "".join(_rust_debug_request("GET", target))
+
+    scrapes = iter([cold, zero])
+    monkeypatch.setitem(main.__globals__, "snapshot", capture)
+    with pytest.raises(SystemExit) as error:
+        main(flags)
+    assert error.value.code == 2
+    assert "warm up" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
+    main(flags)
+    data = (tmp_path / "eval.before").read_bytes()
+    assert data.endswith(zero.encode())
+    assert hashlib.sha256(data).hexdigest() in (tmp_path / "evalgraph.before").read_text()
+    assert (tmp_path / "eval.endpoint").read_text() == "http://127.0.0.1:8000"
+
+
+@pytest.mark.parametrize("preflight", [False, True])
+def test_rust_debug_capture_and_evaluate_32_chats(tmp_path, monkeypatch, preflight):
     from io import BytesIO
     from urllib.response import addinfourl
 
@@ -1843,7 +2142,8 @@ def test_rust_debug_capture_and_evaluate_32_chats(tmp_path, monkeypatch):
 
     monkeypatch.setattr(metrics.urllib.request, "build_opener", lambda *_: Mock(open=fetch))
     flags = ["--server-log", str(log), "--out", str(tmp_path)]
-    metrics.main(["before", *flags])
+    draft = ["--model", samples.model, "--draft-width", "3"] if preflight else []
+    metrics.main(["before", *flags, *draft])
     log.write_text(log.read_text() + "".join(_rust_debug_request("POST", "/v1/chat/completions")) * 32 + rows)
     metrics.main(["after", *flags])
     before, after = tmp_path / "evalgraph.before", tmp_path / "evalgraph.after"
@@ -1986,6 +2286,41 @@ def test_tp_ep_layout_binds_core_groups(layout, old, new):
     bad = log.replace(old, new)
     with pytest.raises(ValueError):
         check_tp_ep_layout(bad, bad, "m", layout, 2, None if layout == "tp-ep" else 2, 3)
+
+
+@pytest.mark.parametrize("layout", ["tp-ep", "pp", "dcp"])
+@pytest.mark.parametrize("old,new", [
+    ("num_spec_tokens=3", "num_spec_tokens=1, note=Other(num_spec_tokens=3)"),
+    ("num_spec_tokens=3", "num_spec_tokens=1, num_spec_tokens=3"),
+    ("method='mtp', model='m'", "method='mtp', model='m', method='ngram'"),
+    ("method='mtp', model='m'", "method='mtp', model='m', model='other'"),
+    ("method='mtp', model='m'", "method='mtp', model=None"),
+    ("method='mtp', model='m'", "method='mtp', model=lookup()"),
+    ("enforce_eager=False", "speculative_config=None, enforce_eager=False"),
+    ("tensor_parallel_size=2", "tensor_parallel_size=4, tensor_parallel_size=2"),
+    ("dcp_comm_backend=ag_rs", "dcp_comm_backend=ag_rs, dcp_comm_backend=a2a"),
+    ("served_model_name=m", "note='x, served_model_name=m, y'"),
+])
+def test_mtp_layout_rejects_shadowed_engine_fields(layout, old, new):
+    from tools.vllm_parallel_profile import check_tp_ep_layout
+
+    log = _tp_ep_startup("m", layout)
+    assert log.count(old) == 1
+    bad = log.replace(old, new)
+    with pytest.raises(ValueError):
+        check_tp_ep_layout(bad, bad, "m", layout, 2, None if layout == "tp-ep" else 2, 3)
+
+
+def test_mtp_layout_binds_explicit_draft_and_ignores_nested_controls():
+    from tools.vllm_parallel_profile import check_tp_ep_layout
+
+    log = _tp_ep_startup("m", "tp-ep", spec=dict(spec_method="mtp", spec_tokens=3, spec_model="draft"))
+    log = log.replace("model='m', num_spec_tokens=3", "model='draft', num_spec_tokens=3")
+    log = log.replace("enforce_eager=False", "extra=Other(num_spec_tokens=1), enforce_eager=False")
+    assert check_tp_ep_layout(log, log, "m", "tp-ep", 2, None, 3)["world_size"] == 2
+    bad = log.replace("model='draft'", "model='m'")
+    with pytest.raises(ValueError):
+        check_tp_ep_layout(bad, bad, "m", "tp-ep", 2, None, 3)
 
 
 def test_tp_ep_layout_is_not_pure_tp_and_rejects_new_processes():
@@ -2202,8 +2537,8 @@ def test_dfly_skill_window(tmp_path, monkeypatch, capsys, frontend, missing):
 
     skill = Path(__file__).resolve().parents[2] / "skills/hcu-adapter-dev/SKILL.md"
     blocks = [part.split("```", 1)[0] for part in skill.read_text(encoding="utf-8").split("```bash\n")[1:]]
-    example, = [block for block in blocks if "--graph-logs graph.before graph.after" in block]
-    flags = shlex.split(example.replace("\\\n", " "))
+    example, = [block for block in blocks if "--graph-logs" in block and "--draft-width 7" in block]
+    flags = shlex.split(example.replace("\\\n", " ").replace("$WINDOW", "metric window"))
     if frontend == "rust":
         flags[flags.index("--expected-frontend") + 1] = frontend
     samples = SpeculativeWindowTests()
@@ -2211,14 +2546,15 @@ def test_dfly_skill_window(tmp_path, monkeypatch, capsys, frontend, missing):
     startup, access, rows = _frontend_logs(frontend)
     if missing in ("FULL", "PIECEWISE"):
         rows = "".join(line for line in rows.splitlines(keepends=True) if f"| {missing} |" not in line)
-    Path("metrics.before").write_text(samples.positions(drafts=1, accepted=(0,) * 7)
-                                      + _finished(samples.model, 0, 1))
+    window = Path("metric window")
+    window.mkdir()
+    before, after = window / "eval.before", window / "eval.after"
+    before.write_text(samples.positions(drafts=1, accepted=(0,) * 7) + _finished(samples.model, 0, 1))
     accepted = (7, 6, 5, 4, 3, 2, 0 if missing == "last_acceptance" else 1)
-    Path("metrics.after").write_text(samples.positions(drafts=8, accepted=accepted)
-                                     + _finished(samples.model, 0, 33))
-    start, end = _marked_window(startup, access * 32 + rows, "metrics.before", "metrics.after", frontend=frontend)
-    Path("graph.before").write_text(start)
-    Path("graph.after").write_text(end)
+    after.write_text(samples.positions(drafts=8, accepted=accepted) + _finished(samples.model, 0, 33))
+    start, end = _marked_window(startup, access * 32 + rows, before, after, frontend=frontend)
+    (window / "evalgraph.before").write_text(start)
+    (window / "evalgraph.after").write_text(end)
     report = dict(total=32, passed=32, truncated=[], empty_answers=[], results=[dict(output_tokens=3)] * 32)
     monkeypatch.setattr(vllm_evalscope, "inspect_run", Mock(return_value=report))
     monkeypatch.setattr("sys.argv", ["check", ".", "--model", samples.model, *flags])
@@ -2891,6 +3227,42 @@ def test_prefill_log_requirements(tmp_path, capsys, fault):
         parse_args(args)
     assert exc.value.code == 2
     assert "--prefill-logs" in capsys.readouterr().err.split("error:")[-1]
+
+
+@pytest.mark.parametrize("mode,missing", [
+    ("FULL_AND_PIECEWISE", "PIECEWISE"),
+    ("FULL_AND_PIECEWISE", "FULL"),
+    ("FULL_DECODE_ONLY", "FULL"),
+    ("PIECEWISE", "PIECEWISE"),
+])
+def test_only_boundary_dispatch_never_proves_coverage(mode, missing):
+    from tools.vllm_model_suite import graph_evidence
+
+    before = "Graph capturing finished in 24 secs\n"
+    header = f"- Mode: {mode}\n**CUDAGraph Stats:**\n"
+    boundary = f"| 208 | 208 | 0 | {missing} | 1 |\n"
+    other = "FULL" if missing == "PIECEWISE" else "PIECEWISE"
+    later = other if mode == "FULL_AND_PIECEWISE" else "NONE"
+    log = before + header + boundary + "| 6409 | 6409 | 0 | NONE | 1 |\n"
+    log += header + f"| 32 | 32 | 0 | {later} | 7 |\n"
+
+    def check(end):
+        return graph_evidence(end, previous_log=before, expected_mode=mode, exclude_buffered_table=True)
+
+    report = check(log)
+    assert report["verdict"] == "FAIL"
+    assert report["dispatches"][missing] == 0
+    assert report["excluded_boundary_dispatches"][missing] == 1
+    assert report["coverage_issues"] == [f"{missing} dispatch only in excluded boundary table"]
+    assert report["missing_dispatches_only"] == [missing]
+    no_capture = graph_evidence(header + f"| 32 | 32 | 0 | {later} | 7 |\n", expected_mode=mode)
+    assert "no capture completion recorded" in no_capture["coverage_issues"]
+    assert "missing_dispatches_only" not in no_capture
+    fresh = check(log + header + boundary)
+    assert fresh["verdict"] == "PASS"
+    assert "missing_dispatches_only" not in fresh
+    assert fresh["dispatches"][missing] == 1
+    assert "coverage_issues" not in fresh
 
 
 def test_eval_graph_failure_preserves_isolated_shapes(tmp_path, monkeypatch, capsys):

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check structured tool use via a vLLM service without logging reasoning."""
 import argparse
+from copy import deepcopy
 from http.client import IncompleteRead
 import ipaddress
 import json
@@ -46,7 +47,14 @@ class _ToolMarkers:
         return None
 
 
-def stream_reply(response, *, markers=None):
+def _unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return obj
+
+
+def stream_reply(response, *, markers=None, prompt_ids=None):
     """Reassemble one OpenAI chat stream without exporting assistant text."""
     reasoning, fragments = [], []
     finish = usage = None
@@ -61,9 +69,11 @@ def stream_reply(response, *, markers=None):
         if data == "[DONE]":
             done = True
             continue
-        chunk = json.loads(data)
+        chunk = json.loads(data, object_pairs_hook=_unique_object)
         if not isinstance(chunk, dict) or "error" in chunk:
             raise ValueError("invalid stream chunk")
+        if prompt_ids is not None and chunk.get("prompt_token_ids") is not None:
+            prompt_ids.append(chunk["prompt_token_ids"])
         choices = chunk.get("choices")
         if choices == []:
             # include_usage emits a chunk with no choices after the finish.
@@ -127,17 +137,22 @@ def _usage_counts(usage):
     return counts
 
 
-def _matches_order(call):
+def _call_error(call):
+    """Return a fixed category only. Never copy peer-provided names or arguments."""
     if not isinstance(call, dict) or call.get("type") != "function":
-        return False
+        return "call_type"
     function = call.get("function")
     if not isinstance(function, dict) or function.get("name") != "lookup_order":
-        return False
+        return "function_name"
     try:
-        arguments = json.loads(function.get("arguments", "{}"))
+        arguments = json.loads(function.get("arguments"), object_pairs_hook=_unique_object)
     except (TypeError, ValueError):
-        return False
-    return arguments == {"order_id": 4731} and type(arguments["order_id"]) is int
+        return "argument_json"
+    if not isinstance(arguments, dict) or arguments.keys() != {"order_id"}:
+        return "argument_keys"
+    if type(arguments["order_id"]) is not int:
+        return "argument_type"
+    return None if arguments["order_id"] == 4731 else "argument_value"
 
 
 def check_call(reply, *, require_thinking=True, tool_choice="auto", require_reasoning_usage=False):
@@ -154,7 +169,8 @@ def check_call(reply, *, require_thinking=True, tool_choice="auto", require_reas
     calls = message.get("tool_calls") or []
     reasoning = message.get("reasoning") or message.get("reasoning_content") or ""
     calls = calls if isinstance(calls, list) else []
-    matching = sum(_matches_order(call) for call in calls)
+    errors = [_call_error(call) for call in calls]
+    matching = errors.count(None)
     # Mirror vLLM's resolve_finish_reason for a forced single function.
     expected_finish = "stop" if tool_choice == "named" else "tool_calls"
     finish = choice.get("finish_reason")
@@ -168,6 +184,12 @@ def check_call(reply, *, require_thinking=True, tool_choice="auto", require_reas
                   tool_ok=structured and (not require_thinking or has_reasoning),
                   finish_reason=finish if finish in ("stop", "tool_calls", "length", "content_filter") else None,
                   tokens=_usage_counts(reply.get("usage")))
+    if len(calls) != 1:
+        result["call_error"] = "call_count"
+    elif errors[0]:
+        result["call_error"] = errors[0]
+    elif finish != expected_finish:
+        result["call_error"] = "finish_reason"
     if require_reasoning_usage:
         usage = reply.get("usage")
         details = usage.get("completion_tokens_details") if isinstance(usage, dict) else None
@@ -180,6 +202,54 @@ def check_call(reply, *, require_thinking=True, tool_choice="auto", require_reas
     return result
 
 
+def _render_check(base_url, payload, prompts, usage):
+    """Bind the tokenizer controls to the prompt used for generation."""
+    def valid(ids, count):
+        return (isinstance(ids, list) and type(count) is int and len(ids) == count > 0
+                and all(type(i) is int and i >= 0 for i in ids))
+
+    if (len(prompts) != 1 or not isinstance(usage, dict)
+            or not valid(prompts[0], usage.get("prompt_tokens"))):
+        return "unavailable"
+
+    def render(body):
+        request = urllib.request.Request(
+            base_url + "/tokenize", json.dumps(body).encode(), {"Content-Type": "application/json"}
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            rendered = json.load(response, object_pairs_hook=_unique_object)
+        if not isinstance(rendered, dict) or not valid(rendered.get("tokens"), rendered.get("count")):
+            raise ValueError("invalid render response")
+        return rendered["tokens"]
+
+    payload = {k: payload[k] for k in ("model", "messages", "tools", "chat_template_kwargs")
+               if k in payload}
+    renamed = deepcopy(payload)
+    renamed["tools"][0]["function"]["name"] = "lookup_invoice"
+    changed = deepcopy(payload)
+    params = changed["tools"][0]["function"]["parameters"]
+    params["properties"]["invoice_id"] = params["properties"].pop("order_id")
+    params["required"] = ["invoice_id"]
+    try:
+        original = render(payload)
+        if original != prompts[0]:
+            return "prompt_mismatch"
+        name_ids = render(renamed)
+        if name_ids == original:
+            return "name_unchanged"
+        parameter_ids = render(changed)
+        if parameter_ids == original:
+            return "parameter_unchanged"
+        if parameter_ids == name_ids:
+            return "indistinguishable"
+        # A changing template (e.g. current time) can mimic a schema change.
+        if render(payload) != original:
+            return "unstable"
+        return "changed"
+    except (OSError, ValueError, IncompleteRead):
+        return "unavailable"
+
+
 def run_probe(argv=None):
     """Run one CLI or model-suite request and return only the safe receipt."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -189,6 +259,8 @@ def run_probe(argv=None):
                         help="vLLM hostname or IP address (default: 127.0.0.1)")
     parser.add_argument("--cache-salt", help="optional unique prefix cache salt for this request")
     parser.add_argument("--tool-choice", choices=("auto", "required", "named"), default="auto")
+    parser.add_argument("--check-tool-render", action="store_true",
+                        help="Also verify auto tool name and parameter affect rendered tokens")
     parser.add_argument("--no-parallel-tool-calls", action="store_true",
                         help="request at most one call without changing tool choice")
     parser.add_argument("--temperature", type=float, default=0)
@@ -210,6 +282,8 @@ def run_probe(argv=None):
     parser.add_argument("--compute-order", action="store_true",
                         help="Derive the ID before making the same structured call")
     args = parser.parse_args(argv)
+    if args.check_tool_render and args.tool_choice != "auto":
+        parser.error("--check-tool-render requires automatic tool choice")
     if args.cache_salt == "":
         parser.error("--cache-salt must be a non-empty string")
     if args.presence_penalty is not None and not -2 <= args.presence_penalty <= 2:
@@ -260,27 +334,36 @@ def run_probe(argv=None):
     if args.presence_penalty is not None:
         payload["presence_penalty"] = args.presence_penalty
     markers = None
+    if args.tool_start_token_id is not None or args.check_tool_render:
+        payload["return_token_ids"] = True
     if args.tool_start_token_id is not None:
         markers = _ToolMarkers(args.tool_start_token_id)
-        payload["return_token_ids"] = True
     if args.effort:
         payload["chat_template_kwargs"] = {"reasoning_effort": args.effort}
     if args.stream:
         payload.update(stream=True, stream_options=dict(include_usage=True))
+    prompts = [] if args.check_tool_render else None
+    base_url = f"http://{args.host}:{args.port}"
     request = urllib.request.Request(
-        f"http://{args.host}:{args.port}/v1/chat/completions",
+        base_url + "/v1/chat/completions",
         json.dumps(payload).encode(),
         {"Content-Type": "application/json"},
     )
     with urllib.request.urlopen(request, timeout=420) as response:
         try:
-            reply = stream_reply(response, markers=markers) if args.stream else json.load(response)
+            reply = (stream_reply(response, markers=markers, prompt_ids=prompts) if args.stream else
+                     json.load(response, object_pairs_hook=_unique_object))
         except (ValueError, TypeError, IncompleteRead):
             raise ValueError("invalid or incomplete SSE response" if args.stream
                              else "empty or invalid JSON response") from None
     result = check_call(reply, require_thinking=not args.without_thinking,
                         tool_choice=args.tool_choice, require_reasoning_usage=args.require_reasoning_usage)
     result["tool_choice"] = args.tool_choice
+    if args.check_tool_render:
+        if not args.stream and isinstance(reply, dict):
+            prompts.append(reply.get("prompt_token_ids"))
+        result["tool_render"] = _render_check(base_url, payload, prompts, result["tokens"])
+        result["tool_ok"] &= result["tool_render"] == "changed"
     if args.presence_penalty is not None:
         result["presence_penalty"] = args.presence_penalty
     if markers is not None:

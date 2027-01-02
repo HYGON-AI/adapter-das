@@ -701,8 +701,18 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 "kernel_config=KernelConfig(ir_op_priority=IrOpPriorityConfig(), "
                 "moe_backend='aiter', step5_attention_backend='native')\n")
         self.assertEqual(suite.runtime_evidence(case, line, {}), case)
+        prefix = line.partition("kernel_config=")[0]
+        kernel = "kernel_config=KernelConfig(moe_backend='aiter')"
+        nested = "kernel_config=KernelConfig(other=Config(x=1, moe_backend='triton'), moe_backend='aiter')"
+        self.assertEqual(suite.runtime_evidence(case, prefix + nested, {}), case)
         for bad in ("--moe-backend aiter", line.partition("kernel_config=")[0],
                     line.replace(", moe_backend='aiter'", ", moe_backend='triton'"),
+                    prefix + "other=Extra(" + kernel + "), kernel_config=None",
+                    prefix + kernel + ", kernel_config=None",
+                    prefix + "kernel_config=KernelConfig(other=Config(x=1, moe_backend='aiter'))",
+                    prefix + "kernel_config=KernelConfig(), moe_backend='aiter', x=None",
+                    prefix + "kernel_config=KernelConfig(moe_backend='aiter', moe_backend='aiter')",
+                    line + line,
                     line + line.replace("aiter", "auto")):
             with self.subTest(bad=bad), self.assertRaisesRegex(suite.SuiteError, "MoE"):
                 suite.runtime_evidence(case, bad, {})
@@ -726,6 +736,10 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         valid = target + draft
         expected = dict(moe_backend="aiter", aiter_experts=spec)
         for old, new in (("v0.36.0", "v0.33.0"), ("method='mtp'", "method='ngram'"),
+                         ("tensor_parallel_size=2", "model='/other', tensor_parallel_size=2"),
+                         ("method='mtp'", "method='mtp', method='ngram'"),
+                         ("tensor_parallel_size=2", "extra=Config(tensor_parallel_size=2), tensor_parallel_size=4"),
+                         ("speculative_config=", "speculative_config=None, speculative_config="),
                          ("num_spec_tokens=3", "num_spec_tokens=2"), ("tensor_parallel_size=2", "tensor_parallel_size=4"),
                          ("pipeline_parallel_size=1", "pipeline_parallel_size=2"),
                          ("data_parallel_size=1", "data_parallel_size=2"),
@@ -1041,12 +1055,16 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         with tempfile.TemporaryDirectory() as tmp:
             vendor = Path(tmp) / "vendor"
             vendor.mkdir()
-            (vendor / "hcu_adapter.py").write_text("installed = True")
+            # Model the installed package in this fixture's own purelib.
+            # A loose hcu_adapter.py would shadow the real wheel in a venv.
+            (vendor / "hcu_adapter").mkdir()
+            (vendor / "hcu_adapter" / "__init__.py").write_text("installed = True")
             inherited = os.pathsep.join(["", str(suite.ROOT / "tools" / ".."), str(vendor)])
             for extension in ([], observer, ["--worker-extension-cls", "other.Worker"]):
                 command = ["vllm", "serve", "checkpoint", *extension]
-                server = suite.OwnedServer(command, Path(tmp) / "log", {"PYTHONPATH": inherited})
-                with patch.object(suite.subprocess, "Popen") as launch:
+                with patch.object(suite.subprocess, "Popen") as launch, \
+                        patch.object(sys, "prefix", tmp), patch("sysconfig.get_path", return_value=str(vendor)):
+                    server = suite.OwnedServer(command, Path(tmp) / "log", {"PYTHONPATH": inherited})
                     server.__enter__()
                 try:
                     child = launch.call_args.kwargs["env"]
@@ -1432,10 +1450,17 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         return "\n".join(rows)
 
     def test_pp_mtp_requires_live_ranks_and_verified_drafts(self):
-        case = {"tp": 1, "pp": 2, "mtp": 3}
-        log = ("Initializing a V1 LLM engine (v0.36.0) with config: "
-               "speculative_config=SpeculativeConfig(method='mtp', model='GLM', num_spec_tokens=3), "
-               "pipeline_parallel_size=2, dtype=torch.bfloat16\n(Worker_PP0 pid=1) INFO\n(Worker_PP1 pid=2) INFO")
+        case = next(c for c in suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_hcu_v036.json"))
+                    if c["id"] == "pp2-mtp3")
+        log = ("[startup.py:96] non-default args: {'pipeline_parallel_size': 2}\n"
+               "(EngineCore pid=3) INFO 12-27 18:11:19 [core.py:162] Initializing a V1 LLM engine "
+               "(v0.36.0) with config: speculative_config=SpeculativeConfig(method='mtp', model='GLM', "
+               "num_spec_tokens=3), tensor_parallel_size=1, pipeline_parallel_size=2, "
+               "data_parallel_size=1, decode_context_parallel_size=1, dtype=torch.bfloat16\n"
+               "(Worker pid=1) INFO 12-27 18:12:01 [parallel_state.py:2510] "
+               "rank 0 in world size 2 is assigned as DP rank 0, PP rank 0, PCP rank 0, "
+               "TP rank 0, ETP rank 0, EP rank N/A, EPLB rank N/A\n"
+               "(Worker_PP0 pid=1) INFO\n(Worker_PP1 pid=2) INFO")
         before = suite._mtp_snapshot(self._mtp_metrics(2, (2, 1, 0)), "ci-test", 3)
         metrics = self._mtp_metrics()
         after = suite._mtp_snapshot(metrics, "ci-test", 3)
@@ -1444,19 +1469,14 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         self.assertEqual(receipt["accepted_by_position"], [3, 2, 1])
         self.assertEqual(receipt["verified_by_position"], [4, 4, 4])
         self.assertEqual(receipt["pp_ranks"], [0, 1])
-        config = log.splitlines()[0] + "\n"
-        workers = "\n".join(f"(Worker_PP{pp}_TP{tp}_EP{tp} pid={100 + pp * 2 + tp}) INFO"
-                            for pp in range(2) for tp in range(2))
-        parallel = dict(case, tp=2, enable_expert_parallel=True)
-        for evidence in (workers, "DP rank 0, PP rank 0, PCP rank 0\nPP rank 1, TP rank 0",
-                         "(Worker_DP0_PP0_PCP0_TP1_DCP1_EP1 pid=1)\n(Worker_DP0_PP1_EP0 pid=2)"):
-            with self.subTest(evidence=evidence):
-                self.assertEqual(suite.mtp_evidence(parallel, config + evidence, before, after)["pp_ranks"], [0, 1])
-        for bad in (workers.replace("PP1", "PP0"), workers.replace("PP1", "PP2"),
-                    workers.replace("PP1", "PP1_BAD"), workers.replace("PP1_TP", "PP1_TPx"),
-                    workers.replace("PP1", "PP1_EP0"), workers.replace("PP1", "PP1_TP0")):
-            with self.subTest(bad=bad), self.assertRaisesRegex(suite.SuiteError, "missing pipeline ranks"):
-                suite.mtp_evidence(parallel, config + bad, before, after)
+        # A rank mentioned in a message is not a second pipeline worker.
+        for bad in (log.replace("(Worker_PP1", "logger: PP rank 1 (Worker_PP1"),
+                    log.replace("pid=2", "pid=1"), log.replace("PP1", "PP1_TP0"),
+                    log.replace("pid=3", "pid=1"), log.replace("world size 2", "world size 4"),
+                    log.replace("pipeline_parallel_size': 2", "pipeline_parallel_size': 1"),
+                    log.replace("PP1", "PP1_BAD"), log + "\n(Worker_PP1 pid=3) INFO"):
+            with self.subTest(bad=bad), self.assertRaises(suite.SuiteError):
+                suite.mtp_evidence(case, bad, before, after)
         for bad in (log.replace("PP1", "PP0"), log.replace("tokens=3", "tokens=1"),
                     log.replace("size=2", "size=1"), log.replace("'mtp'", "'draft_model'")):
             with self.assertRaises(suite.SuiteError):
@@ -1473,8 +1493,82 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
                 suite.mtp_evidence(case, log, before, suite._mtp_snapshot(end, "ci-test", 3))
 
+    def test_mtp_parallel_layout_requires_the_requested_core_group(self):
+        before = suite._mtp_snapshot(self._mtp_metrics(2, (2, 1, 0)), "ci-test", 3)
+        after = suite._mtp_snapshot(self._mtp_metrics(), "ci-test", 3)
+        cases = {c["id"]: c for filename in ("vllm_hcu_v036.json", "vllm_pp_mtp_v036.json",
+                                              "vllm_qwen_mtp_v036.json")
+                 for c in suite.load_models(suite.DEFAULT_MANIFEST.with_name(filename))}
+        # Core prints the rank assignment before renaming the workers. TP1
+        # has no _TP0 suffix. DCP partitions TP, it does not multiply world size.
+        profiles = {
+            "q36-35b-a3b-bf16-fa": ({"tensor_parallel_size": 2}, ("TP0_EP0", "TP1_EP1")),
+            "q38-next-int8": ({"tensor_parallel_size": 4}, ("TP0_EP0", "TP1_EP1", "TP2_EP2", "TP3_EP3")),
+            "pcp2-ep-mtp3": ({"prefill_context_parallel_size": 2}, ("PCP0_EP0", "PCP1_EP1")),
+            "dcp2-ep-mtp3": ({"tensor_parallel_size": 2, "decode_context_parallel_size": 2},
+                             ("TP0_DCP0_EP0", "TP1_DCP1_EP1")),
+            "q36-bf16-pp2-tp2-ep-mtp3": ({"tensor_parallel_size": 2, "pipeline_parallel_size": 2},
+                                         ("PP0_TP0_EP0", "PP0_TP1_EP1", "PP1_TP0_EP0", "PP1_TP1_EP1")),
+        }
+        for mid in ("pcp2-ep-mtp3", "dcp2-ep-mtp3"):
+            profiles[mid + "-flashmla"] = profiles[mid]
+        for mid, (axes, names) in profiles.items():
+            case = cases[mid]
+            pp, dcp = case.get("pp", 1), case.get("dcp", 1)
+            args = dict(axes, enable_expert_parallel=True)
+            startup = (f"[startup.py:96] non-default args: {args!r}\n"
+                       "(EngineCore pid=60) INFO 12-27 18:11:19 [core.py:162] Initializing a V1 LLM engine "
+                       "(v0.36.0) with config: model='/m', speculative_config=SpeculativeConfig(method='mtp', "
+                       f"model='/m', num_spec_tokens=3), tensor_parallel_size={case['tp']}, "
+                       f"pipeline_parallel_size={pp}, data_parallel_size=1, decode_context_parallel_size={dcp}, "
+                       "dcp_comm_backend=ag_rs, enforce_eager=False\n"
+                       "(Worker pid=63) INFO 12-27 18:12:01 [parallel_state.py:2510] "
+                       f"rank 0 in world size {len(names)} is assigned as DP rank 0, PP rank 0, PCP rank 0, "
+                       "TP rank 0, ETP rank 0, EP rank 0, EPLB rank N/A\n")
+            workers = [f"(Worker_{name} pid={63 + i}) INFO model loaded\n" for i, name in enumerate(names)]
+            log = startup + "".join(workers)
+            with self.subTest(mid=mid):
+                got = suite.mtp_evidence(case, log + workers[0], before, after)
+                self.assertEqual(got["pp_ranks"], list(range(pp)))
+            wrong = (log.replace("True", "False"), log.replace("EP1", "EP0"),
+                     log.replace("pid=60", "pid=63"),
+                     log.replace("EP rank 0", "EP rank N/A"),
+                     log.replace("pid=63", "pid=99", 1),
+                     log.replace("pid=64", "pid=63"), log.replace(workers[-1], ""),
+                     log.replace("data_parallel_size=1", "data_parallel_size=2"),
+                     log.replace(f"decode_context_parallel_size={dcp}", f"decode_context_parallel_size={3 - dcp}"),
+                     log.replace("enforce_eager=False", "tensor_parallel_size=1"),
+                     log.replace("enforce_eager=False", "enable_expert_parallel=False"),
+                     log.replace("num_spec_tokens=3", "num_spec_tokens=1, num_spec_tokens=3"),
+                     log.replace("speculative_config=", "nested_speculative_config="),
+                     log.replace("speculative_config=", "speculative_config=None, speculative_config="),
+                     log.replace("speculative_config=", "other=Cfg(speculative_config=").replace(
+                         "3), tensor", "3)), tensor"),
+                     log.replace("PP rank 0", "PP rank 1"), log + startup)
+            for idx, bad in enumerate(wrong):
+                with self.subTest(mid=mid, mutation=idx), self.assertRaises(suite.SuiteError):
+                    suite.mtp_evidence(case, bad, before, after)
+
+    def test_mtp_tp_only_checks_worker_group_and_implicit_ep_default(self):
+        case = dict(tp=2, mtp=3)
+        before = suite._mtp_snapshot(self._mtp_metrics(2, (2, 1, 0)), "ci-test", 3)
+        after = suite._mtp_snapshot(self._mtp_metrics(), "ci-test", 3)
+        log = ("[startup.py:96] non-default args: {'tensor_parallel_size': 2}\n"
+               "(EngineCore pid=3) INFO 12-27 18:11:19 [core.py:162] Initializing a V1 LLM engine "
+               "(v0.36.0) with config: speculative_config=SpeculativeConfig(method='mtp', num_spec_tokens=3), "
+               "tensor_parallel_size=2, pipeline_parallel_size=1, data_parallel_size=1, decode_context_parallel_size=1\n"
+               "(Worker pid=1) INFO 12-27 18:12:01 [parallel_state.py:2510] "
+               "rank 0 in world size 2 is assigned as DP rank 0, PP rank 0, PCP rank 0, "
+               "TP rank 0, ETP rank 0, EP rank N/A, EPLB rank N/A\n"
+               "(Worker_TP0 pid=1) INFO\n(Worker_TP1 pid=2) INFO")
+        suite.mtp_evidence(case, log, before, after)
+        for bad in (log.replace("TP1 pid", "TP1_EP1 pid"), log.replace("tensor_parallel_size=2", "tensor_parallel_size=1"),
+                    log.replace("size': 2", "size': 2, 'enable_expert_parallel': True")):
+            with self.subTest(bad=bad), self.assertRaises(suite.SuiteError):
+                suite.mtp_evidence(case, bad, before, after)
+
     def test_short_mtp_probe_checks_verification_even_without_tail_acceptance(self):
-        log = ("Initializing a V1 LLM engine speculative_config=SpeculativeConfig(method='mtp', "
+        log = ("Initializing a V1 LLM engine (v0.36.0) with config: speculative_config=SpeculativeConfig(method='mtp', "
                "num_spec_tokens=3), pipeline_parallel_size=1")
         before = suite._mtp_snapshot(self._mtp_metrics(2, (2, 1, 0)), "ci-test", 3)
         text = self._mtp_metrics(6, (5, 3, 0))
@@ -1483,6 +1577,14 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         report = suite.mtp_evidence({"mtp": 3}, log, before, after)
         self.assertEqual(report["accepted_by_position"], [3, 2, 0])
         self.assertEqual(report["verified_by_position"], [4, 4, 4])
+        for bad in (log + "\n" + log, log + ", speculative_config=None",
+                    log + ", pipeline_parallel_size=2",
+                    log.replace("method='mtp'", "method='mtp', method='ngram'"),
+                    log.replace("num_spec_tokens=3", "num_spec_tokens=1, num_spec_tokens=3"),
+                    log.replace("num_spec_tokens=3", "extra=Config(num_spec_tokens=3)"),
+                    log.replace("pipeline_parallel_size=1", "nested=Config(pipeline_parallel_size=1)")):
+            with self.subTest(log=bad), self.assertRaises(suite.SuiteError):
+                suite.mtp_evidence({"mtp": 3}, bad, before, after)
         rows = text.splitlines()
         last = next(row for row in rows if 'verified_tokens_per_pos' in row and 'position="2"' in row)
         for altered in ("", last.replace('position="2"', 'position="02"'),
@@ -1509,7 +1611,7 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         server, output = MagicMock(), MagicMock()
         server.process.poll.return_value = None
         (output / "server.log").read_text.return_value = (
-            "Initializing a V1 LLM engine speculative_config=SpeculativeConfig(method='mtp', "
+            "Initializing a V1 LLM engine (v0.36.0) with config: speculative_config=SpeculativeConfig(method='mtp', "
             "num_spec_tokens=3), pipeline_parallel_size=1")
         empty = self._mtp_metrics(0, (0, 0, 0)).encode()
         warm = self._mtp_metrics(2, (2, 1, 0)).encode()
@@ -1743,12 +1845,33 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         case = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_autofit_v036.json"))[0]
         cmd = suite.server_argv(case, "model", 8888, "q")
         self.assertEqual(cmd[cmd.index("--max-model-len") + 1], "-1")
-        dump = "Auto-fit max_model_len: reduced from 40960 to 32768 to fit in available KV cache memory"
-        dump += "\n--max-model-len auto reduced max_model_len from 40960 to 16384 (2 GiB)."
+        owner = "(EngineCore pid=17) INFO 01-01 21:05:26 "
+        init = owner + "[core.py:162] Initializing a V1 LLM engine (v0.36.0) with config: served_model_name=q\n"
+        prefix = owner + "[v1/core/kv_cache_planning.py:1220] "
+        tentative = (prefix + "Auto-fit max_model_len: reduced from 40960 to 32768 to fit in available KV cache "
+                     "memory (3 GiB GPU); the final length is set after CUDA graph capture and warmup\n")
+        final = prefix + "--max-model-len auto reduced max_model_len from 40960 to 16384 (2 GiB)."
+        dump = init + tentative + final
         models = {"data": [{"id": "other", "max_model_len": 7}, {"id": "q", "max_model_len": 16384}]}
         evidence = suite.auto_fit_evidence(models, "q", dump)
         self.assertEqual(evidence["served"], 16384)
         self.assertEqual(len(evidence["decisions"]), 2)
+        full = prefix + "Auto-fit max_model_len: full model context length 16384 fits in available KV cache memory (2 GiB GPU)"
+        warmed = (prefix + "Auto-fit max_model_len: using max_model_len=16384, which fits in the KV cache "
+                  "memory left after CUDA graph capture and warmup (4.87 GiB GPU).")
+        for decision in (full, final, tentative + warmed,
+                         prefix + "Auto-fit max_model_len: attention-free model, using derived max_model_len=16384",
+                         final.replace("INFO", "WARNING") + " Requests longer than 16384 tokens will be rejected."):
+            with self.subTest(decision=decision):
+                self.assertEqual(suite.auto_fit_evidence(models, "q", init + decision)["served"], 16384)
+        for bad in (init + tentative, init + full + "; the final length is set after CUDA graph capture and warmup",
+                    init + final.replace("16384", "8192"), init + warmed.replace("pid=17", "pid=18"),
+                    init + warmed + "\n" + final, init + final + "\n" + tentative, final + "\n" + init,
+                    init + prefix + "Auto-fit max_model_len: using max_model_len=16384",
+                    init + warmed + " " + final, init + warmed.replace("INFO", "DEBUG"),
+                    init + final.replace("kv_cache_planning.py", "other.py")):
+            with self.subTest(log=bad), self.assertRaises(suite.SuiteError):
+                suite.auto_fit_evidence(models, "q", bad)
         with self.assertRaises(suite.SuiteError):
             suite.auto_fit_evidence(models, "q", "--max-model-len -1")
         for value in (None, -1, 0, True, "16384"):
@@ -2598,6 +2721,31 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                     # Retain the service-wide counters for existing reports.
                     self.assertEqual(run["graphs"], suite.graph_evidence(after.decode()))
                     self.assertEqual(run["graphs"]["verdict"], "PASS")
+
+    def test_graph_pair_rejects_foreign_engine_before_probes(self):
+        for eager in (True, False):
+            with self.subTest(eager=eager), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                (root / "config.json").write_text("{}")
+                case = dict(id="pair", path=".", tp=2, eager=eager, verify_graphs=True,
+                            _graph_services={"eager": "first", "graph": "second"})
+                alias = "first" if eager else "second"
+                startup = ("(EngineCore pid=3) INFO [core.py:162] Initializing a V1 LLM engine "
+                           f"(v0.36.0) with config: model={str(root)!r}, tensor_parallel_size=2, "
+                           f"enforce_eager={eager}, served_model_name={alias}")
+                for original, replacement in (("tensor_parallel_size=2", "tensor_parallel_size=1"),
+                                               (f"enforce_eager={eager}", f"enforce_eager={not eager}"),
+                                               (alias, "foreign"), (repr(str(root)), "'other'")):
+                    (root / "server.log").write_text(startup.replace(original, replacement))
+                    with patch.object(suite, "OwnedServer") as owner, patch.object(suite, "wait_ready"), \
+                            patch.object(suite, "require_free_port"), patch.object(suite, "chat") as chat:
+                        owner.return_value.__enter__.return_value.process.pid = 3
+                        chat.side_effect = suite.SuiteError("unexpected request before checking the engine")
+                        run = suite.run_case(case, root, root, devices=[0, 1], port=1234,
+                                             _command_builder=lambda *args: ["mock"])
+                    chat.assert_not_called()
+                    self.assertEqual(run["gates"]["G1-launch"], "FAIL")
+                    self.assertIn("inconsistent engine", run["error"])
 
     def test_graph_pair_binds_launch_roles_settings_and_service_names(self):
         ref = {"verdict": "PASS", "model_config_sha256": "a", "graph_probes": [" 3", " 9"],

@@ -19,6 +19,15 @@ FP8_KV_DTYPE = MappingProxyType({
 SUPPORTED_HCU_ARCHES = frozenset(FP8_KV_DTYPE)
 AITER_MOE_ARCHES = frozenset({"gfx92a", "gfx936", "gfx938", "gfx946"})
 
+# Recognize our registry owner without importing the DTK provider when disabled.
+_DENSE_MLA = "hcu_adapter.kernels.vllm_dense_flashmla_dtk"
+DENSE_FLASHMLA_BACKENDS = MappingProxyType({
+    "auto": f"{_DENSE_MLA}.HcuDenseBF16FlashMLABackend",
+    "bfloat16": f"{_DENSE_MLA}.HcuDenseBF16FlashMLABackend",
+    "fp8_e5m2": f"{_DENSE_MLA}.HcuDenseFlashMLABackend",
+    "fp8_e4m3": f"{_DENSE_MLA}.HcuDenseE4M3FlashMLABackend",
+})
+
 
 def use_local_aiter_moe(arch, backend, *, auto_enabled=False):
     """An explicit Core backend wins over the legacy auto-mode flags."""

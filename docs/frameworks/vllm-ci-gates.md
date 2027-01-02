@@ -136,6 +136,9 @@ D 要看到按 `1 + 草稿宽度` 分组的 FULL，两个窗口都不能混入 N
 P 端可能另有引导服务，只有已核实的第 0 号 worker 可以提供它。
 `graphs.verdict` 保留完整的图覆盖要求。远端 KV 全命中时，MTP3 可能只剩
 4 token 的 FULL 调度。即使 D 端角色检查通过，缺少 PIECEWISE 仍返回非零。
+若唯一缺项是 PIECEWISE，图报告会给出 `missing_dispatches_only=["PIECEWISE"]`。
+首张排除表有无该模式都不改变角色判断，首表不计数。不能按诊断文案判定角色。
+发生 worker 降级、捕获证据缺失或统计异常时，不得使用此例外。
 直连预热不得拼入计分窗口。单端报告不证明端到端精度或传输成功。
 
 当 CI 已能在同一受信目录读取两端记录时，可用一次命令联合复核。
@@ -463,6 +466,26 @@ python -m tools.vllm_tool_probe 8000 /model/GLM-4-32B-0414 --without-thinking
 python -m tools.vllm_tool_probe 8000 /model/GLM-4-32B-0414 --without-thinking --host 192.0.2.10 --cache-salt "$(cat /proc/sys/kernel/random/uuid)"
 ```
 
+#### 自动工具调用的模板检查
+
+对于正在验证的新模板，在独立于精度测评的窗口执行以下命令。按实际服务替换模型路径和端口。
+
+```bash
+python -B -m tools.vllm_tool_probe 8000 /model/Qwen2.5-VL-72B-Instruct-quantized.w8a8 \
+  --without-thinking --check-tool-render --compute-order
+```
+
+探针请求生成时返回输入 token，核对数量，再与 Core 默认提供的 `/tokenize`
+逐项比较。仅在一致时分别改变工具名和参数名，检查输入是否变化。
+此选项仅用于自动工具选择，默认关闭，不需要开启额外路由。
+`changed` 表示原始输入和两个对照的 token 序列两两不同，且再次分词原请求得到相同序列。
+此检查不重复生成，仍需真实调用的结构和参数正确。
+`indistinguishable` 表示两个对照产生同一序列，`unstable` 表示原请求再次分词时发生变化。
+两种情况均无法将变化归因于对应字段，检查不通过。
+`name_unchanged` 或 `parameter_unchanged` 表示对应变化未影响输入，应复核聊天模板。
+`prompt_mismatch` 表示分词结果与真实生成输入不一致，`unavailable` 表示接口不可用或返回无效。
+两者都不能证明模板忽略了工具。记录中不保存 token、模板内容或模型的回答。
+
 ## L1 设备用例
 
 单卡 BW1100 车道从 `cpu_contracts.json` 的 `gpu` 分类自动选取
@@ -476,6 +499,24 @@ xpass、过滤、超时或缺少执行统计均记 FAIL。传统宿主套件可�
 的独立环境，保留唯一的 `hcu_adapter` 通用入口，并让 `hcu_adapter.extensions` 为空。
 发现额外入口时根据报错切换环境，保留带 Plugin 的集成环境。修改 `VLLM_PLUGINS`
 无法清除已安装入口。清单查询和 `--summary` 不依赖这项预检。
+
+单独复查 Triton KV 时，在 Adapter 根目录用一张已分配的空卡执行以下命令。
+这里的环境变量仅供 L1 隔离测试使用。
+
+```bash
+HCU_ADAPTER_HOST=vllm VLLM_PLUGINS=none python -m pytest -p tools.vllm_lane \
+  tests/adapter/cases/vllm_triton_kv_device.py -q --no-header
+```
+
+核对 `VLLM-RESULT passed=5 incomplete=0`。第一项检查 E5M2 原始字节与无效槽。
+其余两组各测 BF16 和该架构对应的 FP8 缓存。
+
+- 跨页解码时更换前缀页、写入槽及 Q/K/V 后回放。
+- 长文预填充使用 6 个查询头共享 1 个 KV 头，倒序物理页，分别重算最后
+  1,314 和 34 个 token。逻辑序列相同，长度为 120,098。查询分块边界两侧、
+  首尾页有不同的标记值。每个输出位置与独立的因果注意力参考值比较。
+
+这两组只验证算子。服务端的实际后端、图调度、路由和最终答案需要独立验证。
 
 复测时使用构建 wheel 的同一提交。若在隔离目录中执行，请保留完整的
 `tests/` 及其夹具，包括 `tests/tools/` 的稀疏索引探针。环境变量契约还会读取
@@ -658,6 +699,19 @@ allgather_reducescatter。后两项都要检查每个解码引擎。指标中每
 有接受记录。窗口内必须恰好有 32 个成功的聊天请求。默认要求 FULL 和 PIECEWISE，
 只有同一服务在窗口开始前明确记录 Core 的 PCP 限制，才按 PIECEWISE 验收。
 此时无需再传 `--expected-graph-mode`。该检查不用于分离的 P/D 服务。
+
+验证 Python 的 FULL_AND_PIECEWISE 时，把正式请求分散到多个统计周期。
+例如 HumanEval 32 题可以先用上面的 `--eval-batch-size 8`，让首批请求完成后还有
+短预填充。这个参数控制评测客户端并发，不改变服务的 `--max-num-seqs`。
+一次并发提交全部题目时，预填充可能集中在首张统计表。此时即使等到解码结束，
+后续表也可能只有 FULL。按下列证据分别处理。
+
+- `PIECEWISE dispatch only in excluded boundary table` 表示首表有分段调度，
+  但它可能包含窗口前的调度。保留失败结果，单独检查并发和请求到达时间。
+- `no PIECEWISE dispatch observed` 表示窗口内没有观测到分段调度。
+  检查实际批次大小、捕获范围和 worker 的降级记录。若同时有
+  `Core changed FULL_AND_PIECEWISE to FULL_DECODE_ONLY`，须排查编译子模块
+  和可中断图支持。不能通过修改验收模式让降级结果通过。
 
 独立 EvalScope 评测支持 `--expected-graph-mode FULL_DECODE_ONLY`。
 仅当服务实际选择了这个模式时使用，例如 [Ling-3.3-flash 官方配方](https://recipes.vllm.ai/inclusionAI/Ling-3.3-flash)。
@@ -1009,10 +1063,12 @@ python -m tools.vllm_context_limit \
 
 ### 长输入检索与前缀复用
 
-在独占的单引擎服务上单独计量。模型目录需要 `tokenizer.json`，服务需开启
-访问日志、思考解析和 `--cudagraph-metrics`，并支持返回输入 token ID。
-在 Adapter 源码根目录运行。以下示例连接本机 8000 端口，服务日志为
-`server.log`，模型路径和 `/v1/models` 的 ID 相同。
+在独占的单引擎服务上单独计量。启用访问日志和 `--cudagraph-metrics`，
+确保服务支持 `/tokenize` 并能在对话结果中返回输入 token ID。探针在计量前使用
+服务端分词器校准，按 `/v1/models` 的实际 ID 请求，也可以使用已注册的模型别名。
+默认请求开启思考，并要求每条回复都有思考内容。仅对事先确认的非思考组加
+`--no-thinking`，不能用它掩盖思考解析失败。精确取码和思考内容分别记录。
+在 Adapter 源码根目录运行。以下示例连接本机 8000 端口，服务日志为 `server.log`。
 
 ```bash
 MODEL=/llm-models-qua/Hy4.1-flash/Hy4.1-flash-Channel-INT4-w4a8
@@ -1020,7 +1076,21 @@ python -m tools.vllm_long_context --model "$MODEL" --server-log server.log \
   --input-tokens 120000 --max-tokens 4096 --out "long-$(date +%s)"
 ```
 
-MTP3 组追加 `--draft-width 3`。Rust 组追加 `--frontend rust`，
+若思考占满生成上限且未返回答案，先保留默认组的失败记录。另用新输出目录，
+在同一条命令中追加 `--thinking-token-budget 1024` 做对照。此参数通过 Core
+请求的 `thinking_token_budget` 发送，默认不传。预算须大于零、小于 `--max-tokens`，
+不可与 `--no-thinking` 同用。服务须支持思考预算和逐请求用量统计。
+对照组要求每条都有思考内容，且服务报告的 `reasoning_tokens` 为正并且不超过预算。
+不保存思考原文。即使预算生效，缺失或错误的最终答案仍判失败。
+
+请求失败时查看 `requests.jsonl` 的 `error_stage`。按执行顺序分别是请求前读指标
+（`metrics_before`）、发送与接收（`chat`）、校验响应（`reply`）和请求后核对
+前缀计数（`metrics_after`）。最后一步出错时保留已验证的回复统计，不推算命中数。
+任一步失败都继续记录后续请求，整组验收仍失败。
+
+MTP3 组追加 `--draft-width 3`。短答案可能没有覆盖全部草稿位置，检查本轮
+`speculative.accepted_by_position`。任一位置为零时联合验收失败，即使取码全部正确。
+Rust 组追加 `--frontend rust`，
 服务端使用同一版本的 `--worker-extension-cls tools.vllm_graph_worker.GraphDispatchWorker`。
 先从 `/v1/models` 读有效长度，包括 `--max-model-len -1` 的自动配置结果。
 报告以实际输入计数为准，允许模板在目标以上增加至多 1,024 个 token，
@@ -1348,6 +1418,24 @@ PyNCCL 组允许跨尺寸舍入差异，固定顺序和 AITER 两组要求逐位
 vLLM 0.36 禁止在带 GDN_ATTN 的投机解码或 ReplaySSM 服务上开启批次不变。
 算子形状不变不能替代整模 G5。保留默认组的逐 token 结论，切换后端时另跑整模对照。
 
+#### 前缀命中与冷启动的归约对照
+
+长文命中前缀后若输出变化，先从真实调度记录取冷启动最后一块的行数、命中后
+补齐行数和有效行数。TP2/4/8 可用 `--prefill-rows COLD PADDED LIVE` 比较冷块
+末尾与命中块开头的相同有效输入，要求 `0 < LIVE < PADDED < COLD`。
+下面以 120098 个输入 token、2048 行分块、命中 120064 个 token、补齐到 40 行为例。
+
+```bash
+python -B -m torch.distributed.run --standalone --nproc-per-node=8 \
+  -m tools.vllm_tp_reduction --hidden-size 3072 --prefill-rows 1314 40 34 --rounds 2
+VLLM_BATCH_INVARIANT=1 python -B -m torch.distributed.run --standalone --nproc-per-node=8 \
+  -m tools.vllm_tp_reduction --hidden-size 3072 --prefill-rows 1314 40 34 --rounds 2
+```
+
+此专项在所有后端严格检查 `shape_invariant`。若仅这项失败，分别检查
+`eager_cold_vs_hit` 和 `graph_cold_vs_hit` 的差异数。BF16 在舍入界内仍可能
+跨尺寸不一致。记录实际后端，用同一服务配置另测整模，保留默认组结果。
+
 ### 本机复测
 
 也可在已准备好 vLLM、DTK、Adapter 和 native wheel 的环境执行脚本。使用调度器
@@ -1488,6 +1576,30 @@ FlashAttention 包不能证明语言层使用了 FA。图捕获不代表某次�
 python -m tools.vllm_model_suite rust-triton rust-flash --manifest tests/manifests/vllm_hcu_v036.json --model-root /model --devices 0 --out results/rust-eager
 python -m tools.vllm_model_suite rust-triton-graph rust-flash-graph --manifest tests/manifests/vllm_hcu_v036.json --model-root /model --devices 0 --out results/rust-graph
 ```
+
+<a id="rust-path-check"></a>
+
+#### Rust 误判纯文本模型时先检查路径
+
+0.36 锁定的 [Qwen3-VL 处理器](https://github.com/smg-project/smg/blob/f23bf087be275375580718c57067d5ad5e66fc49/crates/multimodal/src/registry/qwen3_vl.rs)
+会在模型标识中同时匹配 `qwen3` 和 `vl`。传入本地路径时，父目录中的
+`vllm` 也可能命中。若纯文本权重缺少图像和视频占位符，用以下命令隔离路径因素。
+在同一终端依次运行，服务就绪后按 Ctrl+C 再执行下一条。使用未占用的本机端口。
+
+```bash
+model=/llm-models/vllm-w8a8-models/Qwen3-32B.w8a8
+rs=$(python -c 'from importlib.util import find_spec; from pathlib import Path; print(Path(find_spec("vllm").origin).with_name("vllm-rs"))')
+probe=$(mktemp -d /tmp/render.XXXXXXXX)
+mkdir "$probe/vllm" "$probe/plain"
+ln -s "$model" "$probe/vllm/Qwen3-32B.w8a8"
+ln -s "$model" "$probe/plain/Qwen3-32B.w8a8"
+"$rs" render "$probe/vllm/Qwen3-32B.w8a8" --host 127.0.0.1 --port 19487
+"$rs" render "$probe/plain/Qwen3-32B.w8a8" --host 127.0.0.1 --port 19487
+```
+
+第一条报缺少占位符、第二条就绪时，保留原权重并使用不触发误判的路径。
+只有确认模型本身仅支持文本时，才可在原路径上加 `--language-model-only`。
+渲染不启动推理引擎，仍须单独验证服务请求和图调度。
 
 ## 0.36 CI 回归
 
@@ -1735,12 +1847,18 @@ python -m tools.vllm_pd_checkpoint compare /tmp/p.json /tmp/d.json
 文件流式读取两遍以检查扫描期间的变化，避免与加载计时重叠。CPU CI 运行
 `tests/adapter/test_ci_vllm_pd_checkpoint.py`，不需要模型和 HCU。
 
-### 旧 FP8 检查点的比例因子索引
+### 双机检查点索引复核
 
-默认扫描会拒绝 `weight_map` 与真实分片头不一致的模型。仅当旧索引写作
-`.scale`，同一分片内的实际张量名为 `.weight_scale_inv`，且其余键、分片和
-声明的字节数完全匹配时，才可显式导出新索引。张量名及数据以分片头为准，
-工具不做数值转换。重复张量、冲突、错片、漏项均应停止，重新核对模型来源。
+默认扫描拒绝与分片头不符的 `weight_map` 和 `metadata.total_size`。先确认
+两端的模型来源和版本。若扫描失败，只在下列两种情况之一导出独立索引。
+
+- `scale-index` 只处理同片旧名 `.scale` 与实际名称 `.weight_scale_inv` 的一一映射。
+  其余键、分片和声明的字节数必须完全匹配。
+- `header-index` 适用于量化或重新分片后索引仍记录旧文件位置或旧载荷大小的情况。
+  所有张量名和分片文件名集合必须分别一致。按真实分片头更新位置和已有的总字节数，
+  保留其他元数据。若索引多列了某个尺度，即使对应权重是 BF16，也应停止并核对来源。
+
+两种操作都不转换数据，不处理重复张量、缺失分片或截断，也不连用。
 
 以下步骤适用于只有一层目录的模型。两台机器分别在 Adapter 仓库根目录中
 执行。将 `MODEL` 设为本机原始目录的绝对路径，保留已有索引及所有权重。
@@ -1750,13 +1868,14 @@ python -m tools.vllm_pd_checkpoint compare /tmp/p.json /tmp/d.json
 python -S -m tools.vllm_pd_checkpoint scan "$MODEL"
 ```
 
-确认上述失败由旧比例因子名导致后再执行。不将输出重定向到原模型目录。
+确认原因后执行下列命令。若只有同片比例因子旧名的问题，将 `header-index`
+替换为 `scale-index`。不要将输出重定向到原模型目录。
 
 ```bash
 set -eu
 VIEW=$(mktemp -d)
 INDEX=model.safetensors.index.json
-python -S -m tools.vllm_pd_checkpoint scale-index "$MODEL" > "$VIEW/$INDEX"
+python -S -m tools.vllm_pd_checkpoint header-index "$MODEL" > "$VIEW/$INDEX"
 find "$MODEL" -mindepth 1 -maxdepth 1 ! -name "$INDEX" -exec ln -s -t "$VIEW" -- {} +
 python -S -m tools.vllm_pd_checkpoint scan "$VIEW" --full --workers 8 > "$VIEW.full.json"
 echo "$VIEW"

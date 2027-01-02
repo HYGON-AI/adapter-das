@@ -415,6 +415,50 @@ def _guard_execution(body):
     return guarded
 
 
+def accepts_normal_fp8(layer):
+    """Accept Core-written block-flat pages, including an unambiguous cache default."""
+    cache = getattr(layer, 'k_cache', None)
+    layout = getattr(layer, 'cache_layout', None)
+    shuffled = getattr(cache, 'uses_shuffled_layout', None)
+    if layout is None:
+        if shuffled is not False:
+            return False
+    elif layout != 'NORMAL' or shuffled is True:
+        return False
+    import torch
+    from hcu_adapter.infra.hcu_env import vllm_custom_ops_allowed
+    from vllm.model_executor.layers import sparse_attn_indexer as native
+
+    if (not vllm_custom_ops_allowed() or op_disabled(OP)
+            or layer.use_fp4_cache or layer.skip_k_cache_insert
+            or layer.compress_ratio != 1 or layer.use_pcp or layer.dcp_world_size != 1
+            or layer.candidate_blocks is not None or layer.candidate_write
+            or layer.head_dim != 128 or layer.quant_block_size != layer.head_dim
+            or layer.scale_fmt != 'ue8m0' or native.mqa_logits_use_mx_scales()
+            or native.current_platform.fp8_dtype() != torch.float8_e4m3fn):
+        return False
+    if (getattr(cache, 'head_dim', None) != layer.head_dim + 4
+            or getattr(cache, 'dtype', None) != torch.uint8):
+        return False
+    backend = getattr(cache, 'get_attn_backend', lambda: None)()
+    sizes = getattr(backend, 'get_supported_kernel_block_sizes', lambda: ())()
+    if not sizes:
+        return False
+    if all(isinstance(n, int) and n > 0 and n % 64 == 0 for n in sizes):
+        return True
+    # A flexible backend can advertise both single-token and tiled pages.
+    # Let Core resolve MultipleOf and exact sizes against the manager block.
+    block = getattr(getattr(cache, 'cache_config', None), 'block_size', None)
+    if not isinstance(block, int) or block <= 0:
+        return False
+    from vllm.v1.worker.utils import select_common_block_size
+    try:
+        page = select_common_block_size(block, [backend])
+    except ValueError:
+        return False
+    return page > 0 and page % 64 == 0
+
+
 def prepare(config=None):
     """Publish before model compilation; retain eager callers and owner checks."""
     global _state, _failure
@@ -445,6 +489,12 @@ def forward(layer, hidden_states, q_quant, k, weights):
     if (layer.use_fp4_cache or layer.compress_ratio != 1 or layer.dcp_world_size != 1
             or layer.candidate_blocks is not None):
         raise ValueError('HY4 HCU indexer requires FP8 ratio1/DCP1 without candidate blocks')
+    if getattr(layer, '_hcu_normal_fp8', False):
+        # A shared allocation may have imposed a smaller page after construction.
+        # Check static dimensions before Core writes K. Profiling binds an empty tensor.
+        cache = layer.k_cache.kv_cache
+        if cache.numel() and (cache.ndim != 3 or cache.shape[1] % 64):
+            raise ValueError('HCU FP8 indexer requires block-flat pages in multiples of 64 tokens')
     return route(layer, hidden_states, q_quant, k, weights)
 
 

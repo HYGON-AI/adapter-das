@@ -28,7 +28,7 @@ Run with the paired Adapter and vLLM installed:
 ```bash
 HCU_ADAPTER_HOST=vllm VLLM_PLUGINS=hcu_adapter pytest -q \
   tests/vendor/test_hy4_compact_logits_gpu.py \
-  tests/vendor/test_hy4_sparse_indexer_gpu.py
+  tests/kernels/test_vllm_normal_sparse_indexer.py
 ```
 
 Whole-model HumanEval and unprofiled serving performance remain separate gates.

@@ -86,7 +86,12 @@ def signature(model, *, full=False, workers=1):
 
 def scale_index(model):
     """Return a new index for legacy FP8 scale names, never edit the source."""
-    return _inspect(model, rewrite_scales=True)[1]
+    return _inspect(model, export="scale-index")[1]
+
+
+def header_index(model):
+    """Export derived fields only if all indexed tensors and shards still exist."""
+    return _inspect(model, export="header-index")[1]
 
 
 def _scale_aliases(mapping, owners):
@@ -104,7 +109,7 @@ def _scale_aliases(mapping, owners):
     return updated
 
 
-def _inspect(model, *, full=False, workers=1, rewrite_scales=False):
+def _inspect(model, *, full=False, workers=1, export=None):
     if not full and workers != 1:
         raise ValueError("parallel hashing requires --full")
     root = Path(model)
@@ -150,13 +155,26 @@ def _inspect(model, *, full=False, workers=1, rewrite_scales=False):
             if full:
                 asset_bytes[name] = assets[name]
     if index is None:
-        if rewrite_scales:
-            raise ValueError("scale-index requires an existing index")
+        if export:
+            raise ValueError(f"{export} requires an existing index")
         if len(headers) != 1 or re.search(r"-\d+-of-\d+\.safetensors$", next(iter(headers))):
             raise ValueError("sharded checkpoint requires model.safetensors.index.json")
     else:
-        if rewrite_scales:
-            index["weight_map"] = _scale_aliases(index["weight_map"], owners)
+        mapping = index["weight_map"]
+        if export == "header-index":
+            # Never recover missing keys by dropping them or adopting stray files.
+            if mapping.keys() != owners.keys() or set(mapping.values()) != set(headers):
+                raise ValueError("tensor or shard inventory differs from index")
+            total = index.get("metadata", {}).get("total_size", payload)
+            if type(total) is not int or total < 0:
+                raise ValueError("invalid index total_size")
+            if mapping == owners and total == payload:
+                raise ValueError("index already matches shard headers")
+            index["weight_map"] = owners
+            if total != payload:
+                index["metadata"]["total_size"] = payload
+        elif export == "scale-index":
+            index["weight_map"] = _scale_aliases(mapping, owners)
         if index["weight_map"] != owners:
             raise ValueError("weight_map disagrees with shard headers")
         total = index.get("metadata", {}).get("total_size", payload)
@@ -207,14 +225,19 @@ def main():
         "scale-index", help="emit a separate index for stale .scale names after checking "
         "all tensor names, shard locations and sizes. Never redirect into the source")
     scales.add_argument("model", type=Path)
+    rebuild = commands.add_parser(
+        "header-index", help="emit a separate index with corrected shard locations and "
+        "payload size for an identical tensor and shard inventory. Never redirect into the source")
+    rebuild.add_argument("model", type=Path)
     check = commands.add_parser("compare")
     check.add_argument("reports", type=Path, nargs=2)
     args = parser.parse_args()
     try:
         if args.action == "scan":
             print(json.dumps(signature(args.model, full=args.full, workers=args.workers), sort_keys=True))
-        elif args.action == "scale-index":
-            print(json.dumps(scale_index(args.model), sort_keys=True, allow_nan=False))
+        elif args.action in ("scale-index", "header-index"):
+            emit = scale_index if args.action == "scale-index" else header_index
+            print(json.dumps(emit(args.model), sort_keys=True, allow_nan=False))
         else:
             p, d = (json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique)
                     for path in args.reports)

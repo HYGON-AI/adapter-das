@@ -340,6 +340,8 @@ def _check_graph_workers(before, delta, workers):
 
 def check_tp_ep_layout(before, after, model, layout, size, tp, width):
     """Verify one TP+EP engine, optionally with PP or DCP subgroups."""
+    from tools.vllm_model_suite import _mtp_engine_fields
+
     if layout not in TP_EP_AXES or not after.startswith(before):
         raise ValueError("expected a TP+EP layout with an append-only server log")
     if layout == "tp-ep":
@@ -357,17 +359,14 @@ def check_tp_ep_layout(before, after, model, layout, size, tp, width):
     if _MANAGER.search(after):
         raise ValueError("unexpected all2all manager for TP+EP")
     config, evidence = tp_process_group(before, tp, ep=True, pp=pp, dcp=dcp, delta=after[len(before):])
-    expected = (f"tensor_parallel_size={tp}, pipeline_parallel_size={pp}, data_parallel_size=1, "
-                f"decode_context_parallel_size={dcp}, dcp_comm_backend=")
-    backend = re.findall(re.escape(expected) + r"(ag_rs|a2a)\b", config)
-    prefix = f"model={checkpoint!r}, speculative_config=SpeculativeConfig(method='mtp', model="
-    if (not config.startswith(prefix)
-            or ("model" in spec and not config.startswith(f"{prefix}{spec['model']!r}, "))
-            or re.findall(r", enforce_eager=([^,]+)", config) != ["False"]
-            or config.count(", served_model_name=") != 1
-            or not re.search(rf", served_model_name={re.escape(model)}(?=, |$)", config)
-            or re.findall(r"\bnum_spec_tokens=(\d+)\)", config) != [str(width)]
-            or len(backend) != 1 or args.get("dcp_comm_backend", backend[0]) != backend[0]):
+    fields = _mtp_engine_fields(config, width, requested_spec=spec)
+    expected = dict(model=repr(checkpoint), served_model_name=model, enforce_eager=False,
+                    tensor_parallel_size=tp, pipeline_parallel_size=pp,
+                    data_parallel_size=1, decode_context_parallel_size=dcp)
+    backend = [v for k, v in fields if k == "dcp_comm_backend"]
+    if (any([v for k, v in fields if k == key] != [str(value)] for key, value in expected.items())
+            or backend not in (["ag_rs"], ["a2a"])
+            or args.get("dcp_comm_backend", backend[0]) != backend[0]):
         raise ValueError("resolved engine configuration does not match the requested MTP layout")
     evidence.update(model_path=checkpoint, served_model_name=model)
     if layout == "dcp":
@@ -375,9 +374,9 @@ def check_tp_ep_layout(before, after, model, layout, size, tp, width):
     return evidence
 
 
-def tp_process_group(log, tp, *, ep, pp=1, dcp=1, delta=""):
+def tp_process_group(log, tp, *, ep, pp=1, pcp=1, dcp=1, delta=""):
     """Bind the single EngineCore to its actual TP workers and optional EP suffixes."""
-    world = tp * pp
+    world = pp * pcp * tp
     start, delta = (strip_log_colors(text) for text in (log, delta))
     init = "Initializing a V1 LLM engine"
     if init in delta or " is assigned as DP rank " in delta:
@@ -405,12 +404,21 @@ def tp_process_group(log, tp, *, ep, pp=1, dcp=1, delta=""):
             or not set(proc.findall(delta)) <= observed):
         raise ValueError("missing, duplicate or changed TP+EP process")
     for rank in range(world):
-        stage, shard = divmod(rank, tp)
-        name = (f"Worker_PP{stage}" if pp > 1 else "Worker") + f"_TP{shard}"
+        stage, local = divmod(rank, pcp * tp)
+        context, shard = divmod(local, tp)
+        # Core omits singleton axes. DCP subdivides TP, and EP is local
+        # to the PP stage, spanning the PCP and TP dimensions.
+        name = "Worker"
+        if pp > 1:
+            name += f"_PP{stage}"
+        if pcp > 1:
+            name += f"_PCP{context}"
+        if tp > 1:
+            name += f"_TP{shard}"
         if dcp > 1:
             name += f"_DCP{shard % dcp}"
         if ep:
-            name += f"_EP{shard}"
+            name += f"_EP{local}"
         if name not in workers or (rank == 0 and workers[name] != root[0]):
             raise ValueError("worker ranks do not match the Core groups")
     return config, dict(tensor_parallel_size=tp, world_size=world, engine_pid=int(engine_pid),

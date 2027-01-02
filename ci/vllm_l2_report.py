@@ -24,13 +24,10 @@ def _matches_placement(case, arm, reserved):
     if (not isinstance(arm, dict) or arm.get("devices") != reserved
             or any(type(device) is not int for device in arm["devices"])):
         return False
-    spec = case.get("aiter_experts")
-    if spec is None:
-        return True
     if (type(arm.get("tp")) is not int or arm["tp"] != case["tp"]
-            or arm.get("enable_expert_parallel") is not False):
+            or arm.get("enable_expert_parallel") is not case.get("enable_expert_parallel", False)):
         return False
-    if spec["target"] == "CTChannelFp8Experts":
+    if case.get("aiter_experts", {}).get("target") == "CTChannelFp8Experts":
         return arm.get("fp8_weights") is True and arm.get("architectures") == ["gfx938"] * len(reserved)
     return True
 

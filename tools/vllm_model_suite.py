@@ -745,26 +745,19 @@ _AITER_EXPERTS = {
 }
 
 
-def _aiter_inventory(log, configs, case, served_path):
+def _aiter_inventory(log, config, case, served_path):
     """Core logs one global inventory per model. It proves layer selection, not kernel calls."""
     expected = case["aiter_experts"]
-    if len(configs) != 1:
-        raise SuiteError("AITER experts require a single MTP3 engine")
-    config = configs[0]
-    engine = re.search(r"Initializing a V1 LLM engine \(v([^()]+)\) with config: ", config)
-    if not engine:
-        raise SuiteError("AITER engine version missing")
     try:
-        check_versions({"vllm": engine[1]}, require_plugin=False)
-    except ValueError as exc:
-        raise SuiteError("AITER engine version mismatch") from exc
-    if not re.search(r"speculative_config=SpeculativeConfig\(method='mtp', [^)]*\bnum_spec_tokens=3\)", config):
-        raise SuiteError("AITER experts require MTP3")
-    if served_path is not None and f"with config: model={str(served_path)!r}, speculative_config=" not in config:
+        fields = _mtp_engine_fields(config, 3)
+    except SuiteError as exc:
+        raise SuiteError("AITER experts require MTP3") from exc
+    paths = [v for k, v in fields if k == "model"]
+    if len(paths) != 1 or (served_path is not None and paths != [repr(str(served_path))]):
         raise SuiteError("AITER engine checkpoint differs from launch")
     for axis in ("tensor", "pipeline", "data", "decode_context"):
         size = case["tp"] if axis == "tensor" else 1
-        if re.findall(rf"\b{axis}_parallel_size=(\d+)(?=,|$)", config) != [str(size)]:
+        if [v for k, v in fields if k == f"{axis}_parallel_size"] != [str(size)]:
             raise SuiteError(f"AITER engine has incorrect {axis} parallel size")
     worker_name = "Worker_TP0" if case["tp"] > 1 else "EngineCore"
     owner = role = None
@@ -778,7 +771,7 @@ def _aiter_inventory(log, configs, case, served_path):
             raise SuiteError("AITER experts require the same worker for both models")
         owner = worker[1]
         if header:
-            if role is not None or f"model={header[2]!r}, speculative_config=" not in configs[0]:
+            if role is not None or repr(header[2]) != paths[0]:
                 raise SuiteError("AITER experts have missing rows or mismatched model paths")
             role = "draft" if header[1].endswith("MTP") else "target"
             continue
@@ -864,8 +857,7 @@ def _engine_fields(config):
         raise SuiteError("invalid engine initialization") from exc
 
 
-def paired_engine_config(log, case, path, alias, *, version=None):
-    """Bind one eager/graph arm to Core's actual startup, independently of argv."""
+def _single_engine_config(log, version=None):
     engines = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
     if len(engines) != 1:
         raise SuiteError("expected one engine initialization per arm")
@@ -874,7 +866,12 @@ def paired_engine_config(log, case, path, alias, *, version=None):
     if not header or (version is not None and header[1] != version):
         raise SuiteError("missing or inconsistent engine version")
     check_versions({"vllm": header[1]}, require_plugin=False)
-    config = engine[header.end():]
+    return engine[header.end():]
+
+
+def paired_engine_config(log, case, path, alias, *, version=None):
+    """Bind one eager/graph arm to Core's actual startup, independently of argv."""
+    config = _single_engine_config(log, version)
     fields = list(_engine_fields(config))
     for key, expected in (("model", repr(str(path))), ("tensor_parallel_size", case["tp"]),
                           ("enforce_eager", case["eager"]), ("served_model_name", alias)):
@@ -911,16 +908,21 @@ def runtime_evidence(case, log, model_config, *, served_path=None, uniform_targe
     if case.get("eager"):
         compiler = paired
     moe = case.get("moe_backend", "auto")
-    if moe != "auto":
-        for line in configs:
-            kernel = line.partition("kernel_config=KernelConfig(")[2]
-            if re.findall(r"(?:^|,\s*)moe_backend='(\w+)'(?=,|\))", kernel) != [moe]:
-                raise SuiteError(f"engine did not confirm MoE backend {moe}")
-        if not configs:
-            raise SuiteError("missing MoE engine configuration")
+    if moe != "auto" or "aiter_experts" in case:
+        try:
+            config = _single_engine_config(log)
+            kernels = [v for k, v in _engine_fields(config) if k == "kernel_config"]
+            if (len(kernels) != 1 or not kernels[0].startswith("KernelConfig(")
+                    or not kernels[0].endswith(")")):
+                raise SuiteError("expected one kernel_config")
+            fields = _engine_fields(kernels[0][len("KernelConfig("):-1])
+            if [v for k, v in fields if k == "moe_backend"] != [repr(moe)]:
+                raise SuiteError("missing or inconsistent moe_backend")
+        except ValueError as exc:
+            raise SuiteError(f"engine did not confirm MoE backend {moe.upper()}: {exc}") from exc
         evidence["moe_backend"] = moe
-    if "aiter_experts" in case:
-        evidence["aiter_experts"] = _aiter_inventory(log, configs, case, served_path)
+        if "aiter_experts" in case:
+            evidence["aiter_experts"] = _aiter_inventory(log, config, case, served_path)
     if expected or kv != "auto" or compiler or case.get("kernel_config") or performance:
         if not configs:
             raise SuiteError("missing engine configuration evidence")
@@ -1012,23 +1014,70 @@ def _mtp_snapshot(text, name, width):
     return counters
 
 
+def _mtp_engine_fields(config, width, *, requested_spec=None):
+    """Only one top-level Core spec may supply both the MTP method and width."""
+    fields = list(_engine_fields(config))
+    specs = [v for k, v in fields if k == "speculative_config"]
+    if len(specs) != 1 or not specs[0].startswith("SpeculativeConfig(") or not specs[0].endswith(")"):
+        raise SuiteError("missing or conflicting MTP engine configuration")
+    spec = list(_engine_fields(specs[0][len("SpeculativeConfig("):-1]))
+    if ([v for k, v in spec if k == "method"] != ["'mtp'"]
+            or [v for k, v in spec if k == "num_spec_tokens"] != [str(width)]):
+        raise SuiteError("engine did not select the requested MTP width and method")
+    if requested_spec is not None:
+        drafts = [v for k, v in spec if k == "model"]
+        # Core may resolve a subfolder or model_weights for an implicit draft.
+        # Only an explicit draft path must match the CLI literally.
+        try:
+            draft = ast.literal_eval(drafts[0]) if len(drafts) == 1 else None
+        except (SyntaxError, ValueError) as exc:
+            raise SuiteError("invalid MTP draft model") from exc
+        requested = requested_spec.get("model")
+        if not isinstance(draft, str) or not draft or (requested is not None and draft != requested):
+            raise SuiteError("missing or conflicting MTP draft model")
+    return fields
+
+
+def _mtp_parallel_ranks(case, log):
+    """Verify the requested group independently of the launch command."""
+    from tools.vllm_parallel_profile import _startup, tp_process_group
+
+    tp, pp, pcp, dcp = (case.get(axis, 1) for axis in ("tp", "pp", "pcp", "dcp"))
+    ep = case.get("enable_expert_parallel", False)
+    axes = dict(tensor_parallel_size=tp, pipeline_parallel_size=pp,
+                data_parallel_size=1, decode_context_parallel_size=dcp)
+    # Core omits PCP and EP in its engine repr. Confirm every axis using
+    # both the startup arguments and the named workers of this process group.
+    requested = dict(axes, prefill_context_parallel_size=pcp, enable_expert_parallel=ep)
+    try:
+        config, _ = tp_process_group(log, tp, ep=ep, pp=pp, pcp=pcp, dcp=dcp)
+        args = _startup(log, fields=requested)
+    except ValueError as exc:
+        raise SuiteError(str(exc)) from exc
+    fields = _mtp_engine_fields(config, case["mtp"])
+    for key, value in requested.items():
+        observed = args.get(key, False if key == "enable_expert_parallel" else 1)
+        actual = [v for k, v in fields if k == key]
+        if type(observed) is not type(value) or observed != value:
+            raise SuiteError(f"unexpected MTP startup {key}")
+        if (key in axes or actual) and actual != [str(value)]:
+            raise SuiteError(f"unexpected MTP engine {key}")
+    return list(range(pp))
+
+
 def mtp_evidence(case, log, before, after):
-    """Check PP ranks and MTP activity during G2-G4, excluding warmup."""
+    """Check parallel groups and MTP activity during G2-G4, excluding warmup."""
     from tools import vllm_mooncake_probe as probe
 
     pp, width = case.get("pp", 1), case["mtp"]
-    lines = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
-    config = rf"speculative_config=SpeculativeConfig\(method='mtp',[^)]*\bnum_spec_tokens={width}\b"
-    if not lines or not all(re.search(config, line) and re.search(
-            rf"\bpipeline_parallel_size={pp}\b", line) for line in lines):
-        raise SuiteError("engine did not select the requested PP and MTP configuration")
-    # MultiprocExecutor appends active axes in order. A word boundary
-    # immediately after the PP rank would drop workers such as PP1_TP0_EP0.
-    worker = (r"\bWorker(?:_DP\d+)?_PP(\d+)(?:_PCP\d+)?(?:_TP\d+)?"
-              r"(?:_DCP\d+)?(?:_EP\d+)?(?=\s|\)|$)")
-    ranks = sorted({int(rank) for rank in re.findall(worker, log) + re.findall(r"\bPP rank (\d+)\b", log)})
-    if pp > 1 and ranks != list(range(pp)):
-        raise SuiteError("missing pipeline ranks")
+    log = strip_log_colors(log)
+    ranks = []
+    if max(case.get("tp", 1), pp, case.get("pcp", 1), case.get("dcp", 1)) > 1:
+        ranks = _mtp_parallel_ranks(case, log)
+    else:
+        fields = _mtp_engine_fields(_single_engine_config(log), width)
+        if [v for k, v in fields if k == "pipeline_parallel_size"] != [str(pp)]:
+            raise SuiteError("engine did not select the requested PP and MTP configuration")
     delta = probe.speculative_deltas(before, after, width)
     if not delta[probe.ACCEPTED]:
         raise SuiteError("missing acceptance during MTP probe")
@@ -1062,9 +1111,45 @@ def check_mtp(case, server, output, base, name, *, before=None):
         time.sleep(1)
 
 
-def auto_fit_decisions(log):
-    return [line.strip() for line in log.splitlines()
-            if "Auto-fit max_model_len:" in line or "reduced max_model_len from" in line]
+def auto_fit_decisions(log, served):
+    """Bind the served limit to the final Core decision, including a post-warmup re-fit."""
+    decisions = []
+    owner = final = None
+    for raw in log.splitlines():
+        if "Initializing a V1 LLM engine" in raw:
+            match = re.match(r"^\(EngineCore(?:_DP\d+)? pid=[1-9]\d*\)", strip_log_colors(raw))
+            if owner or not match:
+                raise SuiteError("ambiguous auto-fit engine")
+            owner = match[0]
+        if "Auto-fit max_model_len:" not in raw and "reduced max_model_len from" not in raw:
+            continue
+        line = strip_log_colors(raw).strip()
+        if not owner or not line.startswith(owner) or final is not None:
+            raise SuiteError("unexpected auto-fit decision source or order")
+        source = re.match(r"\s+(?:INFO|WARNING)\s+[^[]*\[(?:[\w/]+/)?kv_cache_planning\.py:\d+\]\s+",
+                          line[len(owner):])
+        if not source:
+            raise SuiteError("unexpected auto-fit decision logger")
+        message = line[len(owner) + source.end():]
+        decisions.append(raw.strip())
+        if message.endswith("; the final length is set after CUDA graph capture and warmup"):
+            if len(decisions) != 1 or not message.startswith("Auto-fit max_model_len:"):
+                raise SuiteError("unexpected tentative auto-fit decision")
+            continue
+        match = re.fullmatch(
+            r"Auto-fit max_model_len: full model context length (\d+) fits in available KV cache memory \([^)]+\)|"
+            r"Auto-fit max_model_len: using max_model_len=(\d+), which fits in the KV cache memory left "
+            r"after CUDA graph capture and warmup \([^)]+\)\.|"
+            r"Auto-fit max_model_len: attention-free model, using derived max_model_len=(\d+)|"
+            r"--max-model-len auto reduced max_model_len from \d+ to (\d+) \([^)]+\)\.(?: Requests longer than .*)?",
+            message,
+        )
+        if not match:
+            raise SuiteError("unrecognized auto-fit decision")
+        final = int(match[match.lastindex])
+    if final is None or final != served:
+        raise SuiteError("missing final auto-fit decision or served max_model_len mismatch")
+    return decisions
 
 
 def auto_fit_evidence(models, name, log):
@@ -1073,9 +1158,7 @@ def auto_fit_evidence(models, name, log):
                if isinstance(row, dict) and row.get("id") == name]
     if len(lengths) != 1 or type(lengths[0]) is not int or lengths[0] <= 0:
         raise SuiteError("missing or ambiguous served max_model_len")
-    decisions = auto_fit_decisions(log)
-    if not decisions:
-        raise SuiteError("missing engine auto-fit decision")
+    decisions = auto_fit_decisions(log, lengths[0])
     return {"requested": -1, "served": lengths[0], "decisions": decisions}
 
 
@@ -1267,8 +1350,13 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
     if set(modes) != {expected_mode}:
         logged = ", ".join(sorted(set(modes))) or "no mode"
         issues.append(f"expected {expected_mode}, logged {logged}")
-    for mode in sorted(expected[expected_mode] - used):
-        issues.append(f"no {mode} dispatch observed")
+    missing = sorted(expected[expected_mode] - used)
+    missing_issues = []
+    for mode in missing:
+        if excluded[mode]:
+            missing_issues.append(f"{mode} dispatch only in excluded boundary table")
+        else:
+            missing_issues.append(f"no {mode} dispatch observed")
     for mode in sorted(used - expected[expected_mode]):
         issues.append(f"unexpected {mode} dispatch")
     result = {"captured": captured, "modes": sorted(set(modes)), "dispatches": counts}
@@ -1291,9 +1379,13 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
         for requested, backend, resolved in sorted(adjustments):
             if resolved != expected_mode:
                 issues.append(f"{backend} changed {requested} to {resolved}")
-    if issues:
-        result["coverage_issues"] = issues
-    result["verdict"] = "FAIL" if issues else "PASS"
+    # A role can demonstrate its own dispatch without proving full coverage.
+    # Never grant this exception for malformed evidence or a worker downgrade.
+    if missing and not issues:
+        result["missing_dispatches_only"] = missing
+    if missing or issues:
+        result["coverage_issues"] = missing_issues + issues
+    result["verdict"] = "FAIL" if missing or issues else "PASS"
     return result
 
 
@@ -1534,6 +1626,7 @@ def probe_graph_window(before, after, *, output_rank=0):
             evidence["verdict"] = "FAIL"
     # Keep the replay receipt independent of human-readable diagnostics.
     evidence.pop("coverage_issues", None)
+    evidence.pop("missing_dispatches_only", None)
     evidence.update(start_byte=len(before), end_byte=len(after),
                     sha256=hashlib.sha256(after[len(before):]).hexdigest())
     return evidence
@@ -1754,9 +1847,10 @@ def _paired_gates(first, second):
 
 
 def _placement(run):
-    fields = ("devices", "architectures", "requested_kv_cache_dtype", "kv_cache_dtype")
+    fields = ("devices", "tp", "enable_expert_parallel", "architectures",
+              "requested_kv_cache_dtype", "kv_cache_dtype")
     if "aiter-experts" in run.get("gates", {}):
-        fields += ("tp", "enable_expert_parallel", "fp8_weights")
+        fields += ("fp8_weights",)
     return {key: run[key] for key in fields if key in run}
 
 
@@ -2319,6 +2413,8 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
             finally:
                 startup_log = (output/"server.log").read_text(errors="replace")
                 result["startup"] = startup_metrics(startup_log, case.get("weight_loading", "default"), ready)
+            if "_graph_services" in case:
+                paired_engine_config(startup_log, case, path, name)
             verify = ("rust" in case or "expected_weight_format" in case or case.get("expected_dtype")
                       or case.get("kv_cache_dtype", "auto") != "auto"
                       or any(case.get(k) for k in ("numa_bind", "extensible_kv", "awq", "compilation_config",

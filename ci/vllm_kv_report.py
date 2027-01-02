@@ -68,7 +68,7 @@ def _verify_pair(root, arch, device, kv, case, checkpoint):
         log = raw.decode(errors="replace")
         verify_receipt(run)
         suite.paired_engine_config(log, config, checkpoint, run["served_model_name"])
-        if suite.auto_fit_decisions(log) != run["context_length"]["decisions"]:
+        if suite.auto_fit_decisions(log, run["context_length"]["served"]) != run["context_length"]["decisions"]:
             raise ValueError(f"{arm} auto-fit log mismatch")
         if suite.runtime_evidence(config, log, model_config, uniform_target_kv=True,
                                   full_attention_layers=depth) != run["runtime"]:

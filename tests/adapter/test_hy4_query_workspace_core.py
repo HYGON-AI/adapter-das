@@ -56,6 +56,9 @@ def test_original_flashmla_constructor_keeps_global_kv_reservation(monkeypatch):
         self.pcp_world_size = 16
 
     monkeypatch.setattr(SparseMLACommonImpl, '__init__', base_init)
+    # This test compares workspace shapes without allocating on a device.
+    monkeypatch.setattr(torch.accelerator, 'current_device_index', lambda: 0)
+    monkeypatch.setattr(native, 'num_compute_units', lambda device: 1)
     monkeypatch.setattr(native, 'get_current_vllm_config', lambda: cfg)
     monkeypatch.setattr(native, 'get_prefill_workspace_size',
         lambda c: kv_configs.append(c) or 131072)
@@ -102,22 +105,21 @@ def test_owned_mro_preserves_native_constructor_forward_and_sink(monkeypatch):
     assert middle is not Native
     assert middle.__init__.__code__ is FlashMLASparseImpl.__init__.__code__
     assert middle.__init__.__globals__ is not FlashMLASparseImpl.__init__.__globals__
-    # #268 wraps Core's constructor to append the GLM current-stream decision.
+    # Decide whether to use current-stream conversion after Core builds the group.
     # The wrapper must be transparent: Core's constructor receives the call
     # unchanged and the decision is read from the config afterwards.
     assert impl.__init__ is not Native.__init__
     seen = []
     monkeypatch.setattr(Native, '__init__', lambda self, *a, **kw: seen.append((a, kw)))
-    monkeypatch.setattr('vllm.config.get_current_vllm_config', _glm_free_config)
+    monkeypatch.setattr('vllm.config.get_current_vllm_config', _workspace_config)
     marker = object()
     instance = impl(marker, scale=.125, num_heads=64)
     assert seen == [((marker,), dict(scale=.125, num_heads=64))]
-    assert instance._glm_current_stream is False
+    assert instance._sync_topk is False
     assert impl.forward_mqa is Native.forward_mqa
     assert impl._sinks_for_query is Native._sinks_for_query
 
 
-def _glm_free_config():
-    return NS(model_config=NS(hf_text_config=NS(model_type='deepseek_v32')),
-        cache_config=NS(cache_dtype='fp8_ds_mla'), attention_config=NS(hisparse_config=None),
+def _workspace_config():
+    return NS(attention_config=NS(hisparse_config=None),
         parallel_config=NS(prefill_context_parallel_size=1, decode_context_parallel_size=1))

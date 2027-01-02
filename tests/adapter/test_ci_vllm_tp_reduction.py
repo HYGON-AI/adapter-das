@@ -25,6 +25,48 @@ def evidence(fixed=False):
 
 
 class TpReductionTests(unittest.TestCase):
+    def test_prefill_suffix_invariance_requires_all_ranks_and_both_lengths(self):
+        # Two random cycles plus the exact control, width=16, 13 cold rows,
+        # 5 live rows at the end vs 5 at the start of an 8-row padded hit.
+        ranks = []
+        counts = dict(exact_sum=928, random_sum=1856, sentinels=30,
+                      eager_vs_graph_cold=624, eager_vs_graph_zero=384,
+                      eager_vs_graph_changed=384, eager_cold_vs_hit=240,
+                      graph_cold_vs_hit=240, eager_tail_change=240, graph_tail_change=240)
+        for i in range(8):
+            ranks.append(dict(
+                rank=i, calls=17, replays={"13": 3, "8": 6},
+                backend="PYNCCL", output_sha256="a" * 64,
+                checks={k: dict(elements=v, unequal=0) for k, v in counts.items()},
+            ))
+
+        def summary():
+            return probe.summarize(ranks, 2, False, 16, world=8, prefill=(13, 8, 5))
+
+        self.assertTrue(summary()["passed"])
+        with patch.dict(ranks[0], rank=False):
+            with self.assertRaises(ValueError):
+                summary()
+        with patch.dict(ranks[7]["checks"]["graph_cold_vs_hit"], unequal=1):
+            self.assertFalse(summary()["shape_invariant"])
+            self.assertFalse(summary()["passed"])
+        with patch.dict(ranks[7]["checks"]["eager_cold_vs_hit"], elements=239):
+            with self.assertRaises(ValueError):
+                summary()
+        with patch.dict(ranks[7], replays={"5": 3, "8": 6}):
+            with self.assertRaises(ValueError):
+                summary()
+        ranks.pop()
+        with self.assertRaises(ValueError):
+            summary()
+
+    def test_reject_invalid_prefill_layout_before_device_setup(self):
+        with patch.dict(os.environ, {"WORLD_SIZE": "8", "LOCAL_WORLD_SIZE": "8"}):
+            for shape in (["8", "8", "4"], ["16", "8", "8"], ["16", "8", "0"],
+                          ["16", "8", "9"], ["7", "8", "4"]):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    probe.main(["--hidden-size", "64", "--prefill-rows", *shape])
+
     def test_boundary_veto_requires_both_adapter_and_core_evidence(self):
         state = SimpleNamespace(installed=True, selected=False)
         probe._require_veto(state, True)

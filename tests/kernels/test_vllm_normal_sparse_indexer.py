@@ -6,7 +6,8 @@ import torch
 
 
 @pytest.mark.parametrize('heads', [32, 64])
-def test_hy4_indexer_native_body_and_changed_input_graph(heads):
+@pytest.mark.parametrize('insert', [False, True])
+def test_hy4_indexer_native_body_and_changed_input_graph(heads, insert):
     if not torch.cuda.is_available() or torch.version.hip is None:
         pytest.skip('requires HCU')
     if torch.cuda.get_device_properties(0).gcnArchName.split(':')[0] not in ('gfx936', 'gfx938'):
@@ -17,6 +18,7 @@ def test_hy4_indexer_native_body_and_changed_input_graph(heads):
     from vllm.forward_context import override_forward_context
     from vllm.v1.worker.workspace import init_workspace_manager
     from vllm.v1.attention.backends.mla.indexer import (
+        DeepseekV32IndexerBackend,
         DeepseekV32IndexerMetadata as Metadata,
         DeepseekV32IndexerPrefillMetadata as Prefill,
         DeepseekV32IndexerPrefillChunkMetadata as Chunk,
@@ -29,7 +31,9 @@ def test_hy4_indexer_native_body_and_changed_input_graph(heads):
     init_workspace_manager(torch.device('cuda:0'))
     n, rows, dim = 96, 4, 128
     k = torch.randn((n, dim), device='cuda', dtype=torch.bfloat16)
-    cache = torch.zeros((2, 64, 132), device='cuda', dtype=torch.uint8)
+    # A packed cache has a page stride larger than its visible bytes.
+    backing = torch.zeros((3, 64, 132), device='cuda', dtype=torch.uint8)
+    cache = backing[::2]
     slots = torch.cat((torch.arange(32), torch.arange(64, 128))).to('cuda')
     ops.indexer_k_quant_and_cache(k, cache, slots, 128, 'ue8m0')
     values = torch.empty((n, dim), dtype=torch.float8_e4m3fn, device='cuda')
@@ -77,6 +81,7 @@ def test_hy4_indexer_native_body_and_changed_input_graph(heads):
         scale_fmt='ue8m0', topk_tokens=8, head_dim=128, max_model_len=128,
         max_total_seq_len=n, topk_indices_buffer=output, skip_k_cache_insert=True,
         use_pcp=False, pcp_shard_decode_requests=False, dense_mha_metadata_layer_name='',
+        skip_topk_buffer_clear=False, logits_dtype=torch.float32, dcp_direct_topk_max_rows=0,
         dcp_rank=0, _parallel_config=NS(cp_kv_cache_interleave_size=1), topk_backend='auto')
     hidden = torch.empty((rows, 8), device='cuda')
     with override_forward_context(NS(attn_metadata=None)):
@@ -93,6 +98,31 @@ def test_hy4_indexer_native_body_and_changed_input_graph(heads):
         result = owned.forward(layer, hidden, q, None, w)
     expected = reference().topk(8, dim=-1).indices
     assert torch.equal(result.cpu().sort(-1).values, expected.int().sort(-1).values)
+
+    # Re-insert the four keys through the native body, in two physical pages.
+    selected = torch.tensor([9, 31, 79, 95], device='cuda')
+    before = cache.clone()
+    ops.indexer_k_quant_and_cache(-k[selected], cache, slots[selected], 128, 'ue8m0')
+    assert not torch.equal(cache, before)
+    metadata.slot_mapping = slots[selected]
+    layer.skip_k_cache_insert = False
+    # Exercise both Core's implicit block-flat reader and the explicit layout.
+    layer.cache_layout = None if heads == 64 else "NORMAL"
+    layer.k_cache.uses_shuffled_layout = False
+    layer.k_cache.dtype = cache.dtype
+    layer.k_cache.head_dim = cache.shape[-1]
+    layer.k_cache.cache_config = NS(block_size=cache.shape[1])
+    layer.k_cache.get_attn_backend = lambda: DeepseekV32IndexerBackend
+    layer._hcu_normal_fp8 = owned.accepts_normal_fp8(layer)
+    assert layer._hcu_normal_fp8
+    with override_forward_context(NS(attn_metadata={'probe.k_cache': metadata},
+                                     cudagraph_runtime_mode=CUDAGraphMode.NONE)):
+        result = owned.forward(layer, hidden, q, k[selected], w)
+    assert torch.equal(result.cpu().sort(-1).values, expected.int().sort(-1).values)
+    assert torch.equal(cache, before)
+    assert backing[1].count_nonzero().item() == 0
+    layer.skip_k_cache_insert = True
+    metadata.slot_mapping = slots[:0]
 
     # Compile the actual public route and opaque Core-body operator, rather
     # than only capturing its vendor leaf. Preparation is outside tracing.
@@ -137,13 +167,19 @@ def test_hy4_indexer_native_body_and_changed_input_graph(heads):
 
     context = NS(attn_metadata={'probe.k_cache': metadata},
                  cudagraph_runtime_mode=CUDAGraphMode.NONE)
+    new_k = None
+    if insert:
+        layer.skip_k_cache_insert = False
+        chosen = torch.tensor([11, 65, 79, 93], device='cuda')
+        metadata.slot_mapping = slots[chosen]
+        new_k = k[chosen]
     with override_forward_context(context):
         for _ in range(3):
-            owned.forward(layer, hidden, q, None, w)
+            owned.forward(layer, hidden, q, new_k, w)
         torch.cuda.synchronize()
         decode_graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(decode_graph):
-            captured = owned.forward(layer, hidden, q, None, w)
+            captured = owned.forward(layer, hidden, q, new_k, w)
         # The same addresses now describe different request lengths and values.
         decode.decode_lens.copy_(torch.tensor([3, 1], device='cuda', dtype=torch.int32))
         decode.seq_lens.copy_(torch.tensor([[12, 16, 20], [62, 0, 0]],
@@ -152,6 +188,16 @@ def test_hy4_indexer_native_body_and_changed_input_graph(heads):
         ends.copy_(torch.tensor([12, 16, 20, 94], device='cuda', dtype=torch.int32))
         q.copy_(torch.randn(q.shape, device=q.device).to(q.dtype))
         w.mul_(-0.75)
+        if insert:
+            chosen = torch.tensor([11, 15, 19, 93], device='cuda')
+            metadata.slot_mapping.copy_(slots[chosen])
+            new_k.copy_(-k[chosen])
+            expected_cache = cache.clone()
+            ops.indexer_k_quant_and_cache(new_k, expected_cache, slots[chosen], 128, 'ue8m0')
         decode_graph.replay()
+        if insert:
+            assert torch.equal(cache, expected_cache)
+            assert backing[1].count_nonzero().item() == 0
+            ops.cp_gather_indexer_k_quant_cache(cache, values, sf, table, cu)
     expected = reference().topk(8, dim=-1).indices
     assert torch.equal(captured[:rows].cpu().sort(-1).values, expected.int().sort(-1).values)

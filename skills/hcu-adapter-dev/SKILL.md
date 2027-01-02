@@ -1412,7 +1412,8 @@ Qwen3.5 的本地 FA + MTP3 单独点选 `q35-bf-tp2-ep-mtp3-fa` 或
 `apply_top_k_top_p_pytorch` 的排序阶段 OOM，核对实际验证行数、词表宽度和
 Core 的分块上限。仅在 PyTorch 回退路径预留大批次排序空间，由 Core 决定各 rank
 可提交的 KV 块数。保留已有的较大峰值、显式 KV 预算和原生 Triton 路径。
-不要拆分采样批次。按行切分可改变 top-p 边界的掩码。用独立进程验证总控和
+总控关闭时禁止启用优化算子，仍须为 Core 原生排序留出工作区。不要按模型或
+卡型决定是否预留。不要拆分采样批次，按行切分可改变 top-p 边界的掩码。用独立进程验证总控和
 `HCU_DISABLE_OPS=vllm_sampling`，记录预热后的临时显存和实际 KV 容量。
 限制 `--max-num-seqs 64` 的对照单独报告，不能替代原始默认配置。
 层表证明后端选择，底层本地 FA 的 BHSD、BSHD 及换输入图回放另查 Plugin 设备测试。

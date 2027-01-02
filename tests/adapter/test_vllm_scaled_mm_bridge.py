@@ -816,3 +816,89 @@ def test_fp8_deepgemm_kernel_guards_and_execution_contract(monkeypatch):
     assert mod._resolve_provider() is None
     assert mod._PROVIDER is mod._UNSET
 
+
+def test_fp8_deepgemm_warmup_switches_and_fault_isolation(startup, monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+    from hcu_adapter.infra import kill_switch
+    from hcu_adapter.kernels import fp8_deepgemm_dtk as mod, fp8_scaled_mm_cpp, scaled_mm_lightop
+
+    assert "vllm_fp8_deepgemm" in kill_switch.SWITCHES
+
+    monkeypatch.setattr(mod, "_PROVIDER", mod._UNSET)
+    monkeypatch.setattr(mod, "_WARMED_DEVICES", set())
+    monkeypatch.setattr(mod, "_WARMUP_FAILED_DEVICES", set())
+    monkeypatch.setattr(mod, "_device_supported", lambda dev: True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    resolve_spy = Mock(return_value=Mock())
+    monkeypatch.setattr(mod, "_resolve_provider", resolve_spy)
+
+    # 1. HCU_DISABLE_OPS, VLLM_BATCH_INVARIANT, and VLLM_HCU_USE_CUSTOM_OPS=0 all block warmup/warmup_device.
+    for env_name, env_val in (
+        ("HCU_DISABLE_OPS", "vllm_fp8_deepgemm"),
+        ("VLLM_BATCH_INVARIANT", "1"),
+        ("VLLM_HCU_USE_CUSTOM_OPS", "0"),
+    ):
+        monkeypatch.setenv(env_name, env_val)
+        assert mod.warmup() is False
+        assert mod.warmup_device(torch.device("cpu")) is False
+        monkeypatch.delenv(env_name)
+    resolve_spy.assert_not_called()
+
+    # 2. Broken deepgemm provider during warmup_device is isolated, recorded as failed,
+    #    and never interrupts eager FP8 GEMM dispatch (keeps native/Triton fallback).
+    broken_calls = [0]
+
+    def broken_provider(a_pair, b_pair, d):
+        broken_calls[0] += 1
+        raise RuntimeError("corrupt deepgemm wheel")
+
+    monkeypatch.setattr(mod, "_resolve_provider", lambda: broken_provider)
+    monkeypatch.setattr(mod, "_PROVIDER", broken_provider)
+    monkeypatch.delenv("HCU_DISABLE_OPS", raising=False)
+    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+
+    module, _ = startup
+    hcu_config._STATE["ops"]["vllm_scaled_mm"] = "auto"
+
+    class Op:
+        def __init__(self, dispatch):
+            self.dispatch = dispatch
+
+        def register_fake(self, fake):
+            pass
+
+        def __call__(self, *args):
+            return self.dispatch(*args)
+
+    monkeypatch.setattr(torch.library, "custom_op", lambda name, fn, **kw: Op(fn))
+    monkeypatch.setattr(torch.cuda, "default_stream", lambda device: 0)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: 0)
+    monkeypatch.setattr(scaled_mm_lightop, "supported", lambda *args: True)
+    monkeypatch.setattr(scaled_mm_lightop, "scaled_mm", lambda *args, **kw: "native-ok")
+    monkeypatch.setattr(fp8_scaled_mm_cpp, "try_scaled_mm", lambda *args: None)
+
+    assert bridge.install()
+    a = torch.zeros((4, 64), dtype=torch.float8_e4m3fn)
+    b = torch.zeros((64, 64), dtype=torch.float8_e4m3fn).t()
+    sa = torch.ones((4, 1), dtype=torch.float32)
+    sb = torch.ones((64, 1), dtype=torch.float32)
+
+    # First eager call triggers warmup_device -> catches error, records failure, still returns native-ok.
+    assert module.triton_scaled_mm(a, b, sa, sb, torch.bfloat16) == "native-ok"
+    assert broken_calls[0] == 1
+    assert mod.is_device_warmup_failed(a.device) is True
+    assert mod.is_device_warmed(a.device) is False
+
+    # Second eager call short-circuits failed device without retrying broken provider.
+    assert module.triton_scaled_mm(a, b, sa, sb, torch.bfloat16) == "native-ok"
+    assert broken_calls[0] == 1
+
+    # Subsequent captured call also falls back cleanly to official Triton without calling broken provider.
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert module.triton_scaled_mm(a, b, sa, sb, torch.bfloat16) == "official"
+    assert broken_calls[0] == 1
+

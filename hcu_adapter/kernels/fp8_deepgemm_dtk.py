@@ -18,6 +18,7 @@ _LOCK = threading.Lock()
 _UNSET = object()
 _PROVIDER: object = _UNSET
 _WARMED_DEVICES: set[int] = set()
+_WARMUP_FAILED_DEVICES: set[int] = set()
 
 
 def _device_index(device: torch.device) -> int:
@@ -33,6 +34,24 @@ def is_device_warmed(device: torch.device) -> bool:
     return _device_index(device) in _WARMED_DEVICES
 
 
+def is_device_warmup_failed(device: torch.device) -> bool:
+    return _device_index(device) in _WARMUP_FAILED_DEVICES
+
+
+def _custom_ops_allowed() -> bool:
+    from hcu_adapter.infra import hcu_env
+
+    return hcu_env.vllm_custom_ops_allowed()
+
+
+def _runtime_allowed() -> bool:
+    return (
+        _custom_ops_allowed()
+        and not _op_disabled()
+        and not _batch_invariant_enabled()
+    )
+
+
 def warmup_device(device: torch.device) -> bool:
     """Initialize DeepGEMM's per-device hipBLASLt handle outside capture.
 
@@ -40,11 +59,15 @@ def warmup_device(device: torch.device) -> bool:
     subsequent HIP Graph captures for arbitrary FP8 shapes succeed without
     triggering ``hipErrorStreamCaptureUnsupported`` (error 900).
     """
+    if not _runtime_allowed():
+        return False
     if not torch.cuda.is_available():
         return False
     idx = _device_index(device)
     if idx in _WARMED_DEVICES:
         return True
+    if idx in _WARMUP_FAILED_DEVICES:
+        return False
     if not _device_supported(device):
         return False
     provider = _resolve_provider()
@@ -56,11 +79,22 @@ def warmup_device(device: torch.device) -> bool:
         with _LOCK:
             if idx in _WARMED_DEVICES:
                 return True
-            a0 = torch.zeros((16, 16), dtype=torch.float8_e4m3fn, device=device)
-            b0 = torch.zeros((16, 16), dtype=torch.float8_e4m3fn, device=device)
-            s0 = torch.ones((16, 1), dtype=torch.float32, device=device)
-            d0 = torch.empty((16, 16), dtype=torch.bfloat16, device=device)
-            provider((a0, s0), (b0, s0), d0)
+            if idx in _WARMUP_FAILED_DEVICES:
+                return False
+            try:
+                a0 = torch.zeros((16, 16), dtype=torch.float8_e4m3fn, device=device)
+                b0 = torch.zeros((16, 16), dtype=torch.float8_e4m3fn, device=device)
+                s0 = torch.ones((16, 1), dtype=torch.float32, device=device)
+                d0 = torch.empty((16, 16), dtype=torch.bfloat16, device=device)
+                provider((a0, s0), (b0, s0), d0)
+            except Exception as exc:
+                _LOG.warning(
+                    'HCU FP8 DeepGEMM warmup failed on device %s; keeping stock fallback: %s',
+                    device,
+                    exc,
+                )
+                _WARMUP_FAILED_DEVICES.add(idx)
+                return False
             _WARMED_DEVICES.add(idx)
             return True
 
@@ -131,6 +165,8 @@ def _resolve_provider():
 
 def warmup() -> bool:
     """Resolve and cache ``deepgemm.fp8_gemm`` before capture/tracing."""
+    if not _runtime_allowed():
+        return False
     return _resolve_provider() is not None
 
 
@@ -150,7 +186,9 @@ def supported(
         and isinstance(sb, torch.Tensor)
     ):
         return False
-    if _batch_invariant_enabled() or _op_disabled():
+    if not _runtime_allowed():
+        return False
+    if _device_index(a.device) in _WARMUP_FAILED_DEVICES:
         return False
     if (
         not a.is_cuda

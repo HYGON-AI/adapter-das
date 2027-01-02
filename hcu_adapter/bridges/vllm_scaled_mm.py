@@ -197,7 +197,8 @@ def install() -> bool:
                 if A.dtype == torch.float8_e4m3fn:
                     if (use_fp8_deepgemm and not capturing
                             and isinstance(A, torch.Tensor)
-                            and not fp8_deepgemm.is_device_warmed(A.device)):
+                            and not fp8_deepgemm.is_device_warmed(A.device)
+                            and not fp8_deepgemm.is_device_warmup_failed(A.device)):
                         fp8_deepgemm.warmup_device(A.device)
                     if not capturing and out_dtype == torch.bfloat16 and bias is None:
                         sa = As.reshape(-1, 1).expand(A.shape[0], 1).contiguous()

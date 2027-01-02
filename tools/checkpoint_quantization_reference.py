@@ -111,6 +111,20 @@ class ActivationQDQAudit:
         })
 
 
+def _reference_config(config_cls, quant):
+    # New Transformers maps run_compressed=False to dequantize=True.
+    # That path replaces the modules and discards dynamic activation QDQ.
+    options = {k: v for k, v in quant.items()
+               if k not in ("run_compressed", "dequantize", "use_optimized_inference")}
+    config = config_cls.from_dict(options)
+    if hasattr(config, "dequantize"):
+        config.dequantize = False
+        if hasattr(config, "use_optimized_inference"):
+            config.use_optimized_inference = False
+        return config
+    return config_cls.from_dict(dict(options, run_compressed=False))
+
+
 def load_reference(model_path, config, transformers, binding):
     """Return a fully audited CPU FP32 model and an execution observer."""
     quant = validate_configuration(config)
@@ -120,11 +134,10 @@ def load_reference(model_path, config, transformers, binding):
     from safetensors import safe_open
     from compressed_tensors.quantization import QuantizationStatus
 
-    quant["run_compressed"] = False
     model, loading = transformers.AutoModelForCausalLM.from_pretrained(
         str(model_path), dtype=torch.float32, attn_implementation="eager",
         local_files_only=True, trust_remote_code=False,
-        quantization_config=transformers.CompressedTensorsConfig.from_dict(quant),
+        quantization_config=_reference_config(transformers.CompressedTensorsConfig, quant),
         output_loading_info=True,
     )
     if (not isinstance(loading, dict) or any(
@@ -132,6 +145,11 @@ def load_reference(model_path, config, transformers, binding):
         for key in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs")
     )):
         raise ValueError("CPU quantized reference requires complete checkpoint loading")
+    # Materialize lazy CT weights before comparing them with the checkpoint.
+    # The compressor preserves activation wrappers and their quantization state.
+    if any(getattr(layer, "quantization_status", None) == QuantizationStatus.COMPRESSED
+           for layer in model.modules()):
+        model.hf_quantizer.compressor.decompress_model(model=model)
     model.eval()
     if any(p.device.type != "cpu" or p.dtype != torch.float32 for p in model.parameters()):
         raise ValueError("quantized reference weights must be CPU FP32")

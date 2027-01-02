@@ -842,9 +842,14 @@ def _kv_allocation_evidence(case, log):
 
 def _engine_fields(config):
     """Split Core's one-line repr at outer commas without evaluating logged code."""
+    # Core emits the service alias unquoted. A UUID suffix such as "-0b3d"
+    # looks like an invalid binary literal to Python's tokenizer. Mask only
+    # plain alias characters and keep offsets for slicing the original values.
+    lexical = re.sub(r"(?<=\bserved_model_name=)[\w./:-]+(?=,|$)",
+                     lambda m: "x" * len(m[0]), config)
     start = depth = 0
     try:
-        for token in tokenize.generate_tokens(io.StringIO(config + ",").readline):
+        for token in tokenize.generate_tokens(io.StringIO(lexical + ",").readline):
             if token.string in ("(", "[", "{"):
                 depth += 1
             elif token.string in (")", "]", "}"):

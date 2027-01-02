@@ -5,11 +5,33 @@
 
 import copy
 import json
+from types import SimpleNamespace
 
 import pytest
 
-from tools.checkpoint_quantization_reference import load_reference, validate_configuration
+from tools.checkpoint_quantization_reference import (
+    _reference_config, load_reference, validate_configuration,
+)
 from tools.checkpoint_files import fingerprint
+
+
+@pytest.mark.parametrize("modern", [False, True])
+def test_reference_loader_preserves_quantization_wrappers(modern):
+    class Config:
+        @staticmethod
+        def from_dict(options):
+            if modern:
+                assert "run_compressed" not in options
+                return SimpleNamespace(dequantize=False, use_optimized_inference=False, **options)
+            return SimpleNamespace(**options)
+
+    quant = dict(run_compressed=False, dequantize=True, use_optimized_inference=True)
+    result = _reference_config(Config, quant)
+    if modern:
+        assert not result.dequantize and not result.use_optimized_inference
+    else:
+        assert vars(result) == {"run_compressed": False}
+    assert quant["dequantize"] and quant["use_optimized_inference"]
 
 
 def configuration():

@@ -104,7 +104,9 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
   `tools.vllm_lane` 的实际执行清单、原生参数组和各卡型归属。保留失败与缺报告判定。
   新增、重命名或删除混合文件中的测试时，同步更新 `sglang_lane_vllm_host_exclusions.txt`。
   运行 `python -m pytest -q tests/adapter/test_ci_vllm_lane.py`，核对旧名称和遗漏的
-  Core 导入。辅助函数间接依赖也要人工核对，不能只检查测试文件存在。
+  Core 导入。还要核对辅助函数和算子模块的间接依赖，例如用 CPU 张量验证工作区时，
+  若算子模块导入 `vllm.triton_utils`，用例仍归 vLLM 宿主执行。每次新增用例后重跑
+  归属检查，并在真实 Core 中执行对应节点，不能复用新增前的门禁结果。
 
 - **服务验收必须使用指定的安装包**。Rust 默认图只提供图统计模块，不把仓库根目录
   注入服务搜索路径。分别验证普通 CLI、Mooncake 与 Preload 客户端，保留外部 SDK。

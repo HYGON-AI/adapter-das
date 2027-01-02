@@ -21,6 +21,7 @@ from packaging.version import Version
 from hcu_adapter.infra import hcu_env
 from hcu_adapter.infra import registry
 from hcu_adapter.infra.runtime_lifecycle import ProcessLocalLifecycle
+from hcu_adapter.kernels.vllm_paged_mqa_triton import paged_decode
 
 MODE_VARIABLE = 'HCU_VLLM_SPARSE_INDEXER_IMPL'
 COMPILE_FACTOR = 'VLLM_HCU_ADAPTER_SPARSE_INDEXER_IMPLEMENTATION'
@@ -170,9 +171,9 @@ def _declare(original, official, common, workspace, platform, context):
                 queries = query[:count].reshape(batch, -1, 64, 128)
                 score_weights = weights[:count]
                 destination = output[:count]
-            scores = official.rocm_fp8_paged_mqa_logits_triton(queries,
-                cache.unsqueeze(-2), score_weights, decode.seq_lens,
-                decode.block_table, max_len)
+            scores = paged_decode(official.rocm_fp8_paged_mqa_logits_triton,
+                                  queries, cache.unsqueeze(-2), score_weights,
+                                  decode.seq_lens, decode.block_table, max_len)
             torch.ops._C.top_k_per_row_decode(scores, queries.shape[1],
                 decode.seq_lens, destination, scores.shape[0],
                 scores.stride(0), scores.stride(1), 512)

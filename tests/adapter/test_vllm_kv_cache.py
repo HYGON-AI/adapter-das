@@ -62,10 +62,11 @@ def test_sort_budget_follows_core_dispatch(monkeypatch, triton, supported, limit
     assert calls == expected
 
 
-def test_sampling_budget_bounds_warmup_without_changing_sampler(monkeypatch):
+@pytest.mark.parametrize("custom_ops", ["0", "1"])
+def test_sampling_budget_bounds_warmup_without_changing_sampler(monkeypatch, custom_ops):
     from hcu_adapter.bridges import vllm_sampling as sampling
 
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", custom_ops)
     monkeypatch.delenv("HCU_DISABLE_OPS", raising=False)
     worker = _sampling_worker()
     runner = worker.model_runner
@@ -84,13 +85,14 @@ def test_sampling_budget_bounds_warmup_without_changing_sampler(monkeypatch):
     assert worker.peak_activation_memory == 300 * runner.vocab_size * 40
 
 
-@pytest.mark.parametrize("case", ["off", "disabled", "fixed", "legacy", "pooling", "pp",
+@pytest.mark.parametrize("custom_ops", ["0", "1"])
+@pytest.mark.parametrize("case", ["disabled", "fixed", "legacy", "pooling", "pp",
                                  "no_draft", "triton", "small", "larger_profile"])
-def test_sampling_budget_preserves_upstream_paths(monkeypatch, case):
+def test_sampling_budget_preserves_upstream_paths(monkeypatch, case, custom_ops):
     from hcu_adapter.bridges import vllm_sampling as sampling
 
     worker = _sampling_worker()
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if case == "off" else "1")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", custom_ops)
     monkeypatch.setenv("HCU_DISABLE_OPS", "vllm_sampling" if case == "disabled" else "")
     if case == "fixed":
         worker.cache_config.kv_cache_memory_bytes = 1 << 30

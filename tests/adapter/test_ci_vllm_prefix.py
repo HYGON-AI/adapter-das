@@ -59,6 +59,102 @@ class PrefixProbeTests(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 self.measure(**args)
 
+    def test_same_length_prefix_controls(self):
+        def run(hits=(0, 64, 0, 0, 64), mismatch=None, lookahead=0):
+            counts, salts, prompts = [0, 0], [], []
+
+            def generate(salt, ids):
+                index = len(salts)
+                salts.append(salt)
+                prompts.append(ids)
+                counts[0] += hits[index]
+                counts[1] += len(ids)
+                output = [index if index in (0, 2, mismatch) else 7] * 8
+                return dict(choices=[dict(token_ids=output, prompt_token_ids=ids, finish_reason="length")],
+                            usage=dict(prompt_tokens=len(ids)))
+
+            report = probe.shared_prefix(lambda: tuple(counts), generate, list(range(100)), 64,
+                                         hash_lookahead_tokens=lookahead)
+            self.assertEqual({len(ids) for ids in prompts}, {65 + lookahead})
+            self.assertEqual(report["shared_tokens"], 64 + lookahead)
+            self.assertEqual(report["expected_hits"], 64)
+            self.assertEqual(prompts[0][:-1], prompts[1][:-1])
+            self.assertNotEqual(prompts[0][-1], prompts[1][-1])
+            self.assertNotEqual(prompts[1][0], prompts[2][0])
+            self.assertEqual(prompts[1], prompts[3])
+            self.assertEqual(prompts[1], prompts[4])
+            self.assertEqual(salts[:3], [salts[4]] * 3)
+            self.assertNotEqual(salts[3], salts[4])
+            return report["verdict"]
+
+        self.assertEqual(run(), "PASS")
+        for lookahead in (1, 3, 5):
+            self.assertEqual(run(lookahead=lookahead), "PASS")
+            for hit in (32, 64 + lookahead):
+                self.assertEqual(run((0, hit, 0, 0, hit), lookahead=lookahead), "FAIL")
+        for hits in ((1, 64, 0, 0, 64), (0, 0, 0, 0, 64), (0, 64, 1, 0, 64),
+                     (0, 64, 0, 1, 64), (0, 64, 0, 0, 0), (0, 65, 0, 0, 65),
+                     (0, 32, 0, 0, 64), (0, 64, 0, 0, 32)):
+            with self.subTest(hits=hits):
+                self.assertEqual(run(hits), "FAIL")
+        for i in (1, 3, 4):
+            self.assertEqual(run(mismatch=i), "FAIL")
+        for size in (0, True, 100):
+            with self.assertRaises(ValueError):
+                probe.shared_prefix(None, None, list(range(100)), size)
+
+    def test_hash_lookahead_preserves_boundary_and_capacity(self):
+        for limit in (3083, 3084):
+            reply = json.dumps(dict(tokens=list(range(2999)), max_model_len=limit))
+            with patch.object(probe, "request", return_value=reply), patch.object(probe, "shared_prefix") as measure:
+                if limit < 3084:
+                    with self.assertRaisesRegex(ValueError, "max_model_len"):
+                        probe.run("local", 8000, shared_prefix_tokens=3072, hash_lookahead_tokens=3)
+                    measure.assert_not_called()
+                else:
+                    probe.run("local", 8000, shared_prefix_tokens=3072, hash_lookahead_tokens=3)
+                    tokens, size = measure.call_args.args[2:]
+                    self.assertEqual((len(tokens), size), (3076, 3072))
+                    self.assertEqual(measure.call_args.kwargs["hash_lookahead_tokens"], 3)
+        for size, lookahead in ((None, 3), (False, 3), (0, 3), (64, -1), (64, True)):
+            with self.subTest(size=size, lookahead=lookahead), self.assertRaises(ValueError):
+                probe.run("local", 8000, shared_prefix_tokens=size, hash_lookahead_tokens=lookahead)
+        with self.assertRaises(ValueError):
+            probe.shared_prefix(None, None, list(range(67)), 64, hash_lookahead_tokens=3)
+
+    def test_shared_prefix_outgrows_tokenized_archive(self):
+        # Two 1536-token match units, one suffix token and eight outputs.
+        for size, count in ((3072, 2999), (96, 17), (64, 65), (64, 110)):
+            with self.subTest(size=size, count=count):
+                original = list(range(count))
+                reply = json.dumps(dict(tokens=original, max_model_len=size + 9))
+                with patch.object(probe, "request", return_value=reply), \
+                        patch.object(probe, "shared_prefix") as measure:
+                    probe.run("local", 8000, shared_prefix_tokens=size)
+                    tokens, requested = measure.call_args.args[2:]
+                    self.assertEqual(requested, size)
+                    self.assertGreaterEqual(len(tokens), size + 1)
+                    self.assertEqual(tokens[:count], original)
+                    self.assertEqual(tokens.count(0), 1)
+                    self.assertTrue(set(tokens) <= set(original))
+
+    def test_shared_prefix_rejects_insufficient_capacity_before_generation(self):
+        for limit in (None, True, 72, "73"):
+            reply = json.dumps(dict(tokens=list(range(18)), max_model_len=limit))
+            with self.subTest(limit=limit), patch.object(probe, "request", return_value=reply), \
+                    patch.object(probe, "shared_prefix") as measure:
+                with self.assertRaisesRegex(ValueError, "max_model_len"):
+                    probe.run("local", 8000, shared_prefix_tokens=64)
+                measure.assert_not_called()
+
+    def test_shared_prefix_preserves_legacy_reply_and_checks_input(self):
+        archive = list(range(65))
+        self.assertEqual(probe._shared_input(dict(tokens=archive), 64), archive)
+        for bad in (None, {}, dict(tokens=[1]), dict(tokens=[True, 1]),
+                    dict(tokens=archive, max_model_len=72)):
+            with self.subTest(reply=bad), self.assertRaises(ValueError):
+                probe._shared_input(bad, 64)
+
     def test_extension_compares_only_the_longer_prompt(self):
         def run(hits=(0, 64, 0, 128), sizes=(96, 151, 151, 151), mismatch=None, shift=None):
             counts, salts = [0, 0], []

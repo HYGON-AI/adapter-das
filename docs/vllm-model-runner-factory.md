@@ -13,3 +13,29 @@ Fork detection runs before acquiring the registry lock. A child rebuilds its loc
 Idempotent registration with the same owner/callbacks returns the original canonical registration object, both before and after freeze. The returned handle must pass `require_model_runner_factory`; value equality is not a substitute for ownership identity.
 
 The framework-free registry contracts run in `tests/adapter/test_model_runner_factory_cpu.py` under HOSTnone; their filename keeps them outside the vLLM-host-only lane. This verifies registry behavior without pretending to exercise an installed host or GPU.
+
+## Estimate request buffers before loading weights
+
+For the default v0.36 GPU runner, run the following from the Adapter
+checkout in the target serving environment. Use the same model, parallelism
+and scheduling arguments as the intended service.
+
+```bash
+python -m tools.vllm_request_memory "$MODEL" --max-model-len -1
+```
+
+The tool uses the installed Core's serve argument parser and engine config.
+It reads the model configuration without starting workers or loading weights.
+The last line reports bytes per worker for two int32 tables, token history
+and multi-dimensional RoPE positions. The initial length precedes KV auto-fit.
+For one million tokens (2^20), three position dimensions and 1024 sequences,
+these tables total 16 GiB per worker. With 64 sequences they total 1 GiB.
+The report separates pinned host memory from device memory.
+
+Sum the pinned portion across workers on each host, including concurrent
+services. Compare the device portion with each device's budget. Leave room
+for other allocations. To reduce these tables, lower `--max-num-seqs` and
+repeat the estimate. Reducing `--max-num-batched-tokens` alone does not
+shrink them. Keep Core defaults when the budget allows. Check the actual KV
+capacity and graph mode during service validation. Custom model states,
+additional draft runners and replacement factories can allocate differently.

@@ -372,7 +372,8 @@ python -B -m tools.vllm_model_suite q35-int8-tp2-ep-mtp3-fa \
 检查两份服务日志的 `Memory after warmup` 和 `GPU KV cache size`。确认主干与草稿
 都使用 FLASH_ATTN，核对各个草稿位置的接受数、工具、长请求以及配对 G5。
 预热显存留量由词表大小、调度上限和 Core 的验证分块共同决定。仅调整可扩展 KV
-使用的峰值下限，不修改采样参数。留量增加时可用 KV 容量可能下降。对照时可用
+使用的峰值下限，不修改采样参数。关闭自定义算子后，Core 的 PyTorch 排序仍需
+同样的预留。留量增加时可用 KV 容量可能下降。对照时可用
 `HCU_DISABLE_OPS=vllm_sampling` 关闭这项调整，常规启动不需要额外开关。
 
 ### GLM-5.3-Flash 的前端对照

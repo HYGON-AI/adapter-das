@@ -4,7 +4,6 @@
 
 import logging
 
-from hcu_adapter.infra import hcu_env
 from hcu_adapter.infra.kill_switch import op_disabled
 
 LOG = logging.getLogger(__name__)
@@ -22,11 +21,11 @@ def _sort_chunk_limit(vocab):
 
 
 def reserve_sampling_workspace(worker):
-    """Let Core limit KV commitments before its first full verification step."""
+    """Budget Core's own PyTorch sort even when custom kernels are disabled."""
     cache = worker.cache_config
     if (not getattr(cache, "enable_extensible_kv_cache", False)
             or cache.kv_cache_memory_bytes is not None
-            or not hcu_env.vllm_custom_ops_allowed() or op_disabled("vllm_sampling")):
+            or op_disabled("vllm_sampling")):
         return
     drafts = getattr(worker.vllm_config, "num_scheduled_spec_tokens", 0)
     if not drafts:

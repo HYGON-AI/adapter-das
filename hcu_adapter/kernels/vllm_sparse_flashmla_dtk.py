@@ -239,6 +239,36 @@ def _current_stream_topk(logical_topk, metadata, *, block_stride_rows, return_va
     )
 
 
+def build_boltops_backend(vendor):
+    """Keep Core's BF16 reader and metadata for both prefill and decode."""
+    from vllm.models.hy_v4.nvidia.flashmla_sparse import (
+        HYV4FlashMLASparseBackend as NativeBackend,
+        HYV4FlashMLASparseImpl as NativeImpl,
+    )
+
+    class HcuSparseFlashMLAImpl(NativeImpl):
+        supports_pcp = supports_dcp = False
+        _bf16_prefill_kernel = bind_native(NativeImpl._bf16_prefill_kernel,
+            {'flash_mla_sparse_fwd': sparse_entry(vendor.flash_mla_sparse_fwd)})
+
+    class HcuSparseFlashMLABackend(NativeBackend):
+        supported_kv_cache_dtypes = ['auto', 'bfloat16']
+
+        @classmethod
+        def supports_hisparse(cls):
+            return False
+
+        @classmethod
+        def supports_sink(cls):
+            return False
+
+        @staticmethod
+        def get_impl_cls():
+            return HcuSparseFlashMLAImpl
+
+    return _publish_classes(HcuSparseFlashMLAImpl, HcuSparseFlashMLABackend)
+
+
 def build_backend(vendor):
     from vllm.model_executor.layers.attention.sparse_mla_attention import SparseMLACommonImpl
     from vllm.models.hy_v4.nvidia.flashmla_sparse import (
@@ -435,10 +465,14 @@ def build_backend(vendor):
         def get_builder_cls():
             return HcuSparseFlashMLAMetadataBuilder
 
+    return _publish_classes(HcuSparseFlashMLAImpl, HcuSparseFlashMLAMetadataBuilder,
+                            HcuSparseFlashMLABackend)
+
+
+def _publish_classes(*classes):
     # The public backend registry resolves this stable import path. No other
     # Core model/implementation class is rebound or replaced.
-    for cls in (HcuSparseFlashMLAImpl, HcuSparseFlashMLAMetadataBuilder,
-                HcuSparseFlashMLABackend):
+    for cls in classes:
         cls.__qualname__ = cls.__name__
         globals()[cls.__name__] = cls
-    return HcuSparseFlashMLABackend
+    return classes[-1]

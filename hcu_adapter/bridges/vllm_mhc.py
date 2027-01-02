@@ -63,8 +63,8 @@ class _Publication:
     replaced_warmups: tuple = ()
 
 
-def _needs_delayed_mhc_workaround() -> bool:
-    """DTK 26.10 TileLang 0.1.15 rejects the delayed pre kernel's barrier."""
+def _is_dtk2610_tilelang_0115() -> bool:
+    """Compiler build affected by packed BF16 and delayed pre codegen issues."""
     try:
         version = Version(metadata.version("tilelang"))
     except (metadata.PackageNotFoundError, ValueError):
@@ -97,7 +97,7 @@ def selected_mode() -> str:
                 return 'torch'
             # gfx938 supports the conversion, but this compiler rejects the
             # non-uniform barrier in mhc_pre_delayed_tilelang during warmup.
-            if detected.architecture == 'gfx938' and _needs_delayed_mhc_workaround():
+            if detected.architecture == 'gfx938' and _is_dtk2610_tilelang_0115():
                 return 'aiter'
             return 'stock'
         if version.epoch or version.release[:2] != (0, 33):
@@ -201,9 +201,35 @@ def _tilelang_warmups():
 
 
 def _register_replaced_warmup(*args, **kwargs):
-    # Some constructors request TileLang directly even when OOT owns all mHC
-    # calls. Keep actual execution, direct compilation and unrelated JIT intact.
+    # Some constructors request TileLang directly even when all mHC calls
+    # bypass it. Keep direct compilation and unrelated JIT intact.
     require_healthy()
+
+
+def _guard_stock_tilelang_mhc() -> None:
+    """Correct Core's capability check without registering any custom ops."""
+    from hcu_adapter.bridges.vllm import detect_hcu, _installed_vllm_version
+
+    detected = detect_hcu()
+    if not detected.detected or detected.architecture not in ('gfx928', 'gfx936'):
+        return
+    version = Version(_installed_vllm_version() or '0')
+    if version.epoch or version.release[:2] != (0, 36) or not _is_dtk2610_tilelang_0115():
+        return
+    # Preserve the explicit stock control for unmodified Core comparisons.
+    value, source = hcu_env.resolve(MODE_VARIABLE, host='vllm')
+    if value == 'stock' and source != 'default':
+        return
+    mhc = import_module('vllm.model_executor.layers.mhc')
+    if not mhc.HAS_TILELANG_MHC:
+        return
+    # This compiler emits __builtin_hcu_cvt_pk_bf16_f32 even on targets
+    # without that instruction. Keep Core's HIP dispatch (including norm)
+    # and let it select its own Torch/Triton implementations.
+    warmups = _tilelang_warmups()
+    for kernel in warmups:
+        kernel.register_warmup = _register_replaced_warmup
+    mhc.HAS_TILELANG_MHC = False
 
 
 def _check_publication(p):
@@ -695,8 +721,8 @@ def install() -> bool:
         if _publication is not None:
             _refuse('mHC policy invalid after registration; start a fresh process', error)
         raise
-    # Stock stays untouched (pure upstream).
     if mode == 'stock' and _publication is None and not mega_requested:
+        _guard_stock_tilelang_mhc()
         return False
 
     def initialize():

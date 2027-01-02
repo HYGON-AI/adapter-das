@@ -12,6 +12,29 @@ import pytest
 from hcu_adapter.features.dsa import v32_flashmla
 
 
+@pytest.mark.parametrize("backend", [None, "FLASHMLA_SPARSE"])
+@pytest.mark.parametrize("rope", [0, 64])
+def test_boltops_delegates_only_single_bank_bf16(monkeypatch, backend, rope):
+    from hcu_adapter.bridges import vllm_sparse_flashmla as bridge
+
+    monkeypatch.setattr(bridge, "_publication", NS(boltops=True))
+    monkeypatch.setattr(bridge, "op_disabled", lambda _: False)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    cfg = _engine("deepseek_v32")
+    cfg.attention_config.backend = backend
+    cfg.model_config.hf_text_config.qk_rope_head_dim = rope
+    cfg.parallel_config.prefill_context_parallel_size = 1
+    assert not v32_flashmla._selected(cfg, native_owner=True)
+    cfg.cache_config.cache_dtype = "auto"
+    assert v32_flashmla._selected(cfg, native_owner=True)
+    assert not v32_flashmla._selected(cfg, packed_banks=True)
+    cfg.parallel_config.decode_context_parallel_size = 2
+    assert not v32_flashmla._selected(cfg, native_owner=True)
+    cfg.parallel_config.decode_context_parallel_size = 1
+    cfg.attention_config.backend = "OTHER"
+    assert not v32_flashmla._selected(cfg, native_owner=True)
+
+
 def _engine(family, draft=False):
     target = NS(hf_text_config=NS(model_type=family))
     text = NS(model_type="deepseek_mtp" if draft else family,

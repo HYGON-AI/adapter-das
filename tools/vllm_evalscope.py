@@ -281,8 +281,14 @@ def _generation(root, expected):
             raise ValueError("Invalid thinking_token_budget")
         actual["thinking_token_budget"] = budget
     template = extra.get("chat_template_kwargs") or {}
-    if template.get("reasoning_effort") in ("low", "medium", "high", "xhigh", "max"):
-        actual["reasoning_effort"] = template["reasoning_effort"]
+    # EvalScope can pass the OpenAI option directly or via extra_body.
+    # Do not let template defaults mask a different request-level setting.
+    efforts = [source["reasoning_effort"] for source in (config, extra, template)
+               if source.get("reasoning_effort") is not None]
+    if any(value != efforts[0] for value in efforts[1:]):
+        raise ValueError("Conflicting reasoning_effort settings")
+    if efforts and efforts[0] in ("low", "medium", "high", "xhigh", "max"):
+        actual["reasoning_effort"] = efforts[0]
     if type(template.get("enable_thinking")) is bool:
         actual["enable_thinking"] = template["enable_thinking"]
     if not isinstance(expected, dict) or not expected:

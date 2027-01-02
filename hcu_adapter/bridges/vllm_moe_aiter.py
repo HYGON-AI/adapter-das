@@ -38,6 +38,12 @@ def _vendor_mask_size(architecture, core_mask_size):
     return core_mask_size - 1 if architecture == "gfx936" else core_mask_size
 
 
+def _default_clamp(activation, limit):
+    # Core and the vendor swiglustep operator default to a post-SiLU
+    # clamp of 7.0. The raw fused_moe ABI cannot override that limit.
+    return limit in ((None, 7.0) if activation.value == "swiglustep" else (None, 0.0))
+
+
 @lru_cache(maxsize=1024)
 def _raw_layout_support(
     pid, architecture, dtype, experts, hidden, intermediate, topk, activation, global_experts=None
@@ -133,9 +139,9 @@ def _publish_operator() -> None:
         weights: torch.Tensor,
         ids: torch.Tensor,
         expert_mask: torch.Tensor | None,
-        activation: int,
+        activation: str,
     ) -> torch.Tensor:
-        from aiter import ActivationType, QuantType
+        from aiter import QuantType
         from aiter.fused_moe import fused_moe
 
         return fused_moe(
@@ -145,7 +151,9 @@ def _publish_operator() -> None:
             weights,
             ids,
             expert_mask=expert_mask,
-            activation=ActivationType(activation),
+            # The public string ABI represents swiglustep. ActivationType
+            # only has Silu and Gelu and cannot preserve the post-SiLU clamp.
+            activation=activation,
             quant_type=QuantType(0),
             dtype=hidden.dtype,
             swiglu_limit=None,
@@ -219,7 +227,8 @@ class HcuUnquantizedAiterCompatibility:
             from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
             if (moe.moe_backend != "aiter" or moe.in_dtype != torch.bfloat16
-                    or moe.activation != MoEActivation.SILU
+                    or not (moe.activation == MoEActivation.SILU
+                            or self.raw_experts and moe.activation == MoEActivation.SWIGLUSTEP)
                     or moe.num_experts != moe.num_logical_experts):
                 return False
         return self.requires_expert_mask(
@@ -238,8 +247,9 @@ class HcuUnquantizedAiterCompatibility:
             return False, "HCU AITER requires startup normalization of padded routes"
         if m.in_dtype not in (torch.bfloat16, torch.float16):
             return False, "HCU AITER requires BF16/FP16 activations and weights"
-        if m.activation not in (MoEActivation.SILU, MoEActivation.GELU):
-            return False, "HCU AITER supports gated SiLU/GELU only"
+        step = self.raw_experts and m.activation == MoEActivation.SWIGLUSTEP
+        if not step and m.activation not in (MoEActivation.SILU, MoEActivation.GELU):
+            return False, "HCU AITER does not support this gated activation"
         if m.has_bias or m.is_lora_enabled:
             return False, "HCU AITER does not support expert bias or LoRA"
         if getattr(m, "apply_router_weight_on_input", False):
@@ -278,7 +288,7 @@ class HcuUnquantizedAiterCompatibility:
         alignment = 64 if n <= 192 else 128
         if m.hidden_dim % 32 or n % alignment:
             return False, "HCU AITER dimensions would require weight padding"
-        if m.swiglu_limit not in (None, 0.0) or any(
+        if not _default_clamp(m.activation, m.swiglu_limit) or any(
             value is not None
             for value in (
                 m.swiglu_alpha,
@@ -292,7 +302,7 @@ class HcuUnquantizedAiterCompatibility:
             os.getpid(), self.architecture,
             "bf16" if m.in_dtype == torch.bfloat16 else "fp16",
             m.num_local_experts, m.hidden_dim, n, m.experts_per_token,
-            "silu" if m.activation == MoEActivation.SILU else "gelu",
+            m.activation.value,
             m.num_logical_experts + 1 if ep_supported else None,
         )
 
@@ -339,8 +349,6 @@ class HcuUnquantizedAiterCompatibility:
         expert_tokens_meta,
         apply_router_weight_on_input,
     ):
-        from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-
         _PUBLICATION.require_runtime_healthy()
         if _OP_STATE != "ready":
             raise RuntimeError("HCU AITER operator must be prepared before apply")
@@ -362,7 +370,7 @@ class HcuUnquantizedAiterCompatibility:
             or quant_config.w2_bias is not None
             or quant_config.gemm1_alpha is not None
             or quant_config.gemm1_beta is not None
-            or quant_config.gemm1_clamp_limit not in (None, 0.0)
+            or not _default_clamp(activation, quant_config.gemm1_clamp_limit)
         ):
             raise NotImplementedError("unsupported HCU unquantized AITER apply ABI")
         if expert_map is not None and (
@@ -418,7 +426,7 @@ class HcuUnquantizedAiterCompatibility:
             topk_weights.to(torch.float32),
             topk_ids.to(torch.int32),
             expert_map,
-            0 if activation == MoEActivation.SILU else 1,
+            activation.value,
         )
         output.copy_(result)
 

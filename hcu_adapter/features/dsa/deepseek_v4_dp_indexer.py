@@ -6,6 +6,7 @@ from types import FunctionType
 
 from hcu_adapter.infra.kill_switch import op_disabled
 from hcu_adapter.infra.native_namespace import bind_native
+from hcu_adapter.kernels.vllm_paged_mqa_triton import paged_decode
 
 _registration_lock = Lock()
 _FACTOR = 'VLLM_HCU_DSV4_C4_IMPLEMENTATION'
@@ -49,9 +50,11 @@ def _c4_paged_logits(q_fp8, cache, weights, lengths, tables, metadata,
         raise ValueError('The HCU C4 operator cannot execute a different cache layout')
     if tp and cache.shape[1] % 64:
         raise ValueError('C4 Triton decode requires 64-aligned pages')
-    kernel = (core.rocm_fp8_paged_mqa_logits_triton if cache.shape[1] % 64 == 0
-              else core.fp8_paged_mqa_logits_torch)
-    return kernel(q_fp8, cache, weights, lengths, tables, max_model_len)
+    if cache.shape[1] % 64:
+        return core.fp8_paged_mqa_logits_torch(
+            q_fp8, cache, weights, lengths, tables, max_model_len)
+    return paged_decode(core.rocm_fp8_paged_mqa_logits_triton, q_fp8, cache,
+                        weights, lengths, tables, max_model_len)
 
 
 def _has_aiter_paged_mqa(core):
@@ -81,7 +84,9 @@ def _native_operator(*, tp=False):
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as core
 
     original = inspect.unwrap(core.rocm_aiter_sparse_attn_indexer)
-    from hcu_adapter.features.dsa.sparse_indexer_abi import require_indexer_abi, require_prefill_abi
+    from hcu_adapter.features.dsa.sparse_indexer_abi import (
+        reduced_decode_bindings, require_indexer_abi, require_prefill_abi,
+    )
 
     require_indexer_abi(original, allow_parallel_defaults=True)
     require_prefill_abi(core.rocm_fp8_mqa_logits)
@@ -99,9 +104,9 @@ def _native_operator(*, tp=False):
             'fp8_mqa_logits_torch': _bounded_prefill,
         }),
     }
-    if not use_aiter and '_USE_FUSED_PAGED_MQA_LOGITS' in original.__code__.co_names:
-        # Let Core account for both radix top-k scratch and reduced logits.
-        bindings['_USE_FUSED_PAGED_MQA_LOGITS'] = True
+    profile = {} if use_aiter else reduced_decode_bindings(original)
+    if profile:
+        bindings.update(profile)
     elif not tp:  # Older Core without the fused profiling branch.
         bindings['current_workspace_manager'] = lambda: _C4Workspace(core.current_workspace_manager())
     implementation = bind_native(original, bindings)

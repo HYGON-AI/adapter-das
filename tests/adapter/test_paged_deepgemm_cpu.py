@@ -66,8 +66,34 @@ def test_dtk_api(monkeypatch, case):
     assert native._provider.__wrapped__() == expected
 
 
+@pytest.mark.parametrize("pages,reason", [
+    (1, "score width 128 exceeds page64 table capacity 64"),
+    (2, "unsupported device, geometry or layout"),
+])
+def test_normal_decode_reports_core_fallback_once(monkeypatch, caplog, pages, reason):
+    import torch
+
+    logger = logging.getLogger("vllm.hcu")
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
+    monkeypatch.setattr(logger, "propagate", False)
+    monkeypatch.setattr(native, "_reported", set())
+    caplog.set_level("INFO", logger="vllm.hcu")
+    q = torch.empty(2, 4, 32, 128, dtype=torch.float8_e4m3fn)
+    kv = torch.empty(4, 64, 1, 132, dtype=torch.uint8)
+    w = torch.empty(8, 32, dtype=torch.float32)
+    lengths = torch.zeros(2, 4, dtype=torch.int32)
+    table = torch.empty(2, pages, dtype=torch.int32)
+    for _ in range(2):
+        assert native.try_decode(q, kv, w, lengths, table, 128) is None
+    events = [m for m in caplog.messages if "HCU paged MQA" in m]
+    assert len(events) == 1 and "keeping Core" in events[0]
+    assert reason in events[0]
+    assert "executed" not in events[0] and "tensor(" not in events[0]
+
+
 @pytest.mark.parametrize("supported", [True, False])
 def test_executed_and_fallback_are_distinct_from_configuration(monkeypatch, caplog, supported):
+    import torch
     import hcu_adapter.kernels as kernels
 
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
@@ -84,17 +110,20 @@ def test_executed_and_fallback_are_distinct_from_configuration(monkeypatch, capl
     _, score = api.get_paged_mqa_provider()
     assert registry.get(api.OP)["implementation"] == "deepgemm"
 
-    query = NS(shape=(4, 1, 32, 128), is_cuda=True, device="cuda:0", contiguous=lambda: None)
-    value = NS(shape=(4, 64), device=query.device)
-    tensor = MagicMock()
-    tensor.reshape.return_value.contiguous.return_value.__gt__.return_value = True
+    # Simulate the CUDA dispatch boundary, but exercise real CPU page metadata.
+    q = torch.empty(4, 1, 32, 128, dtype=torch.float8_e4m3fn)
+    query = NS(shape=q.shape, dtype=q.dtype, is_cuda=True, device=q.device,
+               contiguous=q.contiguous)
+    value = torch.empty(4, 64, dtype=torch.float32)
+    cache = torch.empty(4, 64, 1, 132, dtype=torch.uint8)
+    weights = torch.ones(4, 32, dtype=torch.float32)
+    lengths = torch.tensor([[0], [2], [45], [64]], dtype=torch.int32)
+    table = torch.tensor([[-1], [3], [2], [1]], dtype=torch.int32)
     phase = "eager"
-    cuda = NS(device=lambda device: nullcontext(),
-              get_device_properties=lambda device: NS(multi_processor_count=80),
-              is_current_stream_capturing=lambda: phase == "capture")
-    monkeypatch.setitem(sys.modules, "torch", NS(
-        cuda=cuda, where=lambda *args: tensor,
-        compiler=NS(is_compiling=lambda: phase == "compile")))
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: NS(multi_processor_count=80))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: phase == "capture")
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: phase == "compile")
     monkeypatch.setattr(kernels, "mla_attention_emu", NS(
         _validate_fp32_paged_mqa=lambda *args: None), raising=False)
     monkeypatch.setattr(kernels, "vllm_paged_mqa_triton", NS(
@@ -106,7 +135,7 @@ def test_executed_and_fallback_are_distinct_from_configuration(monkeypatch, capl
     monkeypatch.setattr(native, "_provider", lambda: provider)
 
     def run():
-        return score((query, None), tensor, tensor, tensor, tensor, None, 64)
+        return score((query, None), cache, weights, lengths, table, None, 64)
 
     def records():
         return [msg for msg in caplog.messages if "HCU paged MQA" in msg]
@@ -127,4 +156,6 @@ def test_executed_and_fallback_are_distinct_from_configuration(monkeypatch, capl
     fallback, execution = records()
     assert "triton" in fallback and ("ABI" if supported else "unsupported") in fallback
     assert "executed deepgemm.fp8_fp4_paged_mqa_logits" in execution
+    assert launch.call_args.args[3].tolist() == [[1], [2], [45], [64]]
+    assert launch.call_args.args[4].tolist() == [[0], [3], [2], [1]]
     assert registry.get(api.OP)["implementation"] == "deepgemm"

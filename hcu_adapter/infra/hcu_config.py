@@ -179,8 +179,9 @@ BACKEND_CATALOG = {
     },
     "vllm_sparse_flashmla": {
         "var": None,
-        "summary": "Core D576 sparse FlashMLA with DTK vendor ABI and attention sinks",
+        "summary": "Core sparse FlashMLA with DTK or BF16 Triton execution",
         "backends": {
+            "triton": {"status": "candidate", "note": "vLLM 0.36 gfx928 custom ops off, BoltOps BF16 only"},
             "native": {"status": "candidate", "note": "Explicit FLASHMLA_SPARSE; native metadata/PCP/cache; eager HY4 PCP bounds Q/output workspace locally while keeping global KV gather capacity; DCP excluded; whole-model qualification pending"},
         },
     },

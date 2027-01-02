@@ -110,3 +110,54 @@ def test_ordinary_mla_preserves_explicit_e5m2(monkeypatch):
     cfg = config(backend='FLASHMLA', dtype='fp8_e5m2')
     bridge.configure_cache_dtype(cfg)
     assert cfg.cache_config.cache_dtype == 'fp8_e5m2'
+
+
+@pytest.mark.parametrize("arch", ["gfx928", "gfx92a", "gfx936", "gfx938", "gfx946"])
+@pytest.mark.parametrize("version", ["0.33.0", "0.36.0"])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_boltops_sparse_scope_and_missing_package(monkeypatch, arch, version, enabled):
+    from hcu_adapter.bridges import vllm as host
+
+    calls = []
+
+    def missing(name):
+        calls.append(name)
+        raise ImportError(name)
+
+    monkeypatch.setattr(bridge, "_publication", None)
+    monkeypatch.setattr(bridge, "op_disabled", lambda _: False)
+    monkeypatch.setattr(bridge, "import_module", missing)
+    monkeypatch.setattr(bridge.hcu_env, "vllm_custom_ops_allowed", lambda: enabled)
+    monkeypatch.setattr(host, "detect_hcu", lambda: NS(detected=True, architecture=arch))
+    monkeypatch.setattr(host, "_installed_vllm_version", lambda: version)
+    assert not bridge.install()
+    if not enabled and arch == "gfx928" and version == "0.36.0":
+        assert calls == ["boltops.mla"]
+    elif enabled and arch in ("gfx936", "gfx938"):
+        assert calls == ["flash_mla.flash_mla_interface"]
+    else:
+        assert not calls
+    monkeypatch.setattr(bridge, "op_disabled", lambda _: True)
+    calls.clear()
+    assert not bridge.install() and not calls
+
+
+@pytest.mark.parametrize("dtype", ["fp8", "fp8_e4m3", "fp8_e5m2", "fp8_ds_mla", "nvfp4_ds_mla"])
+def test_boltops_never_reinterprets_packed_kv(monkeypatch, dtype):
+    monkeypatch.setattr(bridge, "_publication", NS(boltops=True))
+    cfg = config(dtype=dtype)
+    with pytest.raises(ValueError, match="BF16 KV"):
+        bridge.configure_cache_dtype(cfg)
+    assert cfg.cache_config.cache_dtype == dtype
+
+
+def test_boltops_sparse_abi(monkeypatch):
+    def sparse(q, kv, indices, softmax_scale, d_v=512, attn_sink=None, topk_length=None, config=None):
+        pass
+
+    vendor = NS(flash_mla_sparse_fwd=sparse)
+    monkeypatch.setattr(bridge, "import_module", lambda _: vendor)
+    assert bridge._boltops_provider() is vendor
+    vendor.flash_mla_sparse_fwd = lambda q, kv, indices, scale: None
+    with pytest.raises(ValueError, match="BoltOps"):
+        bridge._boltops_provider()

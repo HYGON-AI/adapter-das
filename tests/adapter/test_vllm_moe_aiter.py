@@ -120,6 +120,32 @@ def test_raw_layout_contract_is_lossless_and_repeatable(architecture):
         provider.convert_weights(config(), w1, w2)
 
 
+@pytest.mark.parametrize("ep_size", [1, 2, 8])
+def test_post_silu_clamp_reaches_raw_router(monkeypatch, ep4_method, ep_size):
+    parallel = replace(
+        FusedMoEParallelConfig.make_no_parallel(), use_ep=ep_size > 1, ep_size=ep_size,
+        ep_rank=0, all2all_backend="allgather_reducescatter",
+    )
+    moe = config(
+        num_experts=64, num_logical_experts=64, num_local_experts=64 // ep_size,
+        activation=MoEActivation.SWIGLUSTEP, moe_parallel_config=parallel,
+    )
+    seen = []
+
+    def layout(*args):
+        seen.append(args[7])
+        return True, None
+
+    monkeypatch.setattr(bridge, "_raw_layout_support", layout)
+    provider = HcuUnquantizedAiterCompatibility("gfx936")
+    for limit in (None, 7.0):
+        assert provider.supports_config(replace(moe, swiglu_limit=limit)) == (True, None)
+    for limit in (0.0, 10.0, float("nan")):
+        assert not provider.supports_config(replace(moe, swiglu_limit=limit))[0]
+    assert not HcuUnquantizedAiterCompatibility("gfx936", raw_experts=False).supports_config(moe)[0]
+    assert seen == ["swiglustep", "swiglustep"]
+
+
 def test_no_publication_on_import_or_config_query():
     provider = HcuUnquantizedAiterCompatibility("gfx936")
     provider.supports_config(config())

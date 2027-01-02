@@ -44,6 +44,15 @@ def test_bw1000_ep_changed_input_graph(monkeypatch, size, geometry):
         _check_experts(monkeypatch, torch.bfloat16, "SILU", geometry, size, rank)
 
 
+@pytest.mark.skipif(
+    torch.version.hip is None or not torch.cuda.is_available(), reason="requires HCU"
+)
+@pytest.mark.parametrize("ep_size", (1, 2))
+@torch.inference_mode()
+def test_post_silu_clamp_graph(monkeypatch, ep_size):
+    _check_experts(monkeypatch, torch.bfloat16, "SWIGLUSTEP", (64, 1024, 384, 4), ep_size)
+
+
 def _check_experts(monkeypatch, dtype, activation_name, geometry, ep_size=1, ep_rank=0):
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.config import (
@@ -99,8 +108,14 @@ def _check_experts(monkeypatch, dtype, activation_name, geometry, ep_size=1, ep_
     x = torch.randn(rows, hidden, device="cuda", dtype=dtype)
     w1 = torch.randn(local_experts, 2 * intermediate, hidden, device="cuda", dtype=dtype)
     w1.mul_(hidden ** -.5)
+    if activation_name == "SWIGLUSTEP":
+        # Exercise both bounds with ordinary random input. Unit-variance
+        # projections almost never reach 7 and would hide a plain SiLU path.
+        w1.mul_(8.)
     w2 = torch.randn(local_experts, hidden, intermediate, device="cuda", dtype=dtype)
     w2.mul_(intermediate ** -.5)
+    if activation_name == "SWIGLUSTEP":
+        w2.div_(64.)
     original_w1, original_w2 = w1.clone(), w2.clone()
     ids = torch.empty(rows, topk, device="cuda", dtype=torch.int32)
     weights = torch.empty(rows, topk, device="cuda", dtype=torch.float32)
@@ -135,8 +150,10 @@ def _check_experts(monkeypatch, dtype, activation_name, geometry, ep_size=1, ep_
                     if expert < 0:
                         continue
                 gate, up = (w1[expert].cpu().float() @ cpu_x[row]).chunk(2)
-                gate = (torch.nn.functional.silu(gate) if activation_name == "SILU"
-                        else torch.nn.functional.gelu(gate))
+                gate = (torch.nn.functional.gelu(gate) if activation_name == "GELU"
+                        else torch.nn.functional.silu(gate))
+                if activation_name == "SWIGLUSTEP":
+                    gate, up = gate.clamp(max=7.), up.clamp(-7., 7.)
                 intermediate_value = (gate * up).to(dtype).float()
                 down = (w2[expert].cpu().float() @ intermediate_value).to(dtype).float()
                 reference[row].add_(down * cpu_weights[row, slot])

@@ -182,6 +182,22 @@ def resolve_graph_capture_allowed():
     return graph_capture_allowed if resolver is None else resolver()
 
 
+def _decode_profile(native):
+    """Keep Core's prefill and top-k reservations, matching the Triton head reduction."""
+    import inspect
+    from hcu_adapter.features.dsa.sparse_indexer_abi import (
+        reduced_decode_bindings, require_indexer_abi,
+    )
+    from hcu_adapter.infra.native_namespace import bind_native
+
+    source = inspect.unwrap(native)
+    bindings = reduced_decode_bindings(source)
+    if not bindings:
+        return native, None
+    require_indexer_abi(source, allow_parallel_defaults=True)
+    return bind_native(source, bindings), source.__globals__['_decode_logits_workspace']
+
+
 def build():
     """Resolve the reference implementation against the imported vLLM.
 
@@ -227,9 +243,19 @@ def build():
         # executes. Types and dtypes stay closure-fixed on purpose: patching a
         # metadata class or a dtype is not a supported seam, and turning them
         # into resolvers would add hot-path indirection for no behaviour gain.
+        # Building the OOT class also serves unrelated indexers. Resolve this
+        # ABI only when Core actually profiles the reference scorer.
+        profile = decode_workspace = None
+
         def _native_indexer():
+            nonlocal profile, decode_workspace
             resolver = _resolvers.get("native_indexer")
-            return native_indexer if resolver is None else resolver()
+            current = native_indexer if resolver is None else resolver()
+            if current is not native_indexer:
+                return current
+            if profile is None:
+                profile, decode_workspace = _decode_profile(native_indexer)
+            return profile
 
         def _mqa_logits():
             resolver = _resolvers.get("mqa_logits")
@@ -510,7 +536,7 @@ def build():
                     decode_indexer(q, cache, weights, meta.decode,
                                    meta.num_decode_tokens, selected_out, compress_ratio,
                                    candidates, candidate_block_size, candidate_write,
-                                   max_model_len, _select)
+                                   max_model_len, _select, workspace=decode_workspace)
                 return out
             if meta.num_decode_tokens:
                 if meta.decode is None:

@@ -456,6 +456,33 @@ def test_missing_usage_cannot_prove_zero_budget(tmp_path):
         inspect_run(tmp_path, "/models/model", expected_generation=expected)
 
 
+@pytest.mark.parametrize("config", [
+    {"reasoning_effort": "high"},
+    {"extra_body": {"reasoning_effort": "high"}},
+    {"reasoning_effort": "high", "extra_body": {
+        "chat_template_kwargs": {"reasoning_effort": "high"}}},
+])
+def test_request_reasoning_effort(tmp_path, config):
+    make_run(tmp_path)
+    (tmp_path / "configs").mkdir()
+    (tmp_path / "configs/task_config.yaml").write_text(json.dumps({"generation_config": config}))
+    expected = {"reasoning_effort": "high"}
+    assert inspect_run(tmp_path, "/models/model", expected_generation=expected)["generation"] == expected
+
+
+@pytest.mark.parametrize("source", ["request", "extra_body"])
+def test_conflicting_reasoning_effort(tmp_path, source):
+    make_run(tmp_path)
+    (tmp_path / "configs").mkdir()
+    extra = {"chat_template_kwargs": {"reasoning_effort": "high"}}
+    config = {"extra_body": extra}
+    target = config if source == "request" else extra
+    target["reasoning_effort"] = "low"
+    (tmp_path / "configs/task_config.yaml").write_text(json.dumps({"generation_config": config}))
+    with pytest.raises(ValueError, match="reasoning_effort"):
+        inspect_run(tmp_path, "/models/model", expected_generation={"reasoning_effort": "high"})
+
+
 @pytest.mark.parametrize("effort", ["high", "max"])
 def test_generation_settings(tmp_path, effort):
     make_run(tmp_path)

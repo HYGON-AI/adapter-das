@@ -186,6 +186,54 @@ def test_c4_profile_reserves_only_the_selected_scorer_workspace(monkeypatch, tp,
     assert core._USE_FUSED_PAGED_MQA_LOGITS is False
 
 
+@pytest.mark.parametrize("heads,seqs,drafts,width", [(64, 256, 5, 262144), (16, 32, 3, 8192)])
+def test_reference_profile_reduces_heads_before_reserving_logits(monkeypatch, heads, seqs, drafts, width):
+    from vllm.model_executor.layers.indexer_topk import RADIX_TOPK_WORKSPACE_SIZE
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as core
+    from hcu_adapter.features.dsv41.v41_fp8_indexer import _decode_profile
+
+    calls = []
+
+    def reserve(*requests):
+        calls.append(requests)
+        return [torch.empty(shape, dtype=dtype, device="meta") for shape, dtype in requests]
+
+    cfg = Namespace(scheduler_config=Namespace(max_num_seqs=seqs),
+                    speculative_config=Namespace(num_speculative_tokens=drafts))
+    monkeypatch.setattr(core, "get_current_vllm_config", lambda: cfg)
+    monkeypatch.setattr(core, "_USE_FUSED_PAGED_MQA_LOGITS", False)
+    monkeypatch.setattr(core, "get_forward_context", lambda: Namespace(attn_metadata=None))
+    monkeypatch.setattr(core, "current_workspace_manager", lambda: Namespace(get_simultaneous=reserve))
+    profile, allocate = _decode_profile(core.rocm_aiter_sparse_attn_indexer)
+    rows = seqs * (1 + drafts)
+    with torch.device("meta"):
+        profile(torch.empty(4096, 1), "query", None, torch.empty(4096, heads, 128),
+                None, torch.empty(4096, heads), 128, "ue8m0", 512, 128, width,
+                8192, None, skip_k_cache_insert=True, compress_ratio=2)
+    assert calls[-1] == (((RADIX_TOPK_WORKSPACE_SIZE,), torch.uint8), ((rows, width), torch.float32))
+    assert allocate is core._decode_logits_workspace
+    assert core._USE_FUSED_PAGED_MQA_LOGITS is False
+
+
+def test_reference_reused_logits_clear_padding_and_reject_bad_workspace(monkeypatch):
+    from hcu_adapter.features.dsv41 import v41_fp8_indexer_triton as impl
+
+    # Leave the last two columns unwritten just like the live-length kernel.
+    def launch(q, cache, scales, weights, requests, ends, tables, logits, *args, **kwargs):
+        logits[:, :2] = 7
+
+    monkeypatch.setattr(impl, "_paged_scores", {(2, 1): launch})
+    ids = torch.zeros(2, dtype=torch.int32)
+    inputs = (torch.zeros(2, 4, 128), torch.zeros(1, 16, 132), torch.ones(2, 4),
+              ids + 2, ids[:, None], ids, 4)
+    output = torch.ones(2, 4)
+    assert impl.paged_logits(*inputs, workspace=lambda r, w: output) is output
+    assert (output[:, :2] == 7).all() and torch.isneginf(output[:, 2:]).all()
+    for bad in (output.T, output.half(), torch.ones(4, 2).T):
+        with pytest.raises(RuntimeError, match="workspace layout"):
+            impl.paged_logits(*inputs, workspace=lambda r, w: bad)
+
+
 @pytest.mark.parametrize('enabled', [False, True])
 def test_tp_without_paged_aiter_binds_reduced_profile_and_scorer(monkeypatch, enabled):
     import inspect

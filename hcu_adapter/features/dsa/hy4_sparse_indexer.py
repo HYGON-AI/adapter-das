@@ -14,6 +14,7 @@ from types import SimpleNamespace as NS
 from hcu_adapter.infra import registry
 from hcu_adapter.infra.kill_switch import op_disabled
 from hcu_adapter.infra.native_namespace import bind_native
+from hcu_adapter.kernels.vllm_paged_mqa_triton import paged_decode
 
 OP = 'vllm_hy4_sparse_indexer'
 OP_NAME = 'hcu_hy4_sparse_attn_indexer'
@@ -303,7 +304,7 @@ class DecodeLayout:
         return scoped
 
 
-def make_paged(provider, layout=None):
+def make_paged(provider, layout=None, *, scorer=None):
     parameters = inspect.signature(provider).parameters
     takes_layout = 'cache_layout' in parameters or any(
         p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
@@ -324,8 +325,10 @@ def make_paged(provider, layout=None):
             raise ValueError('HY4 paged indexer Q and weights have different padded row counts')
         kwargs = {'cache_layout': 'NORMAL'} if takes_layout else {}
         dtype = _score_dtype(logits_dtype)
-        scores = provider(q[0], kv_cache, weights, context_lens, block_tables,
-                          max_model_len, **kwargs)
+        args = (q[0], kv_cache, weights, context_lens, block_tables, max_model_len)
+        scores = scorer(*args) if scorer is not None else None
+        if scores is None:
+            scores = paged_decode(provider, *args, **kwargs)
         return scores if logits_dtype is None else scores.to(dtype)
     return paged
 
@@ -374,15 +377,26 @@ def _build():
     from vllm.v1.attention.ops.common import PackSeqTritonKernel, UnpackSeqTritonKernel
     from hcu_adapter.kernels.compact_mqa_logits_triton import compact
 
+    from hcu_adapter.bridges.vllm_paged_mqa import resolve_decode_scorer
+    from hcu_adapter.bridges.vllm_prefill_mqa import fp8_mqa_logits, get_prefill_mqa_backend
+
     module, provider = _provider()
+    prefill = provider
+    if get_prefill_mqa_backend() == 'deepgemm':
+        def fallback(q, kv, weights, starts, ends):
+            return provider(q, *kv, weights, starts, ends)
+
+        def prefill(q, keys, scales, weights, starts, ends):
+            return fp8_mqa_logits(q, (keys, scales), weights, starts, ends, fallback=fallback)
     if hasattr(torch.ops.vllm, OP_NAME):
         raise RuntimeError('HY4 sparse indexer operator already has an owner')
     budget = min(128, envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB) * 1024 * 1024
     layout = DecodeLayout(PackSeqTritonKernel(), UnpackSeqTritonKernel())
     windows = PrefillWindows(native.ops)
     substitutions = {
-        'fp8_fp4_mqa_logits': make_prefill(provider, compact, budget, windows=windows),
-        'fp8_fp4_paged_mqa_logits': make_paged(rocm_fp8_paged_mqa_logits_triton, layout),
+        'fp8_fp4_mqa_logits': make_prefill(prefill, compact, budget, windows=windows),
+        'fp8_fp4_paged_mqa_logits': make_paged(
+            rocm_fp8_paged_mqa_logits_triton, layout, scorer=resolve_decode_scorer()),
         'pack_seq_triton': layout.pack, 'unpack_seq_triton': layout.unpack,
         'ops': windows}
     if hasattr(native, 'get_indexer_topk'):

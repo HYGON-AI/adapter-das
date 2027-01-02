@@ -54,17 +54,20 @@ def _register(dispatch_key):
         if compress_ratio != 1:
             raise RuntimeError("GLM DSA requires compress_ratio=1")
         if has_layout and q.shape[1] != 1:
-            return core.rocm_fp8_paged_mqa_logits_triton(
-                q, cache, weights, lengths, tables, max_model_len,
-                cache_layout="SHUFFLE",
-            )
+            from hcu_adapter.kernels.vllm_paged_mqa_triton import paged_decode
+
+            return paged_decode(core.rocm_fp8_paged_mqa_logits_triton, q, cache,
+                                weights, lengths, tables, max_model_len,
+                                cache_layout="SHUFFLE")
         # Core 0.36's direct Triton entry only reads block-flat keys.
         # Reduce heads inside the SHUFFLE scorer for both decode and MTP.
         workspace = core._decode_logits_workspace(q.shape[0] * q.shape[1], max_model_len)
         return paged_logits(q, cache, weights, lengths, tables, max_model_len, out=workspace)
 
     source = inspect.unwrap(core.rocm_aiter_sparse_attn_indexer)
-    from hcu_adapter.features.dsa.sparse_indexer_abi import require_indexer_abi, require_prefill_abi
+    from hcu_adapter.features.dsa.sparse_indexer_abi import (
+        reduced_decode_bindings, require_indexer_abi, require_prefill_abi,
+    )
 
     require_indexer_abi(source, allow_parallel_defaults=True)
     require_prefill_abi(core.rocm_fp8_mqa_logits)
@@ -79,8 +82,7 @@ def _register(dispatch_key):
     }
     # Match Core's profile to this scorer only. Other indexers may still
     # require a [heads, rows, width] intermediate for a two-stage reduction.
-    if "_USE_FUSED_PAGED_MQA_LOGITS" in source.__code__.co_names:
-        substitutions["_USE_FUSED_PAGED_MQA_LOGITS"] = True
+    substitutions.update(reduced_decode_bindings(source))
     native = bind_native(source, substitutions)
 
     @eager_break_during_capture

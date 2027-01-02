@@ -20,6 +20,7 @@
   "tests/adapter/test_ci_vllm_batch_probe.py",
   "tests/adapter/test_ci_vllm_image_probe.py",
   "tests/adapter/test_ci_vllm_long_context.py",
+  "tests/adapter/test_ci_vllm_request_memory.py",
   "tests/adapter/test_ci_vllm_ifb_probe.py",
   "tests/adapter/test_ci_vllm_parallel_probe.py",
   "tests/adapter/test_ci_vllm_g5.py",

@@ -105,7 +105,7 @@ def _paged_scores(q, cache_values, cache_scales, weights, requests, ends,
                  tl.where(safe, score, -float('inf')), pos < length)
 
 
-def paged_logits(q, cache, weights, ends, tables, requests, width):
+def paged_logits(q, cache, weights, ends, tables, requests, width, *, workspace=None):
     """Score compact FP8 queries without host reads or a full-cache temporary."""
     rows, heads, dim = q.shape
     if dim != 128 or heads <= 0 or q.stride(-1) != 1:
@@ -116,7 +116,16 @@ def paged_logits(q, cache, weights, ends, tables, requests, width):
     for tensor in (tables, requests, ends):
         if tensor.device != q.device or tensor.dtype not in (torch.int32, torch.int64):
             raise ValueError('V41 GPU scoring metadata requires same-device integer tensors')
-    logits = torch.full((rows, width), -float('inf'), dtype=torch.float32, device=q.device)
+    if workspace is None or not rows or not width:
+        logits = torch.full((rows, width), -float('inf'), dtype=torch.float32, device=q.device)
+    else:
+        logits = workspace(rows, width)
+        if (logits.shape != (rows, width) or logits.dtype != torch.float32
+                or logits.device != q.device or not logits.is_contiguous()):
+            raise RuntimeError('Core sparse indexer decode workspace layout changed')
+        # The kernel skips positions past the live length. Clear stale scores
+        # before reusing storage across layers or a shorter graph replay.
+        logits.fill_(-float('inf'))
     if not rows or not width:
         return logits
     error = torch.zeros((), dtype=torch.int32, device=q.device)
@@ -147,7 +156,7 @@ def rectangular_logits(q, cache, weights, limits, tables, width):
 
 
 def decode_indexer(q, cache, weights, decode, rows, out, ratio, candidates,
-                   candidate_block_size, candidate_write, width, select):
+                   candidate_block_size, candidate_write, width, select, *, workspace=None):
     """Map final native decode metadata on device, preserving candidate row ABI."""
     counts = decode.decode_lens
     for tensor in (counts, decode.seq_lens, decode.block_table):
@@ -175,7 +184,7 @@ def decode_indexer(q, cache, weights, decode, rows, out, ratio, candidates,
         WIDTH=width)
     torch._assert_async(error == 0, 'V41 effective context rows are incomplete')
     logits = paged_logits(q[:rows], cache, weights[:rows], ends,
-                          decode.block_table, requests, width)
+                          decode.block_table, requests, width, workspace=workspace)
     compact_candidates = None
     if candidates is not None:
         torch._assert_async(((banks >= 0) & (banks < candidates.shape[0])).all(),

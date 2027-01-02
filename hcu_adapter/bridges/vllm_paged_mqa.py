@@ -13,6 +13,16 @@ from hcu_adapter.infra.kill_switch import op_disabled
 OP = "vllm_paged_mqa_logits"
 
 
+def resolve_decode_scorer():
+    """Opt in at construction for Core consumers with their own native fallback."""
+    if (hcu_env.vllm_custom_ops_allowed() and not op_disabled(OP)
+            and hcu_config.load()["ops"].get(OP) == "deepgemm"):
+        from hcu_adapter.kernels.vllm_paged_mqa_dtk import try_decode
+
+        return try_decode
+    return None
+
+
 def get_paged_mqa_logits_metadata(context_lens, block_size, num_sms, indices=None):
     from hcu_adapter.kernels import mla_attention_emu
 

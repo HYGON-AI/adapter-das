@@ -281,6 +281,17 @@ class PairedGate(unittest.TestCase):
             self.assertIn("hcu-vllm-das-plugin", json.loads((out / "g5.json").read_text())["error"])
         self.assertFalse(self.calls)
 
+    def test_binary_looking_alias_preserves_exact_engine_identity(self):
+        alias = "ci-q3-w8a8-tp2-triton-0b3dd860c17b4e76b9bc862121e9e2db"
+        log = ("Initializing a V1 LLM engine (v0.36.0) with config: model='path', "
+               f"served_model_name={alias}, tensor_parallel_size=2, enforce_eager=False")
+        case = {"tp": 2, "eager": False}
+        suite.paired_engine_config(log, case, "path", alias)
+        for bad in (log.replace("0b3d", "0b4d"), log + ", served_model_name=other",
+                    log + ", enforce_eager=True"):
+            with self.subTest(log=bad), self.assertRaises(suite.SuiteError):
+                suite.paired_engine_config(bad, case, "path", alias)
+
     def test_same_package_version_different_plugin_source(self):
         rc, out = self.execute("gfx936")
         self.assertEqual(rc, 0)

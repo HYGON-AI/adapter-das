@@ -34,6 +34,7 @@ class _Publication:
     backend: object
     vendor: object
     functions: tuple
+    boltops: bool
 
 
 def _validate_sparse_prefill_abi(provider):
@@ -82,7 +83,20 @@ def _native_provider():
     return vendor
 
 
-def _functions(vendor):
+def _boltops_provider():
+    vendor = import_module('boltops.mla')
+    params = inspect.signature(vendor.flash_mla_sparse_fwd).parameters
+    if (tuple(params) != ('q', 'kv', 'indices', 'softmax_scale', 'd_v',
+                          'attn_sink', 'topk_length', 'config')
+            or any(p.kind != inspect.Parameter.POSITIONAL_OR_KEYWORD for p in params.values())
+            or tuple(p.default for p in params.values())[4:] != (512, None, None, None)):
+        raise ValueError('incompatible BoltOps sparse MLA signature')
+    return vendor
+
+
+def _functions(vendor, boltops):
+    if boltops:
+        return (vendor.flash_mla_sparse_fwd,)
     return (vendor.flash_mla_sparse_fwd, vendor.flash_mla_with_kvcache,
             vendor.get_mla_metadata)
 
@@ -106,7 +120,8 @@ def require_healthy():
         if (op_disabled(OP) or p.enum.get_path() != BACKEND
                 or p.enum.get_class() is not p.backend
                 or p.owner.register_backend is not p.register
-                or _functions(p.vendor) != p.functions
+                or p.boltops == hcu_env.vllm_custom_ops_allowed()
+                or _functions(p.vendor, p.boltops) != p.functions
                 or record is None or record.get('target') != TARGET
                 or record.get('source') != __name__
                 or record.get('mechanism') != registry.MECH_SEAM):
@@ -127,13 +142,21 @@ def _refuse(reason, error=None):
 def require_available():
     require_healthy()
     if _publication is None:
+        if not hcu_env.vllm_custom_ops_allowed():
+            raise RuntimeError('FLASHMLA_SPARSE with custom ops off requires gfx928, '
+                               'compatible boltops.mla and enabled ' + OP)
         raise RuntimeError('HCU sparse FlashMLA is unavailable; install a compatible '
                            'DTK flash-mla provider and enable ' + OP)
 
 
+def using_boltops():
+    return getattr(_publication, 'boltops', False)
+
+
 def sparse_default(selector, platform):
     """Prefer the registered provider only for compatible sparse MLA layers."""
-    if (_publication is None or not hcu_env.vllm_custom_ops_allowed() or op_disabled(OP)
+    if (_publication is None or using_boltops() == hcu_env.vllm_custom_ops_allowed()
+            or op_disabled(OP)
             or getattr(selector, 'use_dcp', False)
             or getattr(selector, 'kv_cache_dtype', None) == 'fp8_e5m2'):
         return None
@@ -163,6 +186,8 @@ def configure_cache_dtype(vllm_config):
     dtype = getattr(cache, 'cache_dtype', None)
     if getattr(backend, 'name', backend) != 'FLASHMLA_SPARSE':
         return
+    if using_boltops() and dtype not in (None, 'auto', 'bfloat16'):
+        raise ValueError(f'BoltOps FLASHMLA_SPARSE requires BF16 KV, got {dtype}')
     if dtype == 'fp8_e5m2':
         # Core would otherwise canonicalize E5M2 to the packed DS-MLA layout.
         # The vendor sparse reader interprets its NoPE bytes as E4M3.
@@ -185,16 +210,18 @@ def install():
     global _publication
     _lifecycle.require_runtime_healthy()
     if _publication is None:
-        if not hcu_env.vllm_custom_ops_allowed() or op_disabled(OP):
+        if op_disabled(OP):
             return False
         from hcu_adapter.bridges.vllm import detect_hcu, _installed_vllm_version
         detected = detect_hcu()
         version = Version(_installed_vllm_version() or '0')
-        if (not detected.detected or detected.architecture not in ('gfx936', 'gfx938')
-                or version.epoch or version.release[:2] not in ((0, 33), (0, 36))):
+        boltops = not hcu_env.vllm_custom_ops_allowed()
+        if (not detected.detected or version.epoch or version.release[:2] not in ((0, 33), (0, 36))
+                or (boltops and (detected.architecture != 'gfx928' or version.release[:2] != (0, 36)))
+                or (not boltops and detected.architecture not in ('gfx936', 'gfx938'))):
             return False
         try:
-            vendor = _native_provider()
+            vendor = _boltops_provider() if boltops else _native_provider()
         except (ImportError, AttributeError, OSError, ValueError, TypeError):
             _LOG.info('HCU sparse FlashMLA: optional vendor unavailable or incompatible')
             return False
@@ -211,17 +238,18 @@ def install():
         enum = owner.AttentionBackendEnum.FLASHMLA_SPARSE
         if enum.is_overridden():
             raise RuntimeError('sparse FlashMLA backend has a foreign owner')
-        from hcu_adapter.kernels.vllm_sparse_flashmla_dtk import build_backend
-        backend = build_backend(vendor)
-        functions = _functions(vendor)
+        from hcu_adapter.kernels.vllm_sparse_flashmla_dtk import build_backend, build_boltops_backend
+        backend = build_boltops_backend(vendor) if boltops else build_backend(vendor)
+        functions = _functions(vendor, boltops)
         if enum.is_overridden():
             raise RuntimeError('sparse FlashMLA backend acquired a foreign owner')
-        registry.register(op=OP, impl='native', target=TARGET,
+        registry.register(op=OP, impl='triton' if boltops else 'native', target=TARGET,
             mechanism=registry.MECH_SEAM, source=__name__,
-            detail='Core D576 sparse MLA with sink, DTK ABI; DCP excluded; model/perf pending')
+            detail='Core BF16 sparse MLA via BoltOps Triton' if boltops else
+                   'Core sparse MLA with sink, DTK ABI; DCP excluded; model/perf pending')
         owner.register_backend(enum, BACKEND)
         _publication = _Publication(os.getpid(), owner, enum,
-                                   owner.register_backend, backend, vendor, functions)
+                                   owner.register_backend, backend, vendor, functions, boltops)
         if version.release[:2] == (0, 36):
             from hcu_adapter.features.dsa import v32_flashmla
             from hcu_adapter.infra import post_import

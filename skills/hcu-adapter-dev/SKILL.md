@@ -439,8 +439,11 @@ PD 优先通过 vLLM Router 验证。长输入短输出记录输入吞吐和首 
 `python -m tools.vllm_prefix_probe --model "$MODEL" --port "$PORT" --shared-prefix-tokens "$N"`。
 选择匹配粒度的整数倍并覆盖多个缓存块。先查本轮 Core 的缓存组大小与
 `kv lcm block sizes`，结合生效的命中对齐粒度选取整块边界。混合缓存中单个
-`block_size` 可能小于调度边界。输入预算需包含公共前缀、一个尾部 token 和八个
-输出 token。探针语料不足时补齐分词后的输入，禁止缩短预期命中长度来通过验收。
+`block_size` 可能小于调度边界。若 Core 的 `num_hash_lookahead_tokens` 大于零，
+为探针加 `--hash-lookahead-tokens "$L"`，L 取实际生效的前瞻长度，不能直接用草稿数。
+块后的 L 个 token 也参与缓存键，换尾必须从这些 token 之后开始。预算至少为
+N + L + 1 个输入和八个输出 token，换尾与重放仍各要求命中 N 个 token。
+探针语料不足时补齐分词后的输入，禁止缩短预期命中长度来通过验收。
 按冷启动、换尾、同长度异前缀、换盐、原盐重放
 核对命中增量和相同输入的输出 token。PD 另查两端各引擎的本地命中和外部 KV，
 禁止用传输字节替代本地命中。探针和性能测试均在精度窗口之外执行。

@@ -130,9 +130,12 @@ def _measure(fetch, generate, extend, *, expected_prompts=None):
     return result, outputs[2]
 
 
-def shared_prefix(fetch, generate, tokens, size):
+def shared_prefix(fetch, generate, tokens, size, *, hash_lookahead_tokens=0):
     """Change the suffix, the first token, then only the cache salt."""
-    if type(size) is not int or size < 1 or not _token_ids(tokens) or len(tokens) <= size:
+    if type(hash_lookahead_tokens) is not int or hash_lookahead_tokens < 0:
+        raise ValueError("invalid hash lookahead")
+    if (type(size) is not int or size < 1 or not _token_ids(tokens)
+            or len(tokens) <= size + hash_lookahead_tokens):
         raise ValueError("need a positive shared prefix and at least one suffix token")
     # Use the server's own vocabulary, keeping the input lengths identical.
     def different(token):
@@ -140,7 +143,9 @@ def shared_prefix(fetch, generate, tokens, size):
 
     if len(set(tokens)) < 2:
         raise ValueError("need distinct probe tokens")
-    target = tokens[:size + 1]
+    # Core includes the drafter's lookahead in the final block key. Change
+    # the first token outside that key, keeping the required hits unchanged.
+    target = tokens[:size + hash_lookahead_tokens + 1]
     primer = target[:-1] + [different(target[-1])]
     control = [different(target[0])] + target[1:]
     common, fresh = secrets.token_hex(16), secrets.token_hex(16)
@@ -152,7 +157,8 @@ def shared_prefix(fetch, generate, tokens, size):
     cold, warm, changed, isolated, replay = hits
     stable = out[1] == out[3] == out[4]
     ok = cold == changed == isolated == 0 and warm == replay == size and stable
-    return dict(shared_tokens=size, prompt_tokens=len(target), hits=hits,
+    return dict(shared_tokens=len(target) - 1, prompt_tokens=len(target), hits=hits,
+                expected_hits=size, hash_lookahead_tokens=hash_lookahead_tokens,
                 identical_token_ids=stable, cold_reference_sha256=_reference(target, out[3]),
                 verdict="PASS" if ok else "FAIL")
 
@@ -498,11 +504,16 @@ def _shared_input(encoded, size):
     return [*tokens, *tail]
 
 
-def run(model, port, rank=0, *, extend_prompt=False, shared_prefix_tokens=None,
+def run(model, port, rank=0, *, extend_prompt=False, shared_prefix_tokens=None, hash_lookahead_tokens=0,
         sweep_match_unit=None, sweep_suffix_unit=None,
         sweep_origins_unit=None, dcp_long_suffix=None, tp=None, expected_moe_backend=None):
     if not 0 < port < 65536 or rank < 0:
         raise ValueError("invalid port or DP rank")
+    if (type(hash_lookahead_tokens) is not int or hash_lookahead_tokens < 0
+            or (hash_lookahead_tokens and shared_prefix_tokens is None)):
+        raise ValueError("hash lookahead requires a shared prefix and a nonnegative token count")
+    if shared_prefix_tokens is not None and (type(shared_prefix_tokens) is not int or shared_prefix_tokens < 1):
+        raise ValueError("invalid shared prefix")
     if sum((extend_prompt, shared_prefix_tokens is not None, sweep_match_unit is not None,
             sweep_suffix_unit is not None, sweep_origins_unit is not None, dcp_long_suffix is not None)) > 1:
         raise ValueError("use separate runs for extension, boundary and suffix checks")
@@ -542,8 +553,9 @@ def run(model, port, rank=0, *, extend_prompt=False, shared_prefix_tokens=None,
     if shared_prefix_tokens is not None or sweep_match_unit is not None or unit is not None:
         encoded = json.loads(request(base + "/tokenize", dict(model=model, prompt=extended)))
         if shared_prefix_tokens is not None:
-            tokens = _shared_input(encoded, shared_prefix_tokens)
-            return shared_prefix(fetch, generate, tokens, shared_prefix_tokens)
+            tokens = _shared_input(encoded, shared_prefix_tokens + hash_lookahead_tokens)
+            return shared_prefix(fetch, generate, tokens, shared_prefix_tokens,
+                                 hash_lookahead_tokens=hash_lookahead_tokens)
         tokens = encoded.get("tokens") if isinstance(encoded, dict) else None
         if unit is not None:
             # Tokenize a separate tail without BOS. Never retokenize or modify
@@ -570,6 +582,8 @@ if __name__ == "__main__":
                        help="prime a shorter prompt before testing a continuation")
     modes.add_argument("--shared-prefix-tokens", type=int,
                        help="expect this many hits on suffix change and replay (use a match-unit multiple)")
+    parser.add_argument("--hash-lookahead-tokens", type=int, default=0,
+                        help="Core num_hash_lookahead_tokens to preserve after the shared cache boundary")
     modes.add_argument("--sweep-match-unit", type=int,
                        help="verify two adjacent cache boundaries with the same tokenized continuation")
     modes.add_argument("--sweep-suffix-unit", type=int,
@@ -583,6 +597,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     report = run(args.model, args.port, args.rank, extend_prompt=args.extend_prompt,
                  shared_prefix_tokens=args.shared_prefix_tokens,
+                 hash_lookahead_tokens=args.hash_lookahead_tokens,
                  sweep_match_unit=args.sweep_match_unit, sweep_suffix_unit=args.sweep_suffix_unit,
                  sweep_origins_unit=args.sweep_origins_unit,
                  dcp_long_suffix=args.dcp_long_suffix, tp=args.tp, expected_moe_backend=args.expected_moe_backend)

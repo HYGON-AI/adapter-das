@@ -684,3 +684,135 @@ def test_empty_linear_defers_to_fixed_core(startup, monkeypatch):
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     assert not empty.install()
     assert linear.apply_flattened is upstream
+
+
+@pytest.mark.parametrize("choice,capturing,explicit_stream,dg_result,expected", [
+    ("auto", True, False, "dg", "dg"),
+    ("auto", False, True, "dg", "dg"),
+    ("auto", True, False, None, "official"),
+    ("lightop", True, False, "dg", "official"),
+    ("lightop", False, True, "dg", "official"),
+    ("auto", False, False, "dg", "native"),
+])
+def test_fp8_deepgemm_graph_and_non_default_stream_routing(
+    startup, monkeypatch, choice, capturing, explicit_stream, dg_result, expected
+):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+    from hcu_adapter.kernels import fp8_deepgemm_dtk as fp8_deepgemm, fp8_scaled_mm_cpp, scaled_mm_lightop
+
+    module, _ = startup
+    hcu_config._STATE["ops"]["vllm_scaled_mm"] = choice
+
+    class Op:
+        def __init__(self, dispatch):
+            self.dispatch = dispatch
+
+        def register_fake(self, fake):
+            pass
+
+        def __call__(self, *args):
+            return self.dispatch(*args)
+
+    monkeypatch.setattr(torch.library, "custom_op", lambda name, fn, **kw: Op(fn))
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(torch.cuda, "default_stream", lambda device: 0)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: int(explicit_stream))
+    monkeypatch.setattr(scaled_mm_lightop, "supported", lambda *args: True)
+    monkeypatch.setattr(scaled_mm_lightop, "scaled_mm", lambda *args, **kw: "native")
+    monkeypatch.setattr(fp8_scaled_mm_cpp, "try_scaled_mm", lambda *args: None)
+    dg_warmup = Mock(return_value=True)
+    dg_try = Mock(return_value=dg_result)
+    monkeypatch.setattr(fp8_deepgemm, "warmup", dg_warmup)
+    monkeypatch.setattr(fp8_deepgemm, "is_device_warmed", lambda dev: True)
+    monkeypatch.setattr(fp8_deepgemm, "try_scaled_mm", dg_try)
+
+    assert bridge.install()
+    assert dg_warmup.call_count == int(choice == "auto")
+
+    a = torch.zeros((4, 64), dtype=torch.float8_e4m3fn)
+    b = torch.zeros((64, 64), dtype=torch.float8_e4m3fn).t()
+    sa = torch.ones((4, 1), dtype=torch.float32)
+    sb = torch.ones((64, 1), dtype=torch.float32)
+    bias = torch.zeros((64,), dtype=torch.bfloat16)
+    res = module.triton_scaled_mm(a, b, sa, sb, torch.bfloat16, bias)
+    assert res == expected
+    if choice == "auto" and (capturing or explicit_stream):
+        assert dg_try.call_count == 1
+        assert dg_try.call_args.kwargs["bias"] is bias
+    else:
+        assert dg_try.call_count == 0
+
+
+def test_fp8_deepgemm_kernel_guards_and_execution_contract(monkeypatch):
+    from contextlib import nullcontext
+    from hcu_adapter.kernels import fp8_deepgemm_dtk as mod
+
+    calls = []
+
+    def fake_fp8_gemm(a_pair, b_pair, d):
+        aq, sa = a_pair
+        bq, sb = b_pair
+        calls.append((tuple(aq.shape), tuple(aq.stride()), tuple(sa.shape), tuple(sb.shape), d.dtype))
+        d.fill_(2.0)
+
+    class FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    def mk_cuda(t):
+        return t.as_subclass(FakeCudaTensor)
+
+    monkeypatch.setattr(mod, "_PROVIDER", fake_fp8_gemm)
+    monkeypatch.setattr(mod, "_WARMED_DEVICES", {-1})
+    monkeypatch.setattr(mod, "_device_supported", lambda dev: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.delenv("HCU_DISABLE_OPS", raising=False)
+    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
+
+    # Cold device inside stream capture must safely return None (never hipError 900).
+    monkeypatch.setattr(mod, "_WARMED_DEVICES", set())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    a_cold = mk_cuda(torch.zeros((2, 64), dtype=torch.float8_e4m3fn))
+    w_cold = mk_cuda(torch.zeros((32, 64), dtype=torch.float8_e4m3fn))
+    assert mod.try_scaled_mm(
+        a_cold, w_cold, mk_cuda(torch.ones((2, 1))), mk_cuda(torch.ones((32, 1))), torch.bfloat16
+    ) is None
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(mod, "_WARMED_DEVICES", {-1})
+
+    # Singleton row with stride (0, 1) -> canonicalized to (K, 1), bias applied, FP16/BF16 supported.
+    a1 = mk_cuda(torch.zeros((1, 64), dtype=torch.float8_e4m3fn).as_strided((1, 64), (0, 1)))
+    w = mk_cuda(torch.zeros((32, 64), dtype=torch.float8_e4m3fn))
+    sa = mk_cuda(torch.ones((1,), dtype=torch.float32))
+    sb = mk_cuda(torch.ones((1,), dtype=torch.float32))
+    bias = mk_cuda(torch.full((32,), 0.5, dtype=torch.float16))
+    out = mod.try_scaled_mm(a1, w, sa, sb, torch.float16, bias=bias)
+    assert out is not None and out.shape == (1, 32) and out.dtype == torch.float16
+    assert torch.all(out == 2.5)
+    assert calls[-1] == ((1, 64), (64, 1), (1, 1), (32, 1), torch.float16)
+
+    # Kill switch & batch-invariance & alignment & cold capture guards.
+    monkeypatch.setenv("HCU_DISABLE_OPS", "vllm_fp8_deepgemm")
+    assert mod.try_scaled_mm(a1, w, sa, sb, torch.bfloat16) is None
+    monkeypatch.delenv("HCU_DISABLE_OPS")
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    assert mod.try_scaled_mm(a1, w, sa, sb, torch.bfloat16) is None
+    monkeypatch.delenv("VLLM_BATCH_INVARIANT")
+
+    # Unaligned K (not divisible by 16) rejected.
+    a_bad = mk_cuda(torch.zeros((2, 24), dtype=torch.float8_e4m3fn))
+    w_bad = mk_cuda(torch.zeros((32, 24), dtype=torch.float8_e4m3fn))
+    assert mod.try_scaled_mm(a_bad, w_bad, mk_cuda(torch.ones((2, 1))), sb, torch.bfloat16) is None
+
+    # Cold provider resolution must refuse while stream is capturing.
+    monkeypatch.setattr(mod, "_PROVIDER", mod._UNSET)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert mod._resolve_provider() is None
+    assert mod._PROVIDER is mod._UNSET
+

@@ -974,7 +974,7 @@ def hcu_runtime_plugin() -> None:
         install_sparse_indexer()
         from hcu_adapter.bridges.vllm_sparse_flashmla import install as install_sparse_flashmla
 
-        if install_sparse_flashmla():
+        if install_sparse_flashmla() and hcu_env.vllm_custom_ops_allowed():
             from hcu_adapter.features.dsa.glm_flashmla import SUPPORTED_ARCHES, register_model
 
             if detect_hcu().architecture in SUPPORTED_ARCHES:

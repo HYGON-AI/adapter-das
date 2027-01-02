@@ -841,7 +841,13 @@ Worker 调度。兼容 Core 的短文件名和完整模块路径，重复或畸�
 
 验证 gfx928 总控关闭时，用 BF16 分别核对 TritonExperts、TRITON_ATTN 和 TRITON_MLA。
 MLA 解码与预填充单独记录，解码使用 Triton 时预填充仍可使用本地 FlashAttention。
-BoltOps 稀疏 MLA 单算子需对照数值及换输入图回放，只有服务实际调用才计为整模覆盖。
+仅 gfx928 的 vLLM 0.36 在总控关闭、无官方可用稀疏后端时使用 BoltOps Triton。
+沿用 `FLASHMLA_SPARSE` 和 Core 的自动选择，保留单算子禁用，限定 BF16 查询与
+BF16 KV。其他架构、总控开启和显式其他后端均不切换。不能把稠密 `TRITON_MLA`
+或 XPU 参考核当作 HCU 稀疏后端。用 `tests/vendor/test_flashmla_prefill.py -k boltops_sparse_mla_replay`
+区分直接调用、Core BF16 方法绑定和实际服务。前两项检查数值、LSE 和换输入回放，
+不能证明后端已注册、支持打包 FP8 KV 或支持 QSA。整模必须另查进程实际调用及缓存
+格式。核对当前 Triton 版本的调优配置，回退默认值时不得宣称调优性能。
 
 五架构 FP8 KV 单卡手动任务使用 `vllm-kv-gfx928`、`vllm-kv-gfx92a`、
 `vllm-kv-gfx936`、`vllm-kv-gfx938` 和 `vllm-kv-gfx946`。仓库变量

@@ -10,6 +10,20 @@ def _selected(config, *, packed_banks=False, native_owner=False):
     attention = config.attention_config
     backend = getattr(attention.backend, "name", attention.backend)
     dtype = config.cache_config.cache_dtype
+    from hcu_adapter.bridges import vllm_sparse_flashmla as provider
+
+    if provider.using_boltops():
+        # Delegate only the native single-bank reader. Multi-bank plugins
+        # require their own reader even with unquantized KV.
+        if (not native_owner or backend not in (None, "FLASHMLA_SPARSE")
+                or dtype not in ("auto", "bfloat16") or provider.op_disabled(provider.OP)
+                or attention.hisparse_config is not None
+                or config.parallel_config.decode_context_parallel_size != 1
+                or config.parallel_config.prefill_context_parallel_size != 1):
+            return False
+        hf = config.model_config.hf_text_config
+        return (getattr(hf, "kv_lora_rank", None) == 512
+                and getattr(hf, "qk_rope_head_dim", None) in (0, 64))
     # Only a bank-aware owner can delegate an unresolved backend or unquantized
     # KV to Core. Plain V32 retains its explicit packed-only contract.
     explicit_packed = backend == "FLASHMLA_SPARSE" and dtype == "fp8_ds_mla"
@@ -32,7 +46,6 @@ def _selected(config, *, packed_banks=False, native_owner=False):
     if not (native_indexer or packed_banks
             or getattr(target_hf, "model_type", None) in ("glm_moe_dsa", "deepseek_v32")):
         return False
-    from hcu_adapter.bridges import vllm_sparse_flashmla as provider
     from hcu_adapter.infra.hcu_env import vllm_custom_ops_allowed
 
     if not vllm_custom_ops_allowed() or provider.op_disabled(provider.OP):
@@ -90,6 +103,10 @@ def install(module):
         ):
             return original(self, vllm_config, *args, **kwargs)
         select(self, vllm_config, *args, **kwargs)
+        from hcu_adapter.bridges import vllm_sparse_flashmla as provider
+
+        if provider.using_boltops():
+            return
         _bind_indexer(module, self, vllm_config)
         # MLAAttention resolves kv_cache_dtype_skip_layers to "auto" before
         # selecting the reader. Leave its unquantized query flags untouched.

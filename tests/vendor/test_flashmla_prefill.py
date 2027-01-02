@@ -40,9 +40,36 @@ def test_stress_native_prefill(rows, heads, width, kv_rows):
         assert torch.equal(a['indices'], saved)
 
 
-@pytest.mark.parametrize("rows,heads,dim,topk", [(1, 16, 576, 128), (8, 32, 512, 2048)])
-def test_boltops_sparse_mla_replay(rows, heads, dim, topk):
-    """Direct vendor qualification, independent of the serving provider."""
+def _core_bf16_probe(scale):
+    """Exercise the actual installed BF16 provider, including Core head padding."""
+    pytest.importorskip("vllm")
+    from hcu_adapter.bridges import vllm_sparse_flashmla as bridge
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    if (torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx928"
+            or bridge.hcu_env.vllm_custom_ops_allowed()):
+        pytest.skip("requires gfx928 with custom ops off")
+    assert bridge.install() and bridge.using_boltops()
+    backend = AttentionBackendEnum.FLASHMLA_SPARSE.get_class()
+    assert backend.supported_kv_cache_dtypes == ["auto", "bfloat16"]
+    assert not backend.supports_hisparse() and not backend.supports_dcp()
+
+    # Isolate the BF16 method. No engine, indexer or packed-cache reader here.
+    probe = object.__new__(backend.get_impl_cls())
+    probe.sinks = None
+    probe._decode_rows = 0
+    probe.prefill_padding = 64
+    probe._sm_count = torch.cuda.get_device_properties(0).multi_processor_count
+    probe.softmax_scale = scale
+    return probe._bf16_flash_mla_kernel
+
+
+@pytest.mark.parametrize("core", [False, True], ids=["direct", "core-bf16"])
+@pytest.mark.parametrize("rows,heads,dim,topk", [
+    (1, 16, 576, 128), (8, 32, 512, 2048), (4, 16, 576, 2048),
+])
+def test_boltops_sparse_mla_replay(rows, heads, dim, topk, core):
+    """Vendor and Core ABI checks only. Neither proves serving dispatch."""
     if not torch.cuda.is_available() or torch.version.hip is None:
         pytest.skip("requires an idle HCU")
     if importlib.util.find_spec("boltops") is None:
@@ -51,6 +78,7 @@ def test_boltops_sparse_mla_replay(rows, heads, dim, topk):
 
     gen = torch.Generator().manual_seed(3128)
     scale = dim ** -0.5
+    core_kernel = _core_bf16_probe(scale) if core else None
     n = topk * 2 + 67
 
     def inputs():
@@ -68,12 +96,16 @@ def test_boltops_sparse_mla_replay(rows, heads, dim, topk):
         logits = (q.float() @ selected.transpose(1, 2)) * scale
         logits.masked_fill_(~valid[:, None], -torch.inf)
         output = logits.softmax(-1) @ selected[:, :, :512]
+        if core:
+            return output, logits.logsumexp(-1)
         return output, logits.amax(-1), logits.logsumexp(-1)
 
     buffers = tuple(t.cuda() for t in inputs())
 
     def run():
         q, kv, ids, lengths = buffers
+        if core_kernel is not None:
+            return core_kernel(q, kv, ids[:, 0], lengths)
         return flash_mla_sparse_fwd(q, kv, ids, scale, d_v=512, topk_length=lengths)
 
     stream = torch.cuda.Stream()

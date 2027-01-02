@@ -79,6 +79,16 @@ BACKEND_CATALOG = {
             },
         },
     },
+    "vllm_humming": {
+        "var": None,
+        "summary": "Unified vLLM 0.36 Humming linear and MoE backend on HCU",
+        "backends": {
+            "humming": {
+                "status": "candidate",
+                "note": "Explicit --linear-backend humming / --moe-backend humming on gfx936 and gfx938 (FP8 weights gfx938 only). Controlled by VLLM_HCU_USE_CUSTOM_OPS and HCU_DISABLE_OPS=vllm_humming.",
+            },
+        },
+    },
     "humming_gemm": {
         "var": None,
         "summary": "Humming N32 GEMM on HCU",

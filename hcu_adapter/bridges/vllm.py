@@ -944,11 +944,12 @@ def hcu_runtime_plugin() -> None:
 
             install_scaled_mm()
         if Version(vllm_version).release[:2] == (0, 36):
-            from . import vllm_empty_linear, vllm_remote_worker
+            from . import vllm_empty_linear, vllm_humming, vllm_remote_worker
 
             vllm_empty_linear.install()
             vllm_remote_worker.install()
             vllm_batch_invariant.install()
+            vllm_humming.install()
         if Version(vllm_version).release[:2] == (0, 33):
             from hcu_adapter.bridges.vllm_cutedsl_router import install as install_cutedsl_router
 

@@ -30,6 +30,14 @@ class HcuDSV41ChannelFP8LinearMethod(CompressedTensorsLinearMethod):
         if len(shape) < 2 or prod(shape[:-1]) != 0:
             return super().apply(layer, x, bias)
 
+        kernel = getattr(getattr(layer, "scheme", None), "fp8_linear", None)
+        if type(kernel).__name__ == "HummingFp8LinearKernel":
+            out_n = getattr(layer, "output_size_per_partition", None) or layer.output_size
+            out_dtype = getattr(getattr(kernel, "config", None), "out_dtype", None)
+            if out_dtype is None:
+                out_dtype = x.orig_dtype if isinstance(x, QuantizedActivation) else x.dtype
+            dev = x.data.device if isinstance(x, QuantizedActivation) else x.device
+            return torch.empty((*shape[:-1], out_n), dtype=out_dtype, device=dev)
         # Native CT channel finalization defines the physical (K, N) layout.
         # Missing state is a lifecycle error; never guess an output dimension.
         if (

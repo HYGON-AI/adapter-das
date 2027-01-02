@@ -2454,3 +2454,14 @@ modify vLLM's shared installation.
 - 同配置复用一个服务完成健康检查、短长请求、图回放和精度。不同配置同时占用独立空闲卡，避免共享盘被并发读取压满。多轮同权重且显存充足可复用官方 `vllm preload` 和 `--load-format ipc_cache`。校验命中、禁用静默回退、单列守护进程初始化时间，结束时只回收本作业的服务、守护进程和私有缓存。
 
 - Dispatch the NORMAL sparse indexer by page geometry, cache bytes, scale representation, write owner and parallel layout. If Core omits the layout, require the cache to explicitly report `uses_shuffled_layout=False`. Reject conflicting declarations. Resolve flexible page sizes with Core and verify the bound page before writing K. A packed manager block can span several kernel pages. Keep Core's insert, gather, metadata and Top-K. Verify both layout forms, strided pages, a changed K, graph replay with changed queries and lengths, and disabled custom ops. Never emulate another architecture or enable a route by checkpoint name.
+
+### vLLM 0.36 统一 Humming（Linear / MoE / MegaMoE）接入与验证
+
+- 遵循官方参数化入口，统一通过 `vllm serve --moe-backend humming --linear-backend humming`（或 `--linear-backend-per-quant`）显式启用，禁止静默修改 `--linear-backend auto`、`triton`、`aiter` 或 `deep_gemm` 默认路由，也不需要额外环境变量。
+- 架构无关且模型无关：禁止在 bridge/capability 中写死卡型白名单。FP8 权重能力统一由 `hcu_adapter.bridges.vllm_capabilities.supports_humming_fp8_weights(arch)` 动态探测（`gfx938` 放行 `HummingFp8LinearKernel`，`gfx936` 自动拒绝 FP8 权重但放行 INT8/W4A8）。
+- 统一入口封装在 `hcu_adapter/kernels/humming_dtk.py` 与 `hcu_adapter/bridges/vllm_humming.py`，并在 `hcu_adapter/bridges/vllm.py`（`>= 0.36`）中随 `VLLM_HCU_USE_CUSTOM_OPS` 总控和 `HCU_DISABLE_OPS=vllm_humming` 生效。同文件一并封装模型无关的 Humming MegaMoE 适配原语（`megamoe_available`、`pack_megamoe_w4a8`、`build_megamoe_runner`、`close_megamoe_runners`），受 `HCU_DISABLE_OPS=humming_megamoe` 独立回滚。
+- 三个已定位并固化的 HCU 关键修复：
+  1. Dense W8A8 HIP Graph 捕获：`vllm.model_executor.kernels.linear.*.humming` 按值导入 `apply_humming_linear`，必须同步重绑 7 个 linear 子模块并惰性重路由 `vllm.utils.humming._EXPORTS["humming_forward"] = "hcu_adapter.kernels.humming_dtk:forward"`，始终预分配 `outputs` 并安全处理 `M=0` 空批。
+  2. Humming 激活函数 PTX 兼容：通过 `_patch_humming_activation` 将 PTX `ex2.approx.ftz.f32` 替换为 HIP `__expf`。
+  3. EP 分片 `HummingGroupedExperts` 尾行 NaN 污染：`_hcu_moe_unpermute` 对非本地专家行必须用 `torch.where(valid.unsqueeze(-1), weighted, 0.0)` 掩码，禁止用 `* valid`（IEEE 754 中 `NaN * 0.0 == NaN` 会污染未初始化 workspace 尾行），同时 `_hcu_moe_prepare_scatter` 必须同时校验 `flat_ids >= 0` 和 `flat_ids < expert_map.numel()` 防止越界 sentinel 路由到末位专家。
+- 提交前必须通过 `python3 ci/l0_gate.py`（0 warn）、`tests/kernels/test_humming_provider.py`、`tests/adapter/test_vllm_humming_bridge.py` 及 `tests/adapter/test_vllm_bridge.py`。

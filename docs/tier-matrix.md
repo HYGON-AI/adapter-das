@@ -14,6 +14,16 @@ MiniMax M3.1 Flash EP8 native Humming W4A8
 
 路由变量：（auto）
 
+## vllm_humming
+
+Unified vLLM 0.36 Humming linear and MoE backend on HCU
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| humming | candidate Explicit --linear-backend humming /  |
+
+路由变量：（auto）
+
 ## humming_gemm
 
 Humming N32 GEMM on HCU

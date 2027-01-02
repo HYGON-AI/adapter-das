@@ -152,3 +152,11 @@ Adapter 只提供配置/catalog/快关，数学实现位于独立 `vllm-plugin-d
 - 停止图重放后、销毁通信组前，所有 EP rank 调用 `close_runners()` 释放 IPC 映射。
   主机测试命令为 `python3 -m pytest -q tests/kernels/test_humming_megamoe.py`。
   实机联调还需验证 IPC、数值、HIP 图和服务吞吐。
+
+### vLLM 0.36 统一 Humming Linear / MoE 接入 (`vllm_humming`)
+
+在已安装 HCU 版 `humming`（`humming-das`）的 `gfx936` / `gfx938` 节点上，`hcu_adapter.bridges.vllm_humming` 自动将官方 Humming Linear 与 MoE 算子接入 vLLM 0.36 的统一选择链：
+
+- **统一入口**：`hcu_adapter.kernels.humming_dtk` 统一维护包探测（无副作用 `find_spec`）、卡型能力检查（`gfx936` / `gfx938`，FP8 权重仅限 `gfx938`）、总控（`VLLM_HCU_USE_CUSTOM_OPS`）与单算子快关（`HCU_DISABLE_OPS=vllm_humming`）、权重打包、底层 GEMM、图安全 `forward` 及通用化 EP MegaMoE 工作区（当包内含 `humming.ops.hip_megamoe` 时可用）。
+- **官方 CLI 对齐**：使用 `--linear-backend humming`（或 `--linear-backend-per-quant`）与 `--moe-backend humming` 显式启用，不改变 `--linear-backend auto` / `--moe-backend auto` 默认路径，也不按模型名分叉。
+- **关闭回退**：设置 `VLLM_HCU_USE_CUSTOM_OPS=0` 或 `HCU_DISABLE_OPS=vllm_humming` 后重启服务即可完整回退。

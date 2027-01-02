@@ -1,0 +1,305 @@
+{
+  "schema_version": 1,
+  "manifest_id": "sglang-v0.5.22-dsv41-fp4-l15-v1",
+  "upstream": {
+    "project": "sglang",
+    "version": "release/v0.5.22@baa9befa38",
+    "binding_files": {
+      "python/pyproject.toml": "6bf7a1f03c235ed0404d91067987995e6f1e06ea8182c206853a7f4cdb830f3c",
+      "python/sglang/version.py": "b10f7d9ea276972352b1e9de0eb0bbb47d8ebe64c29469e15ea016a12019bb22"
+    },
+    "tree_markers": [
+      "python/sglang",
+      "test/registered"
+    ]
+  },
+  "defaults": {
+    "device_count": 1,
+    "needs_server": false,
+    "needs_model_weights": false,
+    "external_network": false,
+    "route_evidence": "optional",
+    "classification": "candidate-observe"
+  },
+  "selectors": [],
+  "candidates": [
+    {
+      "id": "mxfp4-fp8-utils",
+      "batch": "fp4-quant-load",
+      "domain": "quantization",
+      "path": "test/registered/unit/layers/quantization/test_fp8_utils_mxfp4.py",
+      "logical_ops": [
+        "mxfp4_quant_dequant"
+      ],
+      "expected_backends": [
+        "vendor",
+        "triton",
+        "upstream"
+      ],
+      "owner": "quantization"
+    },
+    {
+      "id": "mxfp4-quark-w4a4-moe",
+      "batch": "fp4-quant-load",
+      "domain": "quantization",
+      "path": "test/registered/unit/layers/quantization/test_quark_w4a4_mxfp4_moe.py",
+      "logical_ops": [
+        "quark_w4a4_mxfp4_moe"
+      ],
+      "expected_backends": [
+        "vendor",
+        "triton",
+        "upstream"
+      ],
+      "owner": "quantization"
+    },
+    {
+      "id": "fp4-ct-schemes",
+      "batch": "fp4-quant-load",
+      "domain": "quantization",
+      "path": "test/registered/unit/layers/quantization/test_compressed_tensors_fp4_schemes.py",
+      "logical_ops": [
+        "ct_fp4_schemes"
+      ],
+      "expected_backends": [
+        "upstream"
+      ],
+      "owner": "quantization"
+    },
+    {
+      "id": "fp4-ct-numeric",
+      "batch": "fp4-quant-load",
+      "domain": "quantization",
+      "path": "test/registered/kernels/ops/quantization/test_compressed_tensors_fp4_numeric.py",
+      "logical_ops": [
+        "ct_fp4_numeric"
+      ],
+      "expected_backends": [
+        "vendor",
+        "triton",
+        "upstream"
+      ],
+      "owner": "quantization"
+    },
+    {
+      "id": "dsv4-mxfp4-shared-expert-requant",
+      "batch": "fp4-quant-load",
+      "domain": "quantization",
+      "path": "test/registered/unit/models/test_deepseek_v4_mxfp4_shared_expert_requant.py",
+      "logical_ops": [
+        "dsv4_mxfp4_shared_expert_requant"
+      ],
+      "expected_backends": [
+        "vendor",
+        "triton",
+        "upstream"
+      ],
+      "owner": "quantization"
+    },
+    {
+      "id": "mxfp4-expert-pack",
+      "batch": "fp4-quant-load",
+      "domain": "moe",
+      "path": "test/registered/expert_pack/test_expert_pack_mxfp4.py",
+      "logical_ops": [
+        "expert_pack_mxfp4"
+      ],
+      "expected_backends": [
+        "vendor",
+        "triton",
+        "upstream"
+      ],
+      "owner": "moe"
+    },
+    {
+      "id": "fp4-kv-cache-quant-method",
+      "batch": "fp4-quant-load",
+      "domain": "kvcache",
+      "path": "test/registered/unit/layers/quantization/test_fp4_kv_cache_quant_method.py",
+      "logical_ops": [
+        "fp4_kv_cache_quant_method"
+      ],
+      "expected_backends": [
+        "upstream",
+        "triton"
+      ],
+      "owner": "kvcache"
+    },
+    {
+      "id": "fp4-moe-ops",
+      "batch": "fp4-moe-gemm",
+      "domain": "moe",
+      "path": "test/registered/kernels/ops/moe/test_fp4_moe.py",
+      "logical_ops": [
+        "fused_moe",
+        "fp4_moe"
+      ],
+      "expected_backends": [
+        "vendor",
+        "triton"
+      ],
+      "owner": "moe"
+    },
+    {
+      "id": "fp4-allgather-moe-reduction",
+      "batch": "fp4-moe-gemm",
+      "domain": "moe",
+      "path": "test/registered/kernels/ops/moe/test_fp4_allgather_moe_reduction.py",
+      "logical_ops": [
+        "fp4_allgather_moe_reduction"
+      ],
+      "expected_backends": [
+        "vendor",
+        "triton",
+        "upstream"
+      ],
+      "owner": "moe"
+    },
+    {
+      "id": "dsv4-wo-a-gemm",
+      "batch": "fp4-moe-gemm",
+      "domain": "gemm",
+      "path": "test/registered/kernels/ops/gemm/test_dsv4_wo_a.py",
+      "logical_ops": [
+        "dsv4_wo_a"
+      ],
+      "expected_backends": [
+        "vendor",
+        "triton",
+        "upstream"
+      ],
+      "owner": "gemm"
+    },
+    {
+      "id": "fp4-indexer-generic",
+      "batch": "fp4-dsv41-indexer-attn",
+      "domain": "attention-kernel",
+      "path": "test/registered/kernels/ops/attention/test_fp4_indexer.py",
+      "logical_ops": [
+        "fp4_indexer"
+      ],
+      "expected_backends": [
+        "triton",
+        "vendor",
+        "upstream"
+      ],
+      "owner": "attention"
+    },
+    {
+      "id": "fp4-indexer-hip",
+      "batch": "fp4-dsv41-indexer-attn",
+      "domain": "attention-kernel",
+      "path": "test/registered/kernels/ops/attention/test_fp4_indexer_hip.py",
+      "logical_ops": [
+        "fp4_indexer_hip"
+      ],
+      "expected_backends": [
+        "triton",
+        "vendor"
+      ],
+      "owner": "attention"
+    },
+    {
+      "id": "dsv4-indexer-quant",
+      "batch": "fp4-dsv41-indexer-attn",
+      "domain": "attention-kernel",
+      "path": "test/registered/kernels/ops/attention/test_dsv4_indexer_quant.py",
+      "logical_ops": [
+        "dsv4_indexer_quant"
+      ],
+      "expected_backends": [
+        "triton",
+        "vendor",
+        "upstream"
+      ],
+      "owner": "attention"
+    },
+    {
+      "id": "dsv41-prefill-sparse-indexer",
+      "batch": "fp4-dsv41-indexer-attn",
+      "domain": "attention-kernel",
+      "path": "test/registered/kernels/ops/attention/test_dsv41_prefill_sparse_indexer.py",
+      "logical_ops": [
+        "dsv41_prefill_sparse_indexer"
+      ],
+      "expected_backends": [
+        "triton",
+        "vendor"
+      ],
+      "owner": "attention"
+    },
+    {
+      "id": "dsv41-kv-store",
+      "batch": "fp4-dsv41-indexer-attn",
+      "domain": "attention-kernel",
+      "path": "test/registered/kernels/ops/attention/dsv4/test_v41_kv_store.py",
+      "logical_ops": [
+        "dsv41_kv_store"
+      ],
+      "expected_backends": [
+        "triton",
+        "vendor"
+      ],
+      "owner": "attention"
+    },
+    {
+      "id": "dsv41-decode-glue-hip",
+      "batch": "fp4-dsv41-indexer-attn",
+      "domain": "attention-kernel",
+      "path": "test/registered/kernels/ops/attention/dsv4/test_dsv41_decode_glue_hip.py",
+      "logical_ops": [
+        "dsv41_decode_glue_hip"
+      ],
+      "expected_backends": [
+        "triton",
+        "vendor"
+      ],
+      "owner": "attention"
+    },
+    {
+      "id": "dsv41-fused-compress",
+      "batch": "fp4-dsv41-indexer-attn",
+      "domain": "attention",
+      "path": "test/registered/attention/unittests/dsv4/test_dsv41_fused_compress.py",
+      "logical_ops": [
+        "dsv41_fused_compress"
+      ],
+      "expected_backends": [
+        "triton",
+        "vendor"
+      ],
+      "owner": "attention"
+    },
+    {
+      "id": "dsv41-bcg-hip",
+      "batch": "fp4-dsv41-indexer-attn",
+      "domain": "attention",
+      "path": "test/registered/attention/unittests/dsv4/test_dsv41_bcg_hip.py",
+      "logical_ops": [
+        "dsv41_bcg_hip",
+        "cuda_graph"
+      ],
+      "expected_backends": [
+        "triton",
+        "vendor",
+        "upstream"
+      ],
+      "owner": "attention"
+    },
+    {
+      "id": "dsv41-opus-sparse-prefill-hip",
+      "batch": "fp4-dsv41-indexer-attn",
+      "domain": "attention",
+      "path": "test/registered/attention/unittests/dsv4/test_dsv41_opus_sparse_prefill_hip.py",
+      "logical_ops": [
+        "dsv41_opus_sparse_prefill_hip"
+      ],
+      "expected_backends": [
+        "triton",
+        "vendor"
+      ],
+      "owner": "attention"
+    }
+  ],
+  "tests": []
+}

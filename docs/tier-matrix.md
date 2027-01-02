@@ -763,7 +763,7 @@ triton extra.cuda libdevice -> hip/OCML 重定向（is_cuda 语义选路修正�
 
 ## diffusion_fp32_numerics
 
-SGLang diffusion FP32 算术原语，仅在可见设备均为 gfx936 时启用
+SGLang diffusion FP32 算术原语，可见 HIP 设备须全为 gfx936 或全为 gfx92a
 
 | 档位 | 状态 / 备注 |
 |---|---|

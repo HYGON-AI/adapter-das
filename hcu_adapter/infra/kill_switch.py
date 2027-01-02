@@ -44,6 +44,7 @@ SWITCHES = {
 
     "vllm_prefill_mqa_logits": ("Non-paged FP8 MQA scoring; restore Core scorer", None),
     "vllm_paged_mqa_logits": ("Explicit non-MX vLLM/plugin paged MQA provider; startup refusal", None),
+    "mtp_kv_budget": ("Budget bundled MTP private KV on SGLang 1.0.x (startup only)", None),
     "nextn_idle_metadata": ("Missing NEXTN idle KV metadata default (startup only)", None),
     "prefill_graph_driver": ("Breakable graph HIP stream query repair (startup only)", None),
     "vllm_inverse_rope": ("V4 ragged decode and V4.1 PCP inverse RoPE; fresh-process stock fallback", None),

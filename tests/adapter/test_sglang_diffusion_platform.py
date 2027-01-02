@@ -30,11 +30,16 @@ def test_activation_requires_actual_supported_hip_identity(detection, monkeypatc
     assert diffusion.platform_plugin() == diffusion._PLATFORM_CLASS
     assert not caplog.records
 
+    for arch in ('gfx938', 'gfx928', 'gfx92a'):
+        monkeypatch.setattr(diffusion.hcu_env, 'arch_name', lambda: arch)
+        assert diffusion.platform_plugin() == diffusion._PLATFORM_CLASS
+        assert not caplog.records
+
     monkeypatch.setattr(diffusion.hcu_env, 'arch_name', lambda: 'gfx950')
     assert diffusion.platform_plugin() is None
     [(name, level, message)] = caplog.record_tuples
     assert name == 'hcu.adapter' and level == logging.WARNING
-    assert 'requires gfx936' in message and 'detected: gfx950' in message
+    assert 'gfx92a' in message and 'gfx936' in message and 'detected: gfx950' in message
     assert all(symbol in message for symbol in ('mul_rn_f32', 'div_rn_f32', 'rsqrt_approx_f32'))
 
     caplog.clear()

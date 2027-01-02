@@ -297,14 +297,73 @@ def test_pack_weight_w4a16_per_channel_group_size_zero_and_validation(monkeypatc
     provider.pack_weight("w4a16", w_moe_i32, s_moe_ch, group_size=0, act_dtype=torch.bfloat16, experts=4, arch="gfx938")
     assert scale_calls[-1] == ((4, 32, 1), 32, 128, 0, torch.bfloat16, 4)
 
+    # Implicit experts derivation when 3D weight omits experts (default 0)
+    provider.pack_weight("w4a16", w_moe_i32, s_moe_ch, group_size=0, act_dtype=torch.bfloat16, arch="gfx938")
+    assert scale_calls[-1] == ((4, 32, 1), 32, 128, 0, torch.bfloat16, 4)
+
     w_moe_u8 = torch.zeros((4, 32, 64), dtype=torch.uint8)
     s_moe_g64 = torch.ones((4, 32, 2), dtype=torch.bfloat16)
     provider.pack_weight("w4a16", w_moe_u8, s_moe_g64, group_size=64, act_dtype=torch.bfloat16, experts=4, arch="gfx938")
     assert scale_calls[-1] == ((4, 32, 2), 32, 128, 64, torch.bfloat16, 4)
 
-    # 3. Mismatched scale group count raises clear ValueError
+    # 3. Mismatched scale ndim or group count raises clear ValueError
+    with pytest.raises(ValueError, match="scale shape"):
+        provider.pack_weight("w4a16", w_moe_i32, s_per_ch, group_size=0, act_dtype=torch.bfloat16, arch="gfx938")
+    with pytest.raises(ValueError, match="scale shape"):
+        provider.pack_weight("w4a16", w_dense, s_moe_ch, group_size=0, act_dtype=torch.bfloat16, arch="gfx938")
     with pytest.raises(ValueError, match="scale shape"):
         provider.pack_weight("w4a16", w_dense, torch.ones((32, 2), dtype=torch.bfloat16), group_size=0, act_dtype=torch.bfloat16, arch="gfx938")
     with pytest.raises(ValueError, match="scale shape"):
         provider.pack_weight("w4a16", w_dense, torch.ones((32, 3), dtype=torch.bfloat16), group_size=64, act_dtype=torch.bfloat16, arch="gfx938")
+    provider._load_submodule.cache_clear()
+
+
+def test_close_megamoe_runners_role_and_collective_filtering(monkeypatch, tmp_path):
+    spec = _fake_spec(tmp_path, with_megamoe=True)
+    monkeypatch.setattr(provider.importlib.util, "find_spec", lambda name: spec if name == "humming" else None)
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
+    monkeypatch.delenv("HCU_DISABLE_OPS", raising=False)
+    provider._load_submodule.cache_clear()
+    provider._MEGAMOE_RUNNERS.clear()
+    monkeypatch.setattr(registry, "register", lambda **kw: None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    ws_by_role = {"decode": MagicMock(), "prefill": MagicMock(), "decode_b": MagicMock()}
+    decode_iter = iter([ws_by_role["decode"], ws_by_role["decode_b"]])
+    native = SimpleNamespace(
+        HummingMegaMoEDecodeWorkspace=MagicMock(side_effect=lambda *a, **k: next(decode_iter)),
+        HummingMegaMoEPrefillWorkspace=MagicMock(return_value=ws_by_role["prefill"]),
+    )
+    monkeypatch.setattr(provider, "import_module", lambda name: native if name == "humming.ops.hip_megamoe" else None)
+
+    grp_a, grp_b = object(), object()
+    r_dec_a = provider.build_megamoe_runner(
+        group=grp_a, role="decode", num_experts=64, topk=4, hidden=128, inter=64, capacity=16, arch="gfx938"
+    )
+    r_pre_a = provider.build_megamoe_runner(
+        group=grp_a, role="prefill", num_experts=64, topk=4, hidden=128, inter=64, capacity=64, arch="gfx938"
+    )
+    r_dec_b = provider.build_megamoe_runner(
+        group=grp_b, role="decode", num_experts=64, topk=4, hidden=128, inter=64, capacity=16, arch="gfx938"
+    )
+
+    # Local-only role-scoped close for grp_a prefill leaves grp_a decode and grp_b untouched.
+    provider.close_megamoe_runners(group=grp_a, role="prefill", collective=False)
+    ws_by_role["prefill"].close.assert_called_once_with(collective=False)
+    ws_by_role["decode"].close.assert_not_called()
+    ws_by_role["decode_b"].close.assert_not_called()
+    assert r_pre_a.plan is None and r_dec_a.plan is not None and r_dec_b.plan is not None
+
+    # Collective close for grp_a decode leaves grp_b untouched.
+    provider.close_megamoe_runners(group=grp_a, role="decode", collective=True)
+    ws_by_role["decode"].close.assert_called_once_with(collective=True)
+    ws_by_role["decode_b"].close.assert_not_called()
+
+    # Invalid role raises ValueError.
+    with pytest.raises(ValueError, match="role"):
+        provider.close_megamoe_runners(role="invalid")
+
+    provider.close_megamoe_runners()
+    ws_by_role["decode_b"].close.assert_called_once_with(collective=True)
     provider._load_submodule.cache_clear()

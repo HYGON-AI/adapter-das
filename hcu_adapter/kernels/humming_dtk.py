@@ -246,15 +246,23 @@ def pack_weight(
             if k % gs != 0:
                 raise ValueError(f"W4A16 logical K={k} is not divisible by group_size={gs}")
             expected_groups = k // gs
-        if scale.ndim < 2 or int(scale.shape[-2]) != n or int(scale.shape[-1]) != expected_groups:
+        if (
+            scale.ndim != weight.ndim
+            or int(scale.shape[-2]) != n
+            or int(scale.shape[-1]) != expected_groups
+        ):
             raise ValueError(
                 f"W4A16 scale shape {tuple(scale.shape)} does not match "
-                f"N={n}, K={k}, group_size={gs} (expected [..., {n}, {expected_groups}])"
+                f"weight ndim={weight.ndim}, N={n}, K={k}, group_size={gs} "
+                f"(expected {weight.ndim}D [..., {n}, {expected_groups}])"
             )
-        if weight.ndim == 3 and scale.ndim == 3 and int(scale.shape[0]) != int(weight.shape[0]):
+        if weight.ndim == 3 and int(scale.shape[0]) != int(weight.shape[0]):
             raise ValueError(
                 f"W4A16 expert count mismatch: weight has {weight.shape[0]}, scale has {scale.shape[0]}"
             )
+        eff_experts = int(experts)
+        if weight.ndim == 3 and eff_experts <= 0:
+            eff_experts = int(weight.shape[0])
         mod = _load_submodule("humming.ops.hip_w4a16")
         packed_w = mod.pack_w4a16_n32(weight.contiguous())
         packed_s = mod.pack_w4a16_scale(
@@ -263,7 +271,7 @@ def pack_weight(
             k=k,
             group_size=gs,
             act_dtype=act_dtype,
-            experts=int(experts),
+            experts=eff_experts,
         )
         return packed_w, packed_s
     raise ValueError(f"Unsupported Humming packing kind: {kind!r}")
@@ -498,15 +506,20 @@ def build_megamoe_runner(
         return _MEGAMOE_RUNNERS[key]
 
 
-def close_megamoe_runners(*, group=None) -> None:
-    """Collectively release cached Humming MegaMoE IPC workspaces (all or for one EP group)."""
+def close_megamoe_runners(
+    *, group=None, role: str | None = None, collective: bool = True
+) -> None:
+    """Release cached Humming MegaMoE IPC workspaces (all, or filtered by group/role)."""
     from contextlib import ExitStack
 
+    if role is not None and role not in ("prefill", "decode"):
+        raise ValueError(f"Expected role in ('prefill', 'decode', None), got {role!r}")
     with _MEGAMOE_LOCK:
         to_close = [
             (key, runner)
             for key, runner in list(_MEGAMOE_RUNNERS.items())
-            if group is None or key[0] is group
+            if (group is None or key[0] is group)
+            and (role is None or key[3] == role)
         ]
         for key, _ in to_close:
             del _MEGAMOE_RUNNERS[key]
@@ -515,7 +528,7 @@ def close_megamoe_runners(*, group=None) -> None:
                 plan = runner.plan
                 runner.plan = None
                 if plan is not None:
-                    cleanup.callback(plan.close, collective=True)
+                    cleanup.callback(plan.close, collective=bool(collective))
 
 
 class _MegaMoERunner:

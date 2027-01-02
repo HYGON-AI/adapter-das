@@ -1083,6 +1083,11 @@ python -m tools.vllm_long_context --model "$MODEL" --server-log server.log \
 对照组要求每条都有思考内容，且服务报告的 `reasoning_tokens` 为正并且不超过预算。
 不保存思考原文。即使预算生效，缺失或错误的最终答案仍判失败。
 
+请求失败时查看 `requests.jsonl` 的 `error_stage`。按执行顺序分别是请求前读指标
+（`metrics_before`）、发送与接收（`chat`）、校验响应（`reply`）和请求后核对
+前缀计数（`metrics_after`）。最后一步出错时保留已验证的回复统计，不推算命中数。
+任一步失败都继续记录后续请求，整组验收仍失败。
+
 MTP3 组追加 `--draft-width 3`。短答案可能没有覆盖全部草稿位置，检查本轮
 `speculative.accepted_by_position`。任一位置为零时联合验收失败，即使取码全部正确。
 Rust 组追加 `--frontend rust`，

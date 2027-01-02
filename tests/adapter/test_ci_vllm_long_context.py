@@ -254,6 +254,26 @@ class LongContextTests(unittest.TestCase):
             with self.subTest(after=after), self.assertRaises(ValueError):
                 lc.prefix_delta(lambda: after, (1, 10), 4)
 
+    def test_distinguishes_request_failure_from_metric_timeouts(self):
+        questions = (("first", "123456"), ("second", "123456"), ("third", "123456"))
+        # A failure before sending, one while waiting for the reply, a bad reply,
+        # then a metrics failure after a valid answer. The final request still runs.
+        fetch = Mock(side_effect=[TimeoutError(), (0, 0), (0, 0), (0, 0),
+                                  TimeoutError(), (0, 4), (0, 8)])
+        send = Mock(side_effect=[TimeoutError(), 503, self.reply(), self.reply()])
+        with redirect_stdout(io.StringIO()):
+            rows, _ = lc.collect(self.args, 12, questions, send, fetch)
+        self.assertEqual([row.get("error_stage") for row in rows],
+                         ["metrics_before", "chat", "reply", "metrics_after", None])
+        self.assertEqual(send.call_count, 4)
+        self.assertNotIn("generated", rows[1])
+        self.assertEqual(rows[3]["generated"], 2)
+        self.assertNotIn("hits", rows[3])
+        self.assertEqual(rows[4]["hits"], 0)
+        with patch.object(lc, "verify_pair", return_value="run"):
+            with self.assertRaisesRegex(ValueError, "incomplete request evidence"):
+                lc.audit(self.args, dict(requests=rows), [], (b"", ""), (b"", ""))
+
     def test_timeout_preserves_other_requests_and_hides_content(self):
         calls = []
         counters = iter([(0, 0), (0, 4), (0, 4), (0, 4), (1, 8), (1, 8), (2, 12), (2, 12), (2, 16)])

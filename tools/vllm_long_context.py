@@ -165,13 +165,19 @@ def collect(args, limit, questions, send, fetch):
             body["thinking_token_budget"] = budget
         start = time.monotonic()
         row = {"case": name}
+        stage = "metrics_before"
         try:
             before = fetch()
-            tokens, fields = inspect_reply(send(body), answer, args, limit)
+            stage = "chat"
+            reply = send(body)
+            stage = "reply"
+            tokens, fields = inspect_reply(reply, answer, args, limit)
             row.update(fields)
             prompts.append(tokens)
+            stage = "metrics_after"
             row["hits"] = prefix_delta(fetch, before, row["prompt"])
         except (HTTPException, OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+            row["error_stage"] = stage
             row["error"] = str(exc) if type(exc) is ValueError else type(exc).__name__
         row["seconds"] = round(time.monotonic() - start, 2)
         rows.append(row)

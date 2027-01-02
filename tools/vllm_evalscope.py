@@ -224,17 +224,16 @@ def _index(rows, field, tasks):
     return found
 
 
-def _has_final_answer(choice):
-    """A stop token and positive reasoning usage do not imply a final answer."""
+def _answer_text(choice):
+    """Match EvalScope 1.16 ChatMessage.text, excluding reasoning parts."""
     message = choice.get("message")
     content = message.get("content") if isinstance(message, dict) else None
     if isinstance(content, str):
-        return bool(content.strip())
-    return isinstance(content, list) and any(
-        isinstance(part, dict) and part.get("type") == "text"
-        and isinstance(part.get("text"), str) and part["text"].strip()
-        for part in content
-    )
+        return content
+    if not isinstance(content, list):
+        return ""
+    return "\n".join(part["text"] for part in content if isinstance(part, dict)
+                     and part.get("type") == "text" and isinstance(part.get("text"), str))
 
 
 def _reasoning_chars(choice):
@@ -297,6 +296,28 @@ def _generation(root, expected):
     return actual
 
 
+def _execution_status(sample, task, answer):
+    """EvalScope's successful scoring status also covers wrong and timed-out answers."""
+    score = sample["score"]
+    source = sample.get("sample_metadata")
+    execution = score["metadata"].get("execution_result")
+    if (score.get("prediction") != answer
+            or not isinstance(source, dict) or source.get("task_id") != task
+            or not isinstance(execution, dict) or execution.get("task_id") != task
+            or execution.get("passed") is not score["value"]["acc"]):
+        raise ValueError(f"Inconsistent HumanEval execution evidence for {task}")
+    detail = execution.get("result")
+    if execution["passed"]:
+        if detail == "passed":
+            return "passed"
+    elif detail == "timed out":
+        return "timeout"
+    elif isinstance(detail, str) and detail.startswith("failed: "):
+        # The suffix may include arbitrary output from submitted code.
+        return "failed"
+    raise ValueError(f"Invalid HumanEval execution result for {task}")
+
+
 def inspect_run(root, model, *, require_thinking=False, require_reasoning_content=False,
                 expected_generation=None, task_count=DEFAULT_TASK_COUNT):
     tasks = task_ids(task_count)
@@ -316,6 +337,7 @@ def inspect_run(root, model, *, require_thinking=False, require_reasoning_conten
             or {p["index"] for p in preds.values()} != set(range(task_count))):
         raise ValueError("Unexpected or duplicated sample indices")
     items = []
+    empty = []
     for task in tasks:
         pred, review = preds[task], reviews[task]
         output = pred["model_output"]
@@ -334,7 +356,11 @@ def inspect_run(root, model, *, require_thinking=False, require_reasoning_conten
                 or not 0 <= reasoning <= length or reason not in ("stop", "max_tokens")
                 or (require_thinking and not reasoning)):
             raise ValueError(f"Invalid generation or missing reasoning evidence for {task}")
+        answer = _answer_text(output["choices"][0])
+        if not answer.strip():
+            empty.append(task)
         items.append(dict(task_id=task, passed=score["value"]["acc"], stop=reason,
+                          execution=_execution_status(review["sample_score"], task, answer),
                           output_tokens=length, reasoning_tokens=reasoning))
         if require_reasoning_content:
             chars = _reasoning_chars(output["choices"][0])
@@ -350,8 +376,6 @@ def inspect_run(root, model, *, require_thinking=False, require_reasoning_conten
             or not math.isclose(metrics[0]["score"], passed / task_count, abs_tol=0.000051)):
         raise ValueError("EvalScope pass@1 disagrees with individual reviews")
     truncated = [x["task_id"] for x in items if x["stop"] == "max_tokens"]
-    empty = [task for task in tasks
-             if not _has_final_answer(preds[task]["model_output"]["choices"][0])]
     repeated = [task for task in truncated
                 if _repeated_tail(preds[task]["model_output"]["choices"][0])]
     # A scorer may execute a complete code block before the response is cut off.

@@ -1144,6 +1144,13 @@ HumanEval 优先用 EvalScope，按模型官方配置开启思考、推理解析
 `--no-parallel-tool-calls` 请求 `parallel_tool_calls=false`，独立验证 auto、named、
 required，并保留未设置该字段的对照结果。单函数通过不代表并行工具调用通过。
 核对 `empty_answers` 和 `truncated` 两个独立集合，两者可以重叠。
+EvalScope 1.16 的 `status=success` 只表示评分完成。逐题对齐预测、样本、评分和
+`execution_result` 的题号，核对执行结果、布尔 `passed`、`acc` 和汇总分。
+按 EvalScope 的 `ChatMessage.text` 规则用换行拼接最终文本，逐字核对
+`score.prediction`，避免同题号的其他轮次替换当前判分。
+分别记录判题超时、代码测试失败和生成达到上限，不在报告中复制异常正文或模型回答。
+图模式对照出现分差时，先核查同题的结束原因和提取结果。保留两轮独立成绩，
+不能凭一轮采样差异认定算子错误或修改默认图策略。
 即使返回 stop 或达到分数阈值，缺失最终文本也必须阻断。按同一模型、同一采样参数
 分别测试 DCP+EP、TP+EP+MTP3 和 DCP+EP+MTP3，不能用对照组代替组合的精度。
 对 DCP+EP+MTP 出现的空答案，保留默认图模式和默认调度结果，再单独加

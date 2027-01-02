@@ -139,8 +139,11 @@ def make_run(root, fault=None, *, model="/models/model", complete=False, task_co
             choice["message"] = {"content": parts}
         output = dict(usage=usage, choices=[choice])
         preds.append(dict(index=i, model=model, metadata=meta, model_output=output))
-        score = dict(status="success", metadata=meta, value=dict(acc=perfect or i > 0))
-        reviews.append(dict(index=i, sample_score=dict(score=score)))
+        passed = perfect or i > 0
+        execution = dict(**meta, passed=passed, result="passed" if passed else "failed: ")
+        score = dict(status="success", prediction="answer" if complete else "",
+                     metadata=dict(**meta, execution_result=execution), value=dict(acc=passed))
+        reviews.append(dict(index=i, sample_score=dict(score=score, sample_metadata=meta)))
     if fault == "duplicate":
         reviews[3] = reviews[2]
     if fault == "missing":
@@ -158,12 +161,92 @@ def make_run(root, fault=None, *, model="/models/model", complete=False, task_co
             "".join(json.dumps(r) + "\n" for r in rows))
 
 
+def set_review_answers(root, answers):
+    path = next(root.glob("reviews/*/*.jsonl"))
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    for row in rows:
+        if row["index"] in answers:
+            row["sample_score"]["score"]["prediction"] = answers[row["index"]]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+@pytest.mark.parametrize("task_count", [32, 64])
+@pytest.mark.parametrize("fault", [
+    "missing", "sample", "execution", "nonbool", "false_pass", "result", "missing_result", "other_run",
+])
+def test_evalscope_aggregate_cannot_override_execution(tmp_path, task_count, fault):
+    make_run(tmp_path, complete=True, task_count=task_count)
+    path = next(tmp_path.glob("reviews/*/*.jsonl"))
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    sample = rows[0]["sample_score"]
+    metadata = sample["score"]["metadata"]
+    execution = metadata["execution_result"]
+    if fault == "missing":
+        del metadata["execution_result"]
+    elif fault == "sample":
+        sample["sample_metadata"]["task_id"] = "HumanEval/0"
+    elif fault == "execution":
+        execution["task_id"] = "HumanEval/0"
+    elif fault == "nonbool":
+        execution["passed"] = 1
+    elif fault == "false_pass":
+        execution.update(passed=False, result="failed: ")
+    elif fault == "result":
+        execution["result"] = "timed out"
+    elif fault == "other_run":
+        sample["score"]["prediction"] = "answer from a different run"
+    else:
+        del execution["result"]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    with pytest.raises(ValueError, match="execution"):
+        inspect_run(tmp_path, "/models/model", task_count=task_count)
+
+
+@pytest.mark.parametrize("detail,status", [
+    ("failed: ", "failed"), ("failed: do not log this", "failed"), ("timed out", "timeout"),
+    ("passed", None), (None, None), ("", None),
+])
+def test_evalscope_failed_execution_is_sanitized(tmp_path, detail, status):
+    make_run(tmp_path, fault="low_score", complete=True)
+    path = next(tmp_path.glob("reviews/*/*.jsonl"))
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    rows[-1]["sample_score"]["score"]["metadata"]["execution_result"]["result"] = detail
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    if status is None:
+        with pytest.raises(ValueError, match="execution"):
+            inspect_run(tmp_path, "/models/model")
+        return
+    report = inspect_run(tmp_path, "/models/model")
+    assert report["passed"] == 31 and not report["truncated"]
+    assert report["results"][0]["execution"] == status
+    assert report["results"][1]["execution"] == "passed"
+    assert "do not log this" not in json.dumps(report)
+
+
 def test_unordered_reviews_and_truncation(tmp_path):
     make_run(tmp_path)
     report = inspect_run(tmp_path, "/models/model", require_thinking=True)
     assert report["truncated"] == ["HumanEval/0"]
     assert report["passed"] == 31
     assert "messages" not in report["results"][0]
+
+
+def test_evalscope_uses_only_final_text_with_exact_part_separators(tmp_path):
+    make_run(tmp_path, complete=True)
+    path = next(tmp_path.glob("predictions/*/*.jsonl"))
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    rows[0]["model_output"]["choices"][0]["message"]["content"] = [
+        dict(type="text", text="first"), dict(type="reasoning", reasoning="private"),
+        dict(type="text", text=" second "),
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    set_review_answers(tmp_path, {0: "first\n second "})
+    result = inspect_run(tmp_path, "/models/model")
+    assert result["passed"] == 32
+    assert not any(text in json.dumps(result) for text in ("private", "first", "second"))
+    set_review_answers(tmp_path, {0: "first second "})
+    with pytest.raises(ValueError, match="execution"):
+        inspect_run(tmp_path, "/models/model")
 
 
 @pytest.mark.parametrize("task_count", [32, 64])
@@ -178,6 +261,7 @@ def test_extracted_code_passes_do_not_imply_complete_answers(tmp_path, task_coun
     choices[1]["stop_reason"] = "max_tokens"  # First code block passed.
     choices[2]["message"]["content"] = []
     choices[-1].update(stop_reason="max_tokens", message={"content": ""})
+    set_review_answers(tmp_path, {2: "", task_count - 1: ""})
     path.write_text("".join(json.dumps(row) + "\n" for row in reversed(rows)))
 
     report = inspect_run(tmp_path, "/models/model", task_count=task_count)
@@ -194,21 +278,17 @@ def test_extracted_code_passes_do_not_imply_complete_answers(tmp_path, task_coun
 def test_stop_without_final_text_fails_even_above_minimum(tmp_path, monkeypatch, capsys):
     from tools.vllm_evalscope import main
 
-    make_run(tmp_path)
+    make_run(tmp_path, fault="low_score", complete=True)
     path = next(tmp_path.glob("predictions/*/*.jsonl"))
     rows = [json.loads(line) for line in path.read_text().splitlines()]
-    for row in rows:
-        choice = row["model_output"]["choices"][0]
-        choice.update(stop_reason="stop", message={"content": "answer"})
-    rows[1]["model_output"]["choices"][0]["message"]["content"] = [
-        {"type": "reasoning", "reasoning": "private"},
-        {"type": "text", "text": "answer"},
-    ]
     monkeypatch.setattr("sys.argv", ["check", str(tmp_path), "--model", "/models/model",
                                     "--minimum-passed", "31"])
-    for content in (None, "", "  ", [{"type": "reasoning", "reasoning": "private"}],
-                    [{"type": "text", "text": "  "}], [{"type": "reasoning", "text": "x"}]):
+    for content, answer in (
+        (None, ""), ("", ""), ("  ", "  "), ([{"type": "reasoning", "reasoning": "private"}], ""),
+        ([{"type": "text", "text": "  "}], "  "), ([{"type": "reasoning", "text": "x"}], ""),
+    ):
         rows[0]["model_output"]["choices"][0]["message"] = {"content": content}
+        set_review_answers(tmp_path, {0: answer})
         path.write_text("".join(json.dumps(r) + "\n" for r in rows))
         with pytest.raises(SystemExit) as exc:
             main()
@@ -219,6 +299,7 @@ def test_stop_without_final_text_fails_even_above_minimum(tmp_path, monkeypatch,
         assert result["passed"] == 31 and result["truncated"] == []
         assert "private" not in out
     rows[0]["model_output"]["choices"][0]["message"] = {"content": "wrong answer"}
+    set_review_answers(tmp_path, {0: "wrong answer"})
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
     main()
     assert json.loads(capsys.readouterr().out)["empty_answers"] == []
@@ -297,6 +378,7 @@ def test_humaneval_64_rejects_incomplete_or_inconsistent_artifacts(tmp_path, fau
 
 def test_structured_evidence_is_independent_of_token_accounting(tmp_path):
     make_run(tmp_path, "thinking")
+    set_review_answers(tmp_path, dict.fromkeys(range(32), "answer"))
     path = next(tmp_path.glob("predictions/*/*.jsonl"))
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     for row in rows:

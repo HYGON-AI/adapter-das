@@ -84,7 +84,9 @@ def _native_operator(*, tp=False):
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as core
 
     original = inspect.unwrap(core.rocm_aiter_sparse_attn_indexer)
-    from hcu_adapter.features.dsa.sparse_indexer_abi import require_indexer_abi, require_prefill_abi
+    from hcu_adapter.features.dsa.sparse_indexer_abi import (
+        reduced_decode_bindings, require_indexer_abi, require_prefill_abi,
+    )
 
     require_indexer_abi(original, allow_parallel_defaults=True)
     require_prefill_abi(core.rocm_fp8_mqa_logits)
@@ -102,9 +104,9 @@ def _native_operator(*, tp=False):
             'fp8_mqa_logits_torch': _bounded_prefill,
         }),
     }
-    if not use_aiter and '_USE_FUSED_PAGED_MQA_LOGITS' in original.__code__.co_names:
-        # Let Core account for both radix top-k scratch and reduced logits.
-        bindings['_USE_FUSED_PAGED_MQA_LOGITS'] = True
+    profile = {} if use_aiter else reduced_decode_bindings(original)
+    if profile:
+        bindings.update(profile)
     elif not tp:  # Older Core without the fused profiling branch.
         bindings['current_workspace_manager'] = lambda: _C4Workspace(core.current_workspace_manager())
     implementation = bind_native(original, bindings)

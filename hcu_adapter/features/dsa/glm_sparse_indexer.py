@@ -65,7 +65,9 @@ def _register(dispatch_key):
         return paged_logits(q, cache, weights, lengths, tables, max_model_len, out=workspace)
 
     source = inspect.unwrap(core.rocm_aiter_sparse_attn_indexer)
-    from hcu_adapter.features.dsa.sparse_indexer_abi import require_indexer_abi, require_prefill_abi
+    from hcu_adapter.features.dsa.sparse_indexer_abi import (
+        reduced_decode_bindings, require_indexer_abi, require_prefill_abi,
+    )
 
     require_indexer_abi(source, allow_parallel_defaults=True)
     require_prefill_abi(core.rocm_fp8_mqa_logits)
@@ -80,8 +82,7 @@ def _register(dispatch_key):
     }
     # Match Core's profile to this scorer only. Other indexers may still
     # require a [heads, rows, width] intermediate for a two-stage reduction.
-    if "_USE_FUSED_PAGED_MQA_LOGITS" in source.__code__.co_names:
-        substitutions["_USE_FUSED_PAGED_MQA_LOGITS"] = True
+    substitutions.update(reduced_decode_bindings(source))
     native = bind_native(source, substitutions)
 
     @eager_break_during_capture

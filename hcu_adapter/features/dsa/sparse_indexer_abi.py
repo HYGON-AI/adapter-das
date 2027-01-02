@@ -1,6 +1,18 @@
-"""Explicit Core sparse-indexer contracts shared by GLM and C4 admission."""
+"""Core contracts shared by sparse indexers and their workspace profiles."""
 
 import inspect
+
+
+def reduced_decode_bindings(indexer):
+    """Select Core's rows-by-width profile only for head-reducing scorers."""
+    names = indexer.__code__.co_names
+    flag = '_USE_FUSED_PAGED_MQA_LOGITS'
+    if flag not in names:  # Older Core: keep the caller's legacy reservation.
+        return {}
+    if ('_decode_logits_workspace' not in names
+            or not callable(indexer.__globals__.get('_decode_logits_workspace'))):
+        raise RuntimeError('Core sparse indexer reduced workspace ABI changed')
+    return {flag: True}
 
 PARAMETERS = (
     'hidden_states', 'k_cache_prefix', 'kv_cache', 'q_fp8', 'k', 'weights',

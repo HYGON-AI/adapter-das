@@ -54,10 +54,11 @@ def _register(dispatch_key):
         if compress_ratio != 1:
             raise RuntimeError("GLM DSA requires compress_ratio=1")
         if has_layout and q.shape[1] != 1:
-            return core.rocm_fp8_paged_mqa_logits_triton(
-                q, cache, weights, lengths, tables, max_model_len,
-                cache_layout="SHUFFLE",
-            )
+            from hcu_adapter.kernels.vllm_paged_mqa_triton import paged_decode
+
+            return paged_decode(core.rocm_fp8_paged_mqa_logits_triton, q, cache,
+                                weights, lengths, tables, max_model_len,
+                                cache_layout="SHUFFLE")
         # Core 0.36's direct Triton entry only reads block-flat keys.
         # Reduce heads inside the SHUFFLE scorer for both decode and MTP.
         workspace = core._decode_logits_workspace(q.shape[0] * q.shape[1], max_model_len)

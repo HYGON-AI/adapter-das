@@ -6,6 +6,7 @@ from types import FunctionType
 
 from hcu_adapter.infra.kill_switch import op_disabled
 from hcu_adapter.infra.native_namespace import bind_native
+from hcu_adapter.kernels.vllm_paged_mqa_triton import paged_decode
 
 _registration_lock = Lock()
 _FACTOR = 'VLLM_HCU_DSV4_C4_IMPLEMENTATION'
@@ -49,9 +50,11 @@ def _c4_paged_logits(q_fp8, cache, weights, lengths, tables, metadata,
         raise ValueError('The HCU C4 operator cannot execute a different cache layout')
     if tp and cache.shape[1] % 64:
         raise ValueError('C4 Triton decode requires 64-aligned pages')
-    kernel = (core.rocm_fp8_paged_mqa_logits_triton if cache.shape[1] % 64 == 0
-              else core.fp8_paged_mqa_logits_torch)
-    return kernel(q_fp8, cache, weights, lengths, tables, max_model_len)
+    if cache.shape[1] % 64:
+        return core.fp8_paged_mqa_logits_torch(
+            q_fp8, cache, weights, lengths, tables, max_model_len)
+    return paged_decode(core.rocm_fp8_paged_mqa_logits_triton, q_fp8, cache,
+                        weights, lengths, tables, max_model_len)
 
 
 def _has_aiter_paged_mqa(core):

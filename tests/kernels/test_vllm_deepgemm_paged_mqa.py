@@ -6,7 +6,7 @@ import pytest
 import torch
 
 
-def _fill(buffers, step):
+def _fill(buffers, step, steps=1):
     q, cache, weights, lengths, table = buffers
     pages, heads = cache.shape[0], q.shape[2]
     gen = torch.Generator().manual_seed(1936 + step)
@@ -18,8 +18,8 @@ def _fill(buffers, step):
     w = torch.randint(-8, 9, (16, heads), generator=gen).float() / 16
     lens = torch.tensor([0, 1, 7, 31, 63, 64, 65, 99, 127, 128, 129, 255, 256, 449, 511, 512],
                         dtype=torch.int32).roll(3 * step)
-    ids = torch.stack([torch.randperm(pages, generator=gen)[:8] for _ in range(16)])
-    ids[lens == 0] = -1
+    ids = torch.stack([torch.randperm(pages, generator=gen)[:8] for _ in range(16 // steps)])
+    ids[(lens.view(-1, steps) == 0).all(1)] = -1
     table.copy_(ids.int())
     lengths.copy_(lens[:, None])
     q.copy_(query.to(q.dtype))
@@ -28,7 +28,7 @@ def _fill(buffers, step):
     payload[:, :8192].copy_(keys.to(q.dtype).view(torch.uint8).reshape(pages, 8192))
     payload[:, 8192:].copy_(scales.view(torch.uint8))
 
-    selected = ids.clamp_min(0)
+    selected = ids.clamp_min(0).repeat_interleave(steps, dim=0)
     k = keys[selected].reshape(16, 512, 128)
     dots = torch.bmm(query[:, 0], k.transpose(1, 2))
     scores = (dots.relu() * w[:, :, None]).sum(1) * scales[selected].reshape(16, 512)
@@ -106,6 +106,50 @@ def test_deepgemm_paged_mqa_replay(monkeypatch, heads, stride):
         _check(captured, fresh)
     _check(eager, initial)
     assert (storage[:, 8448:] == 127).all()
+
+
+@torch.inference_mode()
+def test_normal_decode_speculative_replay(monkeypatch):
+    if not (torch.cuda.is_available() and torch.version.hip):
+        pytest.skip("requires HCU")
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] not in ("gfx936", "gfx938"):
+        pytest.skip("requires DTK paged MQA")
+    from hcu_adapter.bridges.vllm_paged_mqa import OP, resolve_decode_scorer
+    from hcu_adapter.features.dsa.hy4_sparse_indexer import make_paged
+    from hcu_adapter.infra import hcu_config
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("supported multi-step NORMAL request fell back to Core")
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.delenv("HCU_DISABLE_OPS", raising=False)
+    monkeypatch.setitem(hcu_config.load()["ops"], OP, "deepgemm")
+    score = make_paged(unexpected, scorer=resolve_decode_scorer())
+    q = torch.empty((16, 1, 32, 128), device="cuda", dtype=torch.float8_e4m3fn)
+    cache = torch.empty((12, 64, 1, 132), device="cuda", dtype=torch.uint8)
+    weights = torch.empty((16, 32), device="cuda", dtype=torch.float32)
+    lengths = torch.empty((16, 1), device="cuda", dtype=torch.int32)
+    table = torch.empty((4, 8), device="cuda", dtype=torch.int32)
+    buffers = q, cache, weights, lengths, table
+
+    def run():
+        return score((q.view(4, 4, 32, 128), None), cache, weights,
+                     lengths.view(4, 4), table, None, 512)
+
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        _fill(buffers, 0, steps=4)
+        for _ in range(3):
+            run()
+        with torch.cuda.graph(graph, stream=stream):
+            captured = run()
+        for step in range(2):
+            expected, outside = _fill(buffers, step, steps=4)
+            graph.replay()
+            # Core consumes only the valid prefix, padding is unspecified.
+            torch.testing.assert_close(captured.cpu()[~outside], expected[~outside])
 
 
 @torch.inference_mode()

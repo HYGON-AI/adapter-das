@@ -8,6 +8,52 @@ strides. Its output is workspace-backed and undefined in padding lanes;
 return a fresh masked tensor to preserve the generic adapter contract.
 """
 
+from hcu_adapter.infra.native_namespace import bind_native
+
+_MAX_LOGIT_ELEMENTS = 1 << 31
+
+
+def paged_decode(provider, q, cache, weights, lengths, table, width, **kwargs):
+    """Keep Core's signed int32 row * stride + column inside each launch.
+
+    Split only between requests so speculative rows stay together. The native
+    workspace also reserves TopK scratch, so request it once and give each
+    launch a disjoint view. Repeated native allocations would alias row zero.
+    """
+    batch, steps = q.shape[:2]
+    rows = batch * steps
+    if rows * width <= _MAX_LOGIT_ELEMENTS:
+        return provider(q, cache, weights, lengths, table, width, **kwargs)
+
+    chunk = _MAX_LOGIT_ELEMENTS // (steps * width)
+    if not chunk:
+        raise ValueError("a single paged MQA request exceeds the kernel index range")
+    if lengths.numel() not in (batch, rows):
+        raise ValueError("expected one context length per request or decode row")
+    allocate = getattr(provider, "__globals__", {}).get("_decode_logits_workspace")
+    if not callable(allocate):
+        raise RuntimeError("Core paged MQA workspace ABI changed")
+    lengths = lengths.reshape(batch, -1)
+    output = allocate(rows, width)
+    if output.shape != (rows, width) or output.stride() != (width, 1):
+        raise RuntimeError("Core paged MQA workspace layout changed")
+
+    def workspace(num_rows, max_model_len):
+        if (num_rows, max_model_len) != view.shape:
+            raise RuntimeError("Core paged MQA workspace shape changed")
+        return view
+
+    launch = bind_native(provider, {"_decode_logits_workspace": workspace})
+    for start in range(0, batch, chunk):
+        stop = min(batch, start + chunk)
+        span = slice(start * steps, stop * steps)
+        view = output[span]
+        scores = launch(q[start:stop], cache, weights[span], lengths[start:stop],
+                        table[start:stop], width, **kwargs)
+        if scores is not view:
+            raise RuntimeError("Core paged MQA no longer returns its workspace")
+    return output
+
 
 def fp32_paged_mqa_logits(q, cache, weights, lengths, table, metadata,
                           max_model_len, indices=None):

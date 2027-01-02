@@ -66,6 +66,31 @@ def test_dtk_api(monkeypatch, case):
     assert native._provider.__wrapped__() == expected
 
 
+@pytest.mark.parametrize("pages,reason", [
+    (1, "score width 128 exceeds page64 table capacity 64"),
+    (2, "unsupported device, geometry or layout"),
+])
+def test_normal_decode_reports_core_fallback_once(monkeypatch, caplog, pages, reason):
+    import torch
+
+    logger = logging.getLogger("vllm.hcu")
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
+    monkeypatch.setattr(logger, "propagate", False)
+    monkeypatch.setattr(native, "_reported", set())
+    caplog.set_level("INFO", logger="vllm.hcu")
+    q = torch.empty(2, 4, 32, 128, dtype=torch.float8_e4m3fn)
+    kv = torch.empty(4, 64, 1, 132, dtype=torch.uint8)
+    w = torch.empty(8, 32, dtype=torch.float32)
+    lengths = torch.zeros(2, 4, dtype=torch.int32)
+    table = torch.empty(2, pages, dtype=torch.int32)
+    for _ in range(2):
+        assert native.try_decode(q, kv, w, lengths, table, 128) is None
+    events = [m for m in caplog.messages if "HCU paged MQA" in m]
+    assert len(events) == 1 and "keeping Core" in events[0]
+    assert reason in events[0]
+    assert "executed" not in events[0] and "tensor(" not in events[0]
+
+
 @pytest.mark.parametrize("supported", [True, False])
 def test_executed_and_fallback_are_distinct_from_configuration(monkeypatch, caplog, supported):
     import torch

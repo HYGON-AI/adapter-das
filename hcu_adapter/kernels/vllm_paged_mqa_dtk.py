@@ -9,11 +9,13 @@ _reported = set()
 _report_lock = Lock()
 
 
-def _report_dispatch(query, fallback=None):
+def _report_dispatch(query, fallback=None, *, core_inputs=None):
     """Keep configuration in the registry and report completed eager calls separately."""
     import torch
 
     event = "fallback" if fallback else "deepgemm"
+    if core_inputs is not None:
+        event = "core_fallback"
     if torch.compiler.is_compiling() or event in _reported:
         return
     logger = logging.getLogger("vllm.hcu")
@@ -27,7 +29,12 @@ def _report_dispatch(query, fallback=None):
         if event in _reported:
             return
         _reported.add(event)
-    if fallback:
+    if core_inputs is not None:
+        table, width = core_inputs
+        if table.ndim == 2 and width > table.shape[1] * 64:
+            fallback = f"score width {width} exceeds page64 table capacity {table.shape[1] * 64}"
+        logger.info("HCU paged MQA DeepGEMM declined, keeping Core: %s", fallback)
+    elif fallback:
         # The Triton provider can itself delegate to the generic Torch reader.
         logger.info("HCU paged MQA DeepGEMM fallback to vllm_paged_mqa_triton provider: %s", fallback)
     else:
@@ -75,7 +82,7 @@ def _supported(query, cache, weights, table, width):
     )
 
 
-def try_decode(query, cache, weights, lengths, table, width):
+def try_decode(query, cache, weights, lengths, table, width, *, core_fallback=True):
     """Fixed-width non-MX decode. As in Core, only the causal prefix is valid."""
     import torch
 
@@ -88,9 +95,15 @@ def try_decode(query, cache, weights, lengths, table, width):
             or table.ndim != 2 or table.shape[0] < batch or table.dtype != torch.int32
             or any(t.device != query.device for t in (cache, weights, lengths, table))
             or not _supported(query, cache, weights, table, width)):
+        if core_fallback:
+            _report_dispatch(query, "unsupported device, geometry or layout",
+                             core_inputs=(table, width))
         return None
     provider = _provider()
     if provider is None:
+        if core_fallback:
+            _report_dispatch(query, "DTK scoring or metadata ABI unavailable",
+                             core_inputs=(table, width))
         return None
     plan, score = provider
     with torch.cuda.device(query.device):
@@ -119,7 +132,8 @@ def fp32_paged_mqa_logits(q, cache, weights, lengths, table, metadata,
         raise NotImplementedError("HCU DeepGEMM paged MQA requires non-MX FP8")
     query = q[0]
     mla_attention_emu._validate_fp32_paged_mqa(query, cache, weights, lengths, table)
-    scores = try_decode(query, cache, weights, lengths, table, max_model_len)
+    scores = try_decode(query, cache, weights, lengths, table, max_model_len,
+                        core_fallback=False)
     if scores is None:
         result = vllm_paged_mqa_triton.fp32_paged_mqa_logits(
             q, cache, weights, lengths, table, metadata, max_model_len, indices=indices,

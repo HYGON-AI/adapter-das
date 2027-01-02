@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exercise the installed v0.36 Torch mHC bridge on one idle gfx936 device."""
+"""Exercise v0.36 mHC warmup and replay on a target without packed BF16."""
 
 import torch
 
@@ -10,18 +10,26 @@ import torch
 def main():
     from hcu_adapter.bridges.vllm import hcu_runtime_plugin
     from hcu_adapter.bridges import vllm_mhc
+    from hcu_adapter.infra import hcu_env
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 
     torch.cuda.set_device(0)
-    assert torch.cuda.get_device_properties(0).gcnArchName.split(':')[0] == 'gfx936'
+    arch = torch.cuda.get_device_properties(0).gcnArchName.split(':')[0]
+    assert arch in ('gfx928', 'gfx936')
     hcu_runtime_plugin()
     from vllm.model_executor.layers.mhc import MHCPreOp, MHCPostOp, MHCFusedPostPreOp
     from vllm.model_executor.kernels.mhc import tilelang_kernels as tl
     from vllm.model_executor.kernels.mhc.torch import mhc_pre_torch, mhc_post_torch
 
     cfg = VllmConfig()
-    assert cfg.kernel_config.enable_jit_warmup and vllm_mhc.selected_mode() == 'torch'
+    assert cfg.kernel_config.enable_jit_warmup
+    if hcu_env.vllm_custom_ops_allowed():
+        assert vllm_mhc.selected_mode() == 'torch'
+    else:
+        from vllm.model_executor.layers.mhc import HAS_TILELANG_MHC
+
+        assert vllm_mhc.selected_mode() == 'stock' and not HAS_TILELANG_MHC
     vllm_mhc.require_healthy()
     with set_current_vllm_config(cfg):
         pre, post, fuse = MHCPreOp(), MHCPostOp(), MHCFusedPostPreOp()

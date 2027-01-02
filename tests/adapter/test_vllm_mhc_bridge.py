@@ -376,6 +376,43 @@ def _warmup_seams(s):
     return tuple(vars(module).values()), Kernel(), calls
 
 
+@pytest.mark.parametrize('arch', ['gfx928', 'gfx936'])
+def test_stock_mhc_uses_core_fallback_without_packed_bf16(seams, monkeypatch, arch):
+    s = seams
+    monkeypatch.delenv('HCU_VLLM_MHC_IMPL')
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '0')
+    monkeypatch.setattr(host, 'detect_hcu', lambda: host.HcuDetection(True, arch, 'test'))
+    monkeypatch.setattr(host, '_installed_vllm_version', lambda: '0.36.0+dtk2610')
+    monkeypatch.setattr(s.m.metadata, 'version', lambda _: '0.1.15+dtk2610.torch2130')
+    s.mhc.HAS_TILELANG_MHC = True
+    kernels, unrelated, calls = _warmup_seams(s)
+    for _ in range(2):
+        assert not s.m.install()
+        assert s.mhc.HAS_TILELANG_MHC is False
+        assert not s.calls and not s.selection and not s.records
+        for kernel in kernels:
+            kernel.register_warmup()
+    unrelated.register_warmup()
+    assert calls == [unrelated]
+
+
+@pytest.mark.parametrize('arch,core,tilelang', [
+    ('gfx938', '0.36.0', '0.1.15+dtk2610'),
+    ('gfx92a', '0.36.0', '0.1.15+dtk2610'),
+    ('gfx946', '0.36.0', '0.1.15+dtk2610'),
+    ('gfx928', '0.33.0', '0.1.15+dtk2610'),
+    ('gfx928', '0.36.0', '0.1.16+dtk2610'),
+])
+def test_stock_mhc_keeps_other_targets(seams, monkeypatch, arch, core, tilelang):
+    monkeypatch.delenv('HCU_VLLM_MHC_IMPL')
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '0')
+    monkeypatch.setattr(host, 'detect_hcu', lambda: host.HcuDetection(True, arch, 'test'))
+    monkeypatch.setattr(host, '_installed_vllm_version', lambda: core)
+    monkeypatch.setattr(seams.m.metadata, 'version', lambda _: tilelang)
+    monkeypatch.setattr(seams.m, 'import_module', lambda name: pytest.fail(name))
+    assert not seams.m.install()
+
+
 def test_v036_gfx936_default_delayed_uses_core_native(seams, monkeypatch):
     s = seams
     _head_seams(s, monkeypatch, mode='torch')
@@ -458,6 +495,7 @@ def test_v036_gfx936_delayed_native_abi_checked_before_publication(seams, monkey
 ])
 def test_delayed_native_is_scoped_to_affected_core(seams, monkeypatch, arch, mode, tilelang, version):
     _head_seams(seams, monkeypatch, arch, mode, tilelang)
+    monkeypatch.setattr(seams.m.metadata, 'version', lambda _: '0.1.15+dtk2610')
     monkeypatch.setattr(host, '_installed_vllm_version', lambda: version)
     kernels, _, calls = _warmup_seams(seams)
     assert seams.m.install() is (mode != 'stock')

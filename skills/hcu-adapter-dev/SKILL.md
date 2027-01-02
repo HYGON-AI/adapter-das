@@ -1348,6 +1348,12 @@ Adapter 现有 AITER 路径，验证双端实际预热、图分派、权重与 E
 升级 TileLang 后优先复验官方实现。显式 `stock`、`torch`、`aiter` 和总控优先级
 保持不变。禁止捕获任意编译错误后静默改路。
 
+gfx928、gfx936 在同一版本组合下缺少 TileLang mHC 所用的打包 BF16 转换指令。
+总控关闭时也要核对 Core 的能力判断、构造器直接注册的预热以及 HIP 的 Torch /
+Triton 回退。保留归一化，不注册额外优化，不关闭其他 JIT。显式
+`HCU_VLLM_MHC_IMPL=stock` 用于未修正的 Core 对照。按编译器和指令能力判断，
+不按模型名或 TP 度数放行。更换编译器后重新验证。
+
 gfx936 上复测 v0.36 的 mHC 时先不传 `HCU_VLLM_MHC_IMPL`。检查实际构造的
 `MHCPreDelayedOp` 的 HIP 分发，覆盖首层广播、后续层传递的 pre_mix、残差和
 归一化。即使已注册 Pre、Post 与 Head，延迟入口仍可能进入 TileLang 并在

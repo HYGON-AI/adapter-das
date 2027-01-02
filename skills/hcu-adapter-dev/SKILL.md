@@ -7,6 +7,16 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ## 海光 HCU 升级到 vLLM 0.36
 
+- 实测规模只写进验证记录。公共能力按分片后维度、布局、通信组和后端查询结果
+  判断。不能将一次 TP8 成功变成只允许 TP8，也不能用模型名替代能力检查。
+  保留有依据的算法和通信约束，说明失败原因。用不同合法并行度及不合法分片回归。
+- 评测前核对官方模型卡和随权重发布的聊天模板。默认思考沿用默认值，固定模式
+  不传切换参数。按实际输出核对推理内容，不能统一强制开启或要求所有模型都有思考。
+  用服务实际上下文扣除模板化输入后确定输出预算。PD 同时核实两端，优先通过
+  vllm-router 验证直连对照和 Mooncake 传输，再单独采集评测窗口。
+- Rust 图验收同时启用 `--cudagraph-metrics` 和
+  `--worker-extension-cls tools.vllm_graph_worker.GraphDispatchWorker`。
+  启动前在各节点验证工具可导入，缺少调度证据时仅记录精度。发布命令省略采集参数。
 - 新增或改名 `tests/adapter` 文件时，同一提交更新 `tests/manifests/cpu_contracts.json`。
   无卡用例列入 `cpu`，需设备的列入 `gpu` 并写明原因。提交前用候选文件集执行
   `python ci/l0_gate.py` 和对应测试，确认实际收集，不能把跳过计为通过。

@@ -913,6 +913,18 @@ def test_tool_render_checks_input_not_echoed_schema(monkeypatch, expected, ids, 
     assert not any(k in json.dumps(receipt) for k in ("token_ids", "invoice", "4731"))
 
 
+@pytest.mark.parametrize("reply", [None, [], {"choices": []}])
+def test_tool_render_invalid_reply_returns_failure(monkeypatch, reply):
+    import io
+    from tools import vllm_tool_probe as probe
+
+    response = Mock(return_value=io.BytesIO(json.dumps(reply).encode()))
+    monkeypatch.setattr(probe.urllib.request, "urlopen", response)
+    result = probe.run_probe(["8000", "model", "--check-tool-render"])
+    assert not result["tool_ok"] and result["tool_render"] == "unavailable"
+    response.assert_called_once()
+
+
 @pytest.mark.parametrize("prompts,count", [
     ([], 1), ([[1], [1]], 1), ([[True]], 1), ([[1]], True), ([[1]], 2), ([[1]], None),
 ])

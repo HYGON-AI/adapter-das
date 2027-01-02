@@ -360,7 +360,7 @@ def run_probe(argv=None):
                         tool_choice=args.tool_choice, require_reasoning_usage=args.require_reasoning_usage)
     result["tool_choice"] = args.tool_choice
     if args.check_tool_render:
-        if not args.stream:
+        if not args.stream and isinstance(reply, dict):
             prompts.append(reply.get("prompt_token_ids"))
         result["tool_render"] = _render_check(base_url, payload, prompts, result["tokens"])
         result["tool_ok"] &= result["tool_render"] == "changed"

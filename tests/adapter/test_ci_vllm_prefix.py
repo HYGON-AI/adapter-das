@@ -59,6 +59,43 @@ class PrefixProbeTests(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 self.measure(**args)
 
+    def test_same_length_prefix_controls(self):
+        def run(hits=(0, 64, 0, 0, 64), mismatch=None):
+            counts, salts, prompts = [0, 0], [], []
+
+            def generate(salt, ids):
+                index = len(salts)
+                salts.append(salt)
+                prompts.append(ids)
+                counts[0] += hits[index]
+                counts[1] += len(ids)
+                output = [index if index in (0, 2, mismatch) else 7] * 8
+                return dict(choices=[dict(token_ids=output, prompt_token_ids=ids, finish_reason="length")],
+                            usage=dict(prompt_tokens=len(ids)))
+
+            report = probe.shared_prefix(lambda: tuple(counts), generate, list(range(100)), 64)
+            self.assertEqual({len(ids) for ids in prompts}, {65})
+            self.assertEqual(prompts[0][:-1], prompts[1][:-1])
+            self.assertNotEqual(prompts[0][-1], prompts[1][-1])
+            self.assertNotEqual(prompts[1][0], prompts[2][0])
+            self.assertEqual(prompts[1], prompts[3])
+            self.assertEqual(prompts[1], prompts[4])
+            self.assertEqual(salts[:3], [salts[4]] * 3)
+            self.assertNotEqual(salts[3], salts[4])
+            return report["verdict"]
+
+        self.assertEqual(run(), "PASS")
+        for hits in ((1, 64, 0, 0, 64), (0, 0, 0, 0, 64), (0, 64, 1, 0, 64),
+                     (0, 64, 0, 1, 64), (0, 64, 0, 0, 0), (0, 65, 0, 0, 65),
+                     (0, 32, 0, 0, 64), (0, 64, 0, 0, 32)):
+            with self.subTest(hits=hits):
+                self.assertEqual(run(hits), "FAIL")
+        for i in (1, 3, 4):
+            self.assertEqual(run(mismatch=i), "FAIL")
+        for size in (0, True, 100):
+            with self.assertRaises(ValueError):
+                probe.shared_prefix(None, None, list(range(100)), size)
+
     def test_extension_compares_only_the_longer_prompt(self):
         def run(hits=(0, 64, 0, 128), sizes=(96, 151, 151, 151), mismatch=None, shift=None):
             counts, salts = [0, 0], []

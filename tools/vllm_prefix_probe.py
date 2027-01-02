@@ -129,6 +129,33 @@ def _measure(fetch, generate, extend, *, expected_prompts=None):
     return result, outputs[2]
 
 
+def shared_prefix(fetch, generate, tokens, size):
+    """Change the suffix, the first token, then only the cache salt."""
+    if type(size) is not int or size < 1 or not _token_ids(tokens) or len(tokens) <= size:
+        raise ValueError("need a positive shared prefix and at least one suffix token")
+    # Use the server's own vocabulary, keeping the input lengths identical.
+    def different(token):
+        return next(t for t in tokens if t != token)
+
+    if len(set(tokens)) < 2:
+        raise ValueError("need distinct probe tokens")
+    target = tokens[:size + 1]
+    primer = target[:-1] + [different(target[-1])]
+    control = [different(target[0])] + target[1:]
+    common, fresh = secrets.token_hex(16), secrets.token_hex(16)
+    prompts = (primer, target, control, target, target)
+    salts = (common, common, common, fresh, common)
+    requests = [(lambda salt, ids=ids: generate(salt, ids), key)
+                for ids, key in zip(prompts, salts)]
+    hits, out, _ = _collect(fetch, requests, prompts)
+    cold, warm, changed, isolated, replay = hits
+    stable = out[1] == out[3] == out[4]
+    ok = cold == changed == isolated == 0 and warm == replay == size and stable
+    return dict(shared_tokens=size, prompt_tokens=len(target), hits=hits,
+                identical_token_ids=stable, cold_reference_sha256=_reference(target, out[3]),
+                verdict="PASS" if ok else "FAIL")
+
+
 def _first_difference(left, right):
     return next((i for i, (a, b) in enumerate(zip(left, right), 1) if a != b), None)
 
@@ -454,12 +481,13 @@ def _dcp_long_suffix(base, model, port, log, tp, backend, generate):
                 verdict="PASS" if all(row["verdict"] == "PASS" for row in rounds) else "FAIL")
 
 
-def run(model, port, rank=0, *, extend_prompt=False, sweep_match_unit=None, sweep_suffix_unit=None,
+def run(model, port, rank=0, *, extend_prompt=False, shared_prefix_tokens=None,
+        sweep_match_unit=None, sweep_suffix_unit=None,
         sweep_origins_unit=None, dcp_long_suffix=None, tp=None, expected_moe_backend=None):
     if not 0 < port < 65536 or rank < 0:
         raise ValueError("invalid port or DP rank")
-    if sum((extend_prompt, sweep_match_unit is not None, sweep_suffix_unit is not None,
-            sweep_origins_unit is not None, dcp_long_suffix is not None)) > 1:
+    if sum((extend_prompt, shared_prefix_tokens is not None, sweep_match_unit is not None,
+            sweep_suffix_unit is not None, sweep_origins_unit is not None, dcp_long_suffix is not None)) > 1:
         raise ValueError("use separate runs for extension, boundary and suffix checks")
     if dcp_long_suffix is None and (tp is not None or expected_moe_backend is not None):
         raise ValueError("TP and MoE options require --dcp-long-suffix")
@@ -494,9 +522,11 @@ def run(model, port, rank=0, *, extend_prompt=False, sweep_match_unit=None, swee
         return counters(request(base + "/metrics"), model, rank)
 
     unit = sweep_origins_unit if sweep_origins_unit is not None else sweep_suffix_unit
-    if sweep_match_unit is not None or unit is not None:
+    if shared_prefix_tokens is not None or sweep_match_unit is not None or unit is not None:
         encoded = json.loads(request(base + "/tokenize", dict(model=model, prompt=extended)))
         tokens = encoded.get("tokens") if isinstance(encoded, dict) else None
+        if shared_prefix_tokens is not None:
+            return shared_prefix(fetch, generate, tokens, shared_prefix_tokens)
         if unit is not None:
             # Tokenize a separate tail without BOS. Never retokenize or modify
             # the input shared with the text and adjacent-boundary controls.
@@ -520,6 +550,8 @@ if __name__ == "__main__":
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--extend-prompt", action="store_true",
                        help="prime a shorter prompt before testing a continuation")
+    modes.add_argument("--shared-prefix-tokens", type=int,
+                       help="expect this many hits on suffix change and replay (use a match-unit multiple)")
     modes.add_argument("--sweep-match-unit", type=int,
                        help="verify two adjacent cache boundaries with the same tokenized continuation")
     modes.add_argument("--sweep-suffix-unit", type=int,
@@ -532,6 +564,7 @@ if __name__ == "__main__":
     parser.add_argument("--expected-moe-backend", help="check DCP test CLI and engine MoE backend configuration")
     args = parser.parse_args()
     report = run(args.model, args.port, args.rank, extend_prompt=args.extend_prompt,
+                 shared_prefix_tokens=args.shared_prefix_tokens,
                  sweep_match_unit=args.sweep_match_unit, sweep_suffix_unit=args.sweep_suffix_unit,
                  sweep_origins_unit=args.sweep_origins_unit,
                  dcp_long_suffix=args.dcp_long_suffix, tp=args.tp, expected_moe_backend=args.expected_moe_backend)

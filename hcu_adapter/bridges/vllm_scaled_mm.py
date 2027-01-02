@@ -136,9 +136,13 @@ def install() -> bool:
     from hcu_adapter.kernels.scaled_mm_lightop import scaled_mm, supported
     from hcu_adapter.kernels.int8_hip_gemm_cpp import try_hip_scaled_mm
     from hcu_adapter.kernels.fp8_scaled_mm_cpp import try_scaled_mm
+    from hcu_adapter.kernels import fp8_deepgemm_dtk as fp8_deepgemm
     from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm as try_int8_lt
 
     architecture = detection.architecture
+    use_fp8_deepgemm = architecture == 'gfx938' and choice == 'auto'
+    if use_fp8_deepgemm:
+        fp8_deepgemm.warmup()
     native_warmed_devices = set()
 
     def try_int8_scaled_mm(a, weight, sa, sb):
@@ -191,6 +195,11 @@ def install() -> bool:
                     return original(A, B, As, Bs, out_dtype, bias)
                 capturing = torch.cuda.is_current_stream_capturing()
                 if A.dtype == torch.float8_e4m3fn:
+                    if (use_fp8_deepgemm and not capturing
+                            and isinstance(A, torch.Tensor)
+                            and not fp8_deepgemm.is_device_warmed(A.device)
+                            and not fp8_deepgemm.is_device_warmup_failed(A.device)):
+                        fp8_deepgemm.warmup_device(A.device)
                     if not capturing and out_dtype == torch.bfloat16 and bias is None:
                         sa = As.reshape(-1, 1).expand(A.shape[0], 1).contiguous()
                         sb = Bs.reshape(-1, 1).expand(B.shape[1], 1).contiguous()
@@ -200,6 +209,12 @@ def install() -> bool:
                     # LightOp owns a single handle per device. Only the default
                     # eager stream may use it, including its first (warmup) call.
                     if capturing or torch.cuda.current_stream(A.device) != torch.cuda.default_stream(A.device):
+                        if use_fp8_deepgemm:
+                            optimized = fp8_deepgemm.try_scaled_mm(
+                                A, B.t(), As, Bs, out_dtype, bias=bias,
+                            )
+                            if optimized is not None:
+                                return optimized
                         # A contiguous singleton row can have stride (0, 1).
                         # Triton also validates the leading stride. Rebuild the
                         # view from the dense row without copying its storage.
@@ -233,7 +248,7 @@ def install() -> bool:
 
     # The registered op name is stable for existing graphs. It identifies
     # the dispatch boundary, not the provider chosen for a particular shape.
-    routes = ('INT8: HIP / hipBLASLt / Triton; FP8: hipBLASLt / LightOp / Triton'
+    routes = ('INT8: HIP / hipBLASLt / Triton; FP8: hipBLASLt / LightOp / DeepGEMM(graph) / Triton'
               if architecture == 'gfx938' else 'INT8: LightOp / Triton')
     registry.register(
         op='vllm_scaled_mm', impl='lightop',
